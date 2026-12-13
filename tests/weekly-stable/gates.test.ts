@@ -190,6 +190,11 @@ describe("report cap stops", () => {
     if (rowStop) rows[0] = { ...rows[0]!, outcome: "cap_stop", pass: false };
     const detail = "trial test-only-id reached a cap stop";
     if (partStop) {
+      for (const k of [1, 2]) {
+        mkdirSync(join(dir, "p" + k), { recursive: true });
+        writeFileSync(join(dir, "p" + k, "plan.json"), JSON.stringify({ item: "ws-2026-11-28-" + k, parts: [{ name: "s390-" + k }] }));
+        writeFileSync(join(dir, "p" + k, "s390-" + k + ".result.json"), JSON.stringify({ launch_exit: 0, pulled: true, cap_stop: [], loss: [] }));
+      }
       mkdirSync(join(dir, "p3"), { recursive: true });
       writeFileSync(join(dir, "p3", "plan.json"), JSON.stringify({ item: "ws-2026-11-28-3", parts: [{ name: "s390-3" }] }));
       writeFileSync(join(dir, "p3", "s390-3.result.json"), JSON.stringify({ cap_stop: [detail] }));

@@ -39,13 +39,23 @@ const holdTask = (t: string, i: number) => [...(i % 3 === 0 ? [1, 1, 1] : [0, 1,
 const lookRows = () => RUN.slice(0, 65).flatMap(holdTask);
 const NO_RESPONSE = "no model response reached the agent";
 const jsonl = (rows: object[]) => rows.map((r) => JSON.stringify(r)).join("\n") + "\n";
-/** A week's work folder: week.json, a table and a results check that passes. */
+const settledParts = (dir: string, skip: number[] = []) => {
+  const items = partItems("ws-2026-11-28");
+  for (const k of [1, 2, 3]) {
+    if (skip.includes(k)) continue;
+    mkdirSync(join(dir, "p" + k), { recursive: true });
+    writeFileSync(join(dir, "p" + k, "plan.json"), JSON.stringify({ item: items[k - 1], parts: [{ name: "s390-" + k }] }));
+    writeFileSync(join(dir, "p" + k, "s390-" + k + ".result.json"), JSON.stringify({ launch_exit: 0, pulled: true, cap_stop: [], loss: [], unclassified: [] }));
+  }
+};
+/** A week's work folder: week.json, a table, settled part dirs and a results check that passes. */
 function workDir(w: WeekFile, rows: object[]) {
   const dir = scratch("weekly-c4-");
   mkdirSync(join(dir, "gstack-clone", "bin"), { recursive: true });
   writeFileSync(join(dir, "gstack-clone", "bin", "gstack-eval-plan"), "process.exit(0);\n");
   writeFileSync(join(dir, "week.json"), JSON.stringify(w));
   writeFileSync(join(dir, "table.jsonl"), jsonl(rows));
+  if (rows.length) settledParts(dir);
   return { dir, table: join(dir, "table.jsonl"), out: join(dir, "out"), week: () => JSON.parse(readFileSync(join(dir, "week.json"), "utf8")) as WeekFile, record: () => JSON.parse(readFileSync(join(dir, "out", "weekly.json"), "utf8")) };
 }
 async function run(argv: string[]) {
@@ -236,6 +246,8 @@ describe("sections 3 and 5: a required look, and its frozen rows", () => {
 describe("section 6: part results", () => {
   const parts = (dir: string) => {
     const [, item2] = partItems("ws-2026-11-28");
+    settledParts(dir, [2]);
+    rmSync(join(dir, "p2"), { recursive: true, force: true });
     mkdirSync(join(dir, "p2", "s390-2-a2"), { recursive: true });
     writeFileSync(join(dir, "p2", "plan.json"), JSON.stringify({ item: item2, parts: [{ name: "s390-2" }] }));
     writeFileSync(join(dir, "p2", "s390-2-a2", "l1-part.json"), JSON.stringify({ name: "s390-2-a2" }));
@@ -321,6 +333,7 @@ describe("round 2: settled part results, one replacement per never-started sessi
   };
   test("a part whose VM was lost (exit 7) and not yet salvaged has no settled result, so a full report is INCOMPLETE", () => {
     const dir = scratch("weekly-unsettled-"), [, , item3] = partItems("ws-2026-11-28");
+    settledParts(dir, [3]);
     mkdirSync(join(dir, "p3"), { recursive: true });
     writeFileSync(join(dir, "p3", "plan.json"), JSON.stringify({ item: item3, parts: [{ name: "s390-3" }] }));
     writeFileSync(join(dir, "p3", "s390-3.result.json"), JSON.stringify({ launch_exit: 7, pulled: false, cap_stop: [], loss: ["the part's results could not be pulled"], salvage: null }));
@@ -390,6 +403,8 @@ describe("round 2: a relaunch replaces only what L1 counts as never started", ()
 describe("follow-up: a part whose records were never pulled, or whose ending can't be classed, is never settled", () => {
   const item3 = () => partItems("ws-2026-11-28")[2];
   const p3 = (dir: string, result: object | null, o: { plan?: boolean; recover?: object } = {}) => {
+    settledParts(dir, [3]);
+    rmSync(join(dir, "p3"), { recursive: true, force: true });
     mkdirSync(join(dir, "p3", "host"), { recursive: true });
     if (o.plan !== false) writeFileSync(join(dir, "p3", "plan.json"), JSON.stringify({ item: item3(), parts: [{ name: "s390-3" }] }));
     if (result) writeFileSync(join(dir, "p3", "s390-3.result.json"), JSON.stringify(result));
@@ -476,6 +491,8 @@ describe("follow-up review: cap-stopped reruns, interrupted recovery and reruns 
   const item3 = () => partItems("ws-2026-11-28")[2];
   const pulled = { launch_exit: 0, pulled: true, cap_stop: [], loss: [], unclassified: [] };
   const part3 = (dir: string) => {
+    settledParts(dir, [3]);
+    rmSync(join(dir, "p3"), { recursive: true, force: true });
     mkdirSync(join(dir, "p3", "host"), { recursive: true });
     writeFileSync(join(dir, "p3", "plan.json"), JSON.stringify({ item: item3(), parts: [{ name: "s390-3" }] }));
     writeFileSync(join(dir, "p3", "s390-3.result.json"), JSON.stringify(pulled));
@@ -521,6 +538,8 @@ describe("follow-up review: cap-stopped reruns, interrupted recovery and reruns 
 describe("pre-run change 5: a host loss settles only through the recovery of that host", () => {
   const item3 = () => partItems("ws-2026-11-28")[2];
   const part3 = (dir: string, hosts: string | null, recover: object | null) => {
+    settledParts(dir, [3]);
+    rmSync(join(dir, "p3"), { recursive: true, force: true });
     mkdirSync(join(dir, "p3", "host"), { recursive: true });
     writeFileSync(join(dir, "p3", "plan.json"), JSON.stringify({ item: item3(), parts: [{ name: "s390-3" }] }));
     writeFileSync(join(dir, "p3", "s390-3.result.json"), JSON.stringify({ launch_exit: 0, pulled: true, cap_stop: [], loss: [], unclassified: [] }));

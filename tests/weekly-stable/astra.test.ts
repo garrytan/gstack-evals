@@ -659,6 +659,11 @@ describe("an Astra fault never stops the release models' look or report", () => 
   });
   test("weekly report records Astra INCOMPLETE on its gate and keeps Opus's verdict and results", async () => {
     const { dir, out } = weekDir({ look: { stop: null, at: "2026-12-12T09:00:00Z" } }), table = join(dir, "table.jsonl");
+    for (const k of [1, 2, 3]) {
+      mkdirSync(join(dir, "p" + k), { recursive: true });
+      writeFileSync(join(dir, "p" + k, "plan.json"), JSON.stringify({ item: weekBase("2026-12-12") + "-" + k, parts: [{ name: "s390-" + k }] }));
+      writeFileSync(join(dir, "p" + k, "s390-" + k + ".result.json"), JSON.stringify({ launch_exit: 0, pulled: true, cap_stop: [], loss: [] }));
+    }
     writeFileSync(table, jsonl([...opusCells, badAstra]));
     expect(await main(["report", table, dir, "--out", out])).toBe(0);
     const rec = JSON.parse(readFileSync(join(out, "weekly.json"), "utf8"));

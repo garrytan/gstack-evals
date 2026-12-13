@@ -7,16 +7,19 @@ import { createHash } from "node:crypto";
 import { closeSync, copyFileSync, existsSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { L1, l1Main, unsettledHostLoss, type PartPlan } from "../../quick/laneb/l1/l1.ts";
+import type { FetchLike, PreflightGateReport, PreflightTarget, SelftestRunner } from "../../src/rig/preflight-gate.ts";
+import { readRows, toMicros, type Row } from "../../quick/laneb/runner/ledger.ts";
 import {
-  assertPreflightGate,
-  type FetchLike,
-  type PreflightGateReport,
-  type SelftestRunner,
-} from "../../src/rig/preflight-gate.ts";
-import { weeklyProvidersForModel } from "./prepare-run.ts";
-import { readRows, type Row } from "../../quick/laneb/runner/ledger.ts";
+  enforceWeeklyPreflightGate as runMeteredWeeklyPreflight,
+  preflightLedgerRows,
+  WEEKLY_PREFLIGHT_PROBE_ALLOWANCE_MICROS,
+  WeeklyPreflightLedger,
+  weeklyPreflightSpec,
+  type WeeklyPreflightOptions,
+  type WeeklyPreflightReceipt,
+} from "./preflight-metering.ts";
 import { ARMS_DIR, armsCheck, contaminationSearch, gstackArmsOf, skillRoutingOf, tarShasOf, treesOf, writeManifests, type SkillSwitch } from "./arms.ts";
-import { approve, baseOf, dirOf, guard, isoWeek, loadTaskSetFile, markDone, modelsOf, partItems, partNameOf, pilotTaskSetOf, pinnedV2AstraTaskSet, pinnedV2NeonTaskSet, profileFor, projection, resolveModelMultiLangPins, resolveMultiLangPins, solEffortOf, taskSetForModel, taskSetOf, teardownProfileFor, WEEK_DIR_SYM, weekBase, weekPlan, weekSeed, type ModelTaskSetRef, type TaskSetRef, type TaskSetSpec, type WeekState } from "./plan.ts";
+import { approve, baseOf, capOf, dirOf, guard, isoWeek, loadTaskSetFile, markDone, modelsOf, partItems, partNameOf, pilotTaskSetOf, pinnedV2AstraTaskSet, pinnedV2NeonTaskSet, profileFor, projection, resolveModelMultiLangPins, resolveMultiLangPins, solEffortOf, taskSetForModel, taskSetOf, teardownProfileFor, WEEK_DIR_SYM, weekBase, weekPlan, weekSeed, type ModelTaskSetRef, type TaskSetRef, type TaskSetSpec, type WeekState } from "./plan.ts";
 import { armNamesOf, armOfLabel, ASTRA_PILOT, baselineArmOf, CHANGE2, CHANGE6, CHANGE9, CHANGE11, GSTACK_ARMS, isCodexModel, isItem, isModelKey, isPilot, isTaskSetId, labelOf, MODEL_KEYS, MODELS, modelOfItem, partsOf, PILOTS, RECORD, REPO, S390, tarNameOf, V2_TASKS, WEEK_ITEM, weekModels, WEEKLY, WEEKLY_ARM_NAMES, type GstackArm, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
 import { astraContaminated, astraUnsettled, buildWeeklyTable, formatWeeklyReliabilityLines, look, ofModel, pilotCheck, reading, resultsMarkdown, smokeCheck, uniqueTrials, weekRecord, wingOf, type ModelReading, type Verdict, type WeeklyRow } from "./read.ts";
 import { byWeekDesc, decide, resolveWeek, standingHold, type Decision, type Held } from "./resolve.ts";
@@ -271,25 +274,33 @@ export function frozenLookRows(work: string, w: WeekFile, model: ModelKey = "opu
   if (got !== st.look?.rows_sha256) return usage(file + " has sha256 " + got + ", not the " + st.look?.rows_sha256 + " the look recorded; the look's rows are frozen");
   return rowsOf(file);
 }
-/** Cap stops in any of a model's part result files (W/p1..p3 Opus, W/s1..s3 Sol, W/n1..n3 Neon). */
+/** Cap stops in any of a model's part result files (W/p1..p3 Opus, W/s1..s3 Sol, W/n1 Neon, W/a1 Astra). */
 export function partCapStops(work: string, model: ModelKey = "opus"): string[] {
-  return partDirs(model).flatMap((p) => (existsSync(join(work, p)) ? readdirSync(join(work, p)).filter((f) => f.endsWith(".result.json")).sort() : []).flatMap((f) => {
-    const cap = readJson(join(work, p, f)).cap_stop;
-    return Array.isArray(cap) ? cap.map((c: string) => p + "/" + f.slice(0, -".result.json".length) + ": " + c) : [p + "/" + f + " has no cap_stop list, so a cap stop can't be ruled out"];
-  }));
+  return partDirs(model).flatMap((p) => {
+    const dir = join(work, p);
+    if (!existsSync(dir) || !statSync(dir).isDirectory()) return [];
+    return readdirSync(dir).filter((f) => f.endsWith(".result.json")).sort().flatMap((f) => {
+      const cap = readJson(join(dir, f)).cap_stop;
+      return Array.isArray(cap) ? cap.map((c: string) => p + "/" + f.slice(0, -".result.json".length) + ": " + c) : [p + "/" + f + " has no cap_stop list, so a cap stop can't be ruled out"];
+    });
+  });
 }
-/** Each part's cap stops, each part with no result file, and what can't be settled (pre-run change 4 section 6, change 5). */
+/** Each part's cap stops, each absent expected part dir or part with no result file, and what can't be settled (pre-run change 4 section 6, change 5). */
 export function partProblems(work: string, model: ModelKey = "opus"): { caps: string[]; missing: string[]; unsettled: string[] } {
   const missing: string[] = [], unsettled: string[] = [];
-  for (const p of partDirs(model).filter((x) => existsSync(join(work, x)))) {
-    if (!existsSync(join(work, p, "plan.json"))) { unsettled.push(p); continue; }
-    if (unsettledHostLoss(join(work, p))) unsettled.push(p + "/host");
-    const s = partState(join(work, p));
+  for (const p of partDirs(model)) {
+    const dir = join(work, p);
+    if (!existsSync(dir)) { missing.push(p); continue; }
+    if (!statSync(dir).isDirectory() || !existsSync(join(dir, "plan.json"))) { unsettled.push(p); continue; }
+    if (unsettledHostLoss(dir)) unsettled.push(p + "/host");
+    let s: ReturnType<typeof partState>;
+    try { s = partState(dir); } catch { unsettled.push(p); continue; }
+    if (!Array.isArray(s.parts) || s.parts.length === 0) { unsettled.push(p); continue; }
     for (const x of s.parts.map((y) => y.name)) {
       if (!s.finished.includes(x)) { missing.push(p + "/" + x); continue; }
-      const r = readJson(join(work, p, x + ".result.json"));
+      const r = readJson(join(dir, x + ".result.json"));
       if (r.cap_stop?.length) continue;
-      const noTrial = (r.loss ?? []).some((l: string) => l.endsWith("so no trial started")) || (r.launch_exit === 1 && existsSync(join(work, p, x, "vm-never-running")));
+      const noTrial = (r.loss ?? []).some((l: string) => l.endsWith("so no trial started")) || (r.launch_exit === 1 && existsSync(join(dir, x, "vm-never-running")));
       if (r.unclassified?.length || (r.launch_exit === 7 && !r.salvage) || ((r.pulled !== true || r.salvage?.pulled === false) && !noTrial)) unsettled.push(p + "/" + x);
     }
   }
@@ -348,7 +359,11 @@ function partState(work: string, relaunching?: string) {
 }
 const ledgerOf = (work: string, item: string, own?: string) => {
   const dir = process.env.WEEKLY_LEDGERS ?? "", mirror = join(work, "host/ledger.jsonl");
-  return own && existsSync(own) ? readRows(own) : existsSync(mirror) ? readRows(mirror) : dir && existsSync(join(dir, item + ".jsonl")) ? readRows(join(dir, item + ".jsonl")) : [];
+  const base = own && existsSync(own) ? readRows(own) : existsSync(mirror) ? readRows(mirror) : dir && existsSync(join(dir, item + ".jsonl")) ? readRows(join(dir, item + ".jsonl")) : [];
+  const pf = preflightLedgerRows(work, item);
+  if (!pf.length) return base;
+  if (!base.length) return [{ ts: pf[0]!.ts, item, kind: "approval" as const, id: "approval", usd_micros: toMicros(capOf(item)) }, ...pf];
+  return [...base, ...pf];
 };
 /** The launch guard's inputs: this part's plan and ledger, each sibling part's, WEEKLY_METER and, for Astra, WEEKLY_ASTRA_METER. */
 function guardWork(work: string, relaunching?: string, strictAstra = false) {
@@ -434,74 +449,41 @@ const pageRow = (w: WeekFile, rec: ReturnType<typeof weekRecord>) => {
   return "| " + rec.week + " | " + (w.stable_tag || "-") + " " + (w.stable ? w.stable.slice(0, 12) : "-") + " | " + (w.candidate ? w.candidate.slice(0, 12) : "-") + " | " + rec.verdict + (rec.stopped_early ? " (stopped at the look)" : "") + " | " + ids.map(cell).join("; ") + " | " + rec.flags.length + " flags |";
 };
 
-export interface WeeklyCliDeps {
+export { WEEKLY_PREFLIGHT_PROBE_ALLOWANCE_MICROS, WeeklyPreflightLedger, weeklyPreflightSpec, type WeeklyPreflightOptions, type WeeklyPreflightReceipt };
+
+export interface WeeklyCliDeps extends WeeklyPreflightOptions {
   env?: Record<string, string | undefined>;
   preflightFetch?: FetchLike;
   preflightSelftest?: SelftestRunner;
+  preflightTargets?: readonly PreflightTarget[];
   l1?: typeof l1Main;
 }
 
-/**
- * Builds the exact probe model and OpenRouter provider pin for one weekly wing so Check B validates
- * the wing's actual pinned model and routing policy (e.g. google/gemini-4-neon-20261118 on google-vertex/global ZDR).
- */
-export function weeklyPreflightSpec(item: string): {
-  providers: ReturnType<typeof weeklyProvidersForModel>;
-  models: Partial<Record<ReturnType<typeof weeklyProvidersForModel>[number], string>>;
-  providerPins: Partial<Record<ReturnType<typeof weeklyProvidersForModel>[number], string>>;
-  apiFormats: Partial<Record<ReturnType<typeof weeklyProvidersForModel>[number], "chat" | "messages">>;
-} {
-  const model = modelOfItem(item);
-  const providers = weeklyProvidersForModel(model);
-  const route = providers[0]!;
-  const spec = MODELS[model];
-  const providerPin = "providerPin" in spec && typeof spec.providerPin === "string" ? spec.providerPin : undefined;
-  // Weekly Neon runs Claude Code through OpenRouter's Anthropic Messages adapter (/api/v1/messages).
-  const apiFormats = route === "openrouter" ? ({ openrouter: "messages" } as const) : {};
-  return {
-    providers,
-    models: { [route]: spec.id },
-    providerPins: providerPin ? { [route]: providerPin } : {},
-    apiFormats,
-  };
-}
+const isReasonLine = (line: string) => /^(?:E_[A-Z0-9_]+|CAP_STOP)(?:\s|$)/.test(line);
 
 /**
  * Mandatory non-bypassable pre-fleet gate for weekly Ubicloud VM boots/launches (host-up, launch, relaunch).
- * Runs Check A (keyless planted-bug selftest) + Check B (1-call live provider preflight) for the item's actual
- * pinned model, routing policy, and wire format strictly before any Ubicloud VM can boot.
+ * Runs Check A (keyless planted-bug selftest) + Check B (metered 1-call live provider preflight) bounded by the
+ * weekly item's approved cap and ledger room strictly before any Ubicloud VM can boot.
  */
 export async function enforceWeeklyPreflightGate(item: string, deps: WeeklyCliDeps = {}): Promise<PreflightGateReport> {
-  const spec = weeklyPreflightSpec(item);
-  return assertPreflightGate({
-    providers: spec.providers,
-    models: spec.models,
-    providerPins: spec.providerPins,
-    apiFormats: spec.apiFormats,
-    env: deps.env ?? process.env,
-    fetchImpl: deps.preflightFetch,
-    selftest: deps.preflightSelftest,
-  });
+  return runMeteredWeeklyPreflight(item, deps);
 }
 
-function enforceWeeklyPreflightGateSync(item: string, env?: Record<string, string | undefined>): void {
-  const spec = weeklyPreflightSpec(item);
-  const route = spec.providers[0]!;
-  const modelId = spec.models[route]!;
-  const pin = spec.providerPins[route];
-  const apiFormat = spec.apiFormats[route];
+function enforceWeeklyPreflightGateSync(item: string, deps: WeeklyCliDeps = {}): void {
   const argv = [
     "--no-env-file",
-    join(REPO, "bin/gstack-evals"),
-    "preflight-gate",
-    "--providers",
-    spec.providers.join(","),
-    "--model",
-    route + "=" + modelId,
-    ...(pin ? ["--provider-pin", route + "=" + pin] : []),
-    ...(apiFormat ? ["--api-format", route + "=" + apiFormat] : []),
+    join(import.meta.dir, "preflight-metering.ts"),
+    "--item",
+    item,
+    ...(deps.work ? ["--work", deps.work] : []),
+    ...(deps.preflightLedger ? ["--preflight-ledger", deps.preflightLedger] : []),
+    ...(deps.preflightJournal ? ["--preflight-journal", deps.preflightJournal] : []),
+    ...(deps.itemLedger ? ["--item-ledger", deps.itemLedger] : []),
+    ...(deps.probeAllowanceMicros !== undefined ? ["--probe-allowance-micros", String(deps.probeAllowanceMicros)] : []),
+    ...(deps.preflightCapMicros !== undefined ? ["--preflight-cap-micros", String(deps.preflightCapMicros)] : []),
   ];
-  const childEnv = env ? { PATH: process.env.PATH, ...env } : process.env;
+  const childEnv = deps.env ? { PATH: process.env.PATH, ...deps.env } : process.env;
   const r = spawnSync(process.execPath, argv, {
     cwd: REPO,
     env: childEnv,
@@ -512,7 +494,7 @@ function enforceWeeklyPreflightGateSync(item: string, env?: Record<string, strin
   if (r.status !== 0) {
     const errText = (r.stderr ?? "").trim();
     if (errText) process.stderr.write(errText + "\n");
-    const firstCodeLine = errText.split("\n").find((l) => /^E_[A-Z0-9_]+/.test(l));
+    const firstCodeLine = errText.split("\n").find(isReasonLine);
     if (r.error && (r.error as NodeJS.ErrnoException).code === "ETIMEDOUT") {
       throw new Error("E_PREFLIGHT_GATE preflight-gate child timed out after 60000 ms");
     }
@@ -523,8 +505,8 @@ function enforceWeeklyPreflightGateSync(item: string, env?: Record<string, strin
 export async function runWeeklyCli(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
   try { return await run(argv, deps); } catch (e) {
     const m = (e as Error).message;
-    console.error(m.startsWith("E_") ? m : "E_INTERNAL " + m);
-    return m.startsWith("E_") ? 2 : 1;
+    console.error(isReasonLine(m) ? m : "E_INTERNAL " + m);
+    return isReasonLine(m) ? 2 : 1;
   }
 }
 
@@ -820,7 +802,7 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
     // l1Main and then invoke beforeBoot inside launchDir strictly before any part VM starts (rerun never boots VMs).
     let preflightCheckedBeforeL1 = false;
     if (cmd === "host-up") {
-      await enforceWeeklyPreflightGate(item, deps);
+      await enforceWeeklyPreflightGate(item, { ...deps, work });
       preflightCheckedBeforeL1 = true;
     }
     const prevSolEffort = process.env.WEEKLY_SOL_EFFORT;
@@ -835,7 +817,7 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
                 ? () => {}
                 : () => {
                     if (cmd === "relaunch" && week && modelOfItem(item) === "astra") guardWork(work, opt("part"), true);
-                    enforceWeeklyPreflightGateSync(item, deps.env);
+                    enforceWeeklyPreflightGateSync(item, { ...deps, work });
                   },
             }
           : {}),

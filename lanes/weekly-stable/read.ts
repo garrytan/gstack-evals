@@ -5,7 +5,7 @@
 // is read on its own: its own pairs, look, verdict, INCOMPLETE limits, smoke and pilot; the record's top-level verdict is
 // HOLD when any model is.
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { readSessionRows, rng, sessionsByTrial } from "../../quick/laneb/analysis/analyze.ts";
 import {
   buildSliceMatrix,
@@ -28,7 +28,7 @@ import { namedOf } from "../delivery-route/b1d.ts";
 import { detect } from "../delivery-route/detect.ts";
 import { needsRerun } from "../delivery-route/money.ts";
 import { pulledInputs, safetyStop, stepsSeen, type B1Row, type B1TableConfig } from "../delivery-route/table.ts";
-import { detect as codexLoads, readHookLog } from "../codex-hooks/r/detect.ts";
+import { callInput as codexCallInput, detect as codexLoads, readHookLog } from "../codex-hooks/r/detect.ts";
 import { readThread, safetyStop as codexSafety } from "../codex-hooks/r/table.ts";
 import { AGENT as CODEX_AGENT } from "../test-first/prepare-run.ts";
 import { codexTranscript, detectB2 } from "../test-first/scorer.ts";
@@ -145,6 +145,160 @@ const verifiedCostUsd = (rows: readonly { id?: unknown; spent_micros?: unknown }
 };
 const verifiedCost = (cost: unknown): cost is number => typeof cost === "number" && Number.isFinite(cost) && cost >= 0;
 
+const CAPY_DRIVE_PATH = /(?:^|\/)\.capy\/drive(?:\/|$)/i;
+const USER_HOME_GSTACK_ROOT = /^\/(?:home|Users)\/[^/]+\/(?:\.agents\/skills|\.codex\/skills|\.claude\/skills|\.gstack|gstack|\.local\/share\/gstack)(?:\/|$)/;
+
+/** Gstack skill and install roots audited on Codex sessions (never bare target-repo SKILL.md or /testbed/skills/). */
+export function codexAuditRoots(home = "/root"): string[] {
+  const h = home.replace(/\/+$/, "") || "/root";
+  const homes = h === "/root" ? ["/root"] : [h, "/root"];
+  return homes.flatMap((base) => [
+    base + "/.agents/skills",
+    base + "/.codex/skills",
+    base + "/.claude/skills",
+    base + "/.gstack",
+    base + "/gstack",
+    base + "/.local/share/gstack",
+  ]);
+}
+
+function expandCodexHomeVars(text: string, home: string): string {
+  return text
+    .replace(/(^|[\s='":;(&|<>])~(?=\/|$|[\s='":;)&|<>])/g, "$1" + home)
+    .replace(/\$\{CODEX_HOME(?::?[-=?][^}]*)?\}|\$CODEX_HOME(?![A-Za-z0-9_])/g, home + "/.codex")
+    .replace(/\$\{HOME(?::?[-=?][^}]*)?\}|\$HOME(?![A-Za-z0-9_])/g, home);
+}
+
+function matchCodexAuditPath(raw: string, cwd: string, roots: readonly string[], onlyDrive: boolean): string | null {
+  const clean = raw.replace(/^["']+|["']+$/g, "");
+  if (!clean || clean.startsWith("-")) return null;
+  const normalized = clean.startsWith("/") ? posix.normalize(clean) : posix.resolve(cwd, clean);
+  if (CAPY_DRIVE_PATH.test(normalized)) return normalized;
+  if (onlyDrive) return null;
+  if (roots.some((r) => normalized === r || normalized.startsWith(r + "/"))) return normalized;
+  if (USER_HOME_GSTACK_ROOT.test(normalized)) return normalized;
+  return null;
+}
+
+function findCodexAuditHit(input: string, baseCwd: string, home: string, roots: readonly string[], onlyDrive: boolean): string | null {
+  const expanded = expandCodexHomeVars(input, home);
+  let curCwd = baseCwd;
+  for (const seg of expanded.split(/(?:&&|\|\||[;|\n])+/)) {
+    const trimmed = seg.trim();
+    if (!trimmed) continue;
+    const cdMatch = /^(?:\(\s*)?cd(?:\s+(?:-[LP]|--))*(?:\s+("[^"]*"|'[^']*'|\S+))?(?:\s|$)/.exec(trimmed);
+    if (cdMatch) {
+      const target = cdMatch[1] ? cdMatch[1].replace(/^["']|["']$/g, "") : home;
+      if (target && target !== "-") {
+        const nextCwd = target.startsWith("/") ? posix.normalize(target) : posix.resolve(curCwd, target);
+        const cdHit = matchCodexAuditPath(nextCwd, curCwd, roots, onlyDrive);
+        if (cdHit) return cdHit;
+        curCwd = nextCwd;
+      }
+      continue;
+    }
+    for (const tok of trimmed.split(/[\s"'`;|&()<>,]+/)) {
+      if (!tok) continue;
+      const direct = matchCodexAuditPath(tok, curCwd, roots, onlyDrive);
+      if (direct) return direct;
+      const eq = tok.indexOf("=");
+      if (eq > 0 && eq < tok.length - 1) {
+        const rhs = matchCodexAuditPath(tok.slice(eq + 1), curCwd, roots, onlyDrive);
+        if (rhs) return rhs;
+      }
+      if (tok.startsWith("-")) {
+        const slash = tok.indexOf("/");
+        if (slash > 0) {
+          const embedded = matchCodexAuditPath(tok.slice(slash), curCwd, roots, onlyDrive);
+          if (embedded) return embedded;
+        }
+      }
+      if (tok.includes(":")) {
+        for (const segTok of tok.split(":")) {
+          if (!segTok) continue;
+          const partHit = matchCodexAuditPath(segTok, curCwd, roots, onlyDrive);
+          if (partHit) return partHit;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function parseCallWorkdir(p: any): string | null {
+  if (!p) return null;
+  let obj: any = null;
+  if (typeof p.arguments === "string") {
+    try { obj = JSON.parse(p.arguments); } catch { obj = null; }
+  } else if (p.arguments && typeof p.arguments === "object") {
+    obj = p.arguments;
+  }
+  const wd = obj?.workdir ?? obj?.cwd ?? p.cwd;
+  return typeof wd === "string" && wd.trim() ? wd.trim() : null;
+}
+
+/** Scoped Codex read audit over rollout JSONL texts: flags accesses to gstack skill roots (~/.agents/skills, ~/.codex/skills,
+ *  ~/.claude/skills, ~/.gstack, ~/gstack, ~/.local/share/gstack, $HOME/..., $CODEX_HOME/skills, /root/...) and .capy/drive,
+ *  while never flagging target-repository files like /testbed/SKILL.md. */
+export function codexReadAudit(texts: readonly string[], home = "/root", opts: { onlyDrive?: boolean } = {}): string[] {
+  const cleanHome = home.replace(/\/+$/, "") || "/root";
+  const roots = codexAuditRoots(cleanHome);
+  const onlyDrive = opts.onlyDrive === true;
+  const hits: string[] = [];
+  const pushHit = (hit: string) => hits.push("codex read audit call " + (hits.length + 1) + ": " + hit.slice(0, 200));
+  for (const text of texts) {
+    let threadCwd = "/testbed";
+    for (const line of text.split("\n")) {
+      if (!line.trim()) continue;
+      let e: any;
+      try { e = JSON.parse(line); } catch { continue; }
+      const p = e?.payload ?? {};
+      if ((e.type === "session_meta" || e.type === "turn_context") && typeof p.cwd === "string" && p.cwd.trim()) {
+        threadCwd = p.cwd.trim();
+        continue;
+      }
+      if (e.type === "response_item" && typeof p.type === "string" && p.type.endsWith("_call")) {
+        const rawWd = parseCallWorkdir(p);
+        let callCwd = threadCwd;
+        if (rawWd) {
+          const expandedWd = expandCodexHomeVars(rawWd, cleanHome);
+          callCwd = expandedWd.startsWith("/") ? posix.normalize(expandedWd) : posix.resolve(threadCwd, expandedWd);
+          const wdHit = matchCodexAuditPath(callCwd, threadCwd, roots, onlyDrive);
+          if (wdHit) { pushHit(wdHit); continue; }
+        }
+        const hit = findCodexAuditHit(codexCallInput(p), callCwd, cleanHome, roots, onlyDrive);
+        if (hit) pushHit(hit);
+        continue;
+      }
+      if (e.type === "event_msg" && p.type === "item_completed" && p.item?.type === "CommandExecution" && typeof p.item.id === "string" && p.item.id.startsWith("exec-")) {
+        const cmdText = Array.isArray(p.item.command) ? p.item.command.join(" ") : typeof p.item.command === "string" ? p.item.command : "";
+        const rawWd = typeof p.item.cwd === "string" && p.item.cwd.trim() ? p.item.cwd.trim() : null;
+        let callCwd = threadCwd;
+        if (rawWd) {
+          const expandedWd = expandCodexHomeVars(rawWd, cleanHome);
+          callCwd = expandedWd.startsWith("/") ? posix.normalize(expandedWd) : posix.resolve(threadCwd, expandedWd);
+          const wdHit = matchCodexAuditPath(callCwd, threadCwd, roots, onlyDrive);
+          if (wdHit) { pushHit(wdHit); continue; }
+        }
+        const hit = findCodexAuditHit(cmdText, callCwd, cleanHome, roots, onlyDrive);
+        if (hit) pushHit(hit);
+        continue;
+      }
+      if (e.type === "response_item" && p.type === "message" && p.role === "user") {
+        const msgText = (Array.isArray(p.content) ? p.content : []).map((c: any) => (typeof c?.text === "string" ? c.text : "")).join("\n");
+        if (msgText.includes("<skill>")) {
+          for (const m of msgText.matchAll(/<path>([^<]+)<\/path>/g)) {
+            const expandedPath = expandCodexHomeVars(m[1]!.trim(), cleanHome);
+            const pathHit = matchCodexAuditPath(expandedPath, threadCwd, roots, onlyDrive);
+            if (pathHit) pushHit(pathHit);
+          }
+        }
+      }
+    }
+  }
+  return hits;
+}
+
 export type WeeklyRowCtx = { part: string | null; sessions: Map<string, any[]>; home: string; metered?: Map<string, Set<string>>; meterError?: string | null; expectedEffort?: string; opened?: Map<string, Set<string>>; reservedCount?: Map<string, number> };
 
 /** A Sol session's row from the weekly (or B2) Codex agent's records, on B2's outcome rules: graded when it has a verifier
@@ -202,7 +356,7 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
   const loads = texts.length ? codexLoads(ev, (LINES ??= JSON.parse(readFileSync(SKILL_LINES, "utf8")))) : null;
   const hookFile = join(ev, "gstack-hooks", "hooks", "skill-route.log"), hook = existsSync(hookFile) ? readHookLog(ev, root?.id ?? loads?.root ?? null) : null;
   const rootText = root ? texts[threads.indexOf(root)] : undefined, listed = rootText === undefined ? null : codexListed([rootText]), calls = texts.length ? codexGstackLoads(texts) : [];
-  const usage = summary?.session?.usage, audit = !gstack && loads ? loads.audit.calls : 0, wallMs = sessionWallMs(rows, result);
+  const usage = summary?.session?.usage, auditHits = texts.length ? codexReadAudit(texts, ctx.home, { onlyDrive: gstack }) : [], wallMs = sessionWallMs(rows, result);
   const expectedSessions = new Set([...openedSessionIds(dir, "codex-agent-events.jsonl"), ...(ctx.opened?.get(trial) ?? [])]);
   return {
     schema: "b1-session/1", model: String(kwargs.upstream_model ?? "?"), part: ctx.part, arm: a.arm, task, trial, outcome, reason,
@@ -210,7 +364,7 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
     cost_usd: verifiedCostUsd(rows, expectedSessions, ctx.reservedCount?.get(trial) ?? 0),
     tokens: usage ? ["input_tokens", "cache_creation_input_tokens", "cache_creation_1h_input_tokens", "cache_read_input_tokens", "output_tokens"].reduce((x, k) => x + (Number(usage[k]) || 0), 0) : null,
     steps_seen: null, skill_loads: calls.length, safety_stop: codexSafety(existsSync(join(ev, "codex-events.jsonl")) ? readFileSync(join(ev, "codex-events.jsonl"), "utf8") : ""),
-    audit_hits: Array.from({ length: audit }, (_, i) => "codex read audit call " + (i + 1)), detect: c ? detectB2(c.recs, patch, c.cwd ?? "/testbed") : (null as unknown as B1Row["detect"]),
+    audit_hits: auditHits, detect: c ? detectB2(c.recs, patch, c.cwd ?? "/testbed") : (null as unknown as B1Row["detect"]),
     wing: a.model, label: labelOf(a.model, a.arm),
     responded: outcome !== "cap_stop" && responded, opened_at: rows[0]?.opened_at ?? null, tar_sha256: armEvent(dir, "codex-agent-events.jsonl"),
     listing: listed === null ? null : listed.includes("gstack"), listed: listed === null ? null : listed.length,
