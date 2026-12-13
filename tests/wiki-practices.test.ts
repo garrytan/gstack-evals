@@ -479,6 +479,29 @@ describe("which posts are checked", () => {
   test("a plan titled Preregistration is checked whatever its id", () => {
     const problems = check(prereg("# Plan\n", "2026-11-20-geva-9-hook-plan"));
     expect(problems.filter((p) => p.includes("practice"))).toHaveLength(4);
+    expect(check(prereg(PASSING_PREREG, "2026-11-20-geva-9-hook-plan"))).toEqual([]);
+  });
+
+  test("a wiki/board post titled Preregistration must carry -prereg in its id, even without a base", () => {
+    const id = "2026-11-20-geva-9-hook-ablation";
+    const file = "wiki/board/" + id + ".md";
+    const bundle = "wiki/board/" + id + "/README.md";
+    const expected = 'a preregistration in wiki/board/ must have an id ending in -prereg (or -prereg-v2 / -prereg-2), or live in wiki/plans/';
+    expect(check({ [file]: post(id, "decision", PASSING_PREREG, "Preregistration for the sample") })).toEqual([file + ": " + expected]);
+    expect(check({ [file]: post(id, "decision", PASSING_PREREG, "Preregistration for the sample") }, null)).toEqual([file + ": " + expected]);
+    expect(check({ [bundle]: post(id, "decision", PASSING_PREREG, "Preregistration for the sample") })).toEqual([bundle + ": " + expected]);
+
+    const quickId = "2026-11-20-geva-9-hook-quick-look";
+    expect(check({ ["wiki/board/" + quickId + ".md"]: post(quickId, "decision", PASSING_QUICK, "Preregistration for a quick look") })).toEqual([
+      "wiki/board/" + quickId + ".md: " + expected,
+    ]);
+
+    const withSuffix = "2026-11-20-geva-9-hook-ablation-prereg";
+    expect(check({ ["wiki/board/" + withSuffix + ".md"]: post(withSuffix, "decision", PASSING_PREREG, "Preregistration for the sample") })).toEqual([]);
+    const withV2 = "2026-11-20-geva-9-hook-ablation-prereg-v2";
+    expect(check({ ["wiki/board/" + withV2 + ".md"]: post(withV2, "decision", PASSING_PREREG, "Preregistration for the sample") })).toEqual([]);
+    expect(check({ [RESULTS]: post(RESULTS_ID, "finding", PASSING_RESULTS, "Preregistration outcome summary") })).toEqual([]);
+    expect(check({ [file]: post(id, "decision", "# Decision\n", "New preregistrations check a model judge") })).toEqual([]);
   });
 
   test("an amendment that is not a preregistration is not checked", () => {
