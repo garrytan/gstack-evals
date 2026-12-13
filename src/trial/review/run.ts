@@ -39,7 +39,7 @@
 //   (never an AskUserQuestion's question), and with no such block, or no readable transcript, it is missing, scored as
 //   finding nothing. The session key's verifier then also covers capped.ts and readers.ts (its transcript reader), and
 //   arm.json counts cap stops in cap_stops with the units they hit and capped.ts's sha256; diagnostics names each capped
-//   session with its settled metered spend. Only then does the allowance join the session key. A run without capStops,
+//   session with its settled metered spend. Code capStops runs always record cap_stops in the session key, and any explicit allowance joins the key only when capStops is on. A run without capStops,
 //   whatever its turn cap or allowance, and every plan unit, keeps today's records; every code run's verifier covers
 //   findings.ts, capped.ts, readers.ts and held.ts.
 // - A run with a reader map (readers.ts) records each code session's readers from its transcript in the journal and
@@ -211,6 +211,8 @@ export interface ReviewRunInput {
   readers?: { map: ReaderMap; sha256: string };
   /** Record code sessions' cap stops as turn_cap and allowance_stop, scored against their own arm; unset, today's records. */
   capStops?: boolean;
+  /** True when metered live preflight debited the run cap before session 1, allowing paired rounds to narrow down to one group instead of stopping early on an exact-sized cap. */
+  preflightTrimmedCap?: boolean;
   /** Code units only: record coverage gaps in arm.json and log GAPS without pushing E_COVERAGE_GAP to stops, so callers like compare keep completed sessions instead of discarding the grid. */
   allowCoverageGaps?: boolean;
   /** The most idle time, in seconds, a session may wait on its background work; BACKGROUND_WAIT_MS / 1000 when unset. Always passed to the driver. */
@@ -864,7 +866,7 @@ export async function runReviewUnits(o: ReviewRunInput, rig: HostRig, log: (line
   const taskOf = (arm: ReviewArm, unit: PreparedUnit): ContractTask => ({ id: unit.task, prompt: pv ? pvPrompt(pv.family, arm.name, pv.fallback) : ceo ? ceoRunPrompt(arm.name as CeoRunArm) : plan ? planToldPrompt(arm.told as PlanArm, plan.lens as PlanLens, arm.toldPrefix) : toldPrompt(arm.told as ToldArm, unit.base_branch, arm.toldPrefix, unit.pr_text) });
   const planKey = (arm: ReviewArm) => (plan ? { plan: { lens: plan.lens, rec_user_sha256: pv ? pvRecUser(pv.family).sha256 : REC_USER_SHA256, preferences_sha256: prefs.has(arm.name) ? createHash("sha256").update(prefs.get(arm.name)!).digest("hex") : null } } : {});
   const keyOf = (model: string, arm: ReviewArm, unit: PreparedUnit): SessionKey =>
-    sessionKey({ ...o.keyBase, arm_tree: armTree(rig, arm.name, model), task: { ...taskOf(arm, unit), told_sha256: pv ? PV_TEMPLATE_SHA256 : ceo ? CEO_TEMPLATE_SHA256 : toldSha, unit: unit.unit.id, head: unit.unit.head, merge_base: unit.merge_base, ...(unit.pr_text !== undefined ? { pr_sha256: sha256(unit.pr_text) } : {}), ...planKey(arm), ...(arm.systemPrompt && arm.systemPrompt !== "sdk-default" ? { system_prompt: arm.systemPrompt } : {}), ...(o.maxTurns && o.maxTurns !== MAX_TURNS ? { max_turns: o.maxTurns } : {}), ...(ceo || pv ? { allowance_micros: allowance(model) } : capStops && (o.allowanceMicros ?? null) !== null ? { allowance_micros: o.allowanceMicros } : {}), ...(arm.sessionKind ?? o.sessionKind ? { session_kind: arm.sessionKind ?? o.sessionKind } : {}), ...(ceo && arm.name === ENFORCED_ARM ? { skill_gates: GATE_KEY } : {}), ...(pv && arm.name === PV_GATE_ARM ? { skill_gates: PV_GATE_KEY } : {}), ...(o.backgroundWaitS !== undefined && o.backgroundWaitS * 1000 !== BACKGROUND_WAIT_MS ? { background_wait_s: o.backgroundWaitS } : {}), ...(codexArm(arm.name) ? { codex: { bin: o.codex!.bin, effort: codexArm(arm.name)!.effort, hook_trust: codexArm(arm.name)!.hook_trust, settings: resolveCodexSettings({ model, bin: o.codex!.bin ?? undefined, settings: codexArm(arm.name)!.settings, ...(isPlainCodexArm(arm) ? { disableProjectDocs: true } : {}) }), switches: codexArm(arm.name)!.switches, ...(isPlainCodexArm(arm) ? { plain_instruction_strip: true } : {}) } } : {}) }, sidecar_entry: null, fixture_tree: unit.tree_sha256, verifier: pv ? PV_PARSER_SHA256 + "+" + CAPPED_PARSER_SHA256 + "+" + READERS_SHA256 : ceo ? CEO_PARSER_SHA256 + "+" + CAPPED_PARSER_SHA256 + "+" + READERS_SHA256 : plan ? PLAN_PARSER_SHA256 : PARSER_SHA256 + "+" + CAPPED_PARSER_SHA256 + "+" + READERS_SHA256 + "+" + HELD_PARSER_SHA256, model, timeout_s: o.timeoutS, env_values: ceo || pv ? envValuesHash(Object.keys(CEO_CONTEXT_ENV), CEO_CONTEXT_ENV) : envValuesHash([], env), policy: o.policy.sha256 });
+    sessionKey({ ...o.keyBase, arm_tree: armTree(rig, arm.name, model), task: { ...taskOf(arm, unit), told_sha256: pv ? PV_TEMPLATE_SHA256 : ceo ? CEO_TEMPLATE_SHA256 : toldSha, unit: unit.unit.id, head: unit.unit.head, merge_base: unit.merge_base, ...(unit.pr_text !== undefined ? { pr_sha256: sha256(unit.pr_text) } : {}), ...planKey(arm), ...(arm.systemPrompt && arm.systemPrompt !== "sdk-default" ? { system_prompt: arm.systemPrompt } : {}), ...(o.maxTurns && o.maxTurns !== MAX_TURNS ? { max_turns: o.maxTurns } : {}), ...(!plan && capStops ? { cap_stops: true } : {}), ...(ceo || pv ? { allowance_micros: allowance(model) } : capStops && ((o.allowanceMicros ?? null) !== null || (o.cellAllowances && o.cellAllowances[armId(arm.name, model)] !== undefined)) ? { allowance_micros: allowanceOf(arm.name, model) } : {}), ...(arm.sessionKind ?? o.sessionKind ? { session_kind: arm.sessionKind ?? o.sessionKind } : {}), ...(ceo && arm.name === ENFORCED_ARM ? { skill_gates: GATE_KEY } : {}), ...(pv && arm.name === PV_GATE_ARM ? { skill_gates: PV_GATE_KEY } : {}), ...(o.backgroundWaitS !== undefined && o.backgroundWaitS * 1000 !== BACKGROUND_WAIT_MS ? { background_wait_s: o.backgroundWaitS } : {}), ...(codexArm(arm.name) ? { codex: { bin: o.codex!.bin, effort: codexArm(arm.name)!.effort, hook_trust: codexArm(arm.name)!.hook_trust, settings: resolveCodexSettings({ model, bin: o.codex!.bin ?? undefined, settings: codexArm(arm.name)!.settings, ...(isPlainCodexArm(arm) ? { disableProjectDocs: true } : {}) }), switches: codexArm(arm.name)!.switches, ...(isPlainCodexArm(arm) ? { plain_instruction_strip: true } : {}) } } : {}) }, sidecar_entry: null, fixture_tree: unit.tree_sha256, verifier: pv ? PV_PARSER_SHA256 + "+" + CAPPED_PARSER_SHA256 + "+" + READERS_SHA256 : ceo ? CEO_PARSER_SHA256 + "+" + CAPPED_PARSER_SHA256 + "+" + READERS_SHA256 : plan ? PLAN_PARSER_SHA256 : PARSER_SHA256 + "+" + CAPPED_PARSER_SHA256 + "+" + READERS_SHA256 + "+" + HELD_PARSER_SHA256, model, timeout_s: o.timeoutS, env_values: ceo || pv ? envValuesHash(Object.keys(CEO_CONTEXT_ENV), CEO_CONTEXT_ENV) : envValuesHash([], env), policy: o.policy.sha256 });
 
   const groups: Planned[][] = [];
   if (o.order) {
@@ -1055,28 +1057,44 @@ export async function runReviewUnits(o: ReviewRunInput, rig: HostRig, log: (line
   const per = Math.max(1, Math.floor(o.parallel / width));
   const capCells: { cell: ReviewCell; how: "stopped" | "unstarted"; usd?: number; wall_s?: number | null }[] = [...carried];
   const unstarted = (from: number) => groups.slice(from).flat().filter((p) => !settled.has(reviewCellId(p.cell))).map((p) => ({ cell: p.cell, how: "unstarted" as const }));
-  for (let i = 0; i < groups.length; i += per) {
-    const fresh = groups.slice(i, i + per).flat().filter((p) => !settled.has(reviewCellId(p.cell)));
-    if (!fresh.length) continue;
-    const worst = fresh.reduce((s, p) => s + allowanceOf(p.cell.arm, p.cell.model), 0) * (pv ? 2 : 1);
+  for (let i = 0; i < groups.length; ) {
+    const batchFor = (count: number) => {
+      const fresh = groups.slice(i, i + count).flat().filter((p) => !settled.has(reviewCellId(p.cell)));
+      const worst = fresh.reduce((s, p) => s + allowanceOf(p.cell.arm, p.cell.model), 0) * (pv ? 2 : 1);
+      const over = Object.entries(o.cellCaps ?? {}).filter(([id, cap]) => (cellSpent.get(id) ?? 0) + fresh.filter((p) => armId(p.cell.arm, p.cell.model) === id).reduce((s, p) => s + allowanceOf(p.cell.arm, p.cell.model), 0) > cap);
+      return { fresh, worst, over };
+    };
+    let take = Math.min(per, groups.length - i);
+    let batch = batchFor(take);
+    if (o.preflightTrimmedCap) {
+      while (take > 1 && batch.fresh.length > 0 && ((o.cap !== null && spent + batch.worst > o.cap) || batch.over.length > 0)) {
+        take--;
+        batch = batchFor(take);
+      }
+    }
+    const { fresh, worst, over } = batch;
+    if (!fresh.length) {
+      i += take;
+      continue;
+    }
     if (o.cap !== null && spent + worst > o.cap) {
       stops.push({ code: "CAP_STOP", message: "the next round's worst case (" + fresh.length + " sessions at their allowance) does not fit under the cap" });
       appendFileSync(capStopFile(o.out), JSON.stringify({ cell: null, at: new Date().toISOString() }) + "\n");
       capCells.push(...unstarted(i));
       break;
     }
-    const over = Object.entries(o.cellCaps ?? {}).filter(([id, cap]) => (cellSpent.get(id) ?? 0) + fresh.filter((p) => armId(p.cell.arm, p.cell.model) === id).reduce((s, p) => s + allowanceOf(p.cell.arm, p.cell.model), 0) > cap);
     if (over.length) {
       stops.push({ code: "CAP_STOP", message: "the next round's worst case does not fit under the cap of " + over.map(([id, cap]) => id + " (" + usd(cellSpent.get(id) ?? 0) + " spent of " + usd(cap) + ")").join(", ") });
       capCells.push(...unstarted(i));
       break;
     }
-    const done = await pool(fresh, o.parallel, runCell);
+    const done = await pool(fresh, Math.min(o.parallel, fresh.length), runCell);
     if (done.some((e) => e.record.termination.kind === "cap_stop")) {
       stops.push({ code: "CAP_STOP", message: "the proxy stopped a session at the cap" });
-      capCells.push(...done.filter((e) => e.record.termination.kind === "cap_stop").map((e) => ({ cell: e.cell, how: "stopped" as const, usd: e.pv?.usd ?? (e.record.cost_micros ?? 0) / 1_000_000, wall_s: e.ceo_outcome?.wall_s ?? e.pv?.wall_s ?? null })), ...unstarted(i + per));
+      capCells.push(...done.filter((e) => e.record.termination.kind === "cap_stop").map((e) => ({ cell: e.cell, how: "stopped" as const, usd: e.pv?.usd ?? (e.record.cost_micros ?? 0) / 1_000_000, wall_s: e.ceo_outcome?.wall_s ?? e.pv?.wall_s ?? null })), ...unstarted(i + take));
       break;
     }
+    i += take;
   }
   if (carried.length && !stops.some((s) => s.code === "CAP_STOP")) stops.push({ code: "CAP_STOP", message: carried.length + " cell" + (carried.length === 1 ? "" : "s") + " a cap stop ended before this resume, carried with " + (carried.length === 1 ? "its" : "their") + " settled spend and never retried" });
   for (const s of stops) log(s.code + " " + s.message);

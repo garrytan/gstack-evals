@@ -2,24 +2,32 @@
 // repository and tree from local source clones, builds the Docker rig (arm images, the lease with its rig admission, the
 // trial network and the metering proxy) and runs runReviewUnits. --dry-run prints the plan and writes nothing. Whatever
 // it cannot do refuses with E_USAGE before anything is built or spent.
+import { dlopen, FFIType, read as ffiRead } from "bun:ffi";
 import { createHash, randomBytes } from "node:crypto";
 import { BACKGROUND_WAIT_MS, MAX_TURNS, SYSTEM_PROMPTS, type SystemPrompt } from "../../adapters/claude-code/driver.ts";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { appendFileSync, closeSync, existsSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 import { ceoSuiteBinding, insideRepo, loadSuite, readsSealedRoot, resolveUnit, type Unit } from "../../../lanes/review-noloss/suite.ts";
-import { exportLease, ledgerStatus, machineId } from "../../runner/ledger/ledger.ts";
+import { exportLease, journaledStop, ledgerStatus, machineId, openLease, settleLease } from "../../runner/ledger/ledger.ts";
+import { openLocalLedger } from "../../runner/ledger/local.ts";
 import { cellFor } from "../../arms/cells.ts";
 import { hostFingerprint, rigAdmission } from "../../rig/admission.ts";
 import {
   assertPreflightGate,
+  PreflightGateError,
+  PROVIDER_KEY_ENV,
   resolvePreflightTargets,
+  runPreflightSelftest,
   shouldEnforcePreflightGate,
   type FetchLike,
+  type PreflightGateReport,
+  type ProviderPreflightMeteringSummary,
   type SelftestRunner,
 } from "../../rig/preflight-gate.ts";
-import { ledgerPath, recordPath } from "../../runner/ledger/paths.ts";
-import { capStopRefusal, LedgerError, readItem, type LeaseFile } from "../../runner/ledger/record.ts";
-import { DEFAULT_RESERVATION_WAIT_MS } from "../../runner/proxy/metering-proxy.ts";
+import { ledgerPath, recordPath, type Resolved } from "../../runner/ledger/paths.ts";
+import { capStopRefusal, LedgerError, readItem, type CloseFile, type LeaseFile } from "../../runner/ledger/record.ts";
+import { DEFAULT_RESERVATION_WAIT_MS, journalCapStops, reconcileJournal } from "../../runner/proxy/metering-proxy.ts";
 import { CAP_STOP_EXIT } from "../../runner/spend.ts";
 import { recipeHash, recipeInputs } from "../../rig/recipe.ts";
 import { stackKind } from "../../arms/stacks.ts";
@@ -31,6 +39,7 @@ import { allowanceMicros, SESSION_ALLOWANCE } from "../../skill-eval/cli/dry-run
 import { DEFAULT_POLICY, loadPolicy, modelProblem, providerOf, type LoadedPolicy } from "../../skill-eval/cli/policy.ts";
 import { adapterSha256, dockerRig, type HostRig } from "../../skill-eval/cli/run-host.ts";
 import { IsolationError, type AgentSession, type Sandbox } from "../sandbox.ts";
+import type { ReservationLedger } from "../../types.ts";
 import { dirTreeSha256 } from "../cache.ts";
 import { volatilePathProblem } from "../durable.ts";
 import { checkImagePin, stateRoot } from "../image.ts";
@@ -189,12 +198,345 @@ const pairs = (flag: string, values: readonly string[] = []): Map<string, string
   }));
 
 const usd = (micros: number) => "$" + (micros / 1_000_000).toFixed(2);
+const usdPrecise = (micros: number) => "$" + (micros / 1_000_000).toFixed(6);
+const PREFLIGHT_RECOVERY_FILE = "preflight-recovery.json";
+const PREFLIGHT_JOURNAL_REL = join("proxy", "preflight-journal.ndjson");
+const LOCK_EX_NB = 2 | 4;
+const ERRNO_EINTR = 4;
+const ERRNO_EWOULDBLOCK = process.platform === "darwin" ? 35 : 11;
+let lockLibc: { flock: (fd: number, operation: number) => number; errno: () => number } | null = null;
+
+interface PreflightRecoveryFile {
+  schema: 1;
+  lease_id: string;
+  journal: string;
+  owned_lease: boolean;
+  created_at: string;
+}
+
+interface PreflightPendingRun {
+  schema: 1;
+  run_id: string;
+  out: string;
+  item: string;
+  cell_id: string | null;
+  machine_id: string;
+  created_at: string;
+}
+
+/**
+ * Resolves symlinks on the physical --out path (walking up to the nearest existing ancestor when --out
+ * has not been created yet) so two processes targeting the same directory via different symlinks share one identity.
+ */
+function canonicalOutPath(outDir: string): string {
+  let cur = resolve(outDir);
+  const tail: string[] = [];
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    tail.unshift(basename(cur));
+    cur = parent;
+  }
+  let real = cur;
+  try {
+    real = realpathSync(cur);
+  } catch {
+    real = cur;
+  }
+  return tail.length ? join(real, ...tail) : real;
+}
+
+const outHash = (outDir: string): string => createHash("sha256").update(canonicalOutPath(outDir)).digest("hex").slice(0, 32);
+export const preflightStateDir = (env: Env, outDir: string): string => join(stateRoot(env), "preflight-recovery", outHash(outDir));
+export const pendingRunMarkerPath = (env: Env, outDir: string, targetItem: string, cellSuffix: string | null = null): string => {
+  const tag = createHash("sha256").update(targetItem + "\0" + (cellSuffix ?? "")).digest("hex").slice(0, 24);
+  return join(preflightStateDir(env, outDir), "pending-run-" + tag + ".json");
+};
+
+function preflightLockDir(env: Env): string {
+  const base = existsSync("/tmp") ? "/tmp" : tmpdir();
+  const uid = typeof process.getuid === "function" ? String(process.getuid()) : "u";
+  const dir = join(base, "gstack-evals-review-locks-" + uid);
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const st = lstatSync(dir);
+    if (st.isDirectory() && !st.isSymbolicLink() && (typeof process.getuid !== "function" || st.uid === process.getuid())) {
+      return dir;
+    }
+  } catch {
+    // Fall back to stateRoot below if host temp lock directory cannot be safely verified.
+  }
+  const fallback = join(stateRoot(env), "preflight-locks");
+  mkdirSync(fallback, { recursive: true, mode: 0o700 });
+  return fallback;
+}
+
+const preflightLockPath = (env: Env, outDir: string): string => join(preflightLockDir(env), outHash(outDir) + ".lock");
+
+function loadFlockLib(): { flock: (fd: number, operation: number) => number; errno: () => number } {
+  if (lockLibc) return lockLibc;
+  const names = process.platform === "darwin" ? ["libc.dylib"] : ["libc.so.6", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1"];
+  const errnoSym = process.platform === "darwin" ? "__error" : "__errno_location";
+  let lastErr: unknown = null;
+  for (const libName of names) {
+    try {
+      const lib = dlopen(libName, {
+        flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+        [errnoSym]: { args: [], returns: FFIType.ptr },
+      });
+      const getErrnoPtr = lib.symbols[errnoSym] as () => number;
+      lockLibc = {
+        flock: (fd, op) => (lib.symbols.flock as (fd: number, op: number) => number)(fd, op),
+        errno: () => {
+          const ptr = getErrnoPtr();
+          return ptr ? ffiRead.i32(ptr, 0) : 0;
+        },
+      };
+      return lockLibc;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw new Error("E_INTERNAL review-units: could not load libc flock: " + (lastErr instanceof Error ? lastErr.message : String(lastErr)));
+}
+
+/**
+ * Holds a non-blocking exclusive flock per canonical physical --out directory (independent of XDG_STATE_HOME
+ * and symlinks) across recovery, preflight probes, unit build, and rig handoff so overlapping launches cannot
+ * settle an active owner's lease.
+ */
+function acquirePreflightStartupLock(env: Env, outDir: string): number {
+  const lockPath = preflightLockPath(env, outDir);
+  const libc = loadFlockLib();
+  const fd = openSync(lockPath, "a+", 0o600);
+  let rc = -1;
+  let err = 0;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    rc = libc.flock(fd, LOCK_EX_NB);
+    if (rc === 0) break;
+    err = libc.errno();
+    if (err !== ERRNO_EINTR) break;
+  }
+  if (rc !== 0) {
+    const holder = Buffer.alloc(32);
+    const readBytes = readSync(fd, holder, 0, holder.length, 0);
+    closeSync(fd);
+    if (err === ERRNO_EWOULDBLOCK) {
+      const pid = holder.subarray(0, readBytes).toString("utf8").trim() || "unknown";
+      throw new LedgerError(
+        "E_LEASE_UNSETTLED",
+        "another review-units process (pid " + pid + ") is already running preflight or startup for " + canonicalOutPath(outDir) + "; wait for it to finish or stop it before retrying",
+      );
+    }
+    throw new Error("E_INTERNAL review-units: flock failed on " + lockPath + " (errno " + err + ")");
+  }
+  try {
+    ftruncateSync(fd, 0);
+    writeSync(fd, String(process.pid));
+    return fd;
+  } catch (e) {
+    closeSync(fd);
+    throw e;
+  }
+}
+
+function sameLeaseFile(a: LeaseFile, b: LeaseFile): boolean {
+  return (
+    a.schema === b.schema &&
+    a.kind === b.kind &&
+    a.item === b.item &&
+    a.seq === b.seq &&
+    a.lease_id === b.lease_id &&
+    a.run_id === b.run_id &&
+    a.machine_id === b.machine_id &&
+    a.reserved_micros === b.reserved_micros &&
+    a.expires_at === b.expires_at &&
+    a.created_at === b.created_at &&
+    a.beside === b.beside &&
+    a.shared === b.shared &&
+    (a.holder?.dir ?? null) === (b.holder?.dir ?? null) &&
+    (a.holder?.nonce ?? null) === (b.holder?.nonce ?? null)
+  );
+}
+
+function legacyPriorCapStops(outDir: string): boolean {
+  for (const entry of readReviewJournal(outDir).values()) {
+    const kind = entry.record?.termination?.kind;
+    if (kind === "turn_cap" || kind === "allowance_stop") return true;
+  }
+  const armsDir = join(outDir, "arms");
+  if (existsSync(armsDir)) {
+    try {
+      for (const name of readdirSync(armsDir)) {
+        const armFile = join(armsDir, name, "arm.json");
+        if (!existsSync(armFile)) continue;
+        try {
+          const parsed = JSON.parse(readFileSync(armFile, "utf8")) as Record<string, unknown>;
+          if (parsed && typeof parsed === "object" && Object.hasOwn(parsed, "cap_stops")) return true;
+        } catch {
+          // Ignore unreadable arm.json; journal check above already ran.
+        }
+      }
+    } catch {
+      // Ignore unreadable arms directory.
+    }
+  }
+  return false;
+}
+
+function priorCommittedMicros(record: string, itemName: string, targetRunId: string): number {
+  try {
+    const state = readItem(record, itemName);
+    if (state.run_id === targetRunId) return state.committed_micros;
+  } catch {
+    // Missing or unreadable item records are surfaced by checkReviewLedgerAdmissions / openLease.
+  }
+  return 0;
+}
+
+/**
+ * Recovers the bound run_id after a failed preflight or pre-rig startup failure (before run.json existed):
+ * requires both an active preflight-only pending-run marker under stateRoot for this exact canonical --out
+ * (deleted the moment dockerRig starts, so deleted --out dirs of finished runs can never hijack an item)
+ * AND every lease on the item in the approval record to be held by this machine for this exact --out dir.
+ */
+export function recoverFreshPreflightRunId(
+  record: string,
+  targetItem: string | null,
+  outDir: string,
+  env: Env = {},
+  cellSuffix: string | null = null,
+): string | null {
+  if (!targetItem) return null;
+  const canonicalOut = canonicalOutPath(outDir);
+  const pendingPath = pendingRunMarkerPath(env, canonicalOut, targetItem, cellSuffix);
+  if (!existsSync(pendingPath)) return null;
+  let pending: Partial<PreflightPendingRun>;
+  try {
+    pending = JSON.parse(readFileSync(pendingPath, "utf8")) as Partial<PreflightPendingRun>;
+  } catch {
+    return null;
+  }
+  const here = machineId();
+  if (
+    pending.schema !== 1 ||
+    typeof pending.run_id !== "string" ||
+    !pending.run_id ||
+    pending.out !== canonicalOut ||
+    pending.item !== targetItem ||
+    (pending.cell_id ?? null) !== cellSuffix ||
+    pending.machine_id !== here
+  ) {
+    return null;
+  }
+  try {
+    const state = readItem(record, targetItem);
+    if (!state.run_id || state.leases.length === 0) return null;
+    if (!state.leases.every((l) => l.lease.holder?.dir === canonicalOut && l.lease.machine_id === here)) return null;
+    const expectedRunId = cellSuffix !== null ? cellRunId(pending.run_id, cellSuffix) : pending.run_id;
+    return state.run_id === expectedRunId ? pending.run_id : null;
+  } catch {
+    return null;
+  }
+}
+
+function settleReviewLeaseIfNeeded(
+  record: string,
+  ledgerRef: Resolved,
+  leaseId: string,
+  capStopScope?: string,
+): { settledNow: boolean; confirmedClosed: boolean; close: CloseFile | null } {
+  const local = openLocalLedger(ledgerRef);
+  try {
+    const lease = local.getLease(leaseId);
+    if (!lease) {
+      return { settledNow: false, confirmedClosed: false, close: null };
+    }
+    if (lease.state === "settled" || lease.state === "reconciled") {
+      return { settledNow: false, confirmedClosed: true, close: lease.close ?? null };
+    }
+    const close = settleLease(record, local, leaseId, undefined, capStopScope);
+    return { settledNow: true, confirmedClosed: true, close };
+  } finally {
+    local.close();
+  }
+}
+
+async function recoverReviewPreflight(record: string, ledgerRef: Resolved, outDir: string, env: Env): Promise<void> {
+  const canonicalOut = canonicalOutPath(outDir);
+  const stateDir = preflightStateDir(env, canonicalOut);
+  const candidatePaths = [join(canonicalOut, PREFLIGHT_RECOVERY_FILE), join(stateDir, PREFLIGHT_RECOVERY_FILE)].filter(
+    (p, i, arr) => arr.indexOf(p) === i && existsSync(p),
+  );
+  if (candidatePaths.length === 0) return;
+
+  const local = openLocalLedger(ledgerRef);
+  try {
+    for (const recoveryPath of candidatePaths) {
+      let rec: Partial<PreflightRecoveryFile>;
+      try {
+        rec = JSON.parse(readFileSync(recoveryPath, "utf8")) as Partial<PreflightRecoveryFile>;
+      } catch {
+        rmSync(recoveryPath, { force: true });
+        continue;
+      }
+      if (typeof rec.lease_id !== "string" || !rec.lease_id) {
+        rmSync(recoveryPath, { force: true });
+        continue;
+      }
+      const lease = local.getLease(rec.lease_id);
+      if (!lease) {
+        // The supplied --ledger does not hold this lease (e.g. a retry passed the wrong --ledger).
+        // Preserve the recovery marker so a retry with the matching ledger can reconcile and settle it.
+        continue;
+      }
+      const journalPath = typeof rec.journal === "string" ? rec.journal : "";
+      const trialJournalPath = join(canonicalOut, "proxy", "journal.ndjson");
+      const journals = [journalPath, trialJournalPath].filter((p, i, arr) => Boolean(p) && arr.indexOf(p) === i && existsSync(p));
+      for (const jp of journals) {
+        await reconcileJournal(jp, local);
+      }
+      const stops = journals.flatMap((jp) => journalCapStops(jp));
+      const stopScope = stops.includes(rec.lease_id) ? (journaledStop(local, rec.lease_id, { cap_stops: stops }) ?? "cap") : undefined;
+      if (rec.owned_lease) {
+        if (lease.state !== "settled" && lease.state !== "reconciled") {
+          settleLease(record, local, rec.lease_id, undefined, stopScope);
+        }
+      } else if (stopScope) {
+        local.stageStop(rec.lease_id, stopScope);
+      }
+      rmSync(recoveryPath, { force: true });
+    }
+  } finally {
+    local.close();
+  }
+}
+
+function formatPreflightMeteringNote(summary: ProviderPreflightMeteringSummary, settledLease: boolean): string {
+  return (
+    "preflight metered " +
+    summary.attempted +
+    " probe(s) (" +
+    summary.succeeded +
+    " succeeded, " +
+    summary.failed +
+    " failed): spent " +
+    usdPrecise(summary.spentMicros) +
+    (summary.unknownMicros ? ", unknown " + usdPrecise(summary.unknownMicros) : "") +
+    " on " +
+    (settledLease ? "settled " : "") +
+    "lease " +
+    summary.leaseId
+  );
+}
 
 export interface ReviewUnitsGateOptions {
   /** Injectable fetch for keyless tests of the pre-fleet gate (never a bypass). */
   preflightFetch?: FetchLike;
   /** Injectable selftest runner for keyless tests of the pre-fleet gate (never a bypass). */
   preflightSelftest?: SelftestRunner;
+  /** Optional per-probe slot allowance ceiling in micro-dollars (defaults to 1_000_000 = $1.00; lease cap still enforces overall budget). */
+  preflightProbeAllowanceMicros?: number;
 }
 
 /** Sums cellItems cell caps and optional retry cap in rounded integer micro-dollars (zero float drift). */
@@ -615,7 +957,7 @@ async function reviewUnits(argv: string[], io: Io, env: Env, gateOpts: ReviewUni
       throw new Usage("--severity-map " + severityFile + ": " + (e as Error).message);
     }
   }
-  const out = resolve(one("--out")!);
+  const out = canonicalOutPath(one("--out")!);
   if (ceo && insideRepo(out)) throw new Usage("a ceo-outcome run holds review text, and --out " + out + " is inside the repo\n  fix: pass an --out outside the repo");
   const sealedCatalogs = !suite.sealed && readsSealedRoot(suite);
   if ((suite.sealed || sealedCatalogs) && insideRepo(out)) throw new Usage("suite " + suite.id + (suite.sealed ? " is sealed" : " reads catalogs under the sealed root") + ", and --out " + out + " is inside the repo; write sealed runs outside it");
@@ -660,6 +1002,25 @@ async function reviewUnits(argv: string[], io: Io, env: Env, gateOpts: ReviewUni
   if (prior && host === "claude" && !lens && priorVoice !== !noVoice) {
     io.err("E_CACHE_STALE review-units: run " + prior.run_id + " ran with voice " + (priorVoice ? "on" : "off") + ", and this resume gives " + (noVoice ? "off (--no-voice)" : "on") + "\n  fix: resume with the run's own --no-voice setting, or start a new run in a new --out");
     return 2;
+  }
+  if (prior && host === "claude" && !lens) {
+    const recordedCapStops = (prior as { cap_stops?: boolean }).cap_stops;
+    if (recordedCapStops === undefined) {
+      const legacyHadCapStops = legacyPriorCapStops(out);
+      if (capStops || legacyHadCapStops) {
+        const why = legacyHadCapStops
+          ? "run " + prior.run_id + " has legacy --cap-stops artifacts without cap_stops in run.json"
+          : "run " + prior.run_id + " ran with cap stops off (legacy run.json without cap_stops), and this resume gives on (--cap-stops)";
+        const fix = legacyHadCapStops
+          ? "start a new run in a new --out (legacy --cap-stops runs predate cap_stops key/metadata tracking)"
+          : "resume with the run's own --cap-stops setting, or start a new run in a new --out";
+        io.err("E_CACHE_STALE review-units: " + why + "\n  fix: " + fix);
+        return 2;
+      }
+    } else if (recordedCapStops !== capStops) {
+      io.err("E_CACHE_STALE review-units: run " + prior.run_id + " ran with cap stops " + (recordedCapStops ? "on (--cap-stops)" : "off") + ", and this resume gives " + (capStops ? "on (--cap-stops)" : "off") + "\n  fix: resume with the run's own --cap-stops setting, or start a new run in a new --out");
+      return 2;
+    }
   }
   const priorQueue = (prior as { queue_reservations?: boolean } | null)?.queue_reservations ?? false;
   if (prior && priorQueue !== queueReservations) {
@@ -721,225 +1082,593 @@ async function reviewUnits(argv: string[], io: Io, env: Env, gateOpts: ReviewUni
     throw new Usage((e as Error).message + "; a ceo-outcome run records its units dir's digest, so ceo rows can bind --units to it\n  fix: pass --sealed-root <dir>, the root whose units dir holds every unit's key.json and plan.md");
   }
 
-  const runId = held?.run_id ?? prior?.run_id ?? newRunId("review-units");
+  const orderedArms = [...specs.filter((a) => a.kind !== "placebo"), ...specs.filter((a) => a.kind === "placebo")];
+  const firstCellTarget = cellItems
+    ? (() => {
+        for (const a of orderedArms) {
+          for (const m of modelsOf(a.name)) {
+            const id = armId(a.name, m);
+            const c = cellItems.cells[id];
+            if (c) return { id, item: c.item };
+          }
+        }
+        return null;
+      })()
+    : null;
+  const ledgerRef = ledgerPath(one("--ledger") ?? undefined, env);
+  const recordRef = recordPath(one("--record") ?? undefined, env);
+  const enforceLivePreflight =
+    upstream === null &&
+    shouldEnforcePreflightGate({ budgetCapMicros: cellItems ? sumCellItemsCapMicros(cellItems) : cap });
+  let startupLockFd: number | null = null;
+  let runId = held?.run_id ?? prior?.run_id ?? "";
+  const runJsonText = () =>
+    JSON.stringify(
+      {
+        run_id: runId,
+        ...(host === "codex" ? { host, codex_arms_sha256: codexArms!.sha256 } : {}),
+        ...(upstream !== null ? { upstream: "keyless" } : {}),
+        ...(prebuilt ? { unit_repos_sha256: prebuilt.sha256 } : {}),
+        ...(orderSeed !== null ? { order_seed: orderSeed } : {}),
+        ...(cellItems ? { cell_items_sha256: createHash("sha256").update(readFileSync(cellItemsFile!)).digest("hex") } : {}),
+        ...(removeWebSearch ? { remove_voice_web_search: true } : {}),
+        ...(noVoice ? { voice: false } : {}),
+        ...(capStops ? { cap_stops: true } : {}),
+        ...(queueReservations ? { queue_reservations: true } : {}),
+        ...(stripArmBundles ? { strip_arm_bundles: true } : {}),
+        max_turns: maxTurns,
+        session_kind: sessionKind,
+        ...(armKinds.size ? { arm_session_kinds: Object.fromEntries([...armKinds].sort()) } : {}),
+        background_wait_s: backgroundWaitS,
+        ...(allowanceUsd !== null ? { allowance_usd: allowanceUsd } : {}),
+        ...(mapPin ? { reader_map: { sha256: mapPin.sha256, gstack: mapPin.gstack } } : {}),
+        ...(voices.size ? { arm_voices: Object.fromEntries([...voices].sort()) } : {}),
+        ...(voiceCli !== null ? { voice_cli: voiceCli } : {}),
+      },
+      null,
+      2,
+    ) + "\n";
 
-  // Enforce non-bypassable Check A + Check B before any image check, unit build, or Docker rig on live >= $100 waves.
-  if (upstream === null) {
-    const cellCapMicros = cellItems ? sumCellItemsCapMicros(cellItems) : null;
-    if (shouldEnforcePreflightGate({ budgetCapMicros: cellItems ? cellCapMicros : cap })) {
-      // Check ledger lease eligibility and required admission for --item and --cell-items before Check B
-      // live provider probes run, while preserving normal openLease flow for <$100 and keyless launches.
-      if (!held) {
-        const orderedArms = [...specs.filter((a) => a.kind !== "placebo"), ...specs.filter((a) => a.kind === "placebo")];
-        const itemsToCheck: Array<{ item: string; runId: string; capMicros: number }> = cellItems
-          ? [
-              ...orderedArms.flatMap((a) =>
-                modelsOf(a.name).map((m) => {
-                  const id = armId(a.name, m);
-                  const c = cellItems.cells[id]!;
-                  return { item: c.item, runId: cellRunId(runId, id), capMicros: Math.round(c.cap_usd * 1_000_000) };
-                }),
-              ),
-              ...(cellItems.retry
-                ? [{ item: cellItems.retry.item, runId: cellItems.retry.run_id, capMicros: Math.round(cellItems.retry.cap_usd * 1_000_000) }]
-                : []),
-            ]
-          : item !== null && cap !== null
-            ? [{ item, runId, capMicros: cap }]
-            : [];
-        checkReviewLedgerAdmissions(record, itemsToCheck, dockerBin);
-      }
-      const activeModels = [...new Set(arms.flatMap((a) => modelsOf(a.name)))];
-      const probeModels = activeModels.length > 0 ? activeModels : models;
-      const voiceModels: string[] = [];
-      if (!(lens || host === "codex" || noVoice)) {
-        for (const spec of specs) {
-          if (spec.kind !== "stack") continue;
-          const explicitVoice = voices.get(spec.name);
-          if (explicitVoice) {
-            voiceModels.push(explicitVoice);
-          } else {
-            for (const m of modelsOf(spec.name)) {
-              const v = cellFor(m).voice;
-              if (v) voiceModels.push(v);
+  let preflightLeaseId: string | null = null;
+  let preflightOwnedLease = false;
+  let preflightCellId: string | null = null;
+  let preflightCommittedMicros = 0;
+  let heldTotalAfterPreflight: number | null = null;
+  let preflightStateJournal: string | null = null;
+  let preflightRecoveryPath: string | null = null;
+  let preflightRecoveryReconciled = false;
+  let preflightPendingPath: string | null = null;
+  let preflightCapStopScope: string | undefined;
+  let effectiveItemCap = cap;
+  const effectiveCellCaps = new Map<string, number>();
+  let effectiveRetryCap: number | null = cellItems?.retry ? Math.round(cellItems.retry.cap_usd * 1_000_000) : null;
+
+  try {
+    if (enforceLivePreflight) {
+      startupLockFd = acquirePreflightStartupLock(env, out);
+      await recoverReviewPreflight(record, ledgerRef, out, env);
+    }
+    const recoveredFreshRunId =
+      held === null && prior === null
+        ? recoverFreshPreflightRunId(record, firstCellTarget ? firstCellTarget.item : item, out, env, firstCellTarget ? firstCellTarget.id : null)
+        : null;
+    if (!runId) {
+      runId = recoveredFreshRunId ?? newRunId("review-units");
+    }
+
+    // Enforce non-bypassable Check A + metered Check B before any image check, unit build, or Docker rig on live >= $100 waves.
+    if (enforceLivePreflight) {
+        const cellEntries: Array<{ id: string; item: string; runId: string; capMicros: number }> = cellItems
+          ? orderedArms.flatMap((a) =>
+              modelsOf(a.name).map((m) => {
+                const id = armId(a.name, m);
+                const c = cellItems.cells[id]!;
+                const cRunId = cellRunId(runId, id);
+                const rawCap = Math.round(c.cap_usd * 1_000_000);
+                const remaining = Math.max(0, rawCap - priorCommittedMicros(record, c.item, cRunId));
+                effectiveCellCaps.set(id, remaining);
+                return { id, item: c.item, runId: cRunId, capMicros: remaining };
+              }),
+            )
+          : [];
+        if (cellItems?.retry) {
+          const rawRetryCap = Math.round(cellItems.retry.cap_usd * 1_000_000);
+          effectiveRetryCap = Math.max(0, rawRetryCap - priorCommittedMicros(record, cellItems.retry.item, cellItems.retry.run_id));
+        }
+        if (!held && !cellItems && item !== null && cap !== null) {
+          effectiveItemCap = Math.max(0, cap - priorCommittedMicros(record, item, runId));
+        }
+
+        // Check ledger lease eligibility and required admission for --item and --cell-items before Check A / Check B
+        // live provider probes run, while preserving normal openLease flow for <$100 and keyless launches.
+        if (!held) {
+          const itemsToCheck: Array<{ item: string; runId: string; capMicros: number }> = cellItems
+            ? [
+                ...cellEntries.map(({ item: cItem, runId: cRunId, capMicros }) => ({ item: cItem, runId: cRunId, capMicros })),
+                ...(cellItems.retry
+                  ? [{ item: cellItems.retry.item, runId: cellItems.retry.run_id, capMicros: effectiveRetryCap! }]
+                  : []),
+              ]
+            : item !== null && effectiveItemCap !== null
+              ? [{ item, runId, capMicros: effectiveItemCap }]
+              : [];
+          checkReviewLedgerAdmissions(record, itemsToCheck, dockerBin);
+        }
+
+        const activeModels = [...new Set(arms.flatMap((a) => modelsOf(a.name)))];
+        const probeModels = activeModels.length > 0 ? activeModels : models;
+        const voiceModels: string[] = [];
+        if (!(lens || host === "codex" || noVoice)) {
+          for (const spec of specs) {
+            if (spec.kind !== "stack") continue;
+            const explicitVoice = voices.get(spec.name);
+            if (explicitVoice) {
+              voiceModels.push(explicitVoice);
+            } else {
+              for (const m of modelsOf(spec.name)) {
+                const v = cellFor(m).voice;
+                if (v) voiceModels.push(v);
+              }
             }
           }
         }
-      }
-      const targets = resolvePreflightTargets(probeModels, { host, voiceModels });
-      await assertPreflightGate({
-        providers: targets.providers,
-        targets: targets.targets,
-        models: targets.models,
-        providerPins: targets.providerPins,
-        env,
-        fetchImpl: gateOpts.preflightFetch,
-        selftest: gateOpts.preflightSelftest,
-      });
-    }
-  }
+        const targets = resolvePreflightTargets(probeModels, { host, voiceModels });
 
-  const state = stateRoot(env);
-  const docker = env.GSTACK_EVALS_DOCKER_BIN || "docker";
-  const pin = checkImagePin({ state, docker });
-  if (!pin.ok) throw new Error(pin.code + " " + pin.message);
-  const reuseJournal = resume ? readReviewJournal(out) : new Map();
-  const unitsRoot = resolve(out, "units");
-  const ownedTrees = new Set<string>();
-  const isPartialOnReuse = (unitId: string): boolean => {
-    if (!resume) return false;
-    let total = 0;
-    let reused = 0;
-    for (const a of arms) for (const m of modelsOf(a.name)) for (let p = 1; p <= passes; p++) {
-      total++;
-      if (reuseJournal.has(reviewCellId({ model: m, arm: a.name, unit: unitId, pass: p }))) reused++;
-    }
-    return reused > 0 && reused < total;
-  };
-  const cleanPreparedTrees = () => {
-    if (!noRetainTrees) return;
-    for (const tree of ownedTrees) removeSafeUnitTree(unitsRoot, tree);
-    for (const p of prepared) {
-      if (!isPartialOnReuse(p.unit.id)) removeSafeUnitTree(unitsRoot, p.tree);
-    }
-    removeSafeUnitTree(unitsRoot, join(unitsRoot, ".scratch"));
-  };
-  const prepared: PreparedUnit[] = [];
-  const problems: string[] = [];
-  const refusedFile = join(out, "refused.json");
-  const refused: { unit: string; task: string; problems: string[] }[] = prebuilt && resume && existsSync(refusedFile) ? JSON.parse(readFileSync(refusedFile, "utf8")).units : [];
-  try {
-    for (const u of units) {
-      const task = unitTaskId(u);
-      const root = join(out, "units", task);
-      const tree = join(root, "tree");
-      if (refused.some((r) => r.unit === u.id)) continue;
-      try {
-        const allCellsReused = resume && !flags.has("--repair") && arms.every((a) => modelsOf(a.name).every((m) => Array.from({ length: passes }, (_, p) => reuseJournal.has(reviewCellId({ model: m, arm: a.name, unit: u.id, pass: p + 1 }))).every(Boolean)));
-        if (resume && existsSync(join(root, "unit.json")) && (existsSync(tree) || allCellsReused)) {
-          const kept = JSON.parse(readFileSync(join(root, "unit.json"), "utf8")) as { repo: UnitRepo; check: PreparedUnit["check"]; retained: PreparedUnit["retained"]; tree_sha256?: string };
-          if (existsSync(tree)) {
-            const hp = historyProblems(tree, kept.repo);
-            if (hp.length && prebuilt) {
-              refused.push({ unit: u.id, task, problems: hp });
-              io.err("E_UNIT_REPO " + u.id + ": refused for every arm: " + hp.join("; "));
+        // Run Check A (keyless selftest) and missing-key check before opening any lease so keyless/no-key
+        // or selftest failures never burn a lease slot or bind the item on the ledger.
+        const selftestRunner = gateOpts.preflightSelftest ?? runPreflightSelftest;
+        const selftestResult = await selftestRunner();
+        const missingKeyTargets = targets.targets.filter((t) => {
+          const raw = env[PROVIDER_KEY_ENV[t.provider]];
+          return typeof raw !== "string" || raw.trim().length === 0;
+        });
+        if (!selftestResult.ok || targets.targets.length === 0 || missingKeyTargets.length > 0) {
+          const gateTargets = missingKeyTargets.length > 0 ? missingKeyTargets : targets.targets;
+          await assertPreflightGate({
+            providers: missingKeyTargets.length > 0 ? [...new Set(missingKeyTargets.map((t) => t.provider))] : targets.providers,
+            targets: gateTargets,
+            models: targets.models,
+            providerPins: targets.providerPins,
+            env,
+            fetchImpl: gateOpts.preflightFetch,
+            selftest: async () => selftestResult,
+            failFast: false,
+          });
+        } else {
+          const pfLocal = openLocalLedger(ledgerRef);
+          let pfJournal: string | null = null;
+          let leaseId: string | null = null;
+          let probeRunId = runId;
+          try {
+            if (held) {
+              const localHeld = pfLocal.getLease(held.lease_id);
+              if (!localHeld) {
+                throw new LedgerError(
+                  "E_LEASE_UNSETTLED",
+                  "lease " + held.lease_id + " of line item " + held.item + " is not in the local ledger " + pfLocal.path + "; run with the --ledger that holds it",
+                );
+              }
+              if (localHeld.state !== "open") {
+                throw new LedgerError(
+                  "E_LEASE_CLOSED",
+                  "lease " + held.lease_id + " is " + localHeld.state + " in the local ledger " + pfLocal.path + ", so it cannot fund preflight probes",
+                );
+              }
+              if (!sameLeaseFile(localHeld.file, held)) {
+                throw new LedgerError(
+                  "E_INTERNAL",
+                  "the local ledger " + pfLocal.path + " holds a different lease record for " + held.lease_id,
+                );
+              }
+              const priorStop = pfLocal.stagedStop(held.lease_id);
+              if (priorStop !== undefined) {
+                io.err("CAP_STOP review-units: lease " + held.lease_id + " already hit a cap stop (scope " + priorStop + "); a cap stop is not retried");
+                return CAP_STOP_EXIT;
+              }
+              leaseId = held.lease_id;
+              preflightOwnedLease = false;
+            } else {
+              let targetItem: string;
+              let targetRunId: string;
+              let targetCap: number;
+              let targetCellId: string | null = null;
+              if (cellItems) {
+                const first = cellEntries[0];
+                if (!first) throw new Error("E_INTERNAL review-units: --cell-items resolved zero cells");
+                targetItem = first.item;
+                targetRunId = first.runId;
+                targetCap = first.capMicros;
+                targetCellId = first.id;
+              } else {
+                targetItem = item!;
+                targetRunId = runId;
+                targetCap = effectiveItemCap!;
+              }
+
+              // Record a preflight-only pending-run marker keyed by (item, cell) under stateRoot (deleted when
+              // dockerRig starts) and bind the lease holder to the canonical --out path so failed fresh preflight /
+              // pre-rig failures leave --out untouched while retries recover run_id and finished runs remain E_ITEM_BOUND.
+              const pendingFile = pendingRunMarkerPath(env, out, targetItem, targetCellId);
+              let wrotePending = false;
+              if (prior === null && (recoveredFreshRunId === null || !existsSync(pendingFile))) {
+                mkdirSync(dirname(pendingFile), { recursive: true });
+                const pending: PreflightPendingRun = {
+                  schema: 1,
+                  run_id: runId,
+                  out,
+                  item: targetItem,
+                  cell_id: targetCellId,
+                  machine_id: machineId(),
+                  created_at: new Date().toISOString(),
+                };
+                writeFileSync(pendingFile, JSON.stringify(pending, null, 2) + "\n");
+                wrotePending = true;
+              }
+              preflightPendingPath = existsSync(pendingFile) ? pendingFile : null;
+
+              let opened: ReturnType<typeof openLease>;
+              try {
+                opened = openLease(record, pfLocal, {
+                  item: targetItem,
+                  run_id: targetRunId,
+                  amount_micros: targetCap,
+                  holder: { dir: out, nonce: randomBytes(8).toString("hex") },
+                  requireAdmission: rigAdmission({ proof: "trial", fingerprint: (proof) => hostFingerprint(proof, dockerBin) }),
+                });
+              } catch (openErr) {
+                if (wrotePending) {
+                  let boundToUs = false;
+                  try {
+                    boundToUs = readItem(record, targetItem).run_id === targetRunId;
+                  } catch {
+                    // Best-effort check.
+                  }
+                  if (!boundToUs) {
+                    try {
+                      rmSync(pendingFile, { force: true });
+                    } catch {
+                      // Preserve original openLease error.
+                    }
+                    preflightPendingPath = null;
+                  }
+                }
+                throw openErr;
+              }
+
+              leaseId = opened.lease_id;
+              probeRunId = targetRunId;
+              preflightLeaseId = leaseId;
+              preflightCellId = targetCellId;
+              preflightOwnedLease = true;
+            }
+
+            if (existsSync(out)) {
+              mkdirSync(join(out, "proxy"), { recursive: true });
+              pfJournal = join(out, PREFLIGHT_JOURNAL_REL);
+              preflightRecoveryPath = join(out, PREFLIGHT_RECOVERY_FILE);
+            } else {
+              const stateDir = preflightStateDir(env, out);
+              mkdirSync(stateDir, { recursive: true });
+              pfJournal = join(stateDir, "preflight-journal.ndjson");
+              preflightStateJournal = pfJournal;
+              preflightRecoveryPath = join(stateDir, PREFLIGHT_RECOVERY_FILE);
+            }
+            const recovery: PreflightRecoveryFile = {
+              schema: 1,
+              lease_id: leaseId,
+              journal: pfJournal,
+              owned_lease: preflightOwnedLease,
+              created_at: new Date().toISOString(),
+            };
+            writeFileSync(preflightRecoveryPath, JSON.stringify(recovery, null, 2) + "\n");
+
+            let latchedCapStop: string | null = null;
+            const meteredLedger: ReservationLedger = {
+              reserve: async (req) => {
+                if (latchedCapStop !== null) {
+                  return { ok: false, code: "CAP_STOP", message: latchedCapStop };
+                }
+                const reply = await pfLocal.reserve(req);
+                if (!reply.ok && reply.code === "CAP_STOP") {
+                  latchedCapStop = reply.message;
+                }
+                return reply;
+              },
+              settle: (id, outcome) => pfLocal.settle(id, outcome),
+            };
+            let gateReport: PreflightGateReport;
+            try {
+              gateReport = await assertPreflightGate({
+                providers: targets.providers,
+                targets: targets.targets,
+                models: targets.models,
+                providerPins: targets.providerPins,
+                env,
+                fetchImpl: gateOpts.preflightFetch,
+                selftest: async () => selftestResult,
+                failFast: false,
+                metering: {
+                  ledger: meteredLedger,
+                  leaseId,
+                  runId: probeRunId,
+                  journal: pfJournal,
+                  ...(gateOpts.preflightProbeAllowanceMicros !== undefined
+                    ? { probeAllowanceMicros: gateOpts.preflightProbeAllowanceMicros }
+                    : {}),
+                },
+              });
+            } catch (e) {
+              const gateErr = e instanceof PreflightGateError ? e : null;
+              const summary = gateErr?.report.providers?.metering ?? null;
+              const journalStops = pfJournal && existsSync(pfJournal) ? journalCapStops(pfJournal) : [];
+              const stopScope =
+                gateErr?.code === "CAP_STOP" || summary?.capStop || journalStops.includes(leaseId)
+                  ? (journaledStop(pfLocal, leaseId, { cap_stops: journalStops }) ?? "cap")
+                  : undefined;
+              preflightCapStopScope = stopScope;
+              if (pfJournal && existsSync(pfJournal)) {
+                await reconcileJournal(pfJournal, pfLocal);
+              }
+              if (preflightOwnedLease && preflightLeaseId) {
+                settleLease(record, pfLocal, preflightLeaseId, undefined, stopScope);
+                preflightOwnedLease = false;
+              } else if (held !== null && stopScope) {
+                pfLocal.stageStop(leaseId, stopScope);
+              }
+              preflightRecoveryReconciled = true;
+              if (preflightRecoveryPath) {
+                rmSync(preflightRecoveryPath, { force: true });
+                preflightRecoveryPath = null;
+              }
+              if (gateErr) {
+                const resumeHint = !held && existsSync(runFile) ? "; retry or continue with --resume " + out : "";
+                const detail = (summary ? gateErr.message + "; " + formatPreflightMeteringNote(summary, !held) : gateErr.message) + resumeHint;
+                if (held !== null && gateErr.code === "CAP_STOP") {
+                  io.err(detail);
+                  return CAP_STOP_EXIT;
+                }
+                throw new Error(detail);
+              }
+              throw e;
+            }
+            if (pfJournal && existsSync(pfJournal)) {
+              await reconcileJournal(pfJournal, pfLocal);
+            }
+            preflightRecoveryReconciled = true;
+            const summary = gateReport.providers?.metering ?? null;
+            preflightCommittedMicros = (summary?.spentMicros ?? 0) + (summary?.unknownMicros ?? 0);
+            if (held) {
+              heldTotalAfterPreflight = pfLocal.held(held.lease_id);
+            }
+          } finally {
+            pfLocal.close();
+          }
+        }
+      }
+
+    const state = stateRoot(env);
+    const docker = env.GSTACK_EVALS_DOCKER_BIN || "docker";
+    const pin = checkImagePin({ state, docker });
+    if (!pin.ok) throw new Error(pin.code + " " + pin.message);
+    const reuseJournal = resume ? readReviewJournal(out) : new Map();
+    const unitsRoot = resolve(out, "units");
+    const ownedTrees = new Set<string>();
+    const isPartialOnReuse = (unitId: string): boolean => {
+      if (!resume) return false;
+      let total = 0;
+      let reused = 0;
+      for (const a of arms) for (const m of modelsOf(a.name)) for (let p = 1; p <= passes; p++) {
+        total++;
+        if (reuseJournal.has(reviewCellId({ model: m, arm: a.name, unit: unitId, pass: p }))) reused++;
+      }
+      return reused > 0 && reused < total;
+    };
+    const cleanPreparedTrees = () => {
+      if (!noRetainTrees) return;
+      for (const tree of ownedTrees) removeSafeUnitTree(unitsRoot, tree);
+      for (const p of prepared) {
+        if (!isPartialOnReuse(p.unit.id)) removeSafeUnitTree(unitsRoot, p.tree);
+      }
+      removeSafeUnitTree(unitsRoot, join(unitsRoot, ".scratch"));
+    };
+    const prepared: PreparedUnit[] = [];
+    const problems: string[] = [];
+    const refusedFile = join(out, "refused.json");
+    const refused: { unit: string; task: string; problems: string[] }[] = prebuilt && resume && existsSync(refusedFile) ? JSON.parse(readFileSync(refusedFile, "utf8")).units : [];
+    try {
+      for (const u of units) {
+        const task = unitTaskId(u);
+        const root = join(out, "units", task);
+        const tree = join(root, "tree");
+        if (refused.some((r) => r.unit === u.id)) continue;
+        try {
+          const allCellsReused = resume && !flags.has("--repair") && arms.every((a) => modelsOf(a.name).every((m) => Array.from({ length: passes }, (_, p) => reuseJournal.has(reviewCellId({ model: m, arm: a.name, unit: u.id, pass: p + 1 }))).every(Boolean)));
+          if (resume && existsSync(join(root, "unit.json")) && (existsSync(tree) || allCellsReused)) {
+            const kept = JSON.parse(readFileSync(join(root, "unit.json"), "utf8")) as { repo: UnitRepo; check: PreparedUnit["check"]; retained: PreparedUnit["retained"]; tree_sha256?: string };
+            if (existsSync(tree)) {
+              const hp = historyProblems(tree, kept.repo);
+              if (hp.length && prebuilt) {
+                refused.push({ unit: u.id, task, problems: hp });
+                io.err("E_UNIT_REPO " + u.id + ": refused for every arm: " + hp.join("; "));
+                continue;
+              }
+              if (hp.length) throw new UnitError("E_UNIT_REPO", hp.map((p) => u.id + ": " + p));
+              prepared.push({ unit: u, task, base_branch: kept.repo.base_branch, merge_base: kept.repo.merge_base, tree, tree_sha256: dirTreeSha256(tree), instructions: kept.repo.instructions, retained: kept.retained, check: kept.check, ...(prTexts.has(u.id) ? { pr_text: prTexts.get(u.id)! } : {}) });
               continue;
             }
-            if (hp.length) throw new UnitError("E_UNIT_REPO", hp.map((p) => u.id + ": " + p));
-            prepared.push({ unit: u, task, base_branch: kept.repo.base_branch, merge_base: kept.repo.merge_base, tree, tree_sha256: dirTreeSha256(tree), instructions: kept.repo.instructions, retained: kept.retained, check: kept.check, ...(prTexts.has(u.id) ? { pr_text: prTexts.get(u.id)! } : {}) });
-            continue;
+            if (typeof kept.tree_sha256 === "string" && kept.tree_sha256) {
+              prepared.push({ unit: u, task, base_branch: kept.repo.base_branch, merge_base: kept.repo.merge_base, tree, tree_sha256: kept.tree_sha256, instructions: kept.repo.instructions, retained: kept.retained, check: kept.check, ...(prTexts.has(u.id) ? { pr_text: prTexts.get(u.id)! } : {}) });
+              continue;
+            }
           }
-          if (typeof kept.tree_sha256 === "string" && kept.tree_sha256) {
-            prepared.push({ unit: u, task, base_branch: kept.repo.base_branch, merge_base: kept.repo.merge_base, tree, tree_sha256: kept.tree_sha256, instructions: kept.repo.instructions, retained: kept.retained, check: kept.check, ...(prTexts.has(u.id) ? { pr_text: prTexts.get(u.id)! } : {}) });
-            continue;
-          }
-        }
-        rmSync(root, { recursive: true, force: true });
-        const kept = prebuilt?.repos.get(u.id) ?? null;
-        const repo = kept ?? buildUnitRepo({ unit: u, source: sources.get(u.repo)!, dest: join(root, "repo"), ...(branches.has(u.repo) ? { baseBranch: branches.get(u.repo)! } : {}) });
-        const hp = historyProblems(repo.dir, repo);
-        if (hp.length && kept) {
-          refused.push({ unit: u.id, task, problems: hp });
-          io.err("E_UNIT_REPO " + u.id + ": refused for every arm: " + hp.join("; "));
-          continue;
-        }
-        if (hp.length) throw new UnitError("E_UNIT_REPO", hp.map((p) => u.id + ": " + p));
-        mkdirSync(root, { recursive: true });
-        ownedTrees.add(tree);
-        const built = buildUnitTree({ repo, task, dest: tree, image: pin.pin.tag, test: lens ? null : (tests.get(u.repo) ?? "bun test"), ...(lens ? { install: null } : installs.has(u.repo) ? { install: installs.get(u.repo)! } : {}), scratch: join(out, "units", ".scratch"), retain: noRetainTrees ? null : join(state, "retained"), docker });
-        if (!kept) rmSync(repo.dir, { recursive: true, force: true });
-        if (built.problems.length && kept) {
-          refused.push({ unit: u.id, task, problems: built.problems });
           rmSync(root, { recursive: true, force: true });
-          io.err("E_UNIT_IMAGE " + u.id + ": refused for every arm: " + built.problems.join("; "));
-          continue;
+          const kept = prebuilt?.repos.get(u.id) ?? null;
+          const repo = kept ?? buildUnitRepo({ unit: u, source: sources.get(u.repo)!, dest: join(root, "repo"), ...(branches.has(u.repo) ? { baseBranch: branches.get(u.repo)! } : {}) });
+          const hp = historyProblems(repo.dir, repo);
+          if (hp.length && kept) {
+            refused.push({ unit: u.id, task, problems: hp });
+            io.err("E_UNIT_REPO " + u.id + ": refused for every arm: " + hp.join("; "));
+            continue;
+          }
+          if (hp.length) throw new UnitError("E_UNIT_REPO", hp.map((p) => u.id + ": " + p));
+          mkdirSync(root, { recursive: true });
+          ownedTrees.add(tree);
+          const built = buildUnitTree({ repo, task, dest: tree, image: pin.pin.tag, test: lens ? null : (tests.get(u.repo) ?? "bun test"), ...(lens ? { install: null } : installs.has(u.repo) ? { install: installs.get(u.repo)! } : {}), scratch: join(out, "units", ".scratch"), retain: noRetainTrees ? null : join(state, "retained"), docker });
+          if (!kept) rmSync(repo.dir, { recursive: true, force: true });
+          if (built.problems.length && kept) {
+            refused.push({ unit: u.id, task, problems: built.problems });
+            rmSync(root, { recursive: true, force: true });
+            io.err("E_UNIT_IMAGE " + u.id + ": refused for every arm: " + built.problems.join("; "));
+            continue;
+          }
+          if (built.problems.length) throw new UnitError("E_UNIT_IMAGE", built.problems.map((p) => u.id + ": " + p));
+          const check = built.install && built.test ? { install: built.install.command, test: built.test.command, passed: built.test.passed } : null;
+          writeFileSync(join(root, "unit.json"), JSON.stringify({ repo, check, retained: built.retained, tree_sha256: built.tree_sha256 }, null, 2) + "\n");
+          prepared.push({ unit: u, task, base_branch: repo.base_branch, merge_base: repo.merge_base, tree, tree_sha256: built.tree_sha256, instructions: repo.instructions, retained: built.retained, check, ...(prTexts.has(u.id) ? { pr_text: prTexts.get(u.id)! } : {}) });
+        } catch (e) {
+          if (!(e instanceof UnitError)) throw e;
+          problems.push(...e.problems.map((p) => e.code + " " + p));
         }
-        if (built.problems.length) throw new UnitError("E_UNIT_IMAGE", built.problems.map((p) => u.id + ": " + p));
-        const check = built.install && built.test ? { install: built.install.command, test: built.test.command, passed: built.test.passed } : null;
-        writeFileSync(join(root, "unit.json"), JSON.stringify({ repo, check, retained: built.retained, tree_sha256: built.tree_sha256 }, null, 2) + "\n");
-        prepared.push({ unit: u, task, base_branch: repo.base_branch, merge_base: repo.merge_base, tree, tree_sha256: built.tree_sha256, instructions: repo.instructions, retained: built.retained, check, ...(prTexts.has(u.id) ? { pr_text: prTexts.get(u.id)! } : {}) });
-      } catch (e) {
-        if (!(e instanceof UnitError)) throw e;
-        problems.push(...e.problems.map((p) => e.code + " " + p));
       }
-    }
-  } catch (e) {
-    cleanPreparedTrees();
-    throw e;
-  }
-  if (problems.length) {
-    cleanPreparedTrees();
-    for (const p of problems) io.err(p);
-    return 2;
-  }
-  if (prebuilt) {
-    mkdirSync(out, { recursive: true });
-    writeFileSync(refusedFile, JSON.stringify({ schema: "rm-refused.v1", rule: "pre-run change 2, gate 4, and the Captain's ruling E (2026-11-25 01:00Z): a stripped unit that fails the history check, or whose install, test or clean-tree check fails, is refused for every arm", units: refused }, null, 2) + "\n");
-  }
-  if (!prepared.length) {
-    cleanPreparedTrees();
-    io.err("E_UNIT_IMAGE review-units: every unit was refused, so nothing runs");
-    return 2;
-  }
-  const tasks = join(out, "fixtures", "tasks.json");
-  mkdirSync(dirname(tasks), { recursive: true });
-  writeFileSync(tasks, "[]\n");
-  writeFileSync(runFile, JSON.stringify({ run_id: runId, ...(host === "codex" ? { host, codex_arms_sha256: codexArms!.sha256 } : {}), ...(upstream !== null ? { upstream: "keyless" } : {}), ...(prebuilt ? { unit_repos_sha256: prebuilt.sha256 } : {}), ...(orderSeed !== null ? { order_seed: orderSeed } : {}), ...(cellItems ? { cell_items_sha256: createHash("sha256").update(readFileSync(cellItemsFile!)).digest("hex") } : {}), ...(removeWebSearch ? { remove_voice_web_search: true } : {}), ...(noVoice ? { voice: false } : {}), ...(queueReservations ? { queue_reservations: true } : {}), ...(stripArmBundles ? { strip_arm_bundles: true } : {}), max_turns: maxTurns, session_kind: sessionKind, ...(armKinds.size ? { arm_session_kinds: Object.fromEntries([...armKinds].sort()) } : {}), background_wait_s: backgroundWaitS, ...(allowanceUsd !== null ? { allowance_usd: allowanceUsd } : {}), ...(mapPin ? { reader_map: { sha256: mapPin.sha256, gstack: mapPin.gstack } } : {}), ...(voices.size ? { arm_voices: Object.fromEntries([...voices].sort()) } : {}), ...(voiceCli !== null ? { voice_cli: voiceCli } : {}) }, null, 2) + "\n");
-  const served = specs.map((a): ArmSpec => {
-    if (a.kind !== "stack") return a;
-    const withRender: ArmSpec = renders.has(a.name) ? { ...a, render: renders.get(a.name) as "interactive" | "unattended" } : a;
-    const skill = skills[a.name];
-    if (!stripArmBundles || stackKind(a.stack) || !skill) return withRender;
-    return { ...withRender, install: { ...withRender.install, [host]: gstackArmInstall(host, { skill, baseCommand: withRender.install[host] }) } };
-  });
-  const resolved: ResolvedArms = { arms: [...served.filter((a) => a.kind !== "placebo"), ...served.filter((a) => a.kind === "placebo")], base: null, skill: null, notes: [] };
-  const call = { host, arms: resolved, tasks, out: { path: out, rule: "--out" }, ledger: ledgerPath(one("--ledger") ?? undefined, env), record: recordPath(one("--record") ?? undefined, env), item, runId, models, policy: policy as LoadedPolicy };
-  const codexConfig = codexArms ? Object.fromEntries(Object.entries(codexArms.arms).filter(([, a]) => Object.keys(a.gstack_config).length).map(([name, a]) => [name, a.gstack_config])) : {};
-  const gstackConfig = { ...(ceo && specs.some((a) => a.name === ENFORCED_ARM) ? { [ENFORCED_ARM]: GATE_CONFIG } : {}), ...codexConfig };
-  const rigOptions = { env: upstream !== null ? { ...env, ANTHROPIC_API_KEY: "stub-not-a-key", OPENAI_API_KEY: "stub-not-a-key", OPENROUTER_API_KEY: "stub-not-a-key" } : env, skill: null, skills, nonce: randomBytes(6).toString("hex"), ...(held ? { lease: held.lease_id } : {}), ...(lens || host === "codex" || noVoice ? { voice: false } : {}), sources: [...sources.values()].map((p) => resolve(p)), ...(Object.keys(gstackConfig).length ? { gstackConfig } : {}), ...(upstream !== null ? { upstream } : {}), ...(host === "codex" ? { requestFields: ["reasoning"] } : {}), ...(queueReservations ? { reservationWaitMs: DEFAULT_RESERVATION_WAIT_MS } : {}), ...(voices.size ? { voices: Object.fromEntries(voices) } : {}), ...(voiceCli !== null ? { voiceCli: { bin_dir: voiceCli } } : {}), ...(removeWebSearch ? { removeVoiceWebSearch: true } : {}) };
-  const build = () => dockerRig(call, { ...rigOptions, cap: cap! });
-  const cellRig = async (cellItems: CellItems) => {
-    const opened = new Map<string, ReturnType<typeof dockerRig>>();
-    let retryRig: ReturnType<typeof dockerRig> | null = null;
-    try {
-      for (const a of resolved.arms) for (const m of modelsOf(a.name)) {
-        const id = armId(a.name, m);
-        const c = cellItems.cells[id]!;
-        opened.set(id, dockerRig({ ...call, arms: { ...resolved, arms: [a] }, models: [m], item: c.item, runId: cellRunId(runId, id), out: { path: cellRigDir(out, id), rule: "--out" } }, { ...rigOptions, cap: Math.round(c.cap_usd * 1_000_000) }));
-      }
-      if (cellItems.retry) retryRig = dockerRig({ ...call, item: cellItems.retry.item, runId: cellItems.retry.run_id, out: { path: cellRigDir(out, "retry"), rule: "--out" } }, { ...rigOptions, cap: Math.round(cellItems.retry.cap_usd * 1_000_000) });
     } catch (e) {
-      for (const r of [...opened.values(), ...(retryRig ? [retryRig] : [])]) await r.close().catch(() => undefined);
+      cleanPreparedTrees();
       throw e;
     }
-    return composeRigs(opened, retryRig);
-  };
-  let guarded: Awaited<ReturnType<typeof guardedRig>> | null = null;
-  let used: HostRig;
-  try {
-    guarded = held ? await guardedRig(build) : null;
-    if (guarded?.terminated) {
-      await guarded.terminated;
+    if (problems.length) {
       cleanPreparedTrees();
-      return 143;
+      for (const p of problems) io.err(p);
+      return 2;
     }
-    used = guarded?.rig ?? (cellItems ? await cellRig(cellItems) : build());
-  } catch (e) {
-    cleanPreparedTrees();
-    throw e;
-  }
-  let run: Awaited<ReturnType<typeof runReviewUnits>>;
-  try {
-    run = await runReviewUnits({ host, ...(codexArms ? { codex: codexArms } : {}), suite: { id: suite.id, sha256: loaded.sha256, sealed: suite.sealed, sealedCatalogs, ...(bound ?? {}) }, units: prepared, arms, models, passes, parallel, timeoutS, cap, allowanceMicros: allowance, runId, out, date, policy: policy as LoadedPolicy, keyBase: { image_digest: used.imageDigest, recipe: recipeHash(recipeInputs()), host_version: null, adapter_sha256: adapterSha256(host), isolation: "docker" }, journal: used.recovery?.journal ?? null, reuse: reuseJournal, repair: flags.has("--repair"), ...(severityMap ? { severityMap } : {}), ...(lens ? { plan: { lens: ceo ? CEO_LENS : lens } } : {}), ...(armModels.size ? { armModels: Object.fromEntries(armModels) } : {}), maxTurns, backgroundWaitS, ...(sessionKind ? { sessionKind: "unattended" as const } : {}), ...(orderSeed !== null ? { order: { seed: orderSeed } } : {}), ...(cellItems ? { cellAllowances: Object.fromEntries(Object.entries(cellItems.cells).map(([id, c]) => [id, Math.round(c.allowance_usd * 1_000_000)])), cellCaps: Object.fromEntries(Object.entries(cellItems.cells).map(([id, c]) => [id, Math.round(c.cap_usd * 1_000_000)])), ...(cellItems.retry ? { rerun: { cap: Math.round(cellItems.retry.cap_usd * 1_000_000) } } : {}) } : {}), ...(voiceCli !== null ? { keepSessions: true } : {}), ...(readerMap && "map" in readerMap ? { readers: { map: readerMap.map, sha256: readerMap.sha256 } } : {}), ...(capStops ? { capStops: true } : {}), ...(allowCoverageGaps ? { allowCoverageGaps: true } : {}), ...(noRetainTrees ? { cleanUnitTrees: true } : {}), env }, used, (line) => io.err(line));
+    if (prebuilt) {
+      mkdirSync(out, { recursive: true });
+      writeFileSync(refusedFile, JSON.stringify({ schema: "rm-refused.v1", rule: "pre-run change 2, gate 4, and the Captain's ruling E (2026-11-25 01:00Z): a stripped unit that fails the history check, or whose install, test or clean-tree check fails, is refused for every arm", units: refused }, null, 2) + "\n");
+    }
+    if (!prepared.length) {
+      cleanPreparedTrees();
+      io.err("E_UNIT_IMAGE review-units: every unit was refused, so nothing runs");
+      return 2;
+    }
+    const tasks = join(out, "fixtures", "tasks.json");
+    mkdirSync(dirname(tasks), { recursive: true });
+    writeFileSync(tasks, "[]\n");
+    if (preflightStateJournal !== null && existsSync(preflightStateJournal)) {
+      mkdirSync(join(out, "proxy"), { recursive: true });
+      appendFileSync(join(out, PREFLIGHT_JOURNAL_REL), readFileSync(preflightStateJournal, "utf8"));
+      rmSync(preflightStateJournal, { force: true });
+      preflightStateJournal = null;
+    }
+    writeFileSync(runFile, runJsonText());
+    const served = specs.map((a): ArmSpec => {
+      if (a.kind !== "stack") return a;
+      const withRender: ArmSpec = renders.has(a.name) ? { ...a, render: renders.get(a.name) as "interactive" | "unattended" } : a;
+      const skill = skills[a.name];
+      if (!stripArmBundles || stackKind(a.stack) || !skill) return withRender;
+      return { ...withRender, install: { ...withRender.install, [host]: gstackArmInstall(host, { skill, baseCommand: withRender.install[host] }) } };
+    });
+    const resolved: ResolvedArms = { arms: [...served.filter((a) => a.kind !== "placebo"), ...served.filter((a) => a.kind === "placebo")], base: null, skill: null, notes: [] };
+    const call = { host, arms: resolved, tasks, out: { path: out, rule: "--out" }, ledger: ledgerRef, record: recordRef, item, runId, models, policy: policy as LoadedPolicy };
+    const codexConfig = codexArms ? Object.fromEntries(Object.entries(codexArms.arms).filter(([, a]) => Object.keys(a.gstack_config).length).map(([name, a]) => [name, a.gstack_config])) : {};
+    const gstackConfig = { ...(ceo && specs.some((a) => a.name === ENFORCED_ARM) ? { [ENFORCED_ARM]: GATE_CONFIG } : {}), ...codexConfig };
+    const rigOptions = { env: upstream !== null ? { ...env, ANTHROPIC_API_KEY: "stub-not-a-key", OPENAI_API_KEY: "stub-not-a-key", OPENROUTER_API_KEY: "stub-not-a-key" } : env, skill: null, skills, nonce: randomBytes(6).toString("hex"), ...(held ? { lease: held.lease_id } : {}), ...(lens || host === "codex" || noVoice ? { voice: false } : {}), sources: [...sources.values()].map((p) => resolve(p)), ...(Object.keys(gstackConfig).length ? { gstackConfig } : {}), ...(upstream !== null ? { upstream } : {}), ...(host === "codex" ? { requestFields: ["reasoning"] } : {}), ...(queueReservations ? { reservationWaitMs: DEFAULT_RESERVATION_WAIT_MS } : {}), ...(voices.size ? { voices: Object.fromEntries(voices) } : {}), ...(voiceCli !== null ? { voiceCli: { bin_dir: voiceCli } } : {}), ...(removeWebSearch ? { removeVoiceWebSearch: true } : {}) };
+    const sharedSingleLease = !held && !cellItems && preflightLeaseId ? { lease: preflightLeaseId } : {};
+    const build = () => dockerRig(call, { ...rigOptions, ...sharedSingleLease, cap: effectiveItemCap! });
+    const cellRig = async (cellItems: CellItems) => {
+      const opened = new Map<string, ReturnType<typeof dockerRig>>();
+      let retryRig: ReturnType<typeof dockerRig> | null = null;
+      try {
+        for (const a of resolved.arms) for (const m of modelsOf(a.name)) {
+          const id = armId(a.name, m);
+          const c = cellItems.cells[id]!;
+          const cCap = effectiveCellCaps.get(id) ?? Math.round(c.cap_usd * 1_000_000);
+          const sharedCellLease = preflightCellId === id && preflightLeaseId ? { lease: preflightLeaseId } : {};
+          opened.set(id, dockerRig({ ...call, arms: { ...resolved, arms: [a] }, models: [m], item: c.item, runId: cellRunId(runId, id), out: { path: cellRigDir(out, id), rule: "--out" } }, { ...rigOptions, ...sharedCellLease, cap: cCap }));
+        }
+        if (cellItems.retry) retryRig = dockerRig({ ...call, item: cellItems.retry.item, runId: cellItems.retry.run_id, out: { path: cellRigDir(out, "retry"), rule: "--out" } }, { ...rigOptions, cap: effectiveRetryCap ?? Math.round(cellItems.retry.cap_usd * 1_000_000) });
+      } catch (e) {
+        for (const r of [...opened.values(), ...(retryRig ? [retryRig] : [])]) await r.close().catch(() => undefined);
+        throw e;
+      }
+      return composeRigs(opened, retryRig);
+    };
+    let guarded: Awaited<ReturnType<typeof guardedRig>> | null = null;
+    let used: HostRig;
+    try {
+      guarded = held ? await guardedRig(build) : null;
+      if (guarded?.terminated) {
+        await guarded.terminated;
+        guarded.release();
+        cleanPreparedTrees();
+        return 143;
+      }
+      used = guarded?.rig ?? (cellItems ? await cellRig(cellItems) : build());
+    } catch (e) {
+      guarded?.release();
+      cleanPreparedTrees();
+      throw e;
+    }
+    preflightOwnedLease = false;
+    const runCap = cap === null ? null : Math.max(0, held ? cap - (heldTotalAfterPreflight ?? preflightCommittedMicros) : effectiveItemCap! - preflightCommittedMicros);
+    let run: Awaited<ReturnType<typeof runReviewUnits>>;
+    try {
+      if (preflightPendingPath) {
+        try {
+          rmSync(preflightPendingPath, { force: true });
+        } catch {
+          // Best-effort marker cleanup; rig already owns the lease and run.json exists.
+        }
+        preflightPendingPath = null;
+      }
+      if (preflightRecoveryPath) {
+        try {
+          rmSync(preflightRecoveryPath, { force: true });
+        } catch {
+          // Best-effort marker cleanup; rig already owns the lease.
+        }
+        preflightRecoveryPath = null;
+      }
+      run = await runReviewUnits({ host, ...(codexArms ? { codex: codexArms } : {}), suite: { id: suite.id, sha256: loaded.sha256, sealed: suite.sealed, sealedCatalogs, ...(bound ?? {}) }, units: prepared, arms, models, passes, parallel, timeoutS, cap: runCap, allowanceMicros: allowance, runId, out, date, policy: policy as LoadedPolicy, keyBase: { image_digest: used.imageDigest, recipe: recipeHash(recipeInputs()), host_version: null, adapter_sha256: adapterSha256(host), isolation: "docker" }, journal: used.recovery?.journal ?? null, reuse: reuseJournal, repair: flags.has("--repair"), ...(severityMap ? { severityMap } : {}), ...(lens ? { plan: { lens: ceo ? CEO_LENS : lens } } : {}), ...(armModels.size ? { armModels: Object.fromEntries(armModels) } : {}), maxTurns, backgroundWaitS, ...(sessionKind ? { sessionKind: "unattended" as const } : {}), ...(orderSeed !== null ? { order: { seed: orderSeed } } : {}), ...(cellItems ? { cellAllowances: Object.fromEntries(Object.entries(cellItems.cells).map(([id, c]) => [id, Math.round(c.allowance_usd * 1_000_000)])), cellCaps: Object.fromEntries(Object.entries(cellItems.cells).map(([id, c]) => { const baseCap = effectiveCellCaps.get(id) ?? Math.round(c.cap_usd * 1_000_000); return [id, id === preflightCellId ? Math.max(0, baseCap - preflightCommittedMicros) : baseCap]; })), ...(cellItems.retry ? { rerun: { cap: effectiveRetryCap ?? Math.round(cellItems.retry.cap_usd * 1_000_000) } } : {}) } : {}), ...(voiceCli !== null ? { keepSessions: true } : {}), ...(readerMap && "map" in readerMap ? { readers: { map: readerMap.map, sha256: readerMap.sha256 } } : {}), ...(capStops ? { capStops: true } : {}), ...(preflightCommittedMicros > 0 ? { preflightTrimmedCap: true } : {}), ...(allowCoverageGaps ? { allowCoverageGaps: true } : {}), ...(noRetainTrees ? { cleanUnitTrees: true } : {}), env }, used, (line) => io.err(line));
+    } finally {
+      try {
+        const closed = await used.close();
+        io.out("lease " + closed.lease_id + " settled: " + usd(closed.committed) + " committed, " + closed.unknown + " unknown calls");
+      } finally {
+        guarded?.release();
+      }
+    }
+    for (const s of run.stale) io.err(s.code + " " + s.message + "\n  fix: " + s.fix);
+    for (const [id, counts] of Object.entries(run.outcomes)) io.out(id + ": " + Object.entries(counts).map(([k, v]) => k + " " + v).join(", "));
+    io.out("spent " + usd(run.spent) + "; arms under " + join(out, "arms"));
+    return reviewUnitsExit(run, held !== null);
   } finally {
-    const closed = await used.close();
-    guarded?.release();
-    io.out("lease " + closed.lease_id + " settled: " + usd(closed.committed) + " committed, " + closed.unknown + " unknown calls");
+    let recoveryClearable = !preflightOwnedLease && preflightRecoveryReconciled;
+    if (preflightOwnedLease && preflightLeaseId) {
+      try {
+        const settled = settleReviewLeaseIfNeeded(record, ledgerRef, preflightLeaseId, preflightCapStopScope);
+        if (settled.confirmedClosed) {
+          preflightOwnedLease = false;
+          recoveryClearable = true;
+        }
+      } catch {
+        // Leave preflightRecoveryPath on disk so the next retry reconciles and settles the open lease cleanly.
+      }
+    }
+    if (recoveryClearable && preflightRecoveryPath) {
+      try {
+        rmSync(preflightRecoveryPath, { force: true });
+      } catch {
+        // Best-effort cleanup.
+      }
+      preflightRecoveryPath = null;
+    }
+    if (startupLockFd !== null) {
+      try {
+        closeSync(startupLockFd);
+      } catch {
+        // Best-effort unlock.
+      }
+      startupLockFd = null;
+    }
   }
-  for (const s of run.stale) io.err(s.code + " " + s.message + "\n  fix: " + s.fix);
-  for (const [id, counts] of Object.entries(run.outcomes)) io.out(id + ": " + Object.entries(counts).map(([k, v]) => k + " " + v).join(", "));
-  io.out("spent " + usd(run.spent) + "; arms under " + join(out, "arms"));
-  return reviewUnitsExit(run, held !== null);
 }
 
 /**
