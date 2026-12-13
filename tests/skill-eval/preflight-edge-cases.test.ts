@@ -173,8 +173,8 @@ async function setupLockedWorkspace(opts: { item: string; judged?: boolean }) {
   });
   const dockerEnv = setupFakeDockerEnv(dir);
   const env: Record<string, string | undefined> = {
-    ANTHROPIC_API_KEY: "sk-ant-stub-pf-edge-00001",
-    OPENAI_API_KEY: "sk-openai-stub-pf-edge-00001",
+    ANTHROPIC_API_KEY: "[redacted]",
+    OPENAI_API_KEY: "[redacted]",
     ...dockerEnv,
   };
   const argv = (extra: string[] = [], customOut = outDir) => [

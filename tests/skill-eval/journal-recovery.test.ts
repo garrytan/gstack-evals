@@ -327,7 +327,7 @@ describe("skill-eval cells.ndjson journal integrity and interrupted-write recove
 
     const outDir = join(dir, "out");
     mkdirSync(outDir, { recursive: true });
-    const env = { ANTHROPIC_API_KEY: "sk-ant-stub-journal-resume-0001", OPENAI_API_KEY: "sk-openai-stub-journal-resume-0001" };
+    const env = { ANTHROPIC_API_KEY: "[redacted]", OPENAI_API_KEY: "[redacted]" };
 
     // 1. Interior corrupt line on --resume stops with E_JOURNAL_CORRUPT BEFORE any preflight probe or rig build
     const secret = "SEALED_RESUME_CANARY_77";
