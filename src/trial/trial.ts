@@ -473,8 +473,11 @@ export async function runTrial(spec: TrialSpec): Promise<TrialRun> {
       const hostTelemetry = join(spec.dir, "host", OFFERING_TELEMETRY_FILE);
       const targetTelemetry = existsSync(hostTelemetry) ? hostTelemetry : join(spec.dir, OFFERING_TELEMETRY_FILE);
       const existingRaw = existsSync(targetTelemetry) ? readFileSync(targetTelemetry, "utf8") : null;
-      const existingRows = existingRaw !== null ? parseOfferingTelemetry(existingRaw) : [];
-      const rows = spec.offering.injectPrompt === false ? [...diag.rows, ...existingRows] : [...existingRows, ...diag.rows];
+      const evaluatorOnlyObserves = spec.offering.injectPrompt === false &&
+        (spec.offering.index !== undefined || spec.offering.resolver !== undefined);
+      const rows = evaluatorOnlyObserves || existingRaw === null
+        ? diag.rows
+        : [...parseOfferingTelemetry(existingRaw), ...diag.rows];
       const reconciled = reconcileOfferingTurns({ totalTurns, rows, resolverMode: spec.offering.mode });
       const jsonlBody = reconciled.map(formatOfferingLine).join("\n") + (reconciled.length ? "\n" : "");
       if (existingRaw !== jsonlBody) {

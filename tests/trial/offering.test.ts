@@ -638,6 +638,8 @@ describe("driver and runTrial integration for offering telemetry", () => {
     };
     const query = "Optimize postgres index";
     const hook = await evaluateTurnOffering({ ...offering, injectPrompt: true }, { turn: 1, query });
+    const missing = await evaluateTurnOffering({ mode: "none" }, { turn: 2, query });
+    const stdout = [hook.telemetry, missing.telemetry].map((row) => JSON.stringify(row)).join("\n");
     const run = await runTrial({
       cell: { model: "claude-opus-5-5", arm: "treatment", round: 1, trial: 0 },
       task: { id: "t1", prompt: query },
@@ -652,7 +654,7 @@ describe("driver and runTrial integration for offering telemetry", () => {
         homePath: () => "/home/agent",
         step: () => ({ exitCode: 0, timedOut: false, stdout: "", stderr: "" }),
         agent: () => ({
-          exec: () => ({ exitCode: 0, timedOut: false, stdout: JSON.stringify(hook.telemetry), stderr: "" }),
+          exec: () => ({ exitCode: 0, timedOut: false, stdout, stderr: "" }),
           spawn: () => { throw new Error("unused"); },
           stop: () => {},
         }),
@@ -664,18 +666,22 @@ describe("driver and runTrial integration for offering telemetry", () => {
           expect(observed.telemetry.hook_fired).toBe(true);
           expect(observed.telemetry.target_offered).toBe(false);
           await rec.recordTurn(2, query);
+          await rec.recordTurn(3, query);
           return {
-            turns: ["one", "two"], termination: { kind: "completed" }, opened: false,
-            files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: 2,
-            loaded_bytes: null, offering: rec.finalize(2),
+            turns: ["one", "two", "three"], termination: { kind: "completed" }, opened: false,
+            files_read: [], asked: [], usage: null, cost_micros: null, agent_turns: 3,
+            loaded_bytes: null, offering: rec.finalize(3),
           };
         },
       },
     });
-    expect(run.record.offering_summary).toMatchObject({ turns_hook_fired: 2, turns_target_offered: 1 });
+    expect(run.record.offering_summary).toEqual({
+      turns_total: 3, turns_hook_fired: 1, turns_target_offered: 1, hook_error_turns: 0,
+    });
     const rows = parseOfferingTelemetry(readFileSync(path, "utf8"));
     expect(rows[0]).toEqual(hook.telemetry);
-    expect(rows[1]?.target_offered).toBe(false);
+    expect(rows[1]).toEqual(missing.telemetry);
+    expect(rows[2]).toMatchObject({ hook_fired: false, hook_status: "missing", target_offered: false });
   });
 
   test("sandbox diagnostic offering telemetry in runTrial never gates verdicts even when malformed", async () => {
