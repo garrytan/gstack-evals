@@ -210,6 +210,26 @@ describe("skill-eval cells.ndjson journal integrity and interrupted-write recove
       { name: "terminated JSON malformed delta", content: ok1 + "\n" + JSON.stringify({ ...sampleEntry("before", secret, 0), delta: { added: [123], changed: [], deleted: [] } }) + "\n", expectedLine: 2 },
       { name: "terminated JSON non-string judge_key", content: ok1 + "\n" + JSON.stringify({ ...sampleEntry("before", secret, 0), judge_key: 42 }) + "\n", expectedLine: 2 },
       { name: "unterminated complete JSON with invalid shape fails closed", content: ok1 + "\n" + JSON.stringify({ cell: { model: OPUS, arm: "before", task: secret, round: 1, trial: 0 }, key: {}, record: {} }), expectedLine: 2 },
+      {
+        name: "terminated JSON missing record.check fails closed",
+        content: ok1 + "\n" + JSON.stringify({ ...sampleEntry("before", secret, 0), record: { ...sampleEntry("before", secret, 0).record, check: undefined } }) + "\n",
+        expectedLine: 2,
+      },
+      {
+        name: "terminated JSON missing record.turns fails closed",
+        content: ok1 + "\n" + JSON.stringify({ ...sampleEntry("before", secret, 0), record: { ...sampleEntry("before", secret, 0).record, turns: undefined } }) + "\n",
+        expectedLine: 2,
+      },
+      {
+        name: "terminated JSON with mismatched record.arm vs cell.arm fails closed",
+        content: ok1 + "\n" + JSON.stringify({ ...sampleEntry("before", secret, 0), record: { ...sampleEntry("before", secret, 0).record, arm: "after" } }) + "\n",
+        expectedLine: 2,
+      },
+      {
+        name: "terminated JSON with unknown termination.kind fails closed",
+        content: ok1 + "\n" + JSON.stringify({ ...sampleEntry("before", secret, 0), record: { ...sampleEntry("before", secret, 0).record, termination: { kind: "bogus" } } }) + "\n",
+        expectedLine: 2,
+      },
     ];
 
     for (const tc of cases) {

@@ -214,15 +214,40 @@ function isStringArray(v: unknown): boolean {
   return Array.isArray(v) && v.every((item) => typeof item === "string");
 }
 
-/** Whether a parsed JSON value is a complete reusable skill-eval JournalEntry (cell, key, record, optional delta and judge_key). */
+const TERMINATION_KINDS = new Set([
+  "completed",
+  "arm_failure",
+  "timeout",
+  "missing",
+  "infra",
+  "credentials_rejected",
+  "cap_stop",
+  "turn_cap",
+  "allowance_stop",
+  "unknown",
+  "output_cap",
+]);
+
+function isNullableNumber(v: unknown): boolean {
+  return v === null || (typeof v === "number" && Number.isFinite(v));
+}
+
+function isNullableBoolean(v: unknown): boolean {
+  return v === null || typeof v === "boolean";
+}
+
+/** Whether a parsed JSON value is a complete reusable skill-eval JournalEntry (cell, key, matching TrialRecord, delta and judge_key). */
 export function isValidJournalEntry(v: unknown): v is JournalEntry {
   if (!isPlainObject(v)) return false;
   const cell = v.cell;
   if (!isPlainObject(cell)) return false;
   if (
     typeof cell.model !== "string" ||
+    !cell.model.length ||
     typeof cell.arm !== "string" ||
+    !cell.arm.length ||
     typeof cell.task !== "string" ||
+    !cell.task.length ||
     (cell.round !== 1 && cell.round !== 2) ||
     typeof cell.trial !== "number" ||
     !Number.isInteger(cell.trial) ||
@@ -231,17 +256,37 @@ export function isValidJournalEntry(v: unknown): v is JournalEntry {
     return false;
   }
   const key = v.key;
-  if (!isPlainObject(key) || typeof key.sha256 !== "string" || !isPlainObject(key.parts)) return false;
+  if (!isPlainObject(key) || typeof key.sha256 !== "string" || !key.sha256.length || !isPlainObject(key.parts)) return false;
   const rec = v.record;
   if (!isPlainObject(rec)) return false;
+  if (
+    rec.model !== cell.model ||
+    rec.arm !== cell.arm ||
+    rec.task !== cell.task ||
+    rec.round !== cell.round ||
+    rec.trial !== cell.trial
+  ) {
+    return false;
+  }
   const term = rec.termination;
-  if (!isPlainObject(term) || typeof term.kind !== "string") return false;
-  if (v.delta !== undefined && v.delta !== null) {
+  if (!isPlainObject(term) || typeof term.kind !== "string" || !TERMINATION_KINDS.has(term.kind)) return false;
+  if (!isStringArray(rec.turns)) return false;
+  if (!isNullableBoolean(rec.check)) return false;
+  if (rec.judge !== null && rec.judge !== "done" && rec.judge !== "not_done" && rec.judge !== "unknown") return false;
+  if (!isNullableBoolean(rec.opened)) return false;
+  if (!isStringArray(rec.files_read)) return false;
+  if (!Array.isArray(rec.asked) || !rec.asked.every((item) => item === null || typeof item === "string")) return false;
+  if (rec.usage !== null && !isPlainObject(rec.usage)) return false;
+  if (!isNullableNumber(rec.cost_micros) || !isNullableNumber(rec.wall_ms) || !isNullableNumber(rec.agent_turns) || !isNullableNumber(rec.loaded_bytes)) {
+    return false;
+  }
+  if (!isPlainObject(rec.metrics) || !Object.values(rec.metrics).every((val) => isNullableNumber(val))) return false;
+  if (v.delta !== null) {
     if (!isPlainObject(v.delta) || !isStringArray(v.delta.added) || !isStringArray(v.delta.changed) || !isStringArray(v.delta.deleted)) {
       return false;
     }
   }
-  if (v.judge_key !== undefined && v.judge_key !== null && typeof v.judge_key !== "string") {
+  if (v.judge_key !== null && typeof v.judge_key !== "string") {
     return false;
   }
   return true;
@@ -283,6 +328,17 @@ function lockJournalFd(fd: number, file: string): void {
     if (journalLibc.symbols.flock(fd, JOURNAL_LOCK_EX) === 0) return;
   }
   throw new Error("E_INTERNAL: could not acquire exclusive lock on skill-eval journal " + file);
+}
+
+/** Runs a synchronous critical section under an exclusive OS flock on an existing directory descriptor without creating extra files inside it. */
+export function withDirLockSync<T>(dir: string, fn: () => T): T {
+  const fd = openSync(dir, "r");
+  try {
+    lockJournalFd(fd, dir);
+    return fn();
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export interface SkillJournalRead {

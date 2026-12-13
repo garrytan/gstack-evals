@@ -476,4 +476,125 @@ describe("settled preflight spend persists in run.json before writing preflight.
     expect(errJson2.side_effects).toContain("$" + (state2.committed_micros / 1e6).toFixed(6));
     expect(err2.join("\n")).not.toMatch(/nothing was spent/i);
   });
+
+  test("repeat failed paid preflight without --resume against same bound item preserves rival error.json and writes refusal to stdout only", async () => {
+    const ws = await setupLockedWorkspace({ item: "repeat-bound-occupied" });
+    const failMock = startMockProviderServer(() => new Response('{"error":{"message":"denied"}}', { status: 401 }));
+
+    const firstOut: string[] = [];
+    const firstExit = await skillEvalCommand(
+      ws.argv(["--json"]),
+      { out: (s) => firstOut.push(s), err: () => {} },
+      ws.env,
+      "preflight",
+      { preflightSelftest: mockOkSelftest, preflightFetch: failMock.fetchImpl },
+    );
+    expect(firstExit).toBe(2);
+    const originalErrorPath = join(ws.outDir, "error.json");
+    expect(existsSync(originalErrorPath)).toBe(true);
+    const originalErrorText = readFileSync(originalErrorPath, "utf8");
+    const beforeFiles = readdirSync(ws.outDir).sort();
+
+    // Retry WITHOUT --resume reusing the same --item and --out hits E_ITEM_BOUND in preflight.ts early
+    const retryOut: string[] = [];
+    const retryErr: string[] = [];
+    const retryExit = await skillEvalCommand(
+      ws.argv(["--json"]),
+      { out: (s) => retryOut.push(s), err: (s) => retryErr.push(s) },
+      ws.env,
+      "preflight",
+      { preflightSelftest: mockOkSelftest, preflightFetch: failMock.fetchImpl },
+    );
+    expect(retryExit).toBe(2);
+    expect(retryErr.join("\n")).toContain("E_ITEM_BOUND");
+    // Original error.json and directory entries remain byte-identical
+    expect(readFileSync(originalErrorPath, "utf8")).toBe(originalErrorText);
+    expect(readdirSync(ws.outDir).sort()).toEqual(beforeFiles);
+    expect(retryOut).toHaveLength(1);
+    const retryRec = JSON.parse(retryOut[0]!);
+    expect(validateErrorRecord(retryRec)).toBe(true);
+    expect(retryRec.code).toBe("E_ITEM_BOUND");
+  });
+
+  test("under-$100 preflight --resume --json rejects corrupt cells.ndjson and writes error.json into resumed directory", async () => {
+    const ws = await setupLockedWorkspace({ item: "under100-resume-corrupt" });
+    mkdirSync(ws.outDir, { recursive: true });
+    writeFileSync(
+      join(ws.outDir, "run.json"),
+      JSON.stringify({
+        schema_version: 1,
+        run_id: "r_prior_under100",
+        verdict_id: "r_prior_under100",
+        started_at: "2026-12-12T00:00:00.000Z",
+        committed_before: 0,
+        repair: null,
+        recovery: null,
+        ended: { exit_code: 2, reasons: ["CAP_STOP"], committed: 0 },
+      }, null, 2) + "\n",
+    );
+    writeFileSync(join(ws.outDir, "cells.ndjson"), "{corrupt-line\n");
+
+    const stateRunsDir = join(ws.env.XDG_STATE_HOME!, "gstack-evals", "runs");
+    const runsBefore = existsSync(stateRunsDir) ? readdirSync(stateRunsDir) : [];
+
+    // Omit --out so call.out.path points at a fresh <stateRoot>/runs/<newRunId>; refusal must go to ws.outDir instead.
+    const argsNoOut = ws.argv(["--resume", ws.outDir, "--json"]).filter((v, idx, arr) => v !== "--out" && arr[idx - 1] !== "--out");
+    const spendIdx = argsNoOut.indexOf("--spend-cap");
+    argsNoOut[spendIdx + 1] = "25";
+
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const exit = await skillEvalCommand(
+      argsNoOut,
+      { out: (s) => stdout.push(s), err: (s) => stderr.push(s) },
+      ws.env,
+      "preflight",
+      { preflightSelftest: mockOkSelftest },
+    );
+    expect(exit).toBe(2);
+    expect(stderr.join("\n")).toContain("E_JOURNAL_CORRUPT");
+    // No phantom sibling run dir created under stateRoot/runs
+    const runsAfter = existsSync(stateRunsDir) ? readdirSync(stateRunsDir) : [];
+    expect(runsAfter).toEqual(runsBefore);
+    // error.json written inside resumed dir with prior run_id
+    expect(existsSync(join(ws.outDir, "error.json"))).toBe(true);
+    const errRec = JSON.parse(readFileSync(join(ws.outDir, "error.json"), "utf8"));
+    expect(validateErrorRecord(errRec)).toBe(true);
+    expect(errRec.code).toBe("E_JOURNAL_CORRUPT");
+    expect(errRec.context.resource_ids.out).toBe(ws.outDir);
+    expect(errRec.context.resource_ids.run_id).toBe("r_prior_under100");
+  });
+
+  test("unexpected error after probes start when settlement cannot complete reports open lease and recovery instead of zero spend", async () => {
+    const ws = await setupLockedWorkspace({ item: "open-lease-settle-fail" });
+    // After the provider responds, replace proxy/journal.ndjson with an unreadable directory so reconcileJournal fails
+    const corruptJournalMock = startMockProviderServer(() => {
+      const journalPath = join(ws.outDir, "proxy", "journal.ndjson");
+      rmSync(journalPath, { force: true });
+      mkdirSync(journalPath, { recursive: true });
+      return anthropicOkResponse(18, 4);
+    });
+
+    const stderr: string[] = [];
+    const exit = await skillEvalCommand(
+      ws.argv(["--json"]),
+      { out: () => {}, err: (s) => stderr.push(s) },
+      ws.env,
+      "preflight",
+      { preflightSelftest: mockOkSelftest, preflightFetch: corruptJournalMock.fetchImpl },
+    );
+    expect(exit).toBe(2);
+    expect(stderr.join("\n")).not.toMatch(/nothing was spent/i);
+    const errRec = JSON.parse(readFileSync(join(ws.outDir, "error.json"), "utf8"));
+    expect(validateErrorRecord(errRec)).toBe(true);
+    expect(errRec.code).toBe("E_INTERNAL");
+    expect(errRec.message).not.toMatch(/nothing was spent/i);
+    expect(errRec.side_effects).toContain("open lease");
+    expect(errRec.side_effects).toContain("settlement pending");
+    expect(errRec.context.resource_ids.preflight_lease_settled).toBe("false");
+    expect(errRec.context.resource_ids.preflight_receipt).toBeUndefined();
+    // run.json keeps recovery pointer intact for --resume
+    const runJson = JSON.parse(readFileSync(join(ws.outDir, "run.json"), "utf8"));
+    expect(runJson.recovery?.lease_id).toBe(errRec.context.resource_ids.preflight_lease_id);
+  });
 });
