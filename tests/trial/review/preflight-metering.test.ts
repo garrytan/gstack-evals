@@ -149,7 +149,7 @@ describe("review-units metered live preflight probes", () => {
     }
   });
 
-  test("failed second target preserves first target charge on settled lease across 402, 401, and 500 without creating fresh --out", async () => {
+  test("failed second target on fresh --item preserves first target charge without creating --out, and retrying the same --out (with or without --resume) recovers run_id while a rival --out still fails E_ITEM_BOUND", async () => {
     for (const failStatus of [402, 401, 500] as const) {
       const dir = tmp("gse-ru-pf-partial-" + failStatus + "-");
       const record = join(dir, "record");
@@ -189,7 +189,91 @@ describe("review-units metered live preflight probes", () => {
       expect(itemState.leases.length).toBe(1);
       expect(itemState.open).toBeNull();
       expect(itemState.committed_micros).toBe(444);
+      expect(itemState.leases[0]!.lease.holder?.dir).toBe(out);
+
+      // A rival --out directory must still be refused with E_ITEM_BOUND (0 upstream sends).
+      let rivalCalls = 0;
+      const rivalErrs: string[] = [];
+      const rivalCode = await reviewUnitsMain(
+        stackArgs({ record, ledger, out: join(dir, "rival-out"), item, spendCap: "100" }),
+        { out: () => {}, err: (s) => rivalErrs.push(s) },
+        stubEnv(join(dir, "state")),
+        {
+          preflightSelftest: mockOkSelftest,
+          preflightFetch: async () => {
+            rivalCalls += 1;
+            return okAnthropic();
+          },
+        },
+      );
+      expect(rivalCode).toBe(2);
+      expect(rivalCalls).toBe(0);
+      expect(rivalErrs.join("\n")).toMatch(/^E_ITEM_BOUND /);
+
+      // Retrying the same --out without a pre-created run.json (both plain fresh retry and --resume)
+      // recovers the bound run_id, deducts prior 444 micros, and passes preflight without E_ITEM_BOUND.
+      const extra = failStatus === 402 ? [] : ["--resume"];
+      const retryErrs: string[] = [];
+      const retryCode = await reviewUnitsMain(
+        stackArgs({ record, ledger, out, item, spendCap: "100", extra }),
+        { out: () => {}, err: (s) => retryErrs.push(s) },
+        stubEnv(join(dir, "state")),
+        {
+          preflightSelftest: mockOkSelftest,
+          preflightFetch: async (input) =>
+            String(input).includes("anthropic.com") ? okAnthropic(101, 2) : okOpenAiResponses(50, 3),
+        },
+      );
+      expect(retryCode).toBe(2);
+      expect(retryErrs.join("\n")).not.toContain("E_ITEM_BOUND");
+      expect(retryErrs.join("\n")).not.toContain("E_PROVIDER_PREFLIGHT");
+      const afterRetry = readItem(record, item);
+      expect(afterRetry.leases.length).toBe(2);
+      expect(afterRetry.open).toBeNull();
+      expect(afterRetry.leases[1]!.lease.run_id).toBe(itemState.run_id!);
+      expect(afterRetry.leases[1]!.lease.reserved_micros).toBe(100_000_000 - 444);
+      expect(afterRetry.committed_micros).toBe(444 + 574);
     }
+  });
+
+  test("a prior CAP_STOP entry in preflight-journal.ndjson for an earlier lease does not mark a later lease's non-cap failure as CAP_STOP", async () => {
+    const dir = tmp("gse-ru-pf-stale-capstop-");
+    const record = join(dir, "record");
+    const ledger = join(dir, "ledger.sqlite");
+    const out = join(dir, "out");
+    const item = "ru-pf-stale-cap";
+    mkdirSync(join(out, "proxy"), { recursive: true });
+    writeFileSync(join(out, "run.json"), JSON.stringify({ run_id: "ru-stale-cap-1", max_turns: 60, session_kind: null }) + "\n");
+    // Seed preflight-journal.ndjson with an older lease's CAP_STOP refusal line
+    writeFileSync(
+      join(out, "proxy", "preflight-journal.ndjson"),
+      [
+        JSON.stringify({ kind: "reserve", idempotency_key: "old-k1", lease_id: "other-item.0001.deadbe", cell: {}, max_micros: 1000 }),
+        JSON.stringify({ kind: "refusal", idempotency_key: "old-k1", code: "CAP_STOP" }),
+      ].join("\n") + "\n",
+    );
+    recordApproval(record, { action: "init", item, cap_micros: 150_000_000, quotes: [QUOTE], admission: "warn" });
+
+    const errs: string[] = [];
+    const code = await reviewUnitsMain(
+      stackArgs({ record, ledger, out, item, spendCap: "100", extra: ["--resume"] }),
+      { out: () => {}, err: (s) => errs.push(s) },
+      stubEnv(join(dir, "state")),
+      {
+        preflightSelftest: mockOkSelftest,
+        preflightFetch: async (input) =>
+          String(input).includes("anthropic.com")
+            ? okAnthropic(101, 2)
+            : new Response(JSON.stringify({ error: { message: "server error" } }), { status: 500 }),
+      },
+    );
+    expect(code).toBe(2);
+    expect(errs.join("\n")).toMatch(/^E_PROVIDER_PREFLIGHT /);
+    const st = readItem(record, item);
+    expect(st.leases.length).toBe(1);
+    expect(st.open).toBeNull();
+    expect(capStopRefusal(st)).toBeNull();
+    expect(st.committed_micros).toBe(444);
   });
 
   test("retry on --resume carries prior preflight spend forward, deducts it from the retry lease, and recovers an interrupted preflight lease", async () => {
@@ -449,6 +533,82 @@ describe("review-units metered live preflight probes", () => {
       settleLocal.close();
     }
     expect(readItem(record, "ru-lease-item").committed_micros).toBe(444);
+  });
+
+  test("--lease refuses a different or empty --ledger instead of duplicating the caller lease budget", async () => {
+    const dir = tmp("gse-ru-pf-lease-wrong-ledger-");
+    const record = join(dir, "record");
+    const originalLedger = join(dir, "original-ledger.sqlite");
+    const otherLedger = join(dir, "other-ledger.sqlite");
+    const out = join(dir, "out");
+    recordApproval(record, { action: "init", item: "ru-lease-dup", cap_micros: 100_000_000, quotes: [QUOTE], admission: "warn" });
+
+    // Open the lease in originalLedger and spend $80 of its $100 budget there.
+    const orig = LocalLedger.open(originalLedger);
+    const heldLease = openLease(record, orig, { item: "ru-lease-dup", run_id: "compare-dup-1", amount_micros: 100_000_000 });
+    const spent = await orig.reserve({
+      idempotency_key: "orig-prior:1",
+      lease_id: heldLease.lease_id,
+      cell: { run_id: "compare-dup-1", model: "claude-opus-5-5", arm: "prior", task: "prior", trial: 1, attempt: 1, meter_id: "orig-1" },
+      max_micros: 80_000_000,
+    });
+    expect(spent.ok).toBe(true);
+    if (spent.ok) {
+      await orig.settle(spent.reservation.reservation_id, {
+        kind: "spent",
+        spent_micros: 80_000_000,
+        usage: { input: 1, output: 1, reasoning: 0, cache_read: 0, cache_write: 0 },
+      });
+    }
+    orig.close();
+
+    // Pointing --ledger at a different/empty ledger must refuse E_LEASE_UNSETTLED, send 0 probes, and never import the lease.
+    let calls = 0;
+    const errs: string[] = [];
+    const code = await reviewUnitsMain(
+      stackArgs({ record, ledger: otherLedger, out, lease: heldLease.lease_id }),
+      { out: () => {}, err: (s) => errs.push(s) },
+      stubEnv(join(dir, "state")),
+      {
+        preflightSelftest: mockOkSelftest,
+        preflightFetch: async () => {
+          calls += 1;
+          return okAnthropic();
+        },
+      },
+    );
+    expect(code).toBe(2);
+    expect(calls).toBe(0);
+    expect(errs.join("\n")).toMatch(/^E_LEASE_UNSETTLED /);
+    expect(existsSync(out)).toBe(false);
+
+    const other = LocalLedger.open(otherLedger);
+    try {
+      expect(other.getLease(heldLease.lease_id)).toBeNull();
+    } finally {
+      other.close();
+    }
+
+    // A lease already settled/closed locally (while record still looks open) is also refused with E_LEASE_CLOSED and 0 sends.
+    const orig2 = LocalLedger.open(originalLedger);
+    orig2.markClosed(heldLease.lease_id, "settled");
+    orig2.close();
+    const closedErrs: string[] = [];
+    const closedCode = await reviewUnitsMain(
+      stackArgs({ record, ledger: originalLedger, out, lease: heldLease.lease_id }),
+      { out: () => {}, err: (s) => closedErrs.push(s) },
+      stubEnv(join(dir, "state")),
+      {
+        preflightSelftest: mockOkSelftest,
+        preflightFetch: async () => {
+          calls += 1;
+          return okAnthropic();
+        },
+      },
+    );
+    expect(closedCode).toBe(2);
+    expect(calls).toBe(0);
+    expect(closedErrs.join("\n")).toMatch(/^E_LEASE_CLOSED /);
   });
 
   test("partial remaining room lets probe 1 bill and stops probe 2 with CAP_STOP (zero upstream send for probe 2) while preserving probe 1 charge", async () => {
