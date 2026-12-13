@@ -5,7 +5,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { FetchLike, SelftestReport } from "../../src/rig/preflight-gate.ts";
-import { recordApproval } from "../../src/runner/ledger/ledger.ts";
+import { openLease, recordApproval } from "../../src/runner/ledger/ledger.ts";
+import { LocalLedger } from "../../src/runner/ledger/local.ts";
 import { readItem } from "../../src/runner/ledger/record.ts";
 import { recipeHash, recipeInputs } from "../../src/rig/recipe.ts";
 import { parseFlags, SKILL_EVAL_FLAGS } from "../../src/skill-eval/cli/flags.ts";
@@ -591,11 +592,47 @@ describe("settled preflight spend persists in run.json before writing preflight.
     expect(errRec.message).not.toMatch(/nothing was spent/i);
     expect(errRec.side_effects).toContain("open lease");
     expect(errRec.side_effects).toContain("settlement pending");
+    expect(errRec.side_effects).toContain("recovery metadata remains in");
+    expect(errRec.side_effects).not.toContain("$0.000000 committed");
+    expect(errRec.side_effects).not.toContain("spend recorded in");
     expect(errRec.context.resource_ids.preflight_lease_settled).toBe("false");
     expect(errRec.context.resource_ids.preflight_receipt).toBeUndefined();
+    expect(errRec.context.resource_ids.preflight_spend_status).toBe("unknown_until_settled");
+    expect(errRec.context.resource_ids.preflight_spent_micros).toBeUndefined();
+    expect(errRec.context.resource_ids.preflight_cost_usd).toBeUndefined();
+    // Local ledger recorded the metered probe before journal reconciliation failed, so its non-zero total is surfaced
+    const ledgerSettled = Number(errRec.context.resource_ids.preflight_ledger_settled_micros ?? 0);
+    const ledgerUnknown = Number(errRec.context.resource_ids.preflight_ledger_unknown_micros ?? 0);
+    expect(ledgerSettled + ledgerUnknown).toBeGreaterThan(0);
     // run.json keeps recovery pointer intact for --resume
     const runJson = JSON.parse(readFileSync(join(ws.outDir, "run.json"), "utf8"));
     expect(runJson.recovery?.lease_id).toBe(errRec.context.resource_ids.preflight_lease_id);
+  });
+
+  test("open-lease fallback when no ledger reservation recorded yet marks spend unknown rather than $0 committed", async () => {
+    const ws = await setupLockedWorkspace({ item: "open-lease-zero-ledger" });
+    const failingFetch: FetchLike = async () => {
+      const journalPath = join(ws.outDir, "proxy", "journal.ndjson");
+      rmSync(journalPath, { force: true });
+      mkdirSync(journalPath, { recursive: true });
+      throw new Error("simulated pre-reservation transport failure");
+    };
+    const exit = await skillEvalCommand(
+      ws.argv(["--json"]),
+      { out: () => {}, err: () => {} },
+      ws.env,
+      "preflight",
+      { preflightSelftest: mockOkSelftest, preflightFetch: failingFetch },
+    );
+    expect(exit).toBe(2);
+    const errRec = JSON.parse(readFileSync(join(ws.outDir, "error.json"), "utf8"));
+    expect(validateErrorRecord(errRec)).toBe(true);
+    expect(errRec.code).toBe("E_INTERNAL");
+    expect(errRec.side_effects).not.toContain("$0.000000 committed");
+    expect(errRec.side_effects).toContain("recovery metadata remains in");
+    expect(errRec.context.resource_ids.preflight_spend_status).toBe("unknown_until_settled");
+    expect(errRec.context.resource_ids.preflight_spent_micros).toBeUndefined();
+    expect(errRec.context.resource_ids.preflight_cost_usd).toBeUndefined();
   });
 
   test("internal() writes trace and error.json into a fresh run's own --out even after run.json and cells.ndjson exist, while sparing rival --out and allowing bare error.json overwrite", async () => {
@@ -664,5 +701,236 @@ describe("settled preflight spend persists in run.json before writing preflight.
     expect(rerunExit).toBe(2);
     const updatedErr = JSON.parse(readFileSync(join(bareDir, "error.json"), "utf8"));
     expect(updatedErr.code).toBe("E_KEY_MISSING");
+  });
+
+  test("sub-$100 preflight --resume refuses active/unsettled run without stopping proxy or settling lease, while passing on ended clean run", async () => {
+    const ws = await setupLockedWorkspace({ item: "sub100-active-guard" });
+    const local = LocalLedger.open(ws.ledgerPath);
+    const lease = openLease(ws.recordPath, local, {
+      item: "sub100-active-guard",
+      run_id: "r_active_live",
+      amount_micros: 25_000_000,
+    });
+    local.close();
+
+    const dockerRmMarker = join(ws.dir, "docker-rm-called");
+    const wrappedDocker = join(ws.dir, "docker-spy.sh");
+    writeFileSync(
+      wrappedDocker,
+      [
+        "#!/usr/bin/env bash",
+        'if [ "$1" = "rm" ]; then echo "$@" >> "' + dockerRmMarker + '"; exit 0; fi',
+        'exec "' + ws.env.GSTACK_EVALS_DOCKER_BIN + '" "$@"',
+      ].join("\n") + "\n",
+    );
+    chmodSync(wrappedDocker, 0o755);
+    const spyEnv = { ...ws.env, GSTACK_EVALS_DOCKER_BIN: wrappedDocker };
+
+    mkdirSync(ws.outDir, { recursive: true });
+    const activeRunJson =
+      JSON.stringify({
+        schema_version: 1,
+        run_id: "r_active_live",
+        verdict_id: "r_active_live",
+        started_at: "2026-12-13T00:00:00.000Z",
+        committed_before: 0,
+        repair: null,
+        recovery: {
+          lease_id: lease.lease_id,
+          proxy_container: "live-proxy-do-not-kill",
+          journal: join(ws.outDir, "proxy", "journal.ndjson"),
+        },
+      }) + "\n";
+    const sentinelError = JSON.stringify({ sentinel: "active-run-untouched" }) + "\n";
+    writeFileSync(join(ws.outDir, "run.json"), activeRunJson);
+    writeFileSync(join(ws.outDir, "error.json"), sentinelError);
+
+    const sub100Args = ws.argv(["--resume", ws.outDir, "--json"]);
+    sub100Args[sub100Args.indexOf("--spend-cap") + 1] = "25";
+
+    const stdoutActive: string[] = [];
+    const stderrActive: string[] = [];
+    const exitActive = await skillEvalCommand(
+      sub100Args,
+      { out: (s) => stdoutActive.push(s), err: (s) => stderrActive.push(s) },
+      spyEnv,
+      "preflight",
+      { preflightSelftest: mockOkSelftest },
+    );
+    expect(exitActive).toBe(2);
+    expect(stderrActive.join("\n")).toContain("E_LEASE_UNSETTLED");
+    // Proxy was never removed, lease stayed open, run.json & error.json stayed untouched, refusal emitted to stdout only
+    expect(existsSync(dockerRmMarker)).toBe(false);
+    const localCheck = LocalLedger.open(ws.ledgerPath);
+    expect(localCheck.getLease(lease.lease_id)?.state).toBe("open");
+    localCheck.close();
+    expect(readFileSync(join(ws.outDir, "run.json"), "utf8")).toBe(activeRunJson);
+    expect(readFileSync(join(ws.outDir, "error.json"), "utf8")).toBe(sentinelError);
+    expect(stdoutActive).toHaveLength(1);
+    const outErr = JSON.parse(stdoutActive[0]!);
+    expect(validateErrorRecord(outErr)).toBe(true);
+    expect(outErr.code).toBe("E_LEASE_UNSETTLED");
+
+    // Opposite direction: ended clean run with recovery=null passes sub-$100 preflight --resume without calling docker rm
+    writeFileSync(
+      join(ws.outDir, "run.json"),
+      JSON.stringify({
+        schema_version: 1,
+        run_id: "r_active_live",
+        verdict_id: "r_active_live",
+        started_at: "2026-12-13T00:00:00.000Z",
+        committed_before: 0,
+        repair: null,
+        recovery: null,
+        ended: { exit_code: 2, reasons: [], committed: 0 },
+      }) + "\n",
+    );
+    const stdoutEnded: string[] = [];
+    const exitEnded = await skillEvalCommand(
+      sub100Args,
+      { out: (s) => stdoutEnded.push(s), err: () => {} },
+      spyEnv,
+      "preflight",
+      { preflightSelftest: mockOkSelftest },
+    );
+    expect(exitEnded).toBe(0);
+    expect(existsSync(dockerRmMarker)).toBe(false);
+    expect(JSON.parse(stdoutEnded[0]!).preflight).toBe("pass");
+  });
+
+  test("runOnRealHost closes rig when run.json write fails after makeRig, and succeeds when writable", async () => {
+    const ws = await setupLockedWorkspace({ item: "rig-close-on-run-write" });
+    const args = ws.argv();
+    args[args.indexOf("--spend-cap") + 1] = "25";
+    const parsed = parseFlags(args, SKILL_EVAL_FLAGS, ws.env);
+    if (typeof parsed === "string") throw new Error(parsed);
+    const call = resolveCall(parsed, ws.env);
+    if ("code" in call) throw new Error(call.message);
+    const report = preflight(call, {
+      env: ws.env,
+      host: () => null,
+      disk: [
+        { what: "state", path: ws.dir, free: 50e9, need: 10e9 },
+        { what: "docker", path: ws.dir, free: 50e9, need: 10e9 },
+      ],
+    });
+
+    // Failure direction: makeRig creates a directory at run.json so atomicWriteJson throws EISDIR; rig.close MUST still run
+    let closeCallsFail = 0;
+    const failingRigFactory = ((c: Parameters<typeof import("../../src/skill-eval/cli/run-host.ts").dockerRig>[0], o: Parameters<typeof import("../../src/skill-eval/cli/run-host.ts").dockerRig>[1]) => {
+      mkdirSync(join(ws.outDir, "run.json"), { recursive: true });
+      const rig = makeMockRig(0)(c, o);
+      return {
+        ...rig,
+        close: async () => {
+          closeCallsFail += 1;
+          return { committed: 0, unknown: 0, lease_id: null };
+        },
+      };
+    }) as typeof import("../../src/skill-eval/cli/run-host.ts").dockerRig;
+
+    let writeFailure: unknown = null;
+    try {
+      await runOnRealHost(call, report, { out: () => {}, err: () => {} }, ws.env, true, failingRigFactory, {
+        preflightSelftest: mockOkSelftest,
+      });
+    } catch (err) {
+      writeFailure = err;
+    }
+    expect(writeFailure).not.toBeNull();
+    expect(closeCallsFail).toBe(1);
+
+    // Success direction: writable fresh directory writes run.json and calls rig.close once
+    const okOut = join(ws.dir, "ok-rig-out");
+    const okCall = { ...call, out: { ...call.out, path: okOut }, runId: "r_ok_rig" };
+    let closeCallsOk = 0;
+    const okRigFactory = ((c: Parameters<typeof import("../../src/skill-eval/cli/run-host.ts").dockerRig>[0], o: Parameters<typeof import("../../src/skill-eval/cli/run-host.ts").dockerRig>[1]) => {
+      const rig = makeMockRig(0)(c, o);
+      return {
+        ...rig,
+        close: async () => {
+          closeCallsOk += 1;
+          return { committed: 0, unknown: 0, lease_id: null };
+        },
+      };
+    }) as typeof import("../../src/skill-eval/cli/run-host.ts").dockerRig;
+
+    const exitOk = await runOnRealHost(okCall, report, { out: () => {}, err: () => {} }, ws.env, false, okRigFactory, {
+      preflightSelftest: mockOkSelftest,
+    });
+    expect(closeCallsOk).toBe(1);
+    expect(existsSync(join(okOut, "run.json"))).toBe(true);
+    expect(existsSync(join(okOut, "verdict.json"))).toBe(true);
+    expect([0, 1, 3]).toContain(exitOk);
+    expect(JSON.parse(readFileSync(join(okOut, "run.json"), "utf8")).ended?.exit_code).toBe(exitOk);
+  });
+
+  test("malformed or run_id-less run.json on --resume stops with E_NOT_RESUMABLE without writing into unowned dir, while owned resume dir accepts internal() writes", async () => {
+    const ws = await setupLockedWorkspace({ item: "malformed-resume-unowned" });
+    const sentinelError = JSON.stringify({ sentinel: "do-not-clobber" }) + "\n";
+
+    for (const tc of [
+      { name: "malformed json", content: "{not-valid-json" },
+      { name: "missing run_id", content: JSON.stringify({ schema_version: 1 }) + "\n" },
+    ]) {
+      const badDir = join(ws.dir, "bad-" + tc.name.replaceAll(/[^a-z0-9]+/gi, "-"));
+      mkdirSync(badDir, { recursive: true });
+      writeFileSync(join(badDir, "run.json"), tc.content);
+      writeFileSync(join(badDir, "error.json"), sentinelError);
+
+      for (const mode of ["preflight", "run"] as const) {
+        const stdout: string[] = [];
+        const stderr: string[] = [];
+        const exit = await skillEvalCommand(
+          ws.argv(["--resume", badDir, "--json"]),
+          { out: (s) => stdout.push(s), err: (s) => stderr.push(s) },
+          ws.env,
+          mode,
+          { preflightSelftest: mockOkSelftest },
+        );
+        expect(exit, tc.name + "/" + mode).toBe(2);
+        expect(stderr.join("\n"), tc.name + "/" + mode).toContain("E_NOT_RESUMABLE");
+        expect(readFileSync(join(badDir, "error.json"), "utf8"), tc.name + "/" + mode).toBe(sentinelError);
+        expect(readdirSync(badDir).some((f) => f.startsWith("trace-")), tc.name + "/" + mode).toBe(false);
+        expect(stdout, tc.name + "/" + mode).toHaveLength(1);
+        const rec = JSON.parse(stdout[0]!);
+        expect(validateErrorRecord(rec), tc.name + "/" + mode).toBe(true);
+        expect(rec.code, tc.name + "/" + mode).toBe("E_NOT_RESUMABLE");
+      }
+
+      // Direct internal() call against unowned --resume dir must also write nothing there
+      const parsedBad = parseFlags(ws.argv(["--resume", badDir, "--json"]), SKILL_EVAL_FLAGS, ws.env);
+      if (typeof parsedBad === "string") throw new Error(parsedBad);
+      const badCall = resolveCall(parsedBad, ws.env);
+      if ("code" in badCall) throw new Error(badCall.message);
+      const intOut: string[] = [];
+      expect(internal({ out: (s) => intOut.push(s), err: () => {} }, badCall, new Error("unexpected"), [], ws.env, true, "preflight")).toBe(2);
+      expect(readFileSync(join(badDir, "error.json"), "utf8"), tc.name + "/internal").toBe(sentinelError);
+      expect(readdirSync(badDir).some((f) => f.startsWith("trace-")), tc.name + "/internal").toBe(false);
+      expect(intOut, tc.name + "/internal").toHaveLength(1);
+    }
+
+    // Opposite direction: owned --resume dir with valid run.json DOES receive trace and error.json on internal()
+    const ownedDir = join(ws.dir, "owned-resume-dir");
+    mkdirSync(ownedDir, { recursive: true });
+    writeFileSync(
+      join(ownedDir, "run.json"),
+      JSON.stringify({
+        schema_version: 1,
+        run_id: "r_owned_resume",
+        verdict_id: "r_owned_resume",
+        started_at: "2026-12-13T00:00:00.000Z",
+        committed_before: 0,
+        repair: null,
+        recovery: null,
+      }) + "\n",
+    );
+    const parsedOwned = parseFlags(ws.argv(["--resume", ownedDir, "--json"]), SKILL_EVAL_FLAGS, ws.env);
+    if (typeof parsedOwned === "string") throw new Error(parsedOwned);
+    const ownedCall = resolveCall(parsedOwned, ws.env);
+    if ("code" in ownedCall) throw new Error(ownedCall.message);
+    expect(internal({ out: () => {}, err: () => {} }, ownedCall, new Error("owned boom"), [], ws.env, true, "preflight")).toBe(2);
+    expect(readdirSync(ownedDir).some((f) => f.startsWith("trace-"))).toBe(true);
+    expect(JSON.parse(readFileSync(join(ownedDir, "error.json"), "utf8")).code).toBe("E_INTERNAL");
   });
 });

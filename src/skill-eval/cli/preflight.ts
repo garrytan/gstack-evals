@@ -44,6 +44,28 @@ import { HOST_PROVIDERS, type Call } from "./call.ts";
 import { plan, type Plan } from "./dry-run.ts";
 import { DEFAULT_POLICY, familyOf, modelProblem, providerOf, type PolicyProvider } from "./policy.ts";
 
+interface ResumeRunFile {
+  run_id?: string;
+  committed_before?: number;
+  held_before?: number;
+  recovery?: { lease_id?: string } | null;
+  ended?: { committed?: number; held?: number };
+}
+
+function readResumeRunFile(dir: string): { ok: true; data: ResumeRunFile | null } | { ok: false } {
+  const file = join(dir, "run.json");
+  if (!existsSync(file)) return { ok: true, data: null };
+  try {
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return { ok: false };
+    const runId = (parsed as ResumeRunFile).run_id;
+    if (typeof runId !== "string" || !runId.length) return { ok: false };
+    return { ok: true, data: parsed as ResumeRunFile };
+  } catch {
+    return { ok: false };
+  }
+}
+
 export const PROVIDER_KEYS: Record<PolicyProvider, string> = { anthropic: "ANTHROPIC_API_KEY", openai: "OPENAI_API_KEY", openrouter: "OPENROUTER_API_KEY" };
 
 export interface Stop {
@@ -263,13 +285,18 @@ export function preflight(call: Call, opts: PreflightOptions): PreflightReport {
           // A resumed run leases only what its cap has left after what it already spent or left held as unknown, as the
           // run itself does. An attempt that died before run.json got its end may have a stage that is settled all the
           // same (by an earlier resume that stopped later, or by hand): its close is in the local ledger, counted once here.
-          const prior = call.resume && existsSync(join(call.resume.dir, "run.json")) ? (JSON.parse(readFileSync(join(call.resume.dir, "run.json"), "utf8")) as { run_id?: string; committed_before?: number; held_before?: number; recovery?: { lease_id?: string } | null; ended?: { committed?: number; held?: number } }) : null;
-          const died = prior && !prior.ended && typeof prior.recovery?.lease_id === "string" ? (local?.getLease(prior.recovery.lease_id)?.close ?? null) : null;
-          const spentBefore = prior ? (prior.committed_before ?? 0) + (prior.held_before ?? 0) + (prior.ended?.committed ?? 0) + (prior.ended?.held ?? 0) + (died ? died.spent_micros + died.unknown_micros : 0) : 0;
-          const plan = Math.max(0, call.spendCap - spentBefore);
-          const room = stageRoom(call.record.path, local, call.item, prior?.run_id);
-          if (plan > room.room_micros) stop("E_LEDGER_MISSING", "--spend-cap " + usd(call.spendCap) + (spentBefore > 0 ? " less the " + usd(spentBefore) + " this run already spent is " + usd(plan) + ", which" : "") + " is above the " + usd(room.room_micros) + " that stage " + call.stage + " could plan on line item " + call.item + (room.budget ? " (shared budget " + room.budget + ": the rest is spent, held as unknown or planned by its other stages)" : " (cap " + usd(status.cap_micros) + ", " + usd(status.committed_micros) + " committed)") + ".");
-          else report.passed.push("ledger: line item " + call.item + " approved at " + usd(status.cap_micros) + " (" + words + "); stage " + call.stage + " plans " + usd(plan) + " of the " + usd(room.room_micros) + " its shared budget has free");
+          const resumeRun = call.resume ? readResumeRunFile(call.resume.dir) : { ok: true as const, data: null };
+          if (!resumeRun.ok) {
+            stop("E_NOT_RESUMABLE", call.resume!.dir + " holds an unreadable run.json, so there is no real-host run to resume", "Inspect run.json or start a new run in a fresh --out directory.");
+          } else {
+            const prior = resumeRun.data;
+            const died = prior && !prior.ended && typeof prior.recovery?.lease_id === "string" ? (local?.getLease(prior.recovery.lease_id)?.close ?? null) : null;
+            const spentBefore = prior ? (prior.committed_before ?? 0) + (prior.held_before ?? 0) + (prior.ended?.committed ?? 0) + (prior.ended?.held ?? 0) + (died ? died.spent_micros + died.unknown_micros : 0) : 0;
+            const plan = Math.max(0, call.spendCap - spentBefore);
+            const room = stageRoom(call.record.path, local, call.item, prior?.run_id);
+            if (plan > room.room_micros) stop("E_LEDGER_MISSING", "--spend-cap " + usd(call.spendCap) + (spentBefore > 0 ? " less the " + usd(spentBefore) + " this run already spent is " + usd(plan) + ", which" : "") + " is above the " + usd(room.room_micros) + " that stage " + call.stage + " could plan on line item " + call.item + (room.budget ? " (shared budget " + room.budget + ": the rest is spent, held as unknown or planned by its other stages)" : " (cap " + usd(status.cap_micros) + ", " + usd(status.committed_micros) + " committed)") + ".");
+            else report.passed.push("ledger: line item " + call.item + " approved at " + usd(status.cap_micros) + " (" + words + "); stage " + call.stage + " plans " + usd(plan) + " of the " + usd(room.room_micros) + " its shared budget has free");
+          }
         } catch (error) {
           if (!(error instanceof LedgerError)) throw error;
           stop(error.code, error.message);
@@ -279,13 +306,18 @@ export function preflight(call: Call, opts: PreflightOptions): PreflightReport {
       }
     } else if (call.spendCap !== null) {
       const approval = status.approval!;
-      const resumed = call.resume && existsSync(join(call.resume.dir, "run.json")) ? (JSON.parse(readFileSync(join(call.resume.dir, "run.json"), "utf8")) as { run_id?: string }).run_id : undefined;
-      const own = status.run_id !== null && status.run_id === resumed;
-      const words = approval.quotes.map((q) => JSON.stringify(q.words) + " (" + q.by + ", " + q.source + ")").join("; ");
-      if (call.spendCap > status.cap_micros) stop("E_LEDGER_MISSING", "--spend-cap " + usd(call.spendCap) + " is above the approved cap of " + usd(status.cap_micros) + " for line item " + call.item + " (" + words + "). Escalate for a higher cap (gstack-evals ledger raise with the owner's words), or lower --spend-cap.");
-      else if (!own && call.spendCap > status.left_micros) stop("E_LEDGER_MISSING", "--spend-cap " + usd(call.spendCap) + " is above the " + usd(status.left_micros) + " left on line item " + call.item + " (cap " + usd(status.cap_micros) + ", " + usd(status.committed_micros) + " committed).");
-      else if (status.run_id !== null && !own) stop("E_ITEM_BOUND", "line item " + call.item + " is bound to run " + status.run_id + "; each line item funds one run");
-      else report.passed.push("ledger: line item " + call.item + " approved at " + usd(status.cap_micros) + " (" + words + "); --spend-cap " + usd(call.spendCap) + " is within it");
+      const resumeRun = call.resume ? readResumeRunFile(call.resume.dir) : { ok: true as const, data: null };
+      if (!resumeRun.ok) {
+        stop("E_NOT_RESUMABLE", call.resume!.dir + " holds an unreadable run.json, so there is no real-host run to resume", "Inspect run.json or start a new run in a fresh --out directory.");
+      } else {
+        const resumed = resumeRun.data?.run_id;
+        const own = status.run_id !== null && status.run_id === resumed;
+        const words = approval.quotes.map((q) => JSON.stringify(q.words) + " (" + q.by + ", " + q.source + ")").join("; ");
+        if (call.spendCap > status.cap_micros) stop("E_LEDGER_MISSING", "--spend-cap " + usd(call.spendCap) + " is above the approved cap of " + usd(status.cap_micros) + " for line item " + call.item + " (" + words + "). Escalate for a higher cap (gstack-evals ledger raise with the owner's words), or lower --spend-cap.");
+        else if (!own && call.spendCap > status.left_micros) stop("E_LEDGER_MISSING", "--spend-cap " + usd(call.spendCap) + " is above the " + usd(status.left_micros) + " left on line item " + call.item + " (cap " + usd(status.cap_micros) + ", " + usd(status.committed_micros) + " committed).");
+        else if (status.run_id !== null && !own) stop("E_ITEM_BOUND", "line item " + call.item + " is bound to run " + status.run_id + "; each line item funds one run");
+        else report.passed.push("ledger: line item " + call.item + " approved at " + usd(status.cap_micros) + " (" + words + "); --spend-cap " + usd(call.spendCap) + " is within it");
+      }
     }
   }
   if (call.spendCap !== null && report.plan.round !== null && call.spendCap < report.plan.round) stop("E_CAP_TOO_LOW", "--spend-cap " + usd(call.spendCap) + " is below " + (call.calibrate ? "the calibration sessions, " : "one arm-balanced round, ") + usd(report.plan.round) + " at the session allowance; read the worst case in parts with --dry-run");

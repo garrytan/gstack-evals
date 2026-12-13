@@ -229,8 +229,24 @@ const TERMINATION_KIND_MAP: Record<Termination["kind"], true> = {
 };
 const TERMINATION_KINDS = new Set<string>(Object.keys(TERMINATION_KIND_MAP));
 
+const USAGE_FIELDS = ["input", "output", "reasoning", "cache_read", "cache_write"] as const;
+
 function isNullableNumber(v: unknown): boolean {
   return v === null || (typeof v === "number" && Number.isFinite(v));
+}
+
+function isNonNegativeNumber(v: unknown): boolean {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0;
+}
+
+function isNullableNonNegativeNumber(v: unknown): boolean {
+  return v === null || isNonNegativeNumber(v);
+}
+
+function isValidUsage(v: unknown): boolean {
+  if (v === null) return true;
+  if (!isPlainObject(v)) return false;
+  return USAGE_FIELDS.every((k) => isNonNegativeNumber(v[k]));
 }
 
 function isNullableBoolean(v: unknown): boolean {
@@ -277,8 +293,13 @@ export function isValidJournalEntry(v: unknown): v is JournalEntry {
   if (!isNullableBoolean(rec.opened)) return false;
   if (!isStringArray(rec.files_read)) return false;
   if (!Array.isArray(rec.asked) || !rec.asked.every((item) => item === null || typeof item === "string")) return false;
-  if (rec.usage !== null && !isPlainObject(rec.usage)) return false;
-  if (!isNullableNumber(rec.cost_micros) || !isNullableNumber(rec.wall_ms) || !isNullableNumber(rec.agent_turns) || !isNullableNumber(rec.loaded_bytes)) {
+  if (!isValidUsage(rec.usage)) return false;
+  if (
+    !isNullableNonNegativeNumber(rec.cost_micros) ||
+    !isNullableNonNegativeNumber(rec.wall_ms) ||
+    !isNullableNonNegativeNumber(rec.agent_turns) ||
+    !isNullableNonNegativeNumber(rec.loaded_bytes)
+  ) {
     return false;
   }
   if (!isPlainObject(rec.metrics) || !Object.values(rec.metrics).every((val) => isNullableNumber(val))) return false;

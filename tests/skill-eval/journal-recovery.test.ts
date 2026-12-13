@@ -601,4 +601,76 @@ describe("skill-eval cells.ndjson journal integrity and interrupted-write recove
       expect(readJournal(runOut, () => {}).size).toBe(3);
     }
   });
+
+  test("rejects malformed usage objects (including usage: {}) and negative numeric counters while accepting complete usage and null", () => {
+    // Reject direction: empty usage, partial usage, negative usage field, negative cost_micros / wall_ms / agent_turns / loaded_bytes
+    const badCases: Array<{ name: string; mutate: (e: JournalEntry) => Record<string, unknown> }> = [
+      {
+        name: "empty usage object",
+        mutate: (e) => ({ ...e, record: { ...e.record, usage: {} } }),
+      },
+      {
+        name: "partial usage missing reasoning/cache counters",
+        mutate: (e) => ({ ...e, record: { ...e.record, usage: { input: 10, output: 5 } } }),
+      },
+      {
+        name: "negative usage counter",
+        mutate: (e) => ({
+          ...e,
+          record: { ...e.record, usage: { input: -1, output: 5, reasoning: 0, cache_read: 0, cache_write: 0 } },
+        }),
+      },
+      {
+        name: "negative cost_micros",
+        mutate: (e) => ({ ...e, record: { ...e.record, cost_micros: -1 } }),
+      },
+      {
+        name: "negative wall_ms",
+        mutate: (e) => ({ ...e, record: { ...e.record, wall_ms: -5 } }),
+      },
+      {
+        name: "negative agent_turns",
+        mutate: (e) => ({ ...e, record: { ...e.record, agent_turns: -1 } }),
+      },
+      {
+        name: "negative loaded_bytes",
+        mutate: (e) => ({ ...e, record: { ...e.record, loaded_bytes: -1 } }),
+      },
+    ];
+
+    for (const tc of badCases) {
+      const dir = scratch("journal-bad-usage-");
+      const entry = sampleEntry("after", "t1", 0);
+      const raw = JSON.stringify(tc.mutate(entry)) + "\n";
+      writeFileSync(join(dir, "cells.ndjson"), raw);
+      let caught: unknown = null;
+      try {
+        readJournal(dir, () => {});
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught, tc.name).toBeInstanceOf(JournalCorruptError);
+      expect((caught as JournalCorruptError).line, tc.name).toBe(1);
+      expect((caught as JournalCorruptError).message, tc.name).toContain("is not a valid skill-eval journal entry");
+    }
+
+    // Also verify appendJournal refuses an unterminated row with usage: {}
+    const appendDir = scratch("journal-bad-usage-append-");
+    const badUnterminated = { ...sampleEntry("after", "t1", 0), record: { ...sampleEntry("after", "t1", 0).record, usage: {} } };
+    writeFileSync(join(appendDir, "cells.ndjson"), JSON.stringify(badUnterminated));
+    expect(() => appendJournal(join(appendDir, "cells.ndjson"), sampleEntry("before", "t1", 0))).toThrow(JournalCorruptError);
+
+    // Accept direction: complete 5-field usage with zeros/positives and null usage/cost_micros
+    const goodDir = scratch("journal-good-usage-");
+    const e1 = sampleEntry("after", "t1", 0);
+    const e2: JournalEntry = {
+      ...sampleEntry("before", "t1", 0),
+      record: { ...sampleEntry("before", "t1", 0).record, usage: null, cost_micros: null, wall_ms: 0, agent_turns: 0, loaded_bytes: 0 },
+    };
+    writeFileSync(join(goodDir, "cells.ndjson"), JSON.stringify(e1) + "\n" + JSON.stringify(e2) + "\n");
+    const warnings: string[] = [];
+    const loaded = readJournal(goodDir, (w) => warnings.push(w));
+    expect(warnings).toEqual([]);
+    expect(loaded.size).toBe(2);
+  });
 });
