@@ -77,7 +77,7 @@ import { DEFAULT_ARTIFACT_MAX_BYTES, DEFAULT_MAX_TOOL_OUTPUT_BYTES, DEFAULT_ZSTD
 import type { Delta } from "../../trial/delta.ts";
 import { DEFAULT_OFFERING_TIMEOUT_MS, DEFAULT_OFFERING_TOP_K, DEFAULT_RESOLVER_MODE, loadLocalSkillIndex, normalizeSlug, serializeLocalSkillIndex, type LocalSkillIndex, type OfferingConfig, type ResolverMode } from "../../trial/offering.ts";
 import { runTrial, type AgentDriver, type TrialRun } from "../../trial/trial.ts";
-import type { ArmSpec, CalibrationResult, Host, JudgeParse, OutputCaps, TrialRecord } from "../../types.ts";
+import type { ArmSpec, CalibrationResult, Host, JudgeParse, OutputCaps, Termination, TrialRecord } from "../../types.ts";
 import { SIDECAR_FILE, type SidecarTask } from "../contract/sidecar.ts";
 import type { ContractTask } from "../contract/tasks.ts";
 import { LOCK_FILE } from "../lock/lock.ts";
@@ -214,19 +214,20 @@ function isStringArray(v: unknown): boolean {
   return Array.isArray(v) && v.every((item) => typeof item === "string");
 }
 
-const TERMINATION_KINDS = new Set([
-  "completed",
-  "arm_failure",
-  "timeout",
-  "missing",
-  "infra",
-  "credentials_rejected",
-  "cap_stop",
-  "turn_cap",
-  "allowance_stop",
-  "unknown",
-  "output_cap",
-]);
+const TERMINATION_KIND_MAP: Record<Termination["kind"], true> = {
+  completed: true,
+  arm_failure: true,
+  timeout: true,
+  missing: true,
+  infra: true,
+  credentials_rejected: true,
+  cap_stop: true,
+  turn_cap: true,
+  allowance_stop: true,
+  unknown: true,
+  output_cap: true,
+};
+const TERMINATION_KINDS = new Set<string>(Object.keys(TERMINATION_KIND_MAP));
 
 function isNullableNumber(v: unknown): boolean {
   return v === null || (typeof v === "number" && Number.isFinite(v));

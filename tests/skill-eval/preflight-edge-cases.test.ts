@@ -12,7 +12,7 @@ import { parseFlags, SKILL_EVAL_FLAGS } from "../../src/skill-eval/cli/flags.ts"
 import { resolveCall } from "../../src/skill-eval/cli/call.ts";
 import { preflight } from "../../src/skill-eval/cli/preflight.ts";
 import type { HostRig } from "../../src/skill-eval/cli/run-host.ts";
-import { runOnRealHost, skillEvalCommand, type PreflightReceipt } from "../../src/skill-eval/cli/skill-eval.ts";
+import { internal, runOnRealHost, skillEvalCommand, type PreflightReceipt } from "../../src/skill-eval/cli/skill-eval.ts";
 import { lockCommand } from "../../src/skill-eval/lock/cli.ts";
 import { trialTag } from "../../src/trial/image.ts";
 import { localSandbox } from "../adapters/harness.ts";
@@ -596,5 +596,73 @@ describe("settled preflight spend persists in run.json before writing preflight.
     // run.json keeps recovery pointer intact for --resume
     const runJson = JSON.parse(readFileSync(join(ws.outDir, "run.json"), "utf8"));
     expect(runJson.recovery?.lease_id).toBe(errRec.context.resource_ids.preflight_lease_id);
+  });
+
+  test("internal() writes trace and error.json into a fresh run's own --out even after run.json and cells.ndjson exist, while sparing rival --out and allowing bare error.json overwrite", async () => {
+    const ws = await setupLockedWorkspace({ item: "internal-own-out" });
+    const parsed = parseFlags(ws.argv(["--json"]), SKILL_EVAL_FLAGS, ws.env);
+    if (typeof parsed === "string") throw new Error(parsed);
+    const call = resolveCall(parsed, ws.env);
+    if ("code" in call) throw new Error(call.message);
+
+    // Own run already wrote run.json (with recovery), preflight.json, and cells.ndjson
+    mkdirSync(ws.outDir, { recursive: true });
+    writeFileSync(
+      join(ws.outDir, "run.json"),
+      JSON.stringify({
+        schema_version: 1,
+        run_id: call.runId,
+        verdict_id: call.runId,
+        started_at: "2026-12-13T00:00:00.000Z",
+        committed_before: 0,
+        repair: null,
+        recovery: { lease_id: "l_own", proxy_container: "", journal: join(ws.outDir, "proxy", "journal.ndjson") },
+      }) + "\n",
+    );
+    writeFileSync(join(ws.outDir, "cells.ndjson"), "");
+    writeFileSync(join(ws.outDir, "preflight.json"), "{}");
+
+    const stdoutOwn: string[] = [];
+    expect(internal({ out: (s) => stdoutOwn.push(s), err: () => {} }, call, new Error("own crash"), [], ws.env, true, "skill-eval")).toBe(2);
+    expect(readdirSync(ws.outDir).some((f) => f.startsWith("trace-"))).toBe(true);
+    expect(existsSync(join(ws.outDir, "error.json"))).toBe(true);
+    expect(JSON.parse(readFileSync(join(ws.outDir, "error.json"), "utf8")).code).toBe("E_INTERNAL");
+
+    // Rival run.json is NOT overwritten by internal()
+    const rivalDir = join(ws.dir, "rival-internal");
+    mkdirSync(rivalDir, { recursive: true });
+    const rivalRun = JSON.stringify({
+      schema_version: 1,
+      run_id: "r_other",
+      verdict_id: "r_other",
+      started_at: "2026-12-13T00:00:00.000Z",
+      committed_before: 0,
+      repair: null,
+      recovery: null,
+      ended: { exit_code: 0, reasons: [], committed: 5 },
+    }) + "\n";
+    writeFileSync(join(rivalDir, "run.json"), rivalRun);
+    const rivalCall = { ...call, out: { ...call.out, path: rivalDir } };
+    const stdoutRival: string[] = [];
+    expect(internal({ out: (s) => stdoutRival.push(s), err: () => {} }, rivalCall, new Error("boom"), [], ws.env, true, "skill-eval")).toBe(2);
+    expect(readdirSync(rivalDir)).toEqual(["run.json"]);
+    expect(readFileSync(join(rivalDir, "run.json"), "utf8")).toBe(rivalRun);
+    expect(stdoutRival).toHaveLength(1);
+
+    // Bare error.json (no run.json / preflight.json / cells.ndjson) from a prior pre-run refusal IS overwritten on rerun
+    const bareDir = join(ws.dir, "bare-error-dir");
+    mkdirSync(bareDir, { recursive: true });
+    writeFileSync(join(bareDir, "error.json"), JSON.stringify({ code: "E_USAGE", context: { resource_ids: { run_id: "r_old_dryrun" } } }) + "\n");
+    const rerunOut: string[] = [];
+    const rerunExit = await skillEvalCommand(
+      ws.argv(["--json"], bareDir),
+      { out: (s) => rerunOut.push(s), err: () => {} },
+      { ...ws.env, ANTHROPIC_API_KEY: "" },
+      "preflight",
+      { preflightSelftest: mockOkSelftest },
+    );
+    expect(rerunExit).toBe(2);
+    const updatedErr = JSON.parse(readFileSync(join(bareDir, "error.json"), "utf8"));
+    expect(updatedErr.code).toBe("E_KEY_MISSING");
   });
 });

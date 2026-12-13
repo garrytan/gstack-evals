@@ -494,18 +494,16 @@ async function recoverPriorRun(
 
 function isOutDirOccupiedByAnotherRun(out: string, runId: string): boolean {
   const runFile = join(out, "run.json");
-  if (checkFreshOutDir(runFile, out, runId) !== null) return true;
-  if (existsSync(join(out, PREFLIGHT_RECEIPT_FILE)) || existsSync(join(out, "cells.ndjson"))) return true;
-  const errorFile = join(out, "error.json");
-  if (existsSync(errorFile)) {
+  if (existsSync(runFile)) {
     try {
-      const parsed = JSON.parse(readFileSync(errorFile, "utf8")) as { context?: { resource_ids?: { run_id?: string } } };
-      return parsed?.context?.resource_ids?.run_id !== runId;
+      const existing = JSON.parse(readFileSync(runFile, "utf8")) as Partial<RunFile>;
+      if (existing?.run_id === runId) return false;
     } catch {
       return true;
     }
+    return checkFreshOutDir(runFile, out, runId) !== null;
   }
-  return false;
+  return existsSync(join(out, PREFLIGHT_RECEIPT_FILE)) || existsSync(join(out, "cells.ndjson"));
 }
 
 function checkFreshOutDir(runFile: string, out: string, runId: string): Stop | null {
@@ -1589,25 +1587,28 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
       const unknownOnFail = sharedLeaseId
         ? (closedShared?.unknown_calls ?? preflightOutcome.receipt.unknown_calls)
         : (preflightOutcome.settled?.unknown_calls ?? preflightOutcome.receipt.unknown_calls);
-      atomicWriteJson(runFile, {
-        schema_version: 1,
-        run_id: runId,
-        verdict_id: verdictId,
-        started_at: runStartedAt,
-        committed_before: priorCommittedBefore,
-        ...(priorHeldBefore ? { held_before: priorHeldBefore } : {}),
-        ...(priorUnknownBefore ? { unknown_before: priorUnknownBefore } : {}),
-        repair: resume?.repair ?? null,
-        recovery: null,
-        preflight: preflightRunSummary,
-        ended: {
-          exit_code: 2,
-          reasons: [isReasonCode(code) ? code + " " + (error instanceof LedgerError ? message : message.slice(code.length + 1).trim()) : message],
-          committed: committedOnFail,
-          ...(heldOnFail ? { held: heldOnFail } : {}),
-          ...(unknownOnFail ? { unknown: unknownOnFail } : {}),
-        },
-      } satisfies RunFile);
+      mkdirSync(out, { recursive: true });
+      withDirLockSync(out, () => {
+        atomicWriteJson(runFile, {
+          schema_version: 1,
+          run_id: runId,
+          verdict_id: verdictId,
+          started_at: runStartedAt,
+          committed_before: priorCommittedBefore,
+          ...(priorHeldBefore ? { held_before: priorHeldBefore } : {}),
+          ...(priorUnknownBefore ? { unknown_before: priorUnknownBefore } : {}),
+          repair: resume?.repair ?? null,
+          recovery: null,
+          preflight: preflightRunSummary,
+          ended: {
+            exit_code: 2,
+            reasons: [isReasonCode(code) ? code + " " + (error instanceof LedgerError ? message : message.slice(code.length + 1).trim()) : message],
+            committed: committedOnFail,
+            ...(heldOnFail ? { held: heldOnFail } : {}),
+            ...(unknownOnFail ? { unknown: unknownOnFail } : {}),
+          },
+        } satisfies RunFile);
+      });
     }
     if (!isReasonCode(code)) throw error;
     printStops(io, [{ code, message: error instanceof LedgerError ? message : message.slice(code.length + 1).trim() }]);
@@ -1616,7 +1617,9 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
   const effectiveRecovery = rig.recovery ?? (sharedLeaseId && preflightOutcome.ran ? { lease_id: sharedLeaseId, proxy_container: "", journal: preflightOutcome.journal } : null);
   const record: RunFile = { schema_version: 1, run_id: runId, verdict_id: verdictId, started_at: runStartedAt, committed_before: committedBefore, ...(heldBefore ? { held_before: heldBefore } : {}), ...(unknownBefore ? { unknown_before: unknownBefore } : {}), repair: resume?.repair ?? null, recovery: effectiveRecovery, ...(preflightRunSummary ? { preflight: preflightRunSummary } : {}) };
   mkdirSync(out, { recursive: true });
-  writeFileSync(runFile, JSON.stringify(record, null, 2) + "\n");
+  withDirLockSync(out, () => {
+    atomicWriteJson(runFile, record);
+  });
   const pins = JSON.parse(readFileSync(join(REPO_ROOT, "docker", "host-cli.json"), "utf8")) as Record<string, string | null>;
   const hostVersion = call.host === "codex" ? codexHostVersion(call.models, pins.codex ?? null) : (pins[call.host] ?? null);
   let run;
@@ -1655,17 +1658,19 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
   if (runJournalCorrupt) {
     const stop = journalCorruptStop(runJournalCorrupt);
     printStops(io, [stop]);
-    atomicWriteJson(runFile, {
-      ...record,
-      recovery: null,
-      ended: {
-        exit_code: 2,
-        reasons: ["E_JOURNAL_CORRUPT " + stop.message],
-        committed: spend.committed,
-        ...(spend.held ? { held: spend.held } : {}),
-        ...(spend.unknown ? { unknown: spend.unknown } : {}),
-      },
-    } satisfies RunFile);
+    withDirLockSync(out, () => {
+      atomicWriteJson(runFile, {
+        ...record,
+        recovery: null,
+        ended: {
+          exit_code: 2,
+          reasons: ["E_JOURNAL_CORRUPT " + stop.message],
+          committed: spend.committed,
+          ...(spend.held ? { held: spend.held } : {}),
+          ...(spend.unknown ? { unknown: spend.unknown } : {}),
+        },
+      } satisfies RunFile);
+    });
     if (json) {
       const baseCtx = errorContext(call, report.env_names, env);
       writeErrorRecord(
@@ -1696,15 +1701,20 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
     return 2;
   }
   if (!run) throw new Error("E_INTERNAL: runOnHost returned no result");
-  if (run.stale.length) {
-    printStops(io, run.stale);
-    writeFileSync(runFile, JSON.stringify({ ...record, ended: { exit_code: 2, reasons: ["E_CACHE_STALE"], committed: spend.committed, ...(spend.held ? { held: spend.held } : {}), ...(spend.unknown ? { unknown: spend.unknown } : {}) } }, null, 2) + "\n");
+  const finishedRun = run;
+  if (finishedRun.stale.length) {
+    printStops(io, finishedRun.stale);
+    withDirLockSync(out, () => {
+      atomicWriteJson(runFile, { ...record, ended: { exit_code: 2, reasons: ["E_CACHE_STALE"], committed: spend.committed, ...(spend.held ? { held: spend.held } : {}), ...(spend.unknown ? { unknown: spend.unknown } : {}) } } satisfies RunFile);
+    });
     return 2;
   }
-  for (const f of run.calibrationFailures) io.err(codeLines(f.code, [f.message], f.fix));
+  for (const f of finishedRun.calibrationFailures) io.err(codeLines(f.code, [f.message], f.fix));
   if (call.calibrate) {
-    const exit = finishCalibration(run, run.calibrationFailures, { committed: committedBefore + spend.committed, unknown: unknownBefore + spend.unknown, lease_id: spend.lease_id, cap: call.spendCap! }, out, io, json);
-    writeFileSync(runFile, JSON.stringify({ ...record, ended: { exit_code: exit, reasons: run.calibrationFailures.map((f) => f.code), committed: spend.committed, ...(spend.held ? { held: spend.held } : {}), ...(spend.unknown ? { unknown: spend.unknown } : {}) } }, null, 2) + "\n");
+    const exit = finishCalibration(finishedRun, finishedRun.calibrationFailures, { committed: committedBefore + spend.committed, unknown: unknownBefore + spend.unknown, lease_id: spend.lease_id, cap: call.spendCap! }, out, io, json);
+    withDirLockSync(out, () => {
+      atomicWriteJson(runFile, { ...record, ended: { exit_code: exit, reasons: finishedRun.calibrationFailures.map((f) => f.code), committed: spend.committed, ...(spend.held ? { held: spend.held } : {}), ...(spend.unknown ? { unknown: spend.unknown } : {}) } } satisfies RunFile);
+    });
     return exit;
   }
   const judged = tasks.some((t) => t.judge);
@@ -1726,7 +1736,9 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
   };
   const exit = finishRun(run, context, out, io, json, { ...DEFAULT_OPTIONS, margin_points: call.margin });
   const verdict = JSON.parse(readFileSync(join(out, "verdict.json"), "utf8")) as { reasons?: string[] };
-  writeFileSync(runFile, JSON.stringify({ ...record, ended: { exit_code: exit, reasons: verdict.reasons ?? [], committed: spend.committed, ...(spend.held ? { held: spend.held } : {}), ...(spend.unknown ? { unknown: spend.unknown } : {}) } }, null, 2) + "\n");
+  withDirLockSync(out, () => {
+    atomicWriteJson(runFile, { ...record, ended: { exit_code: exit, reasons: verdict.reasons ?? [], committed: spend.committed, ...(spend.held ? { held: spend.held } : {}), ...(spend.unknown ? { unknown: spend.unknown } : {}) } } satisfies RunFile);
+  });
   return exit;
 }
 
