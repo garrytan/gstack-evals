@@ -2,11 +2,12 @@
 // repository and tree from local source clones, builds the Docker rig (arm images, the lease with its rig admission, the
 // trial network and the metering proxy) and runs runReviewUnits. --dry-run prints the plan and writes nothing. Whatever
 // it cannot do refuses with E_USAGE before anything is built or spent.
-import { dlopen, FFIType } from "bun:ffi";
+import { dlopen, FFIType, read as ffiRead } from "bun:ffi";
 import { createHash, randomBytes } from "node:crypto";
 import { BACKGROUND_WAIT_MS, MAX_TURNS, SYSTEM_PROMPTS, type SystemPrompt } from "../../adapters/claude-code/driver.ts";
-import { appendFileSync, closeSync, existsSync, ftruncateSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmSync, writeFileSync, writeSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { appendFileSync, closeSync, existsSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 import { ceoSuiteBinding, insideRepo, loadSuite, readsSealedRoot, resolveUnit, type Unit } from "../../../lanes/review-noloss/suite.ts";
 import { exportLease, journaledStop, ledgerStatus, machineId, openLease, settleLease } from "../../runner/ledger/ledger.ts";
 import { openLocalLedger } from "../../runner/ledger/local.ts";
@@ -199,10 +200,11 @@ const pairs = (flag: string, values: readonly string[] = []): Map<string, string
 const usd = (micros: number) => "$" + (micros / 1_000_000).toFixed(2);
 const usdPrecise = (micros: number) => "$" + (micros / 1_000_000).toFixed(6);
 const PREFLIGHT_RECOVERY_FILE = "preflight-recovery.json";
-const PREFLIGHT_PENDING_RUN_FILE = "pending-run.json";
 const PREFLIGHT_JOURNAL_REL = join("proxy", "preflight-journal.ndjson");
 const LOCK_EX_NB = 2 | 4;
-let lockLibc: { symbols: { flock: (fd: number, operation: number) => number } } | null = null;
+const ERRNO_EINTR = 4;
+const ERRNO_EWOULDBLOCK = process.platform === "darwin" ? 35 : 11;
+let lockLibc: { flock: (fd: number, operation: number) => number; errno: () => number } | null = null;
 
 interface PreflightRecoveryFile {
   schema: 1;
@@ -222,30 +224,111 @@ interface PreflightPendingRun {
   created_at: string;
 }
 
-const outHash = (outDir: string): string => createHash("sha256").update(resolve(outDir)).digest("hex").slice(0, 32);
+/**
+ * Resolves symlinks on the physical --out path (walking up to the nearest existing ancestor when --out
+ * has not been created yet) so two processes targeting the same directory via different symlinks share one identity.
+ */
+function canonicalOutPath(outDir: string): string {
+  let cur = resolve(outDir);
+  const tail: string[] = [];
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) break;
+    tail.unshift(basename(cur));
+    cur = parent;
+  }
+  let real = cur;
+  try {
+    real = realpathSync(cur);
+  } catch {
+    real = cur;
+  }
+  return tail.length ? join(real, ...tail) : real;
+}
+
+const outHash = (outDir: string): string => createHash("sha256").update(canonicalOutPath(outDir)).digest("hex").slice(0, 32);
 export const preflightStateDir = (env: Env, outDir: string): string => join(stateRoot(env), "preflight-recovery", outHash(outDir));
-const preflightLockPath = (env: Env, outDir: string): string => join(stateRoot(env), "preflight-locks", outHash(outDir) + ".lock");
+export const pendingRunMarkerPath = (env: Env, outDir: string, targetItem: string, cellSuffix: string | null = null): string => {
+  const tag = createHash("sha256").update(targetItem + "\0" + (cellSuffix ?? "")).digest("hex").slice(0, 24);
+  return join(preflightStateDir(env, outDir), "pending-run-" + tag + ".json");
+};
+
+function preflightLockDir(env: Env): string {
+  const base = existsSync("/tmp") ? "/tmp" : tmpdir();
+  const uid = typeof process.getuid === "function" ? String(process.getuid()) : "u";
+  const dir = join(base, "gstack-evals-review-locks-" + uid);
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const st = lstatSync(dir);
+    if (st.isDirectory() && !st.isSymbolicLink() && (typeof process.getuid !== "function" || st.uid === process.getuid())) {
+      return dir;
+    }
+  } catch {
+    // Fall back to stateRoot below if host temp lock directory cannot be safely verified.
+  }
+  const fallback = join(stateRoot(env), "preflight-locks");
+  mkdirSync(fallback, { recursive: true, mode: 0o700 });
+  return fallback;
+}
+
+const preflightLockPath = (env: Env, outDir: string): string => join(preflightLockDir(env), outHash(outDir) + ".lock");
+
+function loadFlockLib(): { flock: (fd: number, operation: number) => number; errno: () => number } {
+  if (lockLibc) return lockLibc;
+  const names = process.platform === "darwin" ? ["libc.dylib"] : ["libc.so.6", "libc.musl-x86_64.so.1", "libc.musl-aarch64.so.1"];
+  const errnoSym = process.platform === "darwin" ? "__error" : "__errno_location";
+  let lastErr: unknown = null;
+  for (const libName of names) {
+    try {
+      const lib = dlopen(libName, {
+        flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+        [errnoSym]: { args: [], returns: FFIType.ptr },
+      });
+      const getErrnoPtr = lib.symbols[errnoSym] as () => number;
+      lockLibc = {
+        flock: (fd, op) => (lib.symbols.flock as (fd: number, op: number) => number)(fd, op),
+        errno: () => {
+          const ptr = getErrnoPtr();
+          return ptr ? ffiRead.i32(ptr, 0) : 0;
+        },
+      };
+      return lockLibc;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw new Error("E_INTERNAL review-units: could not load libc flock: " + (lastErr instanceof Error ? lastErr.message : String(lastErr)));
+}
 
 /**
- * Holds a non-blocking exclusive flock per canonical --out directory across recovery, preflight probes,
- * unit build, and rig handoff so overlapping --resume or fresh launches cannot settle an active owner's lease.
+ * Holds a non-blocking exclusive flock per canonical physical --out directory (independent of XDG_STATE_HOME
+ * and symlinks) across recovery, preflight probes, unit build, and rig handoff so overlapping launches cannot
+ * settle an active owner's lease.
  */
 function acquirePreflightStartupLock(env: Env, outDir: string): number {
   const lockPath = preflightLockPath(env, outDir);
-  mkdirSync(dirname(lockPath), { recursive: true });
-  lockLibc ??= dlopen(process.platform === "darwin" ? "libc.dylib" : "libc.so.6", {
-    flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
-  });
+  const libc = loadFlockLib();
   const fd = openSync(lockPath, "a+", 0o600);
-  if (lockLibc.symbols.flock(fd, LOCK_EX_NB) !== 0) {
+  let rc = -1;
+  let err = 0;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    rc = libc.flock(fd, LOCK_EX_NB);
+    if (rc === 0) break;
+    err = libc.errno();
+    if (err !== ERRNO_EINTR) break;
+  }
+  if (rc !== 0) {
     const holder = Buffer.alloc(32);
-    const read = readSync(fd, holder, 0, holder.length, 0);
+    const readBytes = readSync(fd, holder, 0, holder.length, 0);
     closeSync(fd);
-    const pid = holder.subarray(0, read).toString("utf8").trim() || "unknown";
-    throw new LedgerError(
-      "E_LEASE_UNSETTLED",
-      "another review-units process (pid " + pid + ") is already running preflight or startup for " + outDir + "; wait for it to finish or stop it before retrying",
-    );
+    if (err === ERRNO_EWOULDBLOCK) {
+      const pid = holder.subarray(0, readBytes).toString("utf8").trim() || "unknown";
+      throw new LedgerError(
+        "E_LEASE_UNSETTLED",
+        "another review-units process (pid " + pid + ") is already running preflight or startup for " + canonicalOutPath(outDir) + "; wait for it to finish or stop it before retrying",
+      );
+    }
+    throw new Error("E_INTERNAL review-units: flock failed on " + lockPath + " (errno " + err + ")");
   }
   try {
     ftruncateSync(fd, 0);
@@ -255,6 +338,25 @@ function acquirePreflightStartupLock(env: Env, outDir: string): number {
     closeSync(fd);
     throw e;
   }
+}
+
+function sameLeaseFile(a: LeaseFile, b: LeaseFile): boolean {
+  return (
+    a.schema === b.schema &&
+    a.kind === b.kind &&
+    a.item === b.item &&
+    a.seq === b.seq &&
+    a.lease_id === b.lease_id &&
+    a.run_id === b.run_id &&
+    a.machine_id === b.machine_id &&
+    a.reserved_micros === b.reserved_micros &&
+    a.expires_at === b.expires_at &&
+    a.created_at === b.created_at &&
+    a.beside === b.beside &&
+    a.shared === b.shared &&
+    (a.holder?.dir ?? null) === (b.holder?.dir ?? null) &&
+    (a.holder?.nonce ?? null) === (b.holder?.nonce ?? null)
+  );
 }
 
 function legacyPriorCapStops(outDir: string): boolean {
@@ -306,7 +408,8 @@ export function recoverFreshPreflightRunId(
   cellSuffix: string | null = null,
 ): string | null {
   if (!targetItem) return null;
-  const pendingPath = join(preflightStateDir(env, outDir), PREFLIGHT_PENDING_RUN_FILE);
+  const canonicalOut = canonicalOutPath(outDir);
+  const pendingPath = pendingRunMarkerPath(env, canonicalOut, targetItem, cellSuffix);
   if (!existsSync(pendingPath)) return null;
   let pending: Partial<PreflightPendingRun>;
   try {
@@ -319,7 +422,7 @@ export function recoverFreshPreflightRunId(
     pending.schema !== 1 ||
     typeof pending.run_id !== "string" ||
     !pending.run_id ||
-    pending.out !== outDir ||
+    pending.out !== canonicalOut ||
     pending.item !== targetItem ||
     (pending.cell_id ?? null) !== cellSuffix ||
     pending.machine_id !== here
@@ -329,7 +432,7 @@ export function recoverFreshPreflightRunId(
   try {
     const state = readItem(record, targetItem);
     if (!state.run_id || state.leases.length === 0) return null;
-    if (!state.leases.every((l) => l.lease.holder?.dir === outDir && l.lease.machine_id === here)) return null;
+    if (!state.leases.every((l) => l.lease.holder?.dir === canonicalOut && l.lease.machine_id === here)) return null;
     const expectedRunId = cellSuffix !== null ? cellRunId(pending.run_id, cellSuffix) : pending.run_id;
     return state.run_id === expectedRunId ? pending.run_id : null;
   } catch {
@@ -342,22 +445,27 @@ function settleReviewLeaseIfNeeded(
   ledgerRef: Resolved,
   leaseId: string,
   capStopScope?: string,
-): { settledNow: boolean; close: CloseFile | null } {
+): { settledNow: boolean; confirmedClosed: boolean; close: CloseFile | null } {
   const local = openLocalLedger(ledgerRef);
   try {
     const lease = local.getLease(leaseId);
-    if (!lease || lease.state === "settled" || lease.state === "reconciled") {
-      return { settledNow: false, close: lease?.close ?? null };
+    if (!lease) {
+      return { settledNow: false, confirmedClosed: false, close: null };
     }
-    return { settledNow: true, close: settleLease(record, local, leaseId, undefined, capStopScope) };
+    if (lease.state === "settled" || lease.state === "reconciled") {
+      return { settledNow: false, confirmedClosed: true, close: lease.close ?? null };
+    }
+    const close = settleLease(record, local, leaseId, undefined, capStopScope);
+    return { settledNow: true, confirmedClosed: true, close };
   } finally {
     local.close();
   }
 }
 
 async function recoverReviewPreflight(record: string, ledgerRef: Resolved, outDir: string, env: Env): Promise<void> {
-  const stateDir = preflightStateDir(env, outDir);
-  const candidatePaths = [join(outDir, PREFLIGHT_RECOVERY_FILE), join(stateDir, PREFLIGHT_RECOVERY_FILE)].filter(
+  const canonicalOut = canonicalOutPath(outDir);
+  const stateDir = preflightStateDir(env, canonicalOut);
+  const candidatePaths = [join(canonicalOut, PREFLIGHT_RECOVERY_FILE), join(stateDir, PREFLIGHT_RECOVERY_FILE)].filter(
     (p, i, arr) => arr.indexOf(p) === i && existsSync(p),
   );
   if (candidatePaths.length === 0) return;
@@ -376,19 +484,26 @@ async function recoverReviewPreflight(record: string, ledgerRef: Resolved, outDi
         rmSync(recoveryPath, { force: true });
         continue;
       }
+      const lease = local.getLease(rec.lease_id);
+      if (!lease) {
+        // The supplied --ledger does not hold this lease (e.g. a retry passed the wrong --ledger).
+        // Preserve the recovery marker so a retry with the matching ledger can reconcile and settle it.
+        continue;
+      }
       const journalPath = typeof rec.journal === "string" ? rec.journal : "";
-      const trialJournalPath = join(outDir, "proxy", "journal.ndjson");
+      const trialJournalPath = join(canonicalOut, "proxy", "journal.ndjson");
       const journals = [journalPath, trialJournalPath].filter((p, i, arr) => Boolean(p) && arr.indexOf(p) === i && existsSync(p));
       for (const jp of journals) {
         await reconcileJournal(jp, local);
       }
+      const stops = journals.flatMap((jp) => journalCapStops(jp));
+      const stopScope = stops.includes(rec.lease_id) ? (journaledStop(local, rec.lease_id, { cap_stops: stops }) ?? "cap") : undefined;
       if (rec.owned_lease) {
-        const lease = local.getLease(rec.lease_id);
-        if (lease && lease.state !== "settled" && lease.state !== "reconciled") {
-          const stops = journals.flatMap((jp) => journalCapStops(jp));
-          const stopScope = stops.includes(rec.lease_id) ? (journaledStop(local, rec.lease_id, { cap_stops: stops }) ?? "cap") : undefined;
+        if (lease.state !== "settled" && lease.state !== "reconciled") {
           settleLease(record, local, rec.lease_id, undefined, stopScope);
         }
+      } else if (stopScope) {
+        local.stageStop(rec.lease_id, stopScope);
       }
       rmSync(recoveryPath, { force: true });
     }
@@ -842,7 +957,7 @@ async function reviewUnits(argv: string[], io: Io, env: Env, gateOpts: ReviewUni
       throw new Usage("--severity-map " + severityFile + ": " + (e as Error).message);
     }
   }
-  const out = resolve(one("--out")!);
+  const out = canonicalOutPath(one("--out")!);
   if (ceo && insideRepo(out)) throw new Usage("a ceo-outcome run holds review text, and --out " + out + " is inside the repo\n  fix: pass an --out outside the repo");
   const sealedCatalogs = !suite.sealed && readsSealedRoot(suite);
   if ((suite.sealed || sealedCatalogs) && insideRepo(out)) throw new Usage("suite " + suite.id + (suite.sealed ? " is sealed" : " reads catalogs under the sealed root") + ", and --out " + out + " is inside the repo; write sealed runs outside it");
@@ -980,13 +1095,13 @@ async function reviewUnits(argv: string[], io: Io, env: Env, gateOpts: ReviewUni
         return null;
       })()
     : null;
-  const recoveredFreshRunId =
-    held === null && prior === null
-      ? recoverFreshPreflightRunId(record, firstCellTarget ? firstCellTarget.item : item, out, env, firstCellTarget ? firstCellTarget.id : null)
-      : null;
-  const runId = held?.run_id ?? prior?.run_id ?? recoveredFreshRunId ?? newRunId("review-units");
   const ledgerRef = ledgerPath(one("--ledger") ?? undefined, env);
   const recordRef = recordPath(one("--record") ?? undefined, env);
+  const enforceLivePreflight =
+    upstream === null &&
+    shouldEnforcePreflightGate({ budgetCapMicros: cellItems ? sumCellItemsCapMicros(cellItems) : cap });
+  let startupLockFd: number | null = null;
+  let runId = held?.run_id ?? prior?.run_id ?? "";
   const runJsonText = () =>
     JSON.stringify(
       {
@@ -1021,20 +1136,28 @@ async function reviewUnits(argv: string[], io: Io, env: Env, gateOpts: ReviewUni
   let heldTotalAfterPreflight: number | null = null;
   let preflightStateJournal: string | null = null;
   let preflightRecoveryPath: string | null = null;
+  let preflightRecoveryReconciled = false;
   let preflightPendingPath: string | null = null;
-  let startupLockFd: number | null = null;
   let preflightCapStopScope: string | undefined;
   let effectiveItemCap = cap;
   const effectiveCellCaps = new Map<string, number>();
   let effectiveRetryCap: number | null = cellItems?.retry ? Math.round(cellItems.retry.cap_usd * 1_000_000) : null;
 
   try {
+    if (enforceLivePreflight) {
+      startupLockFd = acquirePreflightStartupLock(env, out);
+      await recoverReviewPreflight(record, ledgerRef, out, env);
+    }
+    const recoveredFreshRunId =
+      held === null && prior === null
+        ? recoverFreshPreflightRunId(record, firstCellTarget ? firstCellTarget.item : item, out, env, firstCellTarget ? firstCellTarget.id : null)
+        : null;
+    if (!runId) {
+      runId = recoveredFreshRunId ?? newRunId("review-units");
+    }
+
     // Enforce non-bypassable Check A + metered Check B before any image check, unit build, or Docker rig on live >= $100 waves.
-    if (upstream === null) {
-      const cellCapMicros = cellItems ? sumCellItemsCapMicros(cellItems) : null;
-      if (shouldEnforcePreflightGate({ budgetCapMicros: cellItems ? cellCapMicros : cap })) {
-        startupLockFd = acquirePreflightStartupLock(env, out);
-        await recoverReviewPreflight(record, ledgerRef, out, env);
+    if (enforceLivePreflight) {
         const cellEntries: Array<{ id: string; item: string; runId: string; capMicros: number }> = cellItems
           ? orderedArms.flatMap((a) =>
               modelsOf(a.name).map((m) => {
@@ -1131,11 +1254,16 @@ async function reviewUnits(argv: string[], io: Io, env: Env, gateOpts: ReviewUni
                   "lease " + held.lease_id + " is " + localHeld.state + " in the local ledger " + pfLocal.path + ", so it cannot fund preflight probes",
                 );
               }
-              if (JSON.stringify(localHeld.file) !== JSON.stringify(held)) {
+              if (!sameLeaseFile(localHeld.file, held)) {
                 throw new LedgerError(
                   "E_INTERNAL",
                   "the local ledger " + pfLocal.path + " holds a different lease record for " + held.lease_id,
                 );
+              }
+              const priorStop = pfLocal.stagedStop(held.lease_id);
+              if (priorStop !== undefined) {
+                io.err("CAP_STOP review-units: lease " + held.lease_id + " already hit a cap stop (scope " + priorStop + "); a cap stop is not retried");
+                return CAP_STOP_EXIT;
               }
               leaseId = held.lease_id;
               preflightOwnedLease = false;
@@ -1157,14 +1285,13 @@ async function reviewUnits(argv: string[], io: Io, env: Env, gateOpts: ReviewUni
                 targetCap = effectiveItemCap!;
               }
 
-              // Record a preflight-only pending-run marker under stateRoot (deleted when dockerRig starts) and
-              // bind the lease holder to the canonical --out path so failed fresh preflight / pre-rig failures
-              // leave --out untouched while retries recover run_id and finished runs remain E_ITEM_BOUND.
-              const stateDir = preflightStateDir(env, out);
-              const pendingFile = join(stateDir, PREFLIGHT_PENDING_RUN_FILE);
+              // Record a preflight-only pending-run marker keyed by (item, cell) under stateRoot (deleted when
+              // dockerRig starts) and bind the lease holder to the canonical --out path so failed fresh preflight /
+              // pre-rig failures leave --out untouched while retries recover run_id and finished runs remain E_ITEM_BOUND.
+              const pendingFile = pendingRunMarkerPath(env, out, targetItem, targetCellId);
               let wrotePending = false;
-              if (prior === null && !existsSync(pendingFile)) {
-                mkdirSync(stateDir, { recursive: true });
+              if (prior === null && (recoveredFreshRunId === null || !existsSync(pendingFile))) {
+                mkdirSync(dirname(pendingFile), { recursive: true });
                 const pending: PreflightPendingRun = {
                   schema: 1,
                   run_id: runId,
@@ -1288,6 +1415,7 @@ async function reviewUnits(argv: string[], io: Io, env: Env, gateOpts: ReviewUni
               } else if (held !== null && stopScope) {
                 pfLocal.stageStop(leaseId, stopScope);
               }
+              preflightRecoveryReconciled = true;
               if (preflightRecoveryPath) {
                 rmSync(preflightRecoveryPath, { force: true });
                 preflightRecoveryPath = null;
@@ -1306,6 +1434,7 @@ async function reviewUnits(argv: string[], io: Io, env: Env, gateOpts: ReviewUni
             if (pfJournal && existsSync(pfJournal)) {
               await reconcileJournal(pfJournal, pfLocal);
             }
+            preflightRecoveryReconciled = true;
             const summary = gateReport.providers?.metering ?? null;
             preflightCommittedMicros = (summary?.spentMicros ?? 0) + (summary?.unknownMicros ?? 0);
             if (held) {
@@ -1316,7 +1445,6 @@ async function reviewUnits(argv: string[], io: Io, env: Env, gateOpts: ReviewUni
           }
         }
       }
-    }
 
     const state = stateRoot(env);
     const docker = env.GSTACK_EVALS_DOCKER_BIN || "docker";
@@ -1468,47 +1596,68 @@ async function reviewUnits(argv: string[], io: Io, env: Env, gateOpts: ReviewUni
       guarded = held ? await guardedRig(build) : null;
       if (guarded?.terminated) {
         await guarded.terminated;
+        guarded.release();
         cleanPreparedTrees();
         return 143;
       }
       used = guarded?.rig ?? (cellItems ? await cellRig(cellItems) : build());
-      preflightOwnedLease = false;
-      if (preflightPendingPath) {
-        rmSync(preflightPendingPath, { force: true });
-        preflightPendingPath = null;
-      }
-      if (preflightRecoveryPath) {
-        rmSync(preflightRecoveryPath, { force: true });
-        preflightRecoveryPath = null;
-      }
     } catch (e) {
+      guarded?.release();
       cleanPreparedTrees();
       throw e;
     }
+    preflightOwnedLease = false;
     const runCap = cap === null ? null : Math.max(0, held ? cap - (heldTotalAfterPreflight ?? preflightCommittedMicros) : effectiveItemCap! - preflightCommittedMicros);
     let run: Awaited<ReturnType<typeof runReviewUnits>>;
     try {
-      run = await runReviewUnits({ host, ...(codexArms ? { codex: codexArms } : {}), suite: { id: suite.id, sha256: loaded.sha256, sealed: suite.sealed, sealedCatalogs, ...(bound ?? {}) }, units: prepared, arms, models, passes, parallel, timeoutS, cap: runCap, allowanceMicros: allowance, runId, out, date, policy: policy as LoadedPolicy, keyBase: { image_digest: used.imageDigest, recipe: recipeHash(recipeInputs()), host_version: null, adapter_sha256: adapterSha256(host), isolation: "docker" }, journal: used.recovery?.journal ?? null, reuse: reuseJournal, repair: flags.has("--repair"), ...(severityMap ? { severityMap } : {}), ...(lens ? { plan: { lens: ceo ? CEO_LENS : lens } } : {}), ...(armModels.size ? { armModels: Object.fromEntries(armModels) } : {}), maxTurns, backgroundWaitS, ...(sessionKind ? { sessionKind: "unattended" as const } : {}), ...(orderSeed !== null ? { order: { seed: orderSeed } } : {}), ...(cellItems ? { cellAllowances: Object.fromEntries(Object.entries(cellItems.cells).map(([id, c]) => [id, Math.round(c.allowance_usd * 1_000_000)])), cellCaps: Object.fromEntries(Object.entries(cellItems.cells).map(([id, c]) => { const baseCap = effectiveCellCaps.get(id) ?? Math.round(c.cap_usd * 1_000_000); return [id, id === preflightCellId ? Math.max(0, baseCap - preflightCommittedMicros) : baseCap]; })), ...(cellItems.retry ? { rerun: { cap: effectiveRetryCap ?? Math.round(cellItems.retry.cap_usd * 1_000_000) } } : {}) } : {}), ...(voiceCli !== null ? { keepSessions: true } : {}), ...(readerMap && "map" in readerMap ? { readers: { map: readerMap.map, sha256: readerMap.sha256 } } : {}), ...(capStops ? { capStops: true } : {}), ...(allowCoverageGaps ? { allowCoverageGaps: true } : {}), ...(noRetainTrees ? { cleanUnitTrees: true } : {}), env }, used, (line) => io.err(line));
+      if (preflightPendingPath) {
+        try {
+          rmSync(preflightPendingPath, { force: true });
+        } catch {
+          // Best-effort marker cleanup; rig already owns the lease and run.json exists.
+        }
+        preflightPendingPath = null;
+      }
+      if (preflightRecoveryPath) {
+        try {
+          rmSync(preflightRecoveryPath, { force: true });
+        } catch {
+          // Best-effort marker cleanup; rig already owns the lease.
+        }
+        preflightRecoveryPath = null;
+      }
+      run = await runReviewUnits({ host, ...(codexArms ? { codex: codexArms } : {}), suite: { id: suite.id, sha256: loaded.sha256, sealed: suite.sealed, sealedCatalogs, ...(bound ?? {}) }, units: prepared, arms, models, passes, parallel, timeoutS, cap: runCap, allowanceMicros: allowance, runId, out, date, policy: policy as LoadedPolicy, keyBase: { image_digest: used.imageDigest, recipe: recipeHash(recipeInputs()), host_version: null, adapter_sha256: adapterSha256(host), isolation: "docker" }, journal: used.recovery?.journal ?? null, reuse: reuseJournal, repair: flags.has("--repair"), ...(severityMap ? { severityMap } : {}), ...(lens ? { plan: { lens: ceo ? CEO_LENS : lens } } : {}), ...(armModels.size ? { armModels: Object.fromEntries(armModels) } : {}), maxTurns, backgroundWaitS, ...(sessionKind ? { sessionKind: "unattended" as const } : {}), ...(orderSeed !== null ? { order: { seed: orderSeed } } : {}), ...(cellItems ? { cellAllowances: Object.fromEntries(Object.entries(cellItems.cells).map(([id, c]) => [id, Math.round(c.allowance_usd * 1_000_000)])), cellCaps: Object.fromEntries(Object.entries(cellItems.cells).map(([id, c]) => { const baseCap = effectiveCellCaps.get(id) ?? Math.round(c.cap_usd * 1_000_000); return [id, id === preflightCellId ? Math.max(0, baseCap - preflightCommittedMicros) : baseCap]; })), ...(cellItems.retry ? { rerun: { cap: effectiveRetryCap ?? Math.round(cellItems.retry.cap_usd * 1_000_000) } } : {}) } : {}), ...(voiceCli !== null ? { keepSessions: true } : {}), ...(readerMap && "map" in readerMap ? { readers: { map: readerMap.map, sha256: readerMap.sha256 } } : {}), ...(capStops ? { capStops: true } : {}), ...(preflightCommittedMicros > 0 ? { preflightTrimmedCap: true } : {}), ...(allowCoverageGaps ? { allowCoverageGaps: true } : {}), ...(noRetainTrees ? { cleanUnitTrees: true } : {}), env }, used, (line) => io.err(line));
     } finally {
-      const closed = await used.close();
-      guarded?.release();
-      io.out("lease " + closed.lease_id + " settled: " + usd(closed.committed) + " committed, " + closed.unknown + " unknown calls");
+      try {
+        const closed = await used.close();
+        io.out("lease " + closed.lease_id + " settled: " + usd(closed.committed) + " committed, " + closed.unknown + " unknown calls");
+      } finally {
+        guarded?.release();
+      }
     }
     for (const s of run.stale) io.err(s.code + " " + s.message + "\n  fix: " + s.fix);
     for (const [id, counts] of Object.entries(run.outcomes)) io.out(id + ": " + Object.entries(counts).map(([k, v]) => k + " " + v).join(", "));
     io.out("spent " + usd(run.spent) + "; arms under " + join(out, "arms"));
     return reviewUnitsExit(run, held !== null);
   } finally {
+    let recoveryClearable = !preflightOwnedLease && preflightRecoveryReconciled;
     if (preflightOwnedLease && preflightLeaseId) {
       try {
-        settleReviewLeaseIfNeeded(record, ledgerRef, preflightLeaseId, preflightCapStopScope);
+        const settled = settleReviewLeaseIfNeeded(record, ledgerRef, preflightLeaseId, preflightCapStopScope);
+        if (settled.confirmedClosed) {
+          preflightOwnedLease = false;
+          recoveryClearable = true;
+        }
       } catch {
-        // Best-effort cleanup; original error (if any) must not be masked.
+        // Leave preflightRecoveryPath on disk so the next retry reconciles and settles the open lease cleanly.
       }
-      preflightOwnedLease = false;
     }
-    if (preflightRecoveryPath) {
-      rmSync(preflightRecoveryPath, { force: true });
+    if (recoveryClearable && preflightRecoveryPath) {
+      try {
+        rmSync(preflightRecoveryPath, { force: true });
+      } catch {
+        // Best-effort cleanup.
+      }
       preflightRecoveryPath = null;
     }
     if (startupLockFd !== null) {

@@ -211,6 +211,8 @@ export interface ReviewRunInput {
   readers?: { map: ReaderMap; sha256: string };
   /** Record code sessions' cap stops as turn_cap and allowance_stop, scored against their own arm; unset, today's records. */
   capStops?: boolean;
+  /** True when metered live preflight debited the run cap before session 1, allowing paired rounds to narrow down to one group instead of stopping early on an exact-sized cap. */
+  preflightTrimmedCap?: boolean;
   /** Code units only: record coverage gaps in arm.json and log GAPS without pushing E_COVERAGE_GAP to stops, so callers like compare keep completed sessions instead of discarding the grid. */
   allowCoverageGaps?: boolean;
   /** The most idle time, in seconds, a session may wait on its background work; BACKGROUND_WAIT_MS / 1000 when unset. Always passed to the driver. */
@@ -864,7 +866,7 @@ export async function runReviewUnits(o: ReviewRunInput, rig: HostRig, log: (line
   const taskOf = (arm: ReviewArm, unit: PreparedUnit): ContractTask => ({ id: unit.task, prompt: pv ? pvPrompt(pv.family, arm.name, pv.fallback) : ceo ? ceoRunPrompt(arm.name as CeoRunArm) : plan ? planToldPrompt(arm.told as PlanArm, plan.lens as PlanLens, arm.toldPrefix) : toldPrompt(arm.told as ToldArm, unit.base_branch, arm.toldPrefix, unit.pr_text) });
   const planKey = (arm: ReviewArm) => (plan ? { plan: { lens: plan.lens, rec_user_sha256: pv ? pvRecUser(pv.family).sha256 : REC_USER_SHA256, preferences_sha256: prefs.has(arm.name) ? createHash("sha256").update(prefs.get(arm.name)!).digest("hex") : null } } : {});
   const keyOf = (model: string, arm: ReviewArm, unit: PreparedUnit): SessionKey =>
-    sessionKey({ ...o.keyBase, arm_tree: armTree(rig, arm.name, model), task: { ...taskOf(arm, unit), told_sha256: pv ? PV_TEMPLATE_SHA256 : ceo ? CEO_TEMPLATE_SHA256 : toldSha, unit: unit.unit.id, head: unit.unit.head, merge_base: unit.merge_base, ...(unit.pr_text !== undefined ? { pr_sha256: sha256(unit.pr_text) } : {}), ...planKey(arm), ...(arm.systemPrompt && arm.systemPrompt !== "sdk-default" ? { system_prompt: arm.systemPrompt } : {}), ...(o.maxTurns && o.maxTurns !== MAX_TURNS ? { max_turns: o.maxTurns } : {}), ...(!plan && capStops ? { cap_stops: true } : {}), ...(ceo || pv ? { allowance_micros: allowance(model) } : capStops && (o.allowanceMicros ?? null) !== null ? { allowance_micros: o.allowanceMicros } : {}), ...(arm.sessionKind ?? o.sessionKind ? { session_kind: arm.sessionKind ?? o.sessionKind } : {}), ...(ceo && arm.name === ENFORCED_ARM ? { skill_gates: GATE_KEY } : {}), ...(pv && arm.name === PV_GATE_ARM ? { skill_gates: PV_GATE_KEY } : {}), ...(o.backgroundWaitS !== undefined && o.backgroundWaitS * 1000 !== BACKGROUND_WAIT_MS ? { background_wait_s: o.backgroundWaitS } : {}), ...(codexArm(arm.name) ? { codex: { bin: o.codex!.bin, effort: codexArm(arm.name)!.effort, hook_trust: codexArm(arm.name)!.hook_trust, settings: resolveCodexSettings({ model, bin: o.codex!.bin ?? undefined, settings: codexArm(arm.name)!.settings, ...(isPlainCodexArm(arm) ? { disableProjectDocs: true } : {}) }), switches: codexArm(arm.name)!.switches, ...(isPlainCodexArm(arm) ? { plain_instruction_strip: true } : {}) } } : {}) }, sidecar_entry: null, fixture_tree: unit.tree_sha256, verifier: pv ? PV_PARSER_SHA256 + "+" + CAPPED_PARSER_SHA256 + "+" + READERS_SHA256 : ceo ? CEO_PARSER_SHA256 + "+" + CAPPED_PARSER_SHA256 + "+" + READERS_SHA256 : plan ? PLAN_PARSER_SHA256 : PARSER_SHA256 + "+" + CAPPED_PARSER_SHA256 + "+" + READERS_SHA256 + "+" + HELD_PARSER_SHA256, model, timeout_s: o.timeoutS, env_values: ceo || pv ? envValuesHash(Object.keys(CEO_CONTEXT_ENV), CEO_CONTEXT_ENV) : envValuesHash([], env), policy: o.policy.sha256 });
+    sessionKey({ ...o.keyBase, arm_tree: armTree(rig, arm.name, model), task: { ...taskOf(arm, unit), told_sha256: pv ? PV_TEMPLATE_SHA256 : ceo ? CEO_TEMPLATE_SHA256 : toldSha, unit: unit.unit.id, head: unit.unit.head, merge_base: unit.merge_base, ...(unit.pr_text !== undefined ? { pr_sha256: sha256(unit.pr_text) } : {}), ...planKey(arm), ...(arm.systemPrompt && arm.systemPrompt !== "sdk-default" ? { system_prompt: arm.systemPrompt } : {}), ...(o.maxTurns && o.maxTurns !== MAX_TURNS ? { max_turns: o.maxTurns } : {}), ...(!plan && capStops ? { cap_stops: true } : {}), ...(ceo || pv ? { allowance_micros: allowance(model) } : capStops && ((o.allowanceMicros ?? null) !== null || (o.cellAllowances && o.cellAllowances[armId(arm.name, model)] !== undefined)) ? { allowance_micros: allowanceOf(arm.name, model) } : {}), ...(arm.sessionKind ?? o.sessionKind ? { session_kind: arm.sessionKind ?? o.sessionKind } : {}), ...(ceo && arm.name === ENFORCED_ARM ? { skill_gates: GATE_KEY } : {}), ...(pv && arm.name === PV_GATE_ARM ? { skill_gates: PV_GATE_KEY } : {}), ...(o.backgroundWaitS !== undefined && o.backgroundWaitS * 1000 !== BACKGROUND_WAIT_MS ? { background_wait_s: o.backgroundWaitS } : {}), ...(codexArm(arm.name) ? { codex: { bin: o.codex!.bin, effort: codexArm(arm.name)!.effort, hook_trust: codexArm(arm.name)!.hook_trust, settings: resolveCodexSettings({ model, bin: o.codex!.bin ?? undefined, settings: codexArm(arm.name)!.settings, ...(isPlainCodexArm(arm) ? { disableProjectDocs: true } : {}) }), switches: codexArm(arm.name)!.switches, ...(isPlainCodexArm(arm) ? { plain_instruction_strip: true } : {}) } } : {}) }, sidecar_entry: null, fixture_tree: unit.tree_sha256, verifier: pv ? PV_PARSER_SHA256 + "+" + CAPPED_PARSER_SHA256 + "+" + READERS_SHA256 : ceo ? CEO_PARSER_SHA256 + "+" + CAPPED_PARSER_SHA256 + "+" + READERS_SHA256 : plan ? PLAN_PARSER_SHA256 : PARSER_SHA256 + "+" + CAPPED_PARSER_SHA256 + "+" + READERS_SHA256 + "+" + HELD_PARSER_SHA256, model, timeout_s: o.timeoutS, env_values: ceo || pv ? envValuesHash(Object.keys(CEO_CONTEXT_ENV), CEO_CONTEXT_ENV) : envValuesHash([], env), policy: o.policy.sha256 });
 
   const groups: Planned[][] = [];
   if (o.order) {
@@ -1064,9 +1066,11 @@ export async function runReviewUnits(o: ReviewRunInput, rig: HostRig, log: (line
     };
     let take = Math.min(per, groups.length - i);
     let batch = batchFor(take);
-    while (take > 1 && batch.fresh.length > 0 && ((o.cap !== null && spent + batch.worst > o.cap) || batch.over.length > 0)) {
-      take--;
-      batch = batchFor(take);
+    if (o.preflightTrimmedCap) {
+      while (take > 1 && batch.fresh.length > 0 && ((o.cap !== null && spent + batch.worst > o.cap) || batch.over.length > 0)) {
+        take--;
+        batch = batchFor(take);
+      }
     }
     const { fresh, worst, over } = batch;
     if (!fresh.length) {

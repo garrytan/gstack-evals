@@ -155,7 +155,7 @@ Every default keeps a frozen preregistration's run as it was: same options, same
   concurrent call that fits the slot's remaining settled allowance waits for an in-flight reservation on that slot to
   settle instead of failing transiently, while real allowance exhaustion still returns 402 E_ALLOWANCE immediately and
   a wait timeout while in-flight calls still hold the allowance returns 504 UPSTREAM without counting as an allowance
-  stop. Off by default; recorded in `run.json` and checked on `--resume` (legacy runs predating `cap_stops` tracking must start in a new `--out`).
+  stop. Off by default; recorded in `run.json` and checked on `--resume`.
 - `--no-voice`, host claude only: turns off the Codex second-model voice so Claude Code code-unit arms run without
   binding a second provider or requiring OPENAI_API_KEY; recorded in `run.json`.
 - `--allow-coverage-gaps`, code units only: records coverage gaps in `arm.json` without adding `E_COVERAGE_GAP` to
@@ -170,7 +170,7 @@ Every default keeps a frozen preregistration's run as it was: same options, same
   its transitively referenced cross-skill/docs/scripts/lib/bin files, host hooks, and core harness bins (removing
   `.git/`, tests, `*.tmpl`, changelogs, and unrelated skills). Off by default so frozen runs keep identical `arm_tree`
   session keys; recorded in `run.json`, checked on `--resume`, and refused alongside `--render`.
-- `--cap-stops`, code units only: cap stops (below). Off by default.
+- `--cap-stops`, code units only: cap stops (below). Off by default; recorded in `run.json` and checked on `--resume` (legacy `--cap-stops` runs predating `cap_stops` tracking must start in a new `--out`).
 - `--arm-voice <arm>=<model>`, repeatable, on a gstack stack arm, host claude and code units: the arm's second-model
   voice in every cell, in place of the default (gpt-6.1-sol in an Opus cell, none in any other). The voice needs an
   openai or openrouter route in the policy. Each voice changes the cell tree, so each cell keys apart.
@@ -213,7 +213,7 @@ R48 follow-ups prereg, section 3.6, and a review note on #119.
   parser_sha256 is capped.ts's (the read rule), and diagnostics names each session with its settled metered spend. In
   such a run the session key's verifier is the findings parser's sha256, capped.ts's and readers.ts's (whose
   readTranscript feeds the read rule), so a change to any of them refuses its cached cells; cap_stops always joins the
-  session key (regardless of --allowance), and any explicit allowance joins the key too. A run without `--cap-stops`, whatever its `--max-turns` and `--allowance`, and every plan unit of `--plan ceo`,
+  session key (regardless of --allowance), and any explicit allowance (including per-cell allowances under `--cell-items`) joins the key too. When metered live preflight debits an exact-sized run cap before session 1, the loop narrows paired round width down to one group so the first round can still run without dropping arm pairing. A run without `--cap-stops`, whatever its `--max-turns` and `--allowance`, and every plan unit of `--plan ceo`,
   keeps today's records and keys: the turn cap ends a session as completed, and the allowance as a missing cell
   (E_ALLOWANCE). A `--plan ceo-outcome` run always runs cap stops, with or without the flag (see CEO outcome units).
 - The allowance binds worst-case committed spend, including the reservations of calls still in flight, so a session that

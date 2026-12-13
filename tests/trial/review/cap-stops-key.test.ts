@@ -443,6 +443,7 @@ describe("review-units --cap-stops session key and run metadata", () => {
         journal: null,
         maxTurns: 60,
         backgroundWaitS: 3600,
+        preflightTrimmedCap: true,
         env: {},
       },
       rig,
@@ -450,5 +451,125 @@ describe("review-units --cap-stops session key and run metadata", () => {
     expect(res.stops).toEqual([]);
     expect(ran).toBe(4);
     expect(maxInFlight).toBe(2);
+
+    // Without preflightTrimmedCap, non-preflight runs keep the frozen round-width stop rule unchanged.
+    const outFrozen = join(root, "out-frozen");
+    ran = 0;
+    const frozenRes = await runReviewUnits(
+      {
+        host: "claude",
+        suite: { id: "shrink-suite", sha256: "0".repeat(64) },
+        units: [u1, u2],
+        arms: [
+          { name: "none", told: "none" },
+          { name: "gstack", told: "none" },
+        ],
+        models: ["claude-opus-5-5"],
+        passes: 1,
+        parallel: 4,
+        timeoutS: 60,
+        cap: 100_000_000 - 444,
+        allowanceMicros: 25_000_000,
+        runId: "frozen-run",
+        out: outFrozen,
+        date: "2026-12-13",
+        policy,
+        keyBase: { image_digest: "img", recipe: "r", host_version: null, adapter_sha256: "a", isolation: "docker" },
+        journal: null,
+        maxTurns: 60,
+        backgroundWaitS: 3600,
+        env: {},
+      },
+      rig,
+    );
+    expect(frozenRes.stops.some((s) => s.code === "CAP_STOP")).toBe(true);
+    expect(ran).toBe(0);
+  });
+
+  test("--cap-stops with per-cell cellAllowances keys allowance_micros and rejects changed cell allowance with E_CACHE_STALE", async () => {
+    const root = tmp("gse-cap-stops-cell-allow-");
+    const u1 = minimalUnit(join(root, "u1"));
+    const policy = loadPolicy(DEFAULT_POLICY);
+    if (!("policy" in policy)) throw new Error("bad policy");
+    const baseRig = stubCapRig(() => {});
+    const rig: HostRig = {
+      ...baseRig,
+      driver: (() => ({
+        env: {},
+        run: async () => ({
+          termination: { kind: "completed" as const },
+          turns: ['```json\n[]\n```'],
+          wall_ms: 1,
+          usage: null,
+          transcript_ref: null,
+          host_meta: null,
+          text: "",
+          opened: [],
+          files_read: [],
+          asked: [],
+          cost_micros: null,
+          provider_stop: null,
+          session_id: null,
+        }),
+      })) as unknown as HostRig["driver"],
+    };
+    const out = join(root, "out");
+    const first = await runReviewUnits(
+      {
+        host: "claude",
+        suite: { id: "cell-allow-suite", sha256: "0".repeat(64) },
+        units: [u1],
+        arms: [{ name: "none", told: "none" }],
+        models: ["claude-opus-5-5"],
+        passes: 1,
+        parallel: 1,
+        timeoutS: 60,
+        cap: null,
+        allowanceMicros: null,
+        cellAllowances: { "none-opus": 12_000_000 },
+        capStops: true,
+        runId: "cell-allow-1",
+        out,
+        date: "2026-12-13",
+        policy,
+        keyBase: { image_digest: "img", recipe: "r", host_version: null, adapter_sha256: "a", isolation: "docker" },
+        journal: null,
+        maxTurns: 60,
+        backgroundWaitS: 3600,
+        env: {},
+      },
+      rig,
+    );
+    expect(first.stale).toEqual([]);
+    const reuse = readReviewJournal(out);
+    const second = await runReviewUnits(
+      {
+        host: "claude",
+        suite: { id: "cell-allow-suite", sha256: "0".repeat(64) },
+        units: [u1],
+        arms: [{ name: "none", told: "none" }],
+        models: ["claude-opus-5-5"],
+        passes: 1,
+        parallel: 1,
+        timeoutS: 60,
+        cap: null,
+        allowanceMicros: null,
+        cellAllowances: { "none-opus": 15_000_000 },
+        capStops: true,
+        runId: "cell-allow-1",
+        out,
+        date: "2026-12-13",
+        policy,
+        keyBase: { image_digest: "img", recipe: "r", host_version: null, adapter_sha256: "a", isolation: "docker" },
+        journal: null,
+        reuse,
+        maxTurns: 60,
+        backgroundWaitS: 3600,
+        env: {},
+      },
+      rig,
+    );
+    expect(second.stale.length).toBeGreaterThan(0);
+    expect(second.stale[0]!.code).toBe("E_CACHE_STALE");
   });
 });

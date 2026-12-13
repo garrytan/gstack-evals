@@ -15,7 +15,7 @@ import { TOLD_SHA256 } from "../../../src/trial/review/told.ts";
 // GIT_AUTHOR_DATE=2026-11-02T00:00:00Z GIT_COMMITTER_DATE=2026-11-02T00:00:00Z bun test ./tests/trial/review/told-capture.ts
 
 interface Session { arm: string; model: string; driver: { skill: { name: string; roots: string[]; home: string } | null }; prompt_sha256: string; termination: unknown; turns: number; parse: string; key: Record<string, string> }
-interface Config { exit: number; errors: string[]; rig: { skills: Record<string, string> }; run: { cap: number; capStops?: boolean }; sessions: Session[]; told: Record<string, unknown> }
+interface Config { exit: number; errors: string[]; rig: { skills: Record<string, string> }; run: { cap: number; capStops?: boolean; preflightTrimmedCap?: boolean }; sessions: Session[]; told: Record<string, unknown> }
 interface Capture { prompts: Record<string, string>; configs: Record<string, Config> }
 
 const GOLDEN = join(REPO_ROOT, "tests", "trial", "review", "fixtures", "told-identity-176fdc7.json");
@@ -53,6 +53,8 @@ describe("R56-1: review-units through the real command (keyless)", () => {
       for (const session of expected.sessions) delete session.key.judge_model;
       expect(actual.run.cap).toBeLessThan(expected.run.cap);
       expect(actual.run.cap).toBeGreaterThan(expected.run.cap - 10_000);
+      expect(actual.run.preflightTrimmedCap).toBe(true);
+      delete actual.run.preflightTrimmedCap;
       actual.run.cap = expected.run.cap;
       if (expected.run.capStops) {
         for (let i = 0; i < expected.sessions.length; i++) {

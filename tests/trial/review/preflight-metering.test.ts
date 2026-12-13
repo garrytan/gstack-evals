@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { machineId, openLease, recordApproval, settleLease } from "../../../src/runner/ledger/ledger.ts";
@@ -10,7 +10,7 @@ import { CAP_STOP_EXIT } from "../../../src/runner/spend.ts";
 import { REPO_ROOT } from "../../../src/cli.ts";
 import { removeTree } from "../../../src/trial/cleanup.ts";
 import { cellRunId } from "../../../src/trial/review/cell-rigs.ts";
-import { main as reviewUnitsMain, preflightStateDir, recoverFreshPreflightRunId } from "../../../src/trial/review/cli.ts";
+import { main as reviewUnitsMain, pendingRunMarkerPath, preflightStateDir, recoverFreshPreflightRunId } from "../../../src/trial/review/cli.ts";
 
 const dirs: string[] = [];
 const tmp = (prefix: string) => {
@@ -881,7 +881,7 @@ describe("review-units metered live preflight probes", () => {
       local.close();
     }
     writeFileSync(
-      join(stDir, "pending-run.json"),
+      pendingRunMarkerPath(env, out, "ru-fresh-crash", null),
       JSON.stringify({ schema: 1, run_id: "ru-fresh-crash-1", out, item: "ru-fresh-crash", cell_id: null, machine_id: machineId(), created_at: new Date().toISOString() }) + "\n",
     );
     writeFileSync(
@@ -930,7 +930,7 @@ describe("review-units metered live preflight probes", () => {
 
     // 3. Once dockerRig starts (deleting pending-run.json), deleting --out and launching fresh at the same path MUST fail E_ITEM_BOUND
     removeTree(out);
-    removeTree(join(stDir, "pending-run.json"));
+    removeTree(pendingRunMarkerPath(env, out, "ru-fresh-crash", null));
     let hijackCalls = 0;
     const hijackErrs: string[] = [];
     const hijackCode = await reviewUnitsMain(
@@ -1046,12 +1046,283 @@ describe("review-units metered live preflight probes", () => {
     const stDir = preflightStateDir(env, out);
     mkdirSync(stDir, { recursive: true });
     writeFileSync(
-      join(stDir, "pending-run.json"),
+      pendingRunMarkerPath(env, out, "cell-a", cellId),
       JSON.stringify({ schema: 1, run_id: parentRunId, out, item: "cell-a", cell_id: cellId, machine_id: machineId(), created_at: new Date().toISOString() }) + "\n",
     );
 
     expect(recoverFreshPreflightRunId(record, "cell-a", out, env, cellId)).toBe(parentRunId);
     expect(recoverFreshPreflightRunId(record, "cell-a", out, env, "none-opus")).toBeNull();
     expect(recoverFreshPreflightRunId(record, "cell-a", join(dir, "rival-out"), env, cellId)).toBeNull();
+  });
+
+  test("retrying a caller --lease after a preflight CAP_STOP returns CAP_STOP_EXIT (10) with zero upstream sends", async () => {
+    const dir = tmp("gse-ru-pf-lease-stop-retry-");
+    const record = join(dir, "record");
+    const ledger = join(dir, "ledger.sqlite");
+    const out = join(dir, "out");
+    recordApproval(record, { action: "init", item: "ru-held-stop", cap_micros: 120_000_000, quotes: [QUOTE], admission: "warn" });
+    const local = LocalLedger.open(ledger);
+    const held = openLease(record, local, { item: "ru-held-stop", run_id: "caller-stop-1", amount_micros: 120_000_000 });
+    const seed = await local.reserve({
+      idempotency_key: "seed-held:1",
+      lease_id: held.lease_id,
+      cell: { run_id: "caller-stop-1", model: "claude-opus-5-5", arm: "seed", task: "seed", trial: 1, attempt: 1, meter_id: "seed-held" },
+      max_micros: 119_998_500,
+    });
+    expect(seed.ok).toBe(true);
+    if (seed.ok) {
+      await local.settle(seed.reservation.reservation_id, {
+        kind: "spent",
+        spent_micros: 119_998_500,
+        usage: { input: 1, output: 1, reasoning: 0, cache_read: 0, cache_write: 0 },
+      });
+    }
+    local.close();
+
+    const env = stubEnv(join(dir, "state"));
+    const leaseArgs = [
+      "--suite",
+      "gsta167-14pr",
+      "--units",
+      "3593",
+      "--arms",
+      "none",
+      "gstack=garrytan/gstack@" + "a".repeat(40),
+      "--models",
+      "claude-opus-5-5",
+      "--source",
+      "garrytan/gstack=/nowhere",
+      "--record",
+      record,
+      "--ledger",
+      ledger,
+      "--lease",
+      held.lease_id,
+      "--out",
+      out,
+    ];
+    let firstCalls = 0;
+    const errs1: string[] = [];
+    const code1 = await reviewUnitsMain(
+      leaseArgs,
+      { out: () => {}, err: (s) => errs1.push(s) },
+      env,
+      {
+        preflightSelftest: mockOkSelftest,
+        preflightFetch: async () => {
+          firstCalls += 1;
+          return okAnthropic();
+        },
+      },
+    );
+    expect(code1).toBe(10);
+    expect(firstCalls).toBe(1);
+    expect(errs1.join("\n")).toMatch(/^CAP_STOP /);
+
+    let retryCalls = 0;
+    const errs2: string[] = [];
+    const code2 = await reviewUnitsMain(
+      leaseArgs,
+      { out: () => {}, err: (s) => errs2.push(s) },
+      env,
+      {
+        preflightSelftest: mockOkSelftest,
+        preflightFetch: async () => {
+          retryCalls += 1;
+          return okAnthropic();
+        },
+      },
+    );
+    expect(code2).toBe(10);
+    expect(retryCalls).toBe(0);
+    expect(errs2.join("\n")).toMatch(/^CAP_STOP /);
+  });
+
+  test("wrong --ledger during crash recovery preserves preflight-recovery.json so retry with the real ledger still settles", async () => {
+    const dir = tmp("gse-ru-pf-wrong-ledger-");
+    const record = join(dir, "record");
+    const realLedger = join(dir, "real.sqlite");
+    const wrongLedger = join(dir, "wrong.sqlite");
+    const out = join(dir, "out");
+    mkdirSync(join(out, "proxy"), { recursive: true });
+    writeFileSync(join(out, "run.json"), JSON.stringify({ run_id: "wl-run-1", max_turns: 60, session_kind: null, voice: false }) + "\n");
+    recordApproval(record, { action: "init", item: "ru-wl", cap_micros: 120_000_000, quotes: [QUOTE], admission: "warn" });
+
+    const local = LocalLedger.open(realLedger);
+    const opened = openLease(record, local, { item: "ru-wl", run_id: "wl-run-1", amount_micros: 120_000_000, holder: { dir: out, nonce: "wl" } });
+    local.close();
+
+    const recoveryFile = join(out, "preflight-recovery.json");
+    writeFileSync(
+      recoveryFile,
+      JSON.stringify({ schema: 1, lease_id: opened.lease_id, journal: join(out, "proxy", "preflight-journal.ndjson"), owned_lease: true, created_at: new Date().toISOString() }) + "\n",
+    );
+
+    const env = stubEnv(join(dir, "state"));
+    const wrongErrs: string[] = [];
+    const wrongCode = await reviewUnitsMain(
+      [
+        "--suite",
+        "gsta167-14pr",
+        "--units",
+        "3593",
+        "--arms",
+        "none",
+        "--models",
+        "claude-opus-5-5",
+        "--no-voice",
+        "--source",
+        "garrytan/gstack=/nowhere",
+        "--record",
+        record,
+        "--ledger",
+        wrongLedger,
+        "--item",
+        "ru-wl",
+        "--spend-cap",
+        "120",
+        "--out",
+        out,
+        "--resume",
+      ],
+      { out: () => {}, err: (s) => wrongErrs.push(s) },
+      env,
+      { preflightSelftest: mockOkSelftest, preflightFetch: async () => okAnthropic() },
+    );
+    expect(wrongCode).toBe(2);
+    expect(existsSync(recoveryFile)).toBe(true);
+
+    const okCode = await reviewUnitsMain(
+      [
+        "--suite",
+        "gsta167-14pr",
+        "--units",
+        "3593",
+        "--arms",
+        "none",
+        "--models",
+        "claude-opus-5-5",
+        "--no-voice",
+        "--source",
+        "garrytan/gstack=/nowhere",
+        "--record",
+        record,
+        "--ledger",
+        realLedger,
+        "--item",
+        "ru-wl",
+        "--spend-cap",
+        "120",
+        "--out",
+        out,
+        "--resume",
+      ],
+      { out: () => {}, err: () => {} },
+      env,
+      { preflightSelftest: mockOkSelftest, preflightFetch: async () => okAnthropic() },
+    );
+    expect(okCode).toBe(2);
+    expect(existsSync(recoveryFile)).toBe(false);
+    expect(readItem(record, "ru-wl").open).toBeNull();
+  });
+
+  test("failed fresh preflight on item A then item B at the same absent --out recovers item B cleanly without E_ITEM_BOUND", async () => {
+    const dir = tmp("gse-ru-pf-multi-item-");
+    const record = join(dir, "record");
+    const ledger = join(dir, "ledger.sqlite");
+    const out = join(dir, "out");
+    recordApproval(record, { action: "init", item: "item-a", cap_micros: 120_000_000, quotes: [QUOTE], admission: "warn" });
+    recordApproval(record, { action: "init", item: "item-b", cap_micros: 120_000_000, quotes: [QUOTE], admission: "warn" });
+    const env = stubEnv(join(dir, "state"));
+
+    const failOnSecond = async (input: string | URL | Request) => {
+      if (String(input).includes("anthropic.com")) return okAnthropic();
+      return new Response(JSON.stringify({ error: { message: "quota" } }), { status: 402, headers: { "content-type": "application/json" } });
+    };
+    const base = (itemName: string) => stackArgs({ record, ledger, out, item: itemName, spendCap: "120" });
+
+    expect(await reviewUnitsMain(base("item-a"), { out: () => {}, err: () => {} }, env, { preflightSelftest: mockOkSelftest, preflightFetch: failOnSecond })).toBe(2);
+    expect(existsSync(out)).toBe(false);
+
+    expect(await reviewUnitsMain(base("item-b"), { out: () => {}, err: () => {} }, env, { preflightSelftest: mockOkSelftest, preflightFetch: failOnSecond })).toBe(2);
+    expect(existsSync(out)).toBe(false);
+    const bRunId = readItem(record, "item-b").run_id;
+    expect(bRunId).toBeTruthy();
+
+    const errsRetry: string[] = [];
+    const retryCode = await reviewUnitsMain(base("item-b"), { out: () => {}, err: (s) => errsRetry.push(s) }, env, {
+      preflightSelftest: mockOkSelftest,
+      preflightFetch: async (input: string | URL | Request) => (String(input).includes("anthropic.com") ? okAnthropic() : okOpenAiResponses()),
+    });
+    expect(retryCode).toBe(2);
+    expect(errsRetry.join("\n")).not.toContain("E_ITEM_BOUND");
+    expect(readItem(record, "item-b").run_id).toBe(bRunId);
+  });
+
+  test("symlinked --out and different XDG_STATE_HOME still share the physical startup flock and refuse overlap with E_LEASE_UNSETTLED", async () => {
+    const dir = tmp("gse-ru-pf-sym-lock-");
+    const record = join(dir, "record");
+    const ledger = join(dir, "ledger.sqlite");
+    const realOut = join(dir, "real-out");
+    const linkOut = join(dir, "link-out");
+    mkdirSync(realOut, { recursive: true });
+    symlinkSync(realOut, linkOut);
+    writeFileSync(join(realOut, "run.json"), JSON.stringify({ run_id: "sym-run-1", max_turns: 60, session_kind: null, voice: false }) + "\n");
+    recordApproval(record, { action: "init", item: "ru-sym", cap_micros: 120_000_000, quotes: [QUOTE], admission: "warn" });
+
+    let releaseFirst!: () => void;
+    const holdFirst = new Promise<void>((r) => {
+      releaseFirst = r;
+    });
+    let enteredFirst!: () => void;
+    const atFirst = new Promise<void>((r) => {
+      enteredFirst = r;
+    });
+
+    const argsFor = (targetOut: string) => [
+      "--suite",
+      "gsta167-14pr",
+      "--units",
+      "3593",
+      "--arms",
+      "none",
+      "--models",
+      "claude-opus-5-5",
+      "--no-voice",
+      "--source",
+      "garrytan/gstack=/nowhere",
+      "--record",
+      record,
+      "--ledger",
+      ledger,
+      "--item",
+      "ru-sym",
+      "--spend-cap",
+      "120",
+      "--out",
+      targetOut,
+      "--resume",
+    ];
+
+    const p1 = reviewUnitsMain(argsFor(realOut), { out: () => {}, err: () => {} }, stubEnv(join(dir, "state-1")), {
+      preflightSelftest: mockOkSelftest,
+      preflightFetch: async () => {
+        enteredFirst();
+        await holdFirst;
+        return okAnthropic();
+      },
+    });
+    await atFirst;
+
+    const errs2: string[] = [];
+    const code2 = await reviewUnitsMain(argsFor(linkOut), { out: () => {}, err: (s) => errs2.push(s) }, stubEnv(join(dir, "state-2")), {
+      preflightSelftest: mockOkSelftest,
+      preflightFetch: async () => okAnthropic(),
+    });
+    releaseFirst();
+    await p1;
+
+    expect(code2).toBe(2);
+    expect(errs2.join("\n")).toMatch(/^E_LEASE_UNSETTLED /);
   });
 });
