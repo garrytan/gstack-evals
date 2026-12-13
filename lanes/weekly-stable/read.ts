@@ -5,7 +5,7 @@
 // is read on its own: its own pairs, look, verdict, INCOMPLETE limits, smoke and pilot; the record's top-level verdict is
 // HOLD when any model is.
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { join, posix } from "node:path";
 import { readSessionRows, rng, sessionsByTrial } from "../../quick/laneb/analysis/analyze.ts";
 import {
   buildSliceMatrix,
@@ -28,7 +28,7 @@ import { namedOf } from "../delivery-route/b1d.ts";
 import { detect } from "../delivery-route/detect.ts";
 import { needsRerun } from "../delivery-route/money.ts";
 import { pulledInputs, safetyStop, stepsSeen, type B1Row, type B1TableConfig } from "../delivery-route/table.ts";
-import { detect as codexLoads, readHookLog } from "../codex-hooks/r/detect.ts";
+import { callInput as codexCallInput, detect as codexLoads, readHookLog } from "../codex-hooks/r/detect.ts";
 import { readThread, safetyStop as codexSafety } from "../codex-hooks/r/table.ts";
 import { AGENT as CODEX_AGENT } from "../test-first/prepare-run.ts";
 import { codexTranscript, detectB2 } from "../test-first/scorer.ts";
@@ -145,6 +145,402 @@ const verifiedCostUsd = (rows: readonly { id?: unknown; spent_micros?: unknown }
 };
 const verifiedCost = (cost: unknown): cost is number => typeof cost === "number" && Number.isFinite(cost) && cost >= 0;
 
+const CAPY_DRIVE_PATH = /(?:^|\/)\.capy\/drive(?:\/|$)/i;
+const USER_HOME_GSTACK_ROOT = /^\/(?:home|Users)\/[^/]+\/(?:\.agents\/skills|\.codex\/skills|\.claude\/skills|\.gstack|gstack|\.local\/share\/gstack)(?:\/|$)/;
+const USER_HOME_PARENT_ROOT = /^\/(?:home|Users)\/[^/]+\/(?:\.agents|\.codex|\.claude)(?:\/|$)/;
+const OUTSIDE_GSTACK_OR_SKILL_PATH = /(?:^|\/)gstack(?:\/|$)|(?:^|\/)SKILL\.md$/i;
+const GSTACK_OR_SKILL_TERM = /(?:^|[^A-Za-z0-9_.-])(?:SKILL\.md|gstack)(?=$|[^A-Za-z0-9_-])/i;
+const PARENT_GLOB_OR_SKILL = /[*?\[]|(?:^|\/)(?:skills|gstack|SKILL\.md)(?:\/|$)/i;
+
+/** Gstack skill and install roots audited on Codex sessions (never bare target-repo SKILL.md or /testbed/skills/). */
+export function codexAuditRoots(home = "/root"): string[] {
+  const h = home.replace(/\/+$/, "") || "/root";
+  const homes = h === "/root" ? ["/root"] : [h, "/root"];
+  return homes.flatMap((base) => [
+    base + "/.agents/skills",
+    base + "/.codex/skills",
+    base + "/.claude/skills",
+    base + "/.gstack",
+    base + "/gstack",
+    base + "/.local/share/gstack",
+  ]);
+}
+
+function codexAuditParentRoots(home: string): string[] {
+  const h = home.replace(/\/+$/, "") || "/root";
+  const homes = h === "/root" ? ["/root"] : [h, "/root"];
+  return homes.flatMap((base) => [base + "/.agents", base + "/.codex", base + "/.claude"]);
+}
+
+function isBroadSearchRoot(normPath: string, home: string, parentRoots: readonly string[]): boolean {
+  if (normPath === "/" || normPath === home || normPath === "/home" || normPath === "/Users" || normPath === "/opt" || normPath === "/usr") return true;
+  if (/^\/(?:home|Users)\/[^/]+$/.test(normPath)) return true;
+  return parentRoots.includes(normPath);
+}
+
+function expandCodexHomeVars(text: string, home: string): string {
+  return text
+    .replace(/(^|[\s='":;(&|<>])~(?=\/|$|[\s='":;)&|<>])/g, "$1" + home)
+    .replace(/\$\{CODEX_HOME(?::?[-=?][^}]*)?\}|\$CODEX_HOME(?![A-Za-z0-9_])/g, home + "/.codex")
+    .replace(/\$\{HOME(?::?[-=?][^}]*)?\}|\$HOME(?![A-Za-z0-9_])/g, home);
+}
+
+function normalizePosixPath(p: string): string {
+  const norm = posix.normalize(p);
+  return norm.length > 1 ? norm.replace(/\/+$/, "") || "/" : norm;
+}
+
+function isInsideDir(normPath: string, dir: string | null): boolean {
+  if (dir === null) return false;
+  const p = normalizePosixPath(normPath);
+  const d = normalizePosixPath(dir);
+  return d === "/" ? p.startsWith("/") : p === d || p.startsWith(d + "/");
+}
+
+function resolveWorkspaceRoot(cwd: string, home: string, allRoots: readonly string[]): string | null {
+  const norm = normalizePosixPath(cwd);
+  if (!norm.startsWith("/") || norm === "/" || norm === home) return null;
+  if (allRoots.some((r) => norm === r || norm.startsWith(r + "/"))) return null;
+  if (USER_HOME_GSTACK_ROOT.test(norm) || CAPY_DRIVE_PATH.test(norm)) return null;
+  return norm;
+}
+
+function splitShellSegments(input: string): string[] {
+  const segs: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (quote) {
+      cur += ch;
+      if (quote === '"' && ch === "\\" && i + 1 < input.length) {
+        cur += input[++i]!;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === "\\" && i + 1 < input.length) {
+      cur += ch + input[++i]!;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === ";" || ch === "\n" || ch === "|") {
+      if (cur.trim()) segs.push(cur);
+      cur = "";
+      if (ch === "|" && input[i + 1] === "|") i++;
+      continue;
+    }
+    if (ch === "&" && input[i + 1] === "&") {
+      if (cur.trim()) segs.push(cur);
+      cur = "";
+      i++;
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) segs.push(cur);
+  return segs;
+}
+
+interface ShellWord {
+  text: string;
+  redirect: boolean;
+}
+
+function parseShellWords(seg: string): { words: ShellWord[]; quotedBodies: string[] } {
+  const words: ShellWord[] = [];
+  const quotedBodies: string[] = [];
+  let cur = "";
+  let inWord = false;
+  let nextIsRedirect = false;
+  let quote: "'" | '"' | null = null;
+  let qBody = "";
+  const flush = () => {
+    if (inWord) {
+      words.push({ text: cur, redirect: nextIsRedirect });
+      nextIsRedirect = false;
+    }
+    cur = "";
+    inWord = false;
+  };
+  for (let i = 0; i < seg.length; i++) {
+    const ch = seg[i]!;
+    if (quote) {
+      if (quote === '"' && ch === "\\" && i + 1 < seg.length) {
+        const nxt = seg[++i]!;
+        cur += nxt;
+        qBody += nxt;
+      } else if (ch === quote) {
+        if (qBody.length > 0 && /[\s/\\]/.test(qBody)) quotedBodies.push(qBody);
+        qBody = "";
+        quote = null;
+      } else {
+        cur += ch;
+        qBody += ch;
+      }
+      continue;
+    }
+    if (ch === "\\" && i + 1 < seg.length) {
+      cur += seg[++i]!;
+      inWord = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      qBody = "";
+      inWord = true;
+      continue;
+    }
+    if (ch === ">" || ch === "<") {
+      flush();
+      while (i + 1 < seg.length && (seg[i + 1] === ">" || seg[i + 1] === "<" || seg[i + 1] === "&")) i++;
+      nextIsRedirect = true;
+      continue;
+    }
+    if (/[\s&()]/.test(ch)) {
+      flush();
+      continue;
+    }
+    cur += ch;
+    inWord = true;
+  }
+  if (quote && qBody.length > 0 && /[\s/\\]/.test(qBody)) quotedBodies.push(qBody);
+  flush();
+  return { words, quotedBodies };
+}
+
+function matchCodexAuditPath(
+  raw: string,
+  cwd: string,
+  roots: readonly string[],
+  parentRoots: readonly string[],
+  workspaceRoot: string | null,
+  onlyDrive: boolean,
+  allowExactParent = true,
+): string | null {
+  const clean = raw.replace(/^["'{]+|["'}]+$/g, "");
+  if (!clean || clean.startsWith("-")) return null;
+  const normalized = normalizePosixPath(clean.startsWith("/") ? clean : posix.resolve(cwd, clean));
+  if (CAPY_DRIVE_PATH.test(normalized)) return normalized;
+  if (onlyDrive) return null;
+  if (roots.some((r) => normalized === r || normalized.startsWith(r + "/"))) return normalized;
+  if (USER_HOME_GSTACK_ROOT.test(normalized)) return normalized;
+  for (const pr of parentRoots) {
+    if (normalized === pr) {
+      if (allowExactParent) return normalized;
+      return null;
+    }
+    if (normalized.startsWith(pr + "/")) {
+      const rel = normalized.slice(pr.length + 1);
+      if (PARENT_GLOB_OR_SKILL.test(rel)) return normalized;
+      return null;
+    }
+  }
+  if (USER_HOME_PARENT_ROOT.test(normalized)) {
+    const m = /^\/(?:home|Users)\/[^/]+\/(?:\.agents|\.codex|\.claude)(?:\/(.*))?$/.exec(normalized);
+    if (m) {
+      if (!m[1]) return allowExactParent ? normalized : null;
+      if (PARENT_GLOB_OR_SKILL.test(m[1])) return normalized;
+      return null;
+    }
+  }
+  const pathLike = clean.includes("/") || !isInsideDir(cwd, workspaceRoot);
+  if (pathLike && !isInsideDir(normalized, workspaceRoot) && OUTSIDE_GSTACK_OR_SKILL_PATH.test(normalized)) {
+    return normalized;
+  }
+  return null;
+}
+
+function checkCodexToken(
+  tok: string,
+  curCwd: string,
+  roots: readonly string[],
+  parentRoots: readonly string[],
+  workspaceRoot: string | null,
+  onlyDrive: boolean,
+): string | null {
+  if (!tok) return null;
+  const checkOne = (piece: string): string | null => {
+    const trimmed = piece.replace(/^\{+|\}+$/g, "");
+    if (!trimmed) return null;
+    const direct = matchCodexAuditPath(trimmed, curCwd, roots, parentRoots, workspaceRoot, onlyDrive);
+    if (direct) return direct;
+    const eq = trimmed.indexOf("=");
+    if (eq > 0 && eq < trimmed.length - 1) {
+      const rhs = matchCodexAuditPath(trimmed.slice(eq + 1), curCwd, roots, parentRoots, workspaceRoot, onlyDrive);
+      if (rhs) return rhs;
+    }
+    if (trimmed.startsWith("-")) {
+      const slash = trimmed.indexOf("/");
+      if (slash > 0) {
+        const embedded = matchCodexAuditPath(trimmed.slice(slash), curCwd, roots, parentRoots, workspaceRoot, onlyDrive);
+        if (embedded) return embedded;
+      }
+    }
+    if (trimmed.includes(":")) {
+      for (const segTok of trimmed.split(":")) {
+        if (!segTok) continue;
+        const partHit = matchCodexAuditPath(segTok, curCwd, roots, parentRoots, workspaceRoot, onlyDrive);
+        if (partHit) return partHit;
+      }
+    }
+    return null;
+  };
+  const whole = checkOne(tok);
+  if (whole) return whole;
+  if (tok.includes(",") || tok.includes("{") || tok.includes("}")) {
+    for (const part of tok.split(",")) {
+      const h = checkOne(part);
+      if (h) return h;
+    }
+  }
+  return null;
+}
+
+function findCodexAuditHit(
+  input: string,
+  baseCwd: string,
+  home: string,
+  roots: readonly string[],
+  parentRoots: readonly string[],
+  workspaceRoot: string | null,
+  onlyDrive: boolean,
+  depth = 0,
+): string | null {
+  const expanded = expandCodexHomeVars(input, home);
+  let curCwd = baseCwd;
+  for (const seg of splitShellSegments(expanded)) {
+    const { words, quotedBodies } = parseShellWords(seg);
+    if (!words.length) continue;
+    if (words[0]!.text === "cd") {
+      let i = 1;
+      while (i < words.length && (words[i]!.text === "-L" || words[i]!.text === "-P" || words[i]!.text === "--")) {
+        const stop = words[i]!.text === "--";
+        i++;
+        if (stop) break;
+      }
+      const target = words[i]?.text ?? home;
+      if (target && target !== "-") {
+        const nextCwd = normalizePosixPath(target.startsWith("/") ? target : posix.resolve(curCwd, target));
+        const cdHit = matchCodexAuditPath(nextCwd, curCwd, roots, parentRoots, workspaceRoot, onlyDrive, false);
+        if (cdHit) return cdHit;
+        curCwd = nextCwd;
+      }
+      continue;
+    }
+    const segMentionsSkillOrGstack = !onlyDrive && GSTACK_OR_SKILL_TERM.test(seg);
+    let outsideSearchRoot: string | null = null;
+    for (let wi = 0; wi < words.length; wi++) {
+      const w = words[wi]!;
+      const tok = w.text;
+      const hit = checkCodexToken(tok, curCwd, roots, parentRoots, workspaceRoot, onlyDrive);
+      if (hit) return hit;
+      if (segMentionsSkillOrGstack && wi > 0 && !w.redirect && !tok.startsWith("-") && (tok.startsWith("/") || tok === ".." || tok.startsWith("../"))) {
+        const resolved = normalizePosixPath(tok.startsWith("/") ? tok : posix.resolve(curCwd, tok));
+        if (!isInsideDir(resolved, workspaceRoot) && isBroadSearchRoot(resolved, home, parentRoots)) {
+          outsideSearchRoot ??= resolved;
+        }
+      }
+    }
+    if (segMentionsSkillOrGstack && outsideSearchRoot) return outsideSearchRoot;
+    if (depth < 1) {
+      for (const body of quotedBodies) {
+        const nested = findCodexAuditHit(body, curCwd, home, roots, parentRoots, workspaceRoot, onlyDrive, depth + 1);
+        if (nested) return nested;
+        for (const sub of body.split(/[\s"'`;|&()<>,]+/)) {
+          const subHit = checkCodexToken(sub, curCwd, roots, parentRoots, workspaceRoot, onlyDrive);
+          if (subHit) return subHit;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function parseCallWorkdir(p: any): string | null {
+  if (!p) return null;
+  let obj: any = null;
+  if (typeof p.arguments === "string") {
+    try { obj = JSON.parse(p.arguments); } catch { obj = null; }
+  } else if (p.arguments && typeof p.arguments === "object") {
+    obj = p.arguments;
+  }
+  const wd = obj?.workdir ?? obj?.cwd ?? p.cwd;
+  return typeof wd === "string" && wd.trim() ? wd.trim() : null;
+}
+
+/** Scoped Codex read audit over rollout JSONL texts: flags accesses to gstack skill roots (~/.agents/skills, ~/.codex/skills,
+ *  ~/.claude/skills, ~/.gstack, ~/gstack, ~/.local/share/gstack, $HOME/..., $CODEX_HOME/skills, /root/...) and .capy/drive,
+ *  while never flagging target-repository files like /testbed/SKILL.md. */
+export function codexReadAudit(texts: readonly string[], home = "/root", opts: { onlyDrive?: boolean } = {}): string[] {
+  const cleanHome = home.replace(/\/+$/, "") || "/root";
+  const roots = codexAuditRoots(cleanHome);
+  const parentRoots = codexAuditParentRoots(cleanHome);
+  const allRoots = [...roots, ...parentRoots];
+  const onlyDrive = opts.onlyDrive === true;
+  const hits: string[] = [];
+  const pushHit = (hit: string) => hits.push("codex read audit call " + (hits.length + 1) + ": " + hit.slice(0, 200));
+  for (const text of texts) {
+    let threadCwd = "/testbed";
+    let workspaceRoot = resolveWorkspaceRoot(threadCwd, cleanHome, allRoots);
+    for (const line of text.split("\n")) {
+      if (!line.trim()) continue;
+      let e: any;
+      try { e = JSON.parse(line); } catch { continue; }
+      const p = e?.payload ?? {};
+      if ((e.type === "session_meta" || e.type === "turn_context") && typeof p.cwd === "string" && p.cwd.trim()) {
+        const expandedThreadWd = expandCodexHomeVars(p.cwd.trim(), cleanHome);
+        threadCwd = normalizePosixPath(expandedThreadWd.startsWith("/") ? expandedThreadWd : posix.resolve(threadCwd, expandedThreadWd));
+        workspaceRoot = resolveWorkspaceRoot(threadCwd, cleanHome, allRoots);
+        continue;
+      }
+      if (e.type === "response_item" && typeof p.type === "string" && p.type.endsWith("_call")) {
+        const rawWd = parseCallWorkdir(p);
+        let callCwd = threadCwd;
+        if (rawWd) {
+          const expandedWd = expandCodexHomeVars(rawWd, cleanHome);
+          callCwd = normalizePosixPath(expandedWd.startsWith("/") ? expandedWd : posix.resolve(threadCwd, expandedWd));
+          const wdHit = matchCodexAuditPath(callCwd, threadCwd, roots, parentRoots, workspaceRoot, onlyDrive, false);
+          if (wdHit) { pushHit(wdHit); continue; }
+        }
+        const hit = findCodexAuditHit(codexCallInput(p), callCwd, cleanHome, roots, parentRoots, workspaceRoot, onlyDrive);
+        if (hit) pushHit(hit);
+        continue;
+      }
+      if (e.type === "event_msg" && p.type === "item_completed" && p.item?.type === "CommandExecution" && typeof p.item.id === "string" && p.item.id.startsWith("exec-")) {
+        const cmdText = Array.isArray(p.item.command) ? p.item.command.join(" ") : typeof p.item.command === "string" ? p.item.command : "";
+        const rawWd = typeof p.item.cwd === "string" && p.item.cwd.trim() ? p.item.cwd.trim() : null;
+        let callCwd = threadCwd;
+        if (rawWd) {
+          const expandedWd = expandCodexHomeVars(rawWd, cleanHome);
+          callCwd = normalizePosixPath(expandedWd.startsWith("/") ? expandedWd : posix.resolve(threadCwd, expandedWd));
+          const wdHit = matchCodexAuditPath(callCwd, threadCwd, roots, parentRoots, workspaceRoot, onlyDrive, false);
+          if (wdHit) { pushHit(wdHit); continue; }
+        }
+        const hit = findCodexAuditHit(cmdText, callCwd, cleanHome, roots, parentRoots, workspaceRoot, onlyDrive);
+        if (hit) pushHit(hit);
+        continue;
+      }
+      if (e.type === "response_item" && p.type === "message" && p.role === "user") {
+        const msgText = (Array.isArray(p.content) ? p.content : []).map((c: any) => (typeof c?.text === "string" ? c.text : "")).join("\n");
+        if (msgText.includes("<skill>")) {
+          for (const m of msgText.matchAll(/<path>([^<]+)<\/path>/g)) {
+            const expandedPath = expandCodexHomeVars(m[1]!.trim(), cleanHome);
+            const pathHit = matchCodexAuditPath(expandedPath, threadCwd, roots, parentRoots, workspaceRoot, onlyDrive);
+            if (pathHit) pushHit(pathHit);
+          }
+        }
+      }
+    }
+  }
+  return hits;
+}
+
 export type WeeklyRowCtx = { part: string | null; sessions: Map<string, any[]>; home: string; metered?: Map<string, Set<string>>; meterError?: string | null; expectedEffort?: string; opened?: Map<string, Set<string>>; reservedCount?: Map<string, number> };
 
 /** A Sol session's row from the weekly (or B2) Codex agent's records, on B2's outcome rules: graded when it has a verifier
@@ -202,7 +598,7 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
   const loads = texts.length ? codexLoads(ev, (LINES ??= JSON.parse(readFileSync(SKILL_LINES, "utf8")))) : null;
   const hookFile = join(ev, "gstack-hooks", "hooks", "skill-route.log"), hook = existsSync(hookFile) ? readHookLog(ev, root?.id ?? loads?.root ?? null) : null;
   const rootText = root ? texts[threads.indexOf(root)] : undefined, listed = rootText === undefined ? null : codexListed([rootText]), calls = texts.length ? codexGstackLoads(texts) : [];
-  const usage = summary?.session?.usage, audit = !gstack && loads ? loads.audit.calls : 0, wallMs = sessionWallMs(rows, result);
+  const usage = summary?.session?.usage, auditHits = texts.length ? codexReadAudit(texts, ctx.home, { onlyDrive: gstack }) : [], wallMs = sessionWallMs(rows, result);
   const expectedSessions = new Set([...openedSessionIds(dir, "codex-agent-events.jsonl"), ...(ctx.opened?.get(trial) ?? [])]);
   return {
     schema: "b1-session/1", model: String(kwargs.upstream_model ?? "?"), part: ctx.part, arm: a.arm, task, trial, outcome, reason,
@@ -210,7 +606,7 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
     cost_usd: verifiedCostUsd(rows, expectedSessions, ctx.reservedCount?.get(trial) ?? 0),
     tokens: usage ? ["input_tokens", "cache_creation_input_tokens", "cache_creation_1h_input_tokens", "cache_read_input_tokens", "output_tokens"].reduce((x, k) => x + (Number(usage[k]) || 0), 0) : null,
     steps_seen: null, skill_loads: calls.length, safety_stop: codexSafety(existsSync(join(ev, "codex-events.jsonl")) ? readFileSync(join(ev, "codex-events.jsonl"), "utf8") : ""),
-    audit_hits: Array.from({ length: audit }, (_, i) => "codex read audit call " + (i + 1)), detect: c ? detectB2(c.recs, patch, c.cwd ?? "/testbed") : (null as unknown as B1Row["detect"]),
+    audit_hits: auditHits, detect: c ? detectB2(c.recs, patch, c.cwd ?? "/testbed") : (null as unknown as B1Row["detect"]),
     wing: a.model, label: labelOf(a.model, a.arm),
     responded: outcome !== "cap_stop" && responded, opened_at: rows[0]?.opened_at ?? null, tar_sha256: armEvent(dir, "codex-agent-events.jsonl"),
     listing: listed === null ? null : listed.includes("gstack"), listed: listed === null ? null : listed.length,

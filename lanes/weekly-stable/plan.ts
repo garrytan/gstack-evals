@@ -5,7 +5,7 @@
 // lanes/weekly-stable/proxy-routes.json), the projections, the approval row and the launch guard.
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { hostTtlHours, itemCheck, L1, plannedCells, prefixOf, relaunchRects, seeded, type ItemDef, type PartPlan, type Profile } from "../../quick/laneb/l1/l1.ts";
 import { appendRow, fromMicros, Ledger, readRows, toMicros, type Row } from "../../quick/laneb/runner/ledger.ts";
 import { loadMultiLangPool, MULTILANG_POOL_FILE, MULTILANG_POOL_SHA256, parseMultiLangPayloadPins } from "../../quick/laneb/runner/materialize-multilang.ts";
@@ -582,10 +582,54 @@ export function totals(rows: Row[], item: string) {
   for (const [id, v] of reserved) { if (settled.has(id)) continue; t.open += v; t.openIds.push(id); if (VM_ID.test(id)) t.vmOpen += v; if (/^host-\d+$/.test(id)) t.hostOpen = true; }
   return t;
 }
-export function markDone(path: string, item: string) {
+function openPreflightHoldIds(path: string, item: string, work?: string): string[] {
+  const abs = resolve(path);
+  const candidates = new Set<string>();
+  const addSibling = (p: string) => {
+    const r = resolve(p);
+    candidates.add(join(dirname(r), basename(r, ".jsonl") + ".preflight.jsonl"));
+    if (basename(r) === "ledger.jsonl" && basename(dirname(r)) === "host") {
+      candidates.add(join(dirname(dirname(r)), "preflight", "ledger.jsonl"));
+    }
+  };
+  addSibling(abs);
+  if (work) candidates.add(join(resolve(work), "preflight", "ledger.jsonl"));
+  const ptrPath = abs + ".host.json";
+  if (existsSync(ptrPath)) {
+    try {
+      const ptr = JSON.parse(readFileSync(ptrPath, "utf8")) as { mirror?: unknown };
+      if (typeof ptr.mirror === "string" && ptr.mirror.trim()) addSibling(ptr.mirror);
+    } catch {}
+  }
+  const ledgerDir = process.env.WEEKLY_LEDGERS?.trim();
+  if (ledgerDir) addSibling(join(resolve(ledgerDir), item + ".jsonl"));
+  const openIds = new Set<string>();
+  for (const pfPath of candidates) {
+    if (!existsSync(pfPath)) continue;
+    const rows = readRows(pfPath);
+    const approval = rows.findLast((r) => r.kind === "approval");
+    if (approval && approval.item !== item) continue;
+    const reserved = new Set<string>();
+    const settled = new Set<string>();
+    for (const r of rows) {
+      if (r.kind === "reserve") reserved.add(r.id);
+      if (r.kind === "settle") settled.add(r.id);
+    }
+    for (const id of reserved) {
+      if (!settled.has(id)) openIds.add(id);
+    }
+  }
+  return [...openIds];
+}
+export function markDone(path: string, item: string, work?: string) {
   const t = totals(readRows(path), item);
   if (t.done) usage("refused: " + item + " is marked done already");
-  if (t.openIds.length) usage("refused: " + item + " still holds " + t.openIds.length + " open reservations; settle them first");
+  const openPf = openPreflightHoldIds(path, item, work);
+  const totalOpen = t.openIds.length + openPf.length;
+  if (totalOpen) {
+    const pfNote = openPf.length ? " (including " + openPf.length + " preflight hold" + (openPf.length === 1 ? "" : "s") + ")" : "";
+    usage("refused: " + item + " still holds " + totalOpen + " open reservations" + pfNote + "; settle them first");
+  }
   appendRow(path, { ts: new Date().toISOString(), item, kind: "note", id: "done", usd_micros: 0 });
 }
 /** One item's projection: its spend so far plus its unfinished parts at planned spend, the open-session reserve and the VM

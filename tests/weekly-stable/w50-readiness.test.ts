@@ -1735,9 +1735,17 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       writeFileSync(otherPins, JSON.stringify({ schema: 1, payload_digests: {} }) + "\n");
       expect(await weeklyMain(["pilot-report", emptyPilotRows, "--work", pilotWork, "--multilang-payload-pins", otherPins])).toBe(2);
 
-      // Stub gstack-clone/bin/gstack-eval-plan so report succeeds with pass results_check
+      // Stub gstack-clone/bin/gstack-eval-plan and settled part dirs so full report passes partProblems + results_check
       mkdirSync(join(W, "gstack-clone/bin"), { recursive: true });
       writeFileSync(join(W, "gstack-clone/bin/gstack-eval-plan"), "process.exit(0);\n");
+      for (const k of [1, 2, 3]) {
+        mkdirSync(join(W, "p" + k), { recursive: true });
+        writeFileSync(join(W, "p" + k, "plan.json"), JSON.stringify({ item: week.base + "-" + k, parts: [{ name: "s390-" + k }] }));
+        writeFileSync(join(W, "p" + k, "s390-" + k + ".result.json"), JSON.stringify({ launch_exit: 0, pulled: true, cap_stop: [], loss: [] }));
+        mkdirSync(join(W, "s" + k), { recursive: true });
+        writeFileSync(join(W, "s" + k, "plan.json"), JSON.stringify({ item: week.base + "-sol-" + k, parts: [{ name: "sol-s390-" + k }] }));
+        writeFileSync(join(W, "s" + k, "sol-s390-" + k + ".result.json"), JSON.stringify({ launch_exit: 0, pulled: true, cap_stop: [], loss: [] }));
+      }
 
       let i = 0;
       const rows: WeeklyRow[] = spec.run.flatMap((task) =>

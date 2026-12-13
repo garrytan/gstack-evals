@@ -347,6 +347,11 @@ describe("two models through main()", () => {
   test("report: an Opus STOP for HOLD reads its frozen rows, Sol reads the live table, and --flag reaches both models", async () => {
     const frozen = jsonl(cells("opus", run.slice(0, 65), false)), sha = (await import("node:crypto")).createHash("sha256").update(frozen).digest("hex");
     const { dir, out } = weekDir({ look: { stop: "HOLD", at: "2026-12-05T01:00:00Z", rows: "look-rows.jsonl", rows_sha256: sha }, sol: { smoke: ok, arms: { pass: true, tars: TARS }, look: { stop: null, at: "2026-12-05T01:00:00Z" } } });
+    for (const k of [1, 2, 3]) {
+      mkdirSync(join(dir, "s" + k), { recursive: true });
+      writeFileSync(join(dir, "s" + k, "plan.json"), JSON.stringify({ item: BASE + "-sol-" + k, parts: [{ name: "sol-s390-" + k }] }));
+      writeFileSync(join(dir, "s" + k, "sol-s390-" + k + ".result.json"), JSON.stringify({ launch_exit: 0, pulled: true, cap_stop: [], loss: [] }));
+    }
     writeFileSync(join(dir, "look-rows.jsonl"), frozen);
     const table = join(dir, "table.jsonl");
     writeFileSync(table, jsonl([...cells("sol", run, true), wrow("opus", run[70]!, "candidate", true)]));
@@ -366,6 +371,11 @@ describe("two models through main()", () => {
   });
   test("report: a model whose arms check never passed is INCOMPLETE and the other model's verdict stands", async () => {
     const { dir, out } = weekDir({ look: { stop: null, at: "2026-12-05T01:00:00Z" }, sol: { smoke: ok, arms: null, look: null } }), table = join(dir, "table.jsonl");
+    for (const k of [1, 2, 3]) {
+      mkdirSync(join(dir, "p" + k), { recursive: true });
+      writeFileSync(join(dir, "p" + k, "plan.json"), JSON.stringify({ item: BASE + "-" + k, parts: [{ name: "s390-" + k }] }));
+      writeFileSync(join(dir, "p" + k, "s390-" + k + ".result.json"), JSON.stringify({ launch_exit: 0, pulled: true, cap_stop: [], loss: [] }));
+    }
     writeFileSync(table, jsonl(cells("opus", run, true)));
     expect(await main(["report", table, dir, "--out", out])).toBe(0);
     const rec = JSON.parse(readFileSync(join(out, "weekly.json"), "utf8"));
@@ -383,6 +393,11 @@ describe("two models through main()", () => {
   });
   test("report: a Sol build that failed before ./setup records Sol INCOMPLETE (BUILD_FAILED) and Opus's verdict stands", async () => {
     const { dir, out } = weekDir({ build_failed: ["cx-candidate"], contamination_searched: ["candidate", "stable"], look: { stop: null, at: "2026-12-05T01:00:00Z" }, sol: { smoke: null, arms: null, look: null } }), table = join(dir, "table.jsonl");
+    for (const k of [1, 2, 3]) {
+      mkdirSync(join(dir, "p" + k), { recursive: true });
+      writeFileSync(join(dir, "p" + k, "plan.json"), JSON.stringify({ item: BASE + "-" + k, parts: [{ name: "s390-" + k }] }));
+      writeFileSync(join(dir, "p" + k, "s390-" + k + ".result.json"), JSON.stringify({ launch_exit: 0, pulled: true, cap_stop: [], loss: [] }));
+    }
     writeFileSync(table, jsonl(cells("opus", run, false)));
     expect(await main(["report", table, dir, "--out", out])).toBe(0);
     const rec = JSON.parse(readFileSync(join(out, "weekly.json"), "utf8"));

@@ -310,7 +310,7 @@ describe("weekly-stable additive R149 reliability, lanes, and slice matrix", () 
     writeFileSync(join(d, "gstack-clone/bin/gstack-eval-plan"), "process.exit(0);\n");
     for (const part of ["p1", "p2", "p3"]) {
       mkdirSync(join(d, part, "host"), { recursive: true });
-      writeFileSync(join(d, part, "plan.json"), JSON.stringify({ parts: [{ name: "s390-" + part.slice(1) }] }));
+      writeFileSync(join(d, part, "plan.json"), JSON.stringify({ item: "ws-2026-12-06-" + part.slice(1), parts: [{ name: "s390-" + part.slice(1) }] }));
       writeFileSync(join(d, part, "s390-" + part.slice(1) + ".result.json"), JSON.stringify({ outcome: "finished", launch_exit: 0, pulled: true, cap_stop: [], unclassified: [], loss: [] }));
       writeFileSync(join(d, part, "host", "hosts.jsonl"), "");
     }
