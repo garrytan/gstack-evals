@@ -1769,7 +1769,7 @@ describe("compare index & compare regrade end-to-end through real runTry", () =>
         },
       });
 
-      const createHillclimbLoop = async (loopId: string, withConfigLock: boolean, withRuntimeLock: boolean) => {
+      const createHillclimbLoop = async (loopId: string, withConfigLock: boolean, withRuntimeLock: boolean, customBudgetPath?: string) => {
         const sub = join(dir, loopId);
         mkdirSync(sub, { recursive: true });
         const policy = parseHillclimbTemplate({
@@ -1826,6 +1826,7 @@ describe("compare index & compare regrade end-to-end through real runTry", () =>
             {
               tryArgs: { skill_sha: cfg.skill.base_sha, plan: "noise|floor|keep if delta > noise" },
               holdoutLock: split.lock,
+              ...(customBudgetPath ? { budgetPath: customBudgetPath } : {}),
               ...(withRuntimeLock ? { graderLock: { lock_path: lockPath, materialized_dir: matDir, expect_manifest_sha256: manifestDigest, check_source: true } } : {}),
               ...(withConfigLock || withRuntimeLock ? { graderLockExec: lockExec } : {}),
             },
@@ -1840,6 +1841,8 @@ describe("compare index & compare regrade end-to-end through real runTry", () =>
 
       const configLockedLoop = await createHillclimbLoop("hc-config-locked", true, false);
       const runtimeLockedLoop = await createHillclimbLoop("hc-runtime-locked", false, true);
+      const customLockedLoop = await createHillclimbLoop("hc-custom-budget-locked", false, true, join(dir, "ext-locked-budget.json"));
+      const customUnlockedLoop = await createHillclimbLoop("hc-custom-budget-unlocked", false, false, join(dir, "ext-unlocked-budget.json"));
       const unlockedLoop = await createHillclimbLoop("hc-unlocked-ctrl", false, false);
 
       // Clear invocation log after live try 0 runs
@@ -1859,13 +1862,57 @@ describe("compare index & compare regrade end-to-end through real runTry", () =>
       // 1. Source unchanged: refuses with E_REGRADE_GRADER_LOCK, 0 grader invocations
       await expectLockedRefusal(configLockedLoop, "out-locked-unchanged");
 
-      // 2. Runtime-supplied graderLock (recorded in hillclimb-budget.json, not loop.json): also refuses with E_REGRADE_GRADER_LOCK
+      // 2. Runtime-supplied graderLock (default budget and custom external budgetPath stamped in attempts.jsonl): both refuse with E_REGRADE_GRADER_LOCK
       await expectLockedRefusal(runtimeLockedLoop, "out-runtime-locked");
+      expect(existsSync(join(customLockedLoop, "hillclimb-budget.json"))).toBe(false);
+      await expectLockedRefusal(customLockedLoop, "out-custom-budget-locked");
 
-      // 3. Positive control: non-locked hillclimb loop still regrades byte-identically while source is unchanged
+      // 3. Positive controls: non-locked hillclimb loops (default budget and custom external budgetPath) still regrade byte-identically
       const ctrlRes = await replayTryOffline(unlockedLoop, { tryN: 0, outDir: join(dir, "out-unlocked-ctrl"), root: fakeRoot });
       expect(ctrlRes.byte_identical).toBe(true);
+      expect(existsSync(join(customUnlockedLoop, "hillclimb-budget.json"))).toBe(false);
+      const customUnlockedRes = await replayTryOffline(customUnlockedLoop, { tryN: 0, outDir: join(dir, "out-custom-unlocked-ctrl"), root: fakeRoot });
+      expect(customUnlockedRes.byte_identical).toBe(true);
       rmSync(invLog, { force: true });
+
+      // 3a. Legacy hillclimb loop lacking both hillclimb-budget.json and grader_locked marker fails closed
+      const legacyHcDir = join(dir, "legacy-hc-no-budget");
+      mkdirSync(legacyHcDir, { recursive: true });
+      const unlockedPaths = loopPaths(unlockedLoop);
+      writeFileSync(join(legacyHcDir, "loop.json"), readFileSync(unlockedPaths.config));
+      const legacyArchive = join(legacyHcDir, "archive");
+      const unlockedSrc = localArchiveSource(unlockedPaths.archive);
+      for (const r of readLog(unlockedPaths.log, unlockedPaths.archive)) {
+        if (r.kind === "result" && typeof r.archive_manifest === "string") {
+          const mBuf = unlockedSrc.get(r.archive_manifest)!;
+          archivePut(legacyArchive, mBuf, r.archive_manifest);
+          const m = JSON.parse(mBuf.toString("utf8")) as Manifest;
+          for (const f of m.files) archivePut(legacyArchive, unlockedSrc.get(f.sha256)!, f.sha256);
+        }
+        const { seq: _s, kind, at, prev_sha256: _p, row_sha256: _h, grader_locked: _gl, ...fields } = r;
+        appendLog(join(legacyHcDir, "attempts.jsonl"), legacyArchive, kind, fields, new Date(at));
+      }
+      await expectLockedRefusal(legacyHcDir, "out-legacy-no-budget");
+
+      // 3b. Malformed or non-regular hillclimb-budget.json variants fail closed with E_REGRADE_GRADER_LOCK
+      const budgetFile = join(unlockedLoop, "hillclimb-budget.json");
+      const savedBudget = readFileSync(budgetFile);
+      const badVariants: Array<[string, () => void]> = [
+        ["symlink", () => symlinkSync("/dev/null", budgetFile)],
+        ["directory", () => mkdirSync(budgetFile)],
+        ["bad-json", () => writeFileSync(budgetFile, "{")],
+        ["non-object", () => writeFileSync(budgetFile, "[]")],
+      ];
+      try {
+        for (const [label, plant] of badVariants) {
+          rmSync(budgetFile, { recursive: true, force: true });
+          plant();
+          await expectLockedRefusal(unlockedLoop, "out-bad-budget-" + label);
+        }
+      } finally {
+        rmSync(budgetFile, { recursive: true, force: true });
+        writeFileSync(budgetFile, savedBudget);
+      }
 
       // 4. Locked helper mutated (main script sha256 still matches): refuses with E_REGRADE_GRADER_LOCK, 0 grader invocations
       writeFileSync(helperPath, "export const DELTA = 0; // mutated helper\n");

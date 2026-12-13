@@ -205,12 +205,19 @@ function validPaidMicros(raw: unknown): number {
  * Verifies every loop's hash-chained attempt log and frozen config, handles empty roots and open-only loops cleanly,
  * and derives try status strictly from attempts.jsonl row kind/outcome.
  */
+const hasHillclimbConfig = (config: LoopConfig): boolean =>
+  Object.hasOwn(config, "hillclimb") && (config as unknown as Record<string, unknown>).hillclimb !== undefined;
+
 export function buildStudyIndex(loopsRoot: string): StudyIndex {
   const absRoot = resolve(loopsRoot);
   if (!existsSync(absRoot) || !statSync(absRoot).isDirectory()) {
     throw new ReplayError("E_USAGE", "loops root " + absRoot + " does not exist or is not a directory");
   }
-  const loopDirs = discoverLoopDirs(absRoot)
+  return buildStudyIndexFromDiscovered(absRoot, discoverLoopDirs(absRoot));
+}
+
+function buildStudyIndexFromDiscovered(absRoot: string, discoveredDirs: readonly string[]): StudyIndex {
+  const loopDirs = discoveredDirs
     .map((dir) => ({ dir, rel: relative(absRoot, dir).split(sep).join("/") || "." }))
     .sort((a, b) => asciiCmp(a.rel, b.rel));
 
@@ -236,12 +243,9 @@ export function buildStudyIndex(loopsRoot: string): StudyIndex {
     bucket.loops.add(row.loop_id);
   };
 
-  const hasHillclimb = (config: LoopConfig): boolean =>
-    Object.hasOwn(config, "hillclimb") && (config as unknown as Record<string, unknown>).hillclimb !== undefined;
-
   for (const { dir, rel } of loopDirs) {
     const loop = loadVerifiedLoop(dir);
-    const hillclimbLoop = hasHillclimb(loop.config);
+    const hillclimbLoop = hasHillclimbConfig(loop.config);
     const loopStatus = emptyStatusCounts();
     let loopPaid = 0;
     const loopTryRows: StudyTryRow[] = [];
@@ -437,29 +441,34 @@ function isInsideOrSameDir(candidate: string, dir: string): boolean {
   return rel === "" || (!isAbsolute(rel) && rel.split(sep)[0] !== "..");
 }
 
-function protectedIndexDirs(loopsRoot: string): string[] {
-  const absRoot = resolve(loopsRoot);
-  if (!existsSync(absRoot) || !statSync(absRoot).isDirectory()) {
-    throw new ReplayError("E_USAGE", "loops root " + absRoot + " does not exist or is not a directory");
+function protectedIndexDirs(absRoot: string, discoveredDirs: readonly string[]): string[] {
+  const realRoot = realPath(absRoot);
+  if (realRoot === null) {
+    throw new ReplayError("E_USAGE", "loops root " + absRoot + " could not be canonicalized safely");
   }
-  const dirs = new Set<string>([absRoot, realpathSync(absRoot)]);
-  for (const loopDir of discoverLoopDirs(absRoot)) {
-    dirs.add(resolve(loopDir));
-    dirs.add(realpathSync(loopDir));
+  const dirs = new Set<string>([absRoot, realRoot]);
+  for (const loopDir of discoveredDirs) {
+    const absLoop = resolve(loopDir);
+    const realLoop = realPath(absLoop);
+    if (realLoop === null) {
+      throw new ReplayError("E_USAGE", "loop directory " + absLoop + " could not be canonicalized safely");
+    }
+    dirs.add(absLoop);
+    dirs.add(realLoop);
   }
   return [...dirs];
 }
 
-function assertSafeIndexOut(loopsRoot: string, outFile: string): string {
+function assertSafeIndexOut(absRoot: string, discoveredDirs: readonly string[], outFile: string): string {
   const target = resolve(outFile);
-  const protectedDirs = protectedIndexDirs(loopsRoot);
+  const protectedDirs = protectedIndexDirs(absRoot, discoveredDirs);
   const parentReal = realPath(dirname(target));
   const targetReal = realPath(target);
   const tmpReal = realPath(target + ".tmp-" + process.pid);
   if (parentReal === null || targetReal === null || tmpReal === null) {
     throw new ReplayError(
       "E_USAGE",
-      "--out " + target + " could not be canonicalized safely (possible symlink loop); pass a file path outside " + resolve(loopsRoot),
+      "--out " + target + " could not be canonicalized safely (possible symlink loop); pass a file path outside " + absRoot,
     );
   }
   const entryReal = dirname(target) === target ? target : join(parentReal, basename(target));
@@ -482,12 +491,17 @@ export function indexLoopsCli(
   io: { out: (s: string) => void; err: (s: string) => void },
 ): number {
   try {
-    const safeTarget = opts.outFile !== undefined ? assertSafeIndexOut(loopsRoot, opts.outFile) : undefined;
+    const absRoot = resolve(loopsRoot);
+    if (!existsSync(absRoot) || !statSync(absRoot).isDirectory()) {
+      throw new ReplayError("E_USAGE", "loops root " + absRoot + " does not exist or is not a directory");
+    }
+    const discoveredDirs = discoverLoopDirs(absRoot);
+    const safeTarget = opts.outFile !== undefined ? assertSafeIndexOut(absRoot, discoveredDirs, opts.outFile) : undefined;
     if (safeTarget !== undefined && existsSync(safeTarget) && statSync(safeTarget).isDirectory()) {
       io.err("E_USAGE --out " + safeTarget + " is a directory; pass a file path");
       return 2;
     }
-    const index = buildStudyIndex(loopsRoot);
+    const index = buildStudyIndexFromDiscovered(absRoot, discoveredDirs);
     const json = JSON.stringify(index, null, 2);
     if (safeTarget !== undefined) {
       mkdirSync(dirname(safeTarget), { recursive: true });
@@ -742,7 +756,7 @@ function offlineGraderExecArgv(argv: readonly string[]): string[] {
   return [...argv];
 }
 
-function graderLockProblem(absLoop: string, config: LoopConfig, rows: readonly LogRow[]): string | null {
+function graderLockProblem(absLoop: string, config: LoopConfig, rows: readonly LogRow[], resultRow: LogRow): string | null {
   const rawConfig = config as unknown as Record<string, unknown>;
   const hc = rawConfig.hillclimb;
   if (isPlainObject(hc) && Object.hasOwn(hc, "grader_lock") && hc.grader_lock !== undefined && hc.grader_lock !== null) {
@@ -816,6 +830,12 @@ function graderLockProblem(absLoop: string, config: LoopConfig, rows: readonly L
         " pins a grader lock in hillclimb-budget.json; offline compare regrade does not verify or execute immutable grader_lock snapshots and refuses to fall back to mutable working-tree code"
       );
     }
+  } else if (hasHillclimbConfig(config) && resultRow.grader_locked !== false) {
+    return (
+      "loop " +
+      config.loop_id +
+      " carries a hillclimb policy without hillclimb-budget.json or an explicit unlocked marker on its result row; offline compare regrade cannot verify whether a runtime grader_lock was used and refuses to fall back to mutable working-tree code"
+    );
   }
   return null;
 }
@@ -922,7 +942,7 @@ export async function replayTryOffline(loopDir: string, opts: RegradeOptions): P
   }
   const planRow = [...rows].reverse().find((r) => r.kind === "plan" && r.try === opts.tryN && r.seq < resultRow.seq) ?? null;
 
-  const lockProblem = graderLockProblem(absLoop, config, rows);
+  const lockProblem = graderLockProblem(absLoop, config, rows, resultRow);
   if (lockProblem) throw new ReplayError("E_REGRADE_GRADER_LOCK", lockProblem);
 
   if (config.grader.kind !== "command") {
