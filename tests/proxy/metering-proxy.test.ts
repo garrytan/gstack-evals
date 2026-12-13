@@ -556,6 +556,26 @@ describe("streaming usage", () => {
     await (await tChatZero.call(aChatZero.slot, aChatZero.token, "/openai/v1/chat/completions", { model: "gpt-6.1-sol", stream: true, messages: [] })).text();
     const mChatZero = await tChatZero.proxy.finalize(aChatZero.meter_id);
     expect([mChatZero.unknown, mChatZero.micros]).toEqual([0, 200]);
+
+    // A non-streaming 5xx or 4xx carrying partial usage stays unknown instead of settling free at $0.
+    const t5xxPartial = setup(
+      () => Response.json({ error: { type: "overloaded" }, usage: { input_tokens: 100 } }, { status: 503 }),
+      { allowanceCode: "DR_ALLOWANCE_STOP", retry: { attempts: 1, elapsed_ms: 3000 } },
+    );
+    const a5xx = t5xxPartial.bind();
+    expect((await t5xxPartial.call(a5xx.slot, a5xx.token, undefined, { model: "claude-opus-5-5", max_tokens: 1000, messages: [] })).status).toBe(502);
+    const m5xx = await t5xxPartial.proxy.finalize(a5xx.meter_id);
+    expect(m5xx.unknown).toBe(1);
+    expect(t5xxPartial.ledger.settles[0]![1]).toEqual({ kind: "unknown" });
+    expect(t5xxPartial.journal().find(l => l.kind === "outcome")).toMatchObject({ reason: "the response carried incomplete usage" });
+    expect(t5xxPartial.journal().find(l => l.kind === "outcome")?.no_usage_5xx).toBeUndefined();
+
+    const t4xxPartial = setup(() => Response.json({ error: { type: "invalid_request_error" }, usage: { input_tokens: 100 } }, { status: 400 }));
+    const a4xx = t4xxPartial.bind();
+    expect((await t4xxPartial.call(a4xx.slot, a4xx.token, undefined, { model: "claude-opus-5-5", max_tokens: 1000, messages: [] })).status).toBe(400);
+    const m4xx = await t4xxPartial.proxy.finalize(a4xx.meter_id);
+    expect(m4xx.unknown).toBe(1);
+    expect(t4xxPartial.ledger.settles[0]![1]).toEqual({ kind: "unknown" });
   });
 
   test("a journal write that fails while a stream settles is counted, and the call is still metered and settled", async () => {
