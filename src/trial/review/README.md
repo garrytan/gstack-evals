@@ -191,7 +191,7 @@ Every default keeps a frozen preregistration's run as it was: same options, same
   key's task carries TOLD_PR_SHA256 as told_sha256 and the pr.md's sha256 as pr_sha256; arm.json's told block and
   units.json record the template's sha256 and each unit's pr_sha256. Left out, every prompt, key and record is today's.
 
-run.json records max_turns and session_kind, and arm_session_kinds, allowance_usd, reader_map (its sha256 and gstack commit),
+run.json records max_turns and session_kind, and arm_session_kinds, allowance_usd, cap_stops (true under --cap-stops), reader_map (its sha256 and gstack commit),
 voice (false under --no-voice) and queue_reservations (true under --queue-reservations) when they are set. A `--host codex` run also records host, codex_arms_sha256 and, under `--upstream`, upstream "keyless"; a resume
 that adds or drops `--upstream` is refused (E_CACHE_STALE), since a keyless check's cells never count as results. --resume with other values than run.json records is refused before anything runs, and run.json stays as it was
 (E_CACHE_STALE). A setting off its default also joins the session key, so a cell run under another value is never
@@ -212,8 +212,8 @@ R48 follow-ups prereg, section 3.6, and a review note on #119.
   in `cap_stops: {turn_cap, allowance_stop, units, parser_sha256}`, where units names each unit a cap stop hit and
   parser_sha256 is capped.ts's (the read rule), and diagnostics names each session with its settled metered spend. In
   such a run the session key's verifier is the findings parser's sha256, capped.ts's and readers.ts's (whose
-  readTranscript feeds the read rule), so a change to any of them refuses its cached cells, and the allowance joins the
-  key. A run without `--cap-stops`, whatever its `--max-turns` and `--allowance`, and every plan unit of `--plan ceo`,
+  readTranscript feeds the read rule), so a change to any of them refuses its cached cells; cap_stops always joins the
+  session key (regardless of --allowance), and any explicit allowance joins the key too. A run without `--cap-stops`, whatever its `--max-turns` and `--allowance`, and every plan unit of `--plan ceo`,
   keeps today's records and keys: the turn cap ends a session as completed, and the allowance as a missing cell
   (E_ALLOWANCE). A `--plan ceo-outcome` run always runs cap stops, with or without the flag (see CEO outcome units).
 - The allowance binds worst-case committed spend, including the reservations of calls still in flight, so a session that

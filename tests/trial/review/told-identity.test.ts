@@ -15,7 +15,7 @@ import { TOLD_SHA256 } from "../../../src/trial/review/told.ts";
 // GIT_AUTHOR_DATE=2026-11-02T00:00:00Z GIT_COMMITTER_DATE=2026-11-02T00:00:00Z bun test ./tests/trial/review/told-capture.ts
 
 interface Session { arm: string; model: string; driver: { skill: { name: string; roots: string[]; home: string } | null }; prompt_sha256: string; termination: unknown; turns: number; parse: string; key: Record<string, string> }
-interface Config { exit: number; errors: string[]; rig: { skills: Record<string, string> }; sessions: Session[]; told: Record<string, unknown> }
+interface Config { exit: number; errors: string[]; rig: { skills: Record<string, string> }; run: { cap: number; capStops?: boolean }; sessions: Session[]; told: Record<string, unknown> }
 interface Capture { prompts: Record<string, string>; configs: Record<string, Config> }
 
 const GOLDEN = join(REPO_ROOT, "tests", "trial", "review", "fixtures", "told-identity-176fdc7.json");
@@ -43,9 +43,25 @@ describe("R56-1: review-units through the real command (keyless)", () => {
   test("every /review configuration resolves as it did at main 176fdc7, byte for byte", () => {
     const golden = JSON.parse(readFileSync(GOLDEN, "utf8")) as Capture;
     // The judge left the session key on purpose (the judge never reaches the agent), so its part is dropped from the golden; every other byte still has to match.
-    for (const config of Object.values(golden.configs)) for (const session of config.sessions) delete session.key.judge_model;
+    // Intentional post-176fdc7 invariants verified separately below before byte-for-byte comparison of every remaining field:
+    // 1. Live preflight probes are metered on the run's ledger and deducted from run.cap (stub probe spend is positive and < $0.01).
+    // 2. --cap-stops runs (r2-none, r2-full) now include cap_stops in the session key's task hash regardless of --allowance; non---cap-stops runs (stacks-r1, ceremony-cut) keep their exact 176fdc7 task hash.
     expect(Object.keys(golden.configs)).toEqual(["stacks-r1", "r2-none", "r2-full", "ceremony-cut"]);
-    for (const name of Object.keys(golden.configs)) expect([name, JSON.stringify(captured.configs[name], null, 2)]).toEqual([name, JSON.stringify(golden.configs[name], null, 2)]);
+    for (const name of Object.keys(golden.configs)) {
+      const expected = structuredClone(golden.configs[name]!);
+      const actual = structuredClone(captured.configs[name]!);
+      for (const session of expected.sessions) delete session.key.judge_model;
+      expect(actual.run.cap).toBeLessThan(expected.run.cap);
+      expect(actual.run.cap).toBeGreaterThan(expected.run.cap - 10_000);
+      actual.run.cap = expected.run.cap;
+      if (expected.run.capStops) {
+        for (let i = 0; i < expected.sessions.length; i++) {
+          expect(actual.sessions[i]!.key.task).not.toBe(expected.sessions[i]!.key.task);
+          actual.sessions[i]!.key.task = expected.sessions[i]!.key.task!;
+        }
+      }
+      expect([name, JSON.stringify(actual, null, 2)]).toEqual([name, JSON.stringify(expected, null, 2)]);
+    }
     for (const [sha, text] of Object.entries(golden.prompts)) expect(captured.prompts[sha]).toBe(text);
   });
 

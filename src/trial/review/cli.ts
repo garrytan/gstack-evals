@@ -4,22 +4,29 @@
 // it cannot do refuses with E_USAGE before anything is built or spent.
 import { createHash, randomBytes } from "node:crypto";
 import { BACKGROUND_WAIT_MS, MAX_TURNS, SYSTEM_PROMPTS, type SystemPrompt } from "../../adapters/claude-code/driver.ts";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { ceoSuiteBinding, insideRepo, loadSuite, readsSealedRoot, resolveUnit, type Unit } from "../../../lanes/review-noloss/suite.ts";
-import { exportLease, ledgerStatus, machineId } from "../../runner/ledger/ledger.ts";
+import { exportLease, journaledStop, ledgerStatus, machineId, openLease, settleLease } from "../../runner/ledger/ledger.ts";
+import { openLocalLedger } from "../../runner/ledger/local.ts";
 import { cellFor } from "../../arms/cells.ts";
 import { hostFingerprint, rigAdmission } from "../../rig/admission.ts";
 import {
   assertPreflightGate,
+  PreflightGateError,
+  PROVIDER_KEY_ENV,
   resolvePreflightTargets,
+  runPreflightSelftest,
   shouldEnforcePreflightGate,
   type FetchLike,
+  type PreflightGateReport,
+  type ProviderPreflightMeteringSummary,
   type SelftestRunner,
 } from "../../rig/preflight-gate.ts";
-import { ledgerPath, recordPath } from "../../runner/ledger/paths.ts";
-import { capStopRefusal, LedgerError, readItem, type LeaseFile } from "../../runner/ledger/record.ts";
-import { DEFAULT_RESERVATION_WAIT_MS } from "../../runner/proxy/metering-proxy.ts";
+import { ledgerPath, recordPath, type Resolved } from "../../runner/ledger/paths.ts";
+import { capStopRefusal, LedgerError, readItem, type CloseFile, type LeaseFile } from "../../runner/ledger/record.ts";
+import { DEFAULT_RESERVATION_WAIT_MS, journalCapStops, reconcileJournal } from "../../runner/proxy/metering-proxy.ts";
 import { CAP_STOP_EXIT } from "../../runner/spend.ts";
 import { recipeHash, recipeInputs } from "../../rig/recipe.ts";
 import { stackKind } from "../../arms/stacks.ts";
@@ -189,12 +196,107 @@ const pairs = (flag: string, values: readonly string[] = []): Map<string, string
   }));
 
 const usd = (micros: number) => "$" + (micros / 1_000_000).toFixed(2);
+const usdPrecise = (micros: number) => "$" + (micros / 1_000_000).toFixed(6);
+const PREFLIGHT_RECOVERY_FILE = "preflight-recovery.json";
+const PREFLIGHT_JOURNAL_REL = join("proxy", "preflight-journal.ndjson");
+
+interface PreflightRecoveryFile {
+  schema: 1;
+  lease_id: string;
+  journal: string;
+  owned_lease: boolean;
+  created_at: string;
+}
+
+function priorCommittedMicros(record: string, itemName: string, targetRunId: string): number {
+  try {
+    const state = readItem(record, itemName);
+    if (state.run_id === targetRunId) return state.committed_micros;
+  } catch {
+    // Missing or unreadable item records are surfaced by checkReviewLedgerAdmissions / openLease.
+  }
+  return 0;
+}
+
+function settleReviewLeaseIfNeeded(
+  record: string,
+  ledgerRef: Resolved,
+  leaseId: string,
+  capStopScope?: string,
+): { settledNow: boolean; close: CloseFile | null } {
+  const local = openLocalLedger(ledgerRef);
+  try {
+    const lease = local.getLease(leaseId);
+    if (!lease || lease.state === "settled" || lease.state === "reconciled") {
+      return { settledNow: false, close: lease?.close ?? null };
+    }
+    return { settledNow: true, close: settleLease(record, local, leaseId, undefined, capStopScope) };
+  } finally {
+    local.close();
+  }
+}
+
+async function recoverReviewPreflight(record: string, ledgerRef: Resolved, outDir: string): Promise<void> {
+  const recoveryPath = join(outDir, PREFLIGHT_RECOVERY_FILE);
+  if (!existsSync(recoveryPath)) return;
+  let rec: Partial<PreflightRecoveryFile>;
+  try {
+    rec = JSON.parse(readFileSync(recoveryPath, "utf8")) as Partial<PreflightRecoveryFile>;
+  } catch {
+    rmSync(recoveryPath, { force: true });
+    return;
+  }
+  if (typeof rec.lease_id !== "string" || !rec.lease_id) {
+    rmSync(recoveryPath, { force: true });
+    return;
+  }
+  const local = openLocalLedger(ledgerRef);
+  try {
+    const journalPath = typeof rec.journal === "string" ? rec.journal : "";
+    const trialJournalPath = join(outDir, "proxy", "journal.ndjson");
+    const journals = [journalPath, trialJournalPath].filter((p, i, arr) => Boolean(p) && arr.indexOf(p) === i && existsSync(p));
+    for (const jp of journals) {
+      await reconcileJournal(jp, local);
+    }
+    if (rec.owned_lease) {
+      const lease = local.getLease(rec.lease_id);
+      if (lease && lease.state !== "settled" && lease.state !== "reconciled") {
+        const stops = journals.flatMap((jp) => journalCapStops(jp));
+        const stopScope = stops.includes(rec.lease_id) ? (journaledStop(local, rec.lease_id, { cap_stops: stops }) ?? "cap") : undefined;
+        settleLease(record, local, rec.lease_id, undefined, stopScope);
+      }
+    }
+  } finally {
+    local.close();
+  }
+  rmSync(recoveryPath, { force: true });
+}
+
+function formatPreflightMeteringNote(summary: ProviderPreflightMeteringSummary, settledLease: boolean): string {
+  return (
+    "preflight metered " +
+    summary.attempted +
+    " probe(s) (" +
+    summary.succeeded +
+    " succeeded, " +
+    summary.failed +
+    " failed): spent " +
+    usdPrecise(summary.spentMicros) +
+    (summary.unknownMicros ? ", unknown " + usdPrecise(summary.unknownMicros) : "") +
+    " on " +
+    (settledLease ? "settled " : "") +
+    "lease " +
+    summary.leaseId
+  );
+}
 
 export interface ReviewUnitsGateOptions {
   /** Injectable fetch for keyless tests of the pre-fleet gate (never a bypass). */
   preflightFetch?: FetchLike;
   /** Injectable selftest runner for keyless tests of the pre-fleet gate (never a bypass). */
   preflightSelftest?: SelftestRunner;
+  /** Optional per-probe slot allowance ceiling in micro-dollars (defaults to 1_000_000 = $1.00; lease cap still enforces overall budget). */
+  preflightProbeAllowanceMicros?: number;
 }
 
 /** Sums cellItems cell caps and optional retry cap in rounded integer micro-dollars (zero float drift). */
@@ -661,6 +763,11 @@ async function reviewUnits(argv: string[], io: Io, env: Env, gateOpts: ReviewUni
     io.err("E_CACHE_STALE review-units: run " + prior.run_id + " ran with voice " + (priorVoice ? "on" : "off") + ", and this resume gives " + (noVoice ? "off (--no-voice)" : "on") + "\n  fix: resume with the run's own --no-voice setting, or start a new run in a new --out");
     return 2;
   }
+  const priorCapStops = (prior as { cap_stops?: boolean } | null)?.cap_stops ?? false;
+  if (prior && host === "claude" && !lens && priorCapStops !== capStops) {
+    io.err("E_CACHE_STALE review-units: run " + prior.run_id + " ran with cap stops " + (priorCapStops ? "on (--cap-stops)" : "off") + ", and this resume gives " + (capStops ? "on (--cap-stops)" : "off") + "\n  fix: resume with the run's own --cap-stops setting, or start a new run in a new --out");
+    return 2;
+  }
   const priorQueue = (prior as { queue_reservations?: boolean } | null)?.queue_reservations ?? false;
   if (prior && priorQueue !== queueReservations) {
     io.err("E_CACHE_STALE review-units: run " + prior.run_id + " ran with reservation queue " + (priorQueue ? "on (--queue-reservations)" : "off") + ", and this resume gives " + (queueReservations ? "on (--queue-reservations)" : "off") + "\n  fix: resume with the run's own --queue-reservations setting, or start a new run in a new --out");
@@ -722,224 +829,414 @@ async function reviewUnits(argv: string[], io: Io, env: Env, gateOpts: ReviewUni
   }
 
   const runId = held?.run_id ?? prior?.run_id ?? newRunId("review-units");
+  const ledgerRef = ledgerPath(one("--ledger") ?? undefined, env);
+  const recordRef = recordPath(one("--record") ?? undefined, env);
 
-  // Enforce non-bypassable Check A + Check B before any image check, unit build, or Docker rig on live >= $100 waves.
-  if (upstream === null) {
-    const cellCapMicros = cellItems ? sumCellItemsCapMicros(cellItems) : null;
-    if (shouldEnforcePreflightGate({ budgetCapMicros: cellItems ? cellCapMicros : cap })) {
-      // Check ledger lease eligibility and required admission for --item and --cell-items before Check B
-      // live provider probes run, while preserving normal openLease flow for <$100 and keyless launches.
-      if (!held) {
+  let preflightLeaseId: string | null = null;
+  let preflightOwnedLease = false;
+  let preflightCellId: string | null = null;
+  let preflightCommittedMicros = 0;
+  let preflightTmpDir: string | null = null;
+  let preflightJournalSrc: string | null = null;
+  let preflightRecoveryPath: string | null = null;
+  let preflightCapStopScope: string | undefined;
+  let effectiveItemCap = cap;
+  const effectiveCellCaps = new Map<string, number>();
+  let effectiveRetryCap: number | null = cellItems?.retry ? Math.round(cellItems.retry.cap_usd * 1_000_000) : null;
+
+  try {
+    // Enforce non-bypassable Check A + metered Check B before any image check, unit build, or Docker rig on live >= $100 waves.
+    if (upstream === null) {
+      const cellCapMicros = cellItems ? sumCellItemsCapMicros(cellItems) : null;
+      if (shouldEnforcePreflightGate({ budgetCapMicros: cellItems ? cellCapMicros : cap })) {
+        if (resume && existsSync(out)) {
+          await recoverReviewPreflight(record, ledgerRef, out);
+        }
         const orderedArms = [...specs.filter((a) => a.kind !== "placebo"), ...specs.filter((a) => a.kind === "placebo")];
-        const itemsToCheck: Array<{ item: string; runId: string; capMicros: number }> = cellItems
-          ? [
-              ...orderedArms.flatMap((a) =>
-                modelsOf(a.name).map((m) => {
-                  const id = armId(a.name, m);
-                  const c = cellItems.cells[id]!;
-                  return { item: c.item, runId: cellRunId(runId, id), capMicros: Math.round(c.cap_usd * 1_000_000) };
-                }),
-              ),
-              ...(cellItems.retry
-                ? [{ item: cellItems.retry.item, runId: cellItems.retry.run_id, capMicros: Math.round(cellItems.retry.cap_usd * 1_000_000) }]
-                : []),
-            ]
-          : item !== null && cap !== null
-            ? [{ item, runId, capMicros: cap }]
-            : [];
-        checkReviewLedgerAdmissions(record, itemsToCheck, dockerBin);
-      }
-      const activeModels = [...new Set(arms.flatMap((a) => modelsOf(a.name)))];
-      const probeModels = activeModels.length > 0 ? activeModels : models;
-      const voiceModels: string[] = [];
-      if (!(lens || host === "codex" || noVoice)) {
-        for (const spec of specs) {
-          if (spec.kind !== "stack") continue;
-          const explicitVoice = voices.get(spec.name);
-          if (explicitVoice) {
-            voiceModels.push(explicitVoice);
-          } else {
-            for (const m of modelsOf(spec.name)) {
-              const v = cellFor(m).voice;
-              if (v) voiceModels.push(v);
+        const cellEntries: Array<{ id: string; item: string; runId: string; capMicros: number }> = cellItems
+          ? orderedArms.flatMap((a) =>
+              modelsOf(a.name).map((m) => {
+                const id = armId(a.name, m);
+                const c = cellItems.cells[id]!;
+                const cRunId = cellRunId(runId, id);
+                const rawCap = Math.round(c.cap_usd * 1_000_000);
+                const remaining = Math.max(0, rawCap - priorCommittedMicros(record, c.item, cRunId));
+                effectiveCellCaps.set(id, remaining);
+                return { id, item: c.item, runId: cRunId, capMicros: remaining };
+              }),
+            )
+          : [];
+        if (cellItems?.retry) {
+          const rawRetryCap = Math.round(cellItems.retry.cap_usd * 1_000_000);
+          effectiveRetryCap = Math.max(0, rawRetryCap - priorCommittedMicros(record, cellItems.retry.item, cellItems.retry.run_id));
+        }
+        if (!held && !cellItems && item !== null && cap !== null) {
+          effectiveItemCap = Math.max(0, cap - priorCommittedMicros(record, item, runId));
+        }
+
+        // Check ledger lease eligibility and required admission for --item and --cell-items before Check A / Check B
+        // live provider probes run, while preserving normal openLease flow for <$100 and keyless launches.
+        if (!held) {
+          const itemsToCheck: Array<{ item: string; runId: string; capMicros: number }> = cellItems
+            ? [
+                ...cellEntries.map(({ item: cItem, runId: cRunId, capMicros }) => ({ item: cItem, runId: cRunId, capMicros })),
+                ...(cellItems.retry
+                  ? [{ item: cellItems.retry.item, runId: cellItems.retry.run_id, capMicros: effectiveRetryCap! }]
+                  : []),
+              ]
+            : item !== null && effectiveItemCap !== null
+              ? [{ item, runId, capMicros: effectiveItemCap }]
+              : [];
+          checkReviewLedgerAdmissions(record, itemsToCheck, dockerBin);
+        }
+
+        const activeModels = [...new Set(arms.flatMap((a) => modelsOf(a.name)))];
+        const probeModels = activeModels.length > 0 ? activeModels : models;
+        const voiceModels: string[] = [];
+        if (!(lens || host === "codex" || noVoice)) {
+          for (const spec of specs) {
+            if (spec.kind !== "stack") continue;
+            const explicitVoice = voices.get(spec.name);
+            if (explicitVoice) {
+              voiceModels.push(explicitVoice);
+            } else {
+              for (const m of modelsOf(spec.name)) {
+                const v = cellFor(m).voice;
+                if (v) voiceModels.push(v);
+              }
             }
           }
         }
-      }
-      const targets = resolvePreflightTargets(probeModels, { host, voiceModels });
-      await assertPreflightGate({
-        providers: targets.providers,
-        targets: targets.targets,
-        models: targets.models,
-        providerPins: targets.providerPins,
-        env,
-        fetchImpl: gateOpts.preflightFetch,
-        selftest: gateOpts.preflightSelftest,
-      });
-    }
-  }
+        const targets = resolvePreflightTargets(probeModels, { host, voiceModels });
 
-  const state = stateRoot(env);
-  const docker = env.GSTACK_EVALS_DOCKER_BIN || "docker";
-  const pin = checkImagePin({ state, docker });
-  if (!pin.ok) throw new Error(pin.code + " " + pin.message);
-  const reuseJournal = resume ? readReviewJournal(out) : new Map();
-  const unitsRoot = resolve(out, "units");
-  const ownedTrees = new Set<string>();
-  const isPartialOnReuse = (unitId: string): boolean => {
-    if (!resume) return false;
-    let total = 0;
-    let reused = 0;
-    for (const a of arms) for (const m of modelsOf(a.name)) for (let p = 1; p <= passes; p++) {
-      total++;
-      if (reuseJournal.has(reviewCellId({ model: m, arm: a.name, unit: unitId, pass: p }))) reused++;
+        // Run Check A (keyless selftest) and missing-key check before opening any lease so keyless/no-key
+        // or selftest failures never burn a lease slot or bind the item on the ledger.
+        const selftestRunner = gateOpts.preflightSelftest ?? runPreflightSelftest;
+        const selftestResult = await selftestRunner();
+        const missingKeyTargets = targets.targets.filter((t) => {
+          const raw = env[PROVIDER_KEY_ENV[t.provider]];
+          return typeof raw !== "string" || raw.trim().length === 0;
+        });
+        if (!selftestResult.ok || targets.targets.length === 0 || missingKeyTargets.length > 0) {
+          const gateTargets = missingKeyTargets.length > 0 ? missingKeyTargets : targets.targets;
+          await assertPreflightGate({
+            providers: missingKeyTargets.length > 0 ? [...new Set(missingKeyTargets.map((t) => t.provider))] : targets.providers,
+            targets: gateTargets,
+            models: targets.models,
+            providerPins: targets.providerPins,
+            env,
+            fetchImpl: gateOpts.preflightFetch,
+            selftest: async () => selftestResult,
+            failFast: false,
+          });
+        } else {
+          const pfLocal = openLocalLedger(ledgerRef);
+          let pfJournal: string | null = null;
+          let leaseId: string | null = null;
+          let probeRunId = runId;
+          try {
+            if (held) {
+              pfLocal.addLease(held);
+              leaseId = held.lease_id;
+              preflightOwnedLease = false;
+            } else if (cellItems) {
+              const first = cellEntries[0];
+              if (!first) throw new Error("E_INTERNAL review-units: --cell-items resolved zero cells");
+              const opened = openLease(record, pfLocal, {
+                item: first.item,
+                run_id: first.runId,
+                amount_micros: first.capMicros,
+                requireAdmission: rigAdmission({ proof: "trial", fingerprint: (proof) => hostFingerprint(proof, dockerBin) }),
+              });
+              leaseId = opened.lease_id;
+              probeRunId = first.runId;
+              preflightLeaseId = leaseId;
+              preflightCellId = first.id;
+              preflightOwnedLease = true;
+            } else {
+              const opened = openLease(record, pfLocal, {
+                item: item!,
+                run_id: runId,
+                amount_micros: effectiveItemCap!,
+                requireAdmission: rigAdmission({ proof: "trial", fingerprint: (proof) => hostFingerprint(proof, dockerBin) }),
+              });
+              leaseId = opened.lease_id;
+              preflightLeaseId = leaseId;
+              preflightOwnedLease = true;
+            }
+
+            if (existsSync(out)) {
+              mkdirSync(join(out, "proxy"), { recursive: true });
+              pfJournal = join(out, PREFLIGHT_JOURNAL_REL);
+              preflightRecoveryPath = join(out, PREFLIGHT_RECOVERY_FILE);
+              const recovery: PreflightRecoveryFile = {
+                schema: 1,
+                lease_id: leaseId,
+                journal: pfJournal,
+                owned_lease: preflightOwnedLease,
+                created_at: new Date().toISOString(),
+              };
+              writeFileSync(preflightRecoveryPath, JSON.stringify(recovery, null, 2) + "\n");
+            } else {
+              preflightTmpDir = mkdtempSync(join(tmpdir(), "gstack-evals-ru-pf-"));
+              pfJournal = join(preflightTmpDir, "preflight-journal.ndjson");
+            }
+            preflightJournalSrc = pfJournal;
+
+            let gateReport: PreflightGateReport;
+            try {
+              gateReport = await assertPreflightGate({
+                providers: targets.providers,
+                targets: targets.targets,
+                models: targets.models,
+                providerPins: targets.providerPins,
+                env,
+                fetchImpl: gateOpts.preflightFetch,
+                selftest: async () => selftestResult,
+                failFast: false,
+                metering: {
+                  ledger: pfLocal,
+                  leaseId,
+                  runId: probeRunId,
+                  journal: pfJournal,
+                  ...(gateOpts.preflightProbeAllowanceMicros !== undefined
+                    ? { probeAllowanceMicros: gateOpts.preflightProbeAllowanceMicros }
+                    : {}),
+                },
+              });
+            } catch (e) {
+              const gateErr = e instanceof PreflightGateError ? e : null;
+              const summary = gateErr?.report.providers?.metering ?? null;
+              const journalStops = pfJournal && existsSync(pfJournal) ? journalCapStops(pfJournal) : [];
+              const stopScope =
+                gateErr?.code === "CAP_STOP" || summary?.capStop || journalStops.length > 0
+                  ? (journaledStop(pfLocal, leaseId, { cap_stops: journalStops }) ?? "cap")
+                  : undefined;
+              preflightCapStopScope = stopScope;
+              if (pfJournal && existsSync(pfJournal)) {
+                await reconcileJournal(pfJournal, pfLocal);
+              }
+              if (preflightOwnedLease && preflightLeaseId) {
+                settleLease(record, pfLocal, preflightLeaseId, undefined, stopScope);
+                preflightOwnedLease = false;
+              }
+              if (preflightRecoveryPath) {
+                rmSync(preflightRecoveryPath, { force: true });
+                preflightRecoveryPath = null;
+              }
+              if (gateErr) {
+                const detail = summary ? gateErr.message + "; " + formatPreflightMeteringNote(summary, !held) : gateErr.message;
+                if (held !== null && gateErr.code === "CAP_STOP") {
+                  io.err(detail);
+                  return CAP_STOP_EXIT;
+                }
+                throw new Error(detail);
+              }
+              throw e;
+            }
+            if (pfJournal && existsSync(pfJournal)) {
+              await reconcileJournal(pfJournal, pfLocal);
+            }
+            const summary = gateReport.providers?.metering ?? null;
+            preflightCommittedMicros = (summary?.spentMicros ?? 0) + (summary?.unknownMicros ?? 0);
+          } finally {
+            pfLocal.close();
+          }
+        }
+      }
     }
-    return reused > 0 && reused < total;
-  };
-  const cleanPreparedTrees = () => {
-    if (!noRetainTrees) return;
-    for (const tree of ownedTrees) removeSafeUnitTree(unitsRoot, tree);
-    for (const p of prepared) {
-      if (!isPartialOnReuse(p.unit.id)) removeSafeUnitTree(unitsRoot, p.tree);
-    }
-    removeSafeUnitTree(unitsRoot, join(unitsRoot, ".scratch"));
-  };
-  const prepared: PreparedUnit[] = [];
-  const problems: string[] = [];
-  const refusedFile = join(out, "refused.json");
-  const refused: { unit: string; task: string; problems: string[] }[] = prebuilt && resume && existsSync(refusedFile) ? JSON.parse(readFileSync(refusedFile, "utf8")).units : [];
-  try {
-    for (const u of units) {
-      const task = unitTaskId(u);
-      const root = join(out, "units", task);
-      const tree = join(root, "tree");
-      if (refused.some((r) => r.unit === u.id)) continue;
-      try {
-        const allCellsReused = resume && !flags.has("--repair") && arms.every((a) => modelsOf(a.name).every((m) => Array.from({ length: passes }, (_, p) => reuseJournal.has(reviewCellId({ model: m, arm: a.name, unit: u.id, pass: p + 1 }))).every(Boolean)));
-        if (resume && existsSync(join(root, "unit.json")) && (existsSync(tree) || allCellsReused)) {
-          const kept = JSON.parse(readFileSync(join(root, "unit.json"), "utf8")) as { repo: UnitRepo; check: PreparedUnit["check"]; retained: PreparedUnit["retained"]; tree_sha256?: string };
-          if (existsSync(tree)) {
-            const hp = historyProblems(tree, kept.repo);
-            if (hp.length && prebuilt) {
-              refused.push({ unit: u.id, task, problems: hp });
-              io.err("E_UNIT_REPO " + u.id + ": refused for every arm: " + hp.join("; "));
+
+    const state = stateRoot(env);
+    const docker = env.GSTACK_EVALS_DOCKER_BIN || "docker";
+    const pin = checkImagePin({ state, docker });
+    if (!pin.ok) throw new Error(pin.code + " " + pin.message);
+    const reuseJournal = resume ? readReviewJournal(out) : new Map();
+    const unitsRoot = resolve(out, "units");
+    const ownedTrees = new Set<string>();
+    const isPartialOnReuse = (unitId: string): boolean => {
+      if (!resume) return false;
+      let total = 0;
+      let reused = 0;
+      for (const a of arms) for (const m of modelsOf(a.name)) for (let p = 1; p <= passes; p++) {
+        total++;
+        if (reuseJournal.has(reviewCellId({ model: m, arm: a.name, unit: unitId, pass: p }))) reused++;
+      }
+      return reused > 0 && reused < total;
+    };
+    const cleanPreparedTrees = () => {
+      if (!noRetainTrees) return;
+      for (const tree of ownedTrees) removeSafeUnitTree(unitsRoot, tree);
+      for (const p of prepared) {
+        if (!isPartialOnReuse(p.unit.id)) removeSafeUnitTree(unitsRoot, p.tree);
+      }
+      removeSafeUnitTree(unitsRoot, join(unitsRoot, ".scratch"));
+    };
+    const prepared: PreparedUnit[] = [];
+    const problems: string[] = [];
+    const refusedFile = join(out, "refused.json");
+    const refused: { unit: string; task: string; problems: string[] }[] = prebuilt && resume && existsSync(refusedFile) ? JSON.parse(readFileSync(refusedFile, "utf8")).units : [];
+    try {
+      for (const u of units) {
+        const task = unitTaskId(u);
+        const root = join(out, "units", task);
+        const tree = join(root, "tree");
+        if (refused.some((r) => r.unit === u.id)) continue;
+        try {
+          const allCellsReused = resume && !flags.has("--repair") && arms.every((a) => modelsOf(a.name).every((m) => Array.from({ length: passes }, (_, p) => reuseJournal.has(reviewCellId({ model: m, arm: a.name, unit: u.id, pass: p + 1 }))).every(Boolean)));
+          if (resume && existsSync(join(root, "unit.json")) && (existsSync(tree) || allCellsReused)) {
+            const kept = JSON.parse(readFileSync(join(root, "unit.json"), "utf8")) as { repo: UnitRepo; check: PreparedUnit["check"]; retained: PreparedUnit["retained"]; tree_sha256?: string };
+            if (existsSync(tree)) {
+              const hp = historyProblems(tree, kept.repo);
+              if (hp.length && prebuilt) {
+                refused.push({ unit: u.id, task, problems: hp });
+                io.err("E_UNIT_REPO " + u.id + ": refused for every arm: " + hp.join("; "));
+                continue;
+              }
+              if (hp.length) throw new UnitError("E_UNIT_REPO", hp.map((p) => u.id + ": " + p));
+              prepared.push({ unit: u, task, base_branch: kept.repo.base_branch, merge_base: kept.repo.merge_base, tree, tree_sha256: dirTreeSha256(tree), instructions: kept.repo.instructions, retained: kept.retained, check: kept.check, ...(prTexts.has(u.id) ? { pr_text: prTexts.get(u.id)! } : {}) });
               continue;
             }
-            if (hp.length) throw new UnitError("E_UNIT_REPO", hp.map((p) => u.id + ": " + p));
-            prepared.push({ unit: u, task, base_branch: kept.repo.base_branch, merge_base: kept.repo.merge_base, tree, tree_sha256: dirTreeSha256(tree), instructions: kept.repo.instructions, retained: kept.retained, check: kept.check, ...(prTexts.has(u.id) ? { pr_text: prTexts.get(u.id)! } : {}) });
-            continue;
+            if (typeof kept.tree_sha256 === "string" && kept.tree_sha256) {
+              prepared.push({ unit: u, task, base_branch: kept.repo.base_branch, merge_base: kept.repo.merge_base, tree, tree_sha256: kept.tree_sha256, instructions: kept.repo.instructions, retained: kept.retained, check: kept.check, ...(prTexts.has(u.id) ? { pr_text: prTexts.get(u.id)! } : {}) });
+              continue;
+            }
           }
-          if (typeof kept.tree_sha256 === "string" && kept.tree_sha256) {
-            prepared.push({ unit: u, task, base_branch: kept.repo.base_branch, merge_base: kept.repo.merge_base, tree, tree_sha256: kept.tree_sha256, instructions: kept.repo.instructions, retained: kept.retained, check: kept.check, ...(prTexts.has(u.id) ? { pr_text: prTexts.get(u.id)! } : {}) });
-            continue;
-          }
-        }
-        rmSync(root, { recursive: true, force: true });
-        const kept = prebuilt?.repos.get(u.id) ?? null;
-        const repo = kept ?? buildUnitRepo({ unit: u, source: sources.get(u.repo)!, dest: join(root, "repo"), ...(branches.has(u.repo) ? { baseBranch: branches.get(u.repo)! } : {}) });
-        const hp = historyProblems(repo.dir, repo);
-        if (hp.length && kept) {
-          refused.push({ unit: u.id, task, problems: hp });
-          io.err("E_UNIT_REPO " + u.id + ": refused for every arm: " + hp.join("; "));
-          continue;
-        }
-        if (hp.length) throw new UnitError("E_UNIT_REPO", hp.map((p) => u.id + ": " + p));
-        mkdirSync(root, { recursive: true });
-        ownedTrees.add(tree);
-        const built = buildUnitTree({ repo, task, dest: tree, image: pin.pin.tag, test: lens ? null : (tests.get(u.repo) ?? "bun test"), ...(lens ? { install: null } : installs.has(u.repo) ? { install: installs.get(u.repo)! } : {}), scratch: join(out, "units", ".scratch"), retain: noRetainTrees ? null : join(state, "retained"), docker });
-        if (!kept) rmSync(repo.dir, { recursive: true, force: true });
-        if (built.problems.length && kept) {
-          refused.push({ unit: u.id, task, problems: built.problems });
           rmSync(root, { recursive: true, force: true });
-          io.err("E_UNIT_IMAGE " + u.id + ": refused for every arm: " + built.problems.join("; "));
-          continue;
+          const kept = prebuilt?.repos.get(u.id) ?? null;
+          const repo = kept ?? buildUnitRepo({ unit: u, source: sources.get(u.repo)!, dest: join(root, "repo"), ...(branches.has(u.repo) ? { baseBranch: branches.get(u.repo)! } : {}) });
+          const hp = historyProblems(repo.dir, repo);
+          if (hp.length && kept) {
+            refused.push({ unit: u.id, task, problems: hp });
+            io.err("E_UNIT_REPO " + u.id + ": refused for every arm: " + hp.join("; "));
+            continue;
+          }
+          if (hp.length) throw new UnitError("E_UNIT_REPO", hp.map((p) => u.id + ": " + p));
+          mkdirSync(root, { recursive: true });
+          ownedTrees.add(tree);
+          const built = buildUnitTree({ repo, task, dest: tree, image: pin.pin.tag, test: lens ? null : (tests.get(u.repo) ?? "bun test"), ...(lens ? { install: null } : installs.has(u.repo) ? { install: installs.get(u.repo)! } : {}), scratch: join(out, "units", ".scratch"), retain: noRetainTrees ? null : join(state, "retained"), docker });
+          if (!kept) rmSync(repo.dir, { recursive: true, force: true });
+          if (built.problems.length && kept) {
+            refused.push({ unit: u.id, task, problems: built.problems });
+            rmSync(root, { recursive: true, force: true });
+            io.err("E_UNIT_IMAGE " + u.id + ": refused for every arm: " + built.problems.join("; "));
+            continue;
+          }
+          if (built.problems.length) throw new UnitError("E_UNIT_IMAGE", built.problems.map((p) => u.id + ": " + p));
+          const check = built.install && built.test ? { install: built.install.command, test: built.test.command, passed: built.test.passed } : null;
+          writeFileSync(join(root, "unit.json"), JSON.stringify({ repo, check, retained: built.retained, tree_sha256: built.tree_sha256 }, null, 2) + "\n");
+          prepared.push({ unit: u, task, base_branch: repo.base_branch, merge_base: repo.merge_base, tree, tree_sha256: built.tree_sha256, instructions: repo.instructions, retained: built.retained, check, ...(prTexts.has(u.id) ? { pr_text: prTexts.get(u.id)! } : {}) });
+        } catch (e) {
+          if (!(e instanceof UnitError)) throw e;
+          problems.push(...e.problems.map((p) => e.code + " " + p));
         }
-        if (built.problems.length) throw new UnitError("E_UNIT_IMAGE", built.problems.map((p) => u.id + ": " + p));
-        const check = built.install && built.test ? { install: built.install.command, test: built.test.command, passed: built.test.passed } : null;
-        writeFileSync(join(root, "unit.json"), JSON.stringify({ repo, check, retained: built.retained, tree_sha256: built.tree_sha256 }, null, 2) + "\n");
-        prepared.push({ unit: u, task, base_branch: repo.base_branch, merge_base: repo.merge_base, tree, tree_sha256: built.tree_sha256, instructions: repo.instructions, retained: built.retained, check, ...(prTexts.has(u.id) ? { pr_text: prTexts.get(u.id)! } : {}) });
-      } catch (e) {
-        if (!(e instanceof UnitError)) throw e;
-        problems.push(...e.problems.map((p) => e.code + " " + p));
       }
-    }
-  } catch (e) {
-    cleanPreparedTrees();
-    throw e;
-  }
-  if (problems.length) {
-    cleanPreparedTrees();
-    for (const p of problems) io.err(p);
-    return 2;
-  }
-  if (prebuilt) {
-    mkdirSync(out, { recursive: true });
-    writeFileSync(refusedFile, JSON.stringify({ schema: "rm-refused.v1", rule: "pre-run change 2, gate 4, and the Captain's ruling E (2026-11-25 01:00Z): a stripped unit that fails the history check, or whose install, test or clean-tree check fails, is refused for every arm", units: refused }, null, 2) + "\n");
-  }
-  if (!prepared.length) {
-    cleanPreparedTrees();
-    io.err("E_UNIT_IMAGE review-units: every unit was refused, so nothing runs");
-    return 2;
-  }
-  const tasks = join(out, "fixtures", "tasks.json");
-  mkdirSync(dirname(tasks), { recursive: true });
-  writeFileSync(tasks, "[]\n");
-  writeFileSync(runFile, JSON.stringify({ run_id: runId, ...(host === "codex" ? { host, codex_arms_sha256: codexArms!.sha256 } : {}), ...(upstream !== null ? { upstream: "keyless" } : {}), ...(prebuilt ? { unit_repos_sha256: prebuilt.sha256 } : {}), ...(orderSeed !== null ? { order_seed: orderSeed } : {}), ...(cellItems ? { cell_items_sha256: createHash("sha256").update(readFileSync(cellItemsFile!)).digest("hex") } : {}), ...(removeWebSearch ? { remove_voice_web_search: true } : {}), ...(noVoice ? { voice: false } : {}), ...(queueReservations ? { queue_reservations: true } : {}), ...(stripArmBundles ? { strip_arm_bundles: true } : {}), max_turns: maxTurns, session_kind: sessionKind, ...(armKinds.size ? { arm_session_kinds: Object.fromEntries([...armKinds].sort()) } : {}), background_wait_s: backgroundWaitS, ...(allowanceUsd !== null ? { allowance_usd: allowanceUsd } : {}), ...(mapPin ? { reader_map: { sha256: mapPin.sha256, gstack: mapPin.gstack } } : {}), ...(voices.size ? { arm_voices: Object.fromEntries([...voices].sort()) } : {}), ...(voiceCli !== null ? { voice_cli: voiceCli } : {}) }, null, 2) + "\n");
-  const served = specs.map((a): ArmSpec => {
-    if (a.kind !== "stack") return a;
-    const withRender: ArmSpec = renders.has(a.name) ? { ...a, render: renders.get(a.name) as "interactive" | "unattended" } : a;
-    const skill = skills[a.name];
-    if (!stripArmBundles || stackKind(a.stack) || !skill) return withRender;
-    return { ...withRender, install: { ...withRender.install, [host]: gstackArmInstall(host, { skill, baseCommand: withRender.install[host] }) } };
-  });
-  const resolved: ResolvedArms = { arms: [...served.filter((a) => a.kind !== "placebo"), ...served.filter((a) => a.kind === "placebo")], base: null, skill: null, notes: [] };
-  const call = { host, arms: resolved, tasks, out: { path: out, rule: "--out" }, ledger: ledgerPath(one("--ledger") ?? undefined, env), record: recordPath(one("--record") ?? undefined, env), item, runId, models, policy: policy as LoadedPolicy };
-  const codexConfig = codexArms ? Object.fromEntries(Object.entries(codexArms.arms).filter(([, a]) => Object.keys(a.gstack_config).length).map(([name, a]) => [name, a.gstack_config])) : {};
-  const gstackConfig = { ...(ceo && specs.some((a) => a.name === ENFORCED_ARM) ? { [ENFORCED_ARM]: GATE_CONFIG } : {}), ...codexConfig };
-  const rigOptions = { env: upstream !== null ? { ...env, ANTHROPIC_API_KEY: "stub-not-a-key", OPENAI_API_KEY: "stub-not-a-key", OPENROUTER_API_KEY: "stub-not-a-key" } : env, skill: null, skills, nonce: randomBytes(6).toString("hex"), ...(held ? { lease: held.lease_id } : {}), ...(lens || host === "codex" || noVoice ? { voice: false } : {}), sources: [...sources.values()].map((p) => resolve(p)), ...(Object.keys(gstackConfig).length ? { gstackConfig } : {}), ...(upstream !== null ? { upstream } : {}), ...(host === "codex" ? { requestFields: ["reasoning"] } : {}), ...(queueReservations ? { reservationWaitMs: DEFAULT_RESERVATION_WAIT_MS } : {}), ...(voices.size ? { voices: Object.fromEntries(voices) } : {}), ...(voiceCli !== null ? { voiceCli: { bin_dir: voiceCli } } : {}), ...(removeWebSearch ? { removeVoiceWebSearch: true } : {}) };
-  const build = () => dockerRig(call, { ...rigOptions, cap: cap! });
-  const cellRig = async (cellItems: CellItems) => {
-    const opened = new Map<string, ReturnType<typeof dockerRig>>();
-    let retryRig: ReturnType<typeof dockerRig> | null = null;
-    try {
-      for (const a of resolved.arms) for (const m of modelsOf(a.name)) {
-        const id = armId(a.name, m);
-        const c = cellItems.cells[id]!;
-        opened.set(id, dockerRig({ ...call, arms: { ...resolved, arms: [a] }, models: [m], item: c.item, runId: cellRunId(runId, id), out: { path: cellRigDir(out, id), rule: "--out" } }, { ...rigOptions, cap: Math.round(c.cap_usd * 1_000_000) }));
-      }
-      if (cellItems.retry) retryRig = dockerRig({ ...call, item: cellItems.retry.item, runId: cellItems.retry.run_id, out: { path: cellRigDir(out, "retry"), rule: "--out" } }, { ...rigOptions, cap: Math.round(cellItems.retry.cap_usd * 1_000_000) });
     } catch (e) {
-      for (const r of [...opened.values(), ...(retryRig ? [retryRig] : [])]) await r.close().catch(() => undefined);
+      cleanPreparedTrees();
       throw e;
     }
-    return composeRigs(opened, retryRig);
-  };
-  let guarded: Awaited<ReturnType<typeof guardedRig>> | null = null;
-  let used: HostRig;
-  try {
-    guarded = held ? await guardedRig(build) : null;
-    if (guarded?.terminated) {
-      await guarded.terminated;
+    if (problems.length) {
       cleanPreparedTrees();
-      return 143;
+      for (const p of problems) io.err(p);
+      return 2;
     }
-    used = guarded?.rig ?? (cellItems ? await cellRig(cellItems) : build());
-  } catch (e) {
-    cleanPreparedTrees();
-    throw e;
-  }
-  let run: Awaited<ReturnType<typeof runReviewUnits>>;
-  try {
-    run = await runReviewUnits({ host, ...(codexArms ? { codex: codexArms } : {}), suite: { id: suite.id, sha256: loaded.sha256, sealed: suite.sealed, sealedCatalogs, ...(bound ?? {}) }, units: prepared, arms, models, passes, parallel, timeoutS, cap, allowanceMicros: allowance, runId, out, date, policy: policy as LoadedPolicy, keyBase: { image_digest: used.imageDigest, recipe: recipeHash(recipeInputs()), host_version: null, adapter_sha256: adapterSha256(host), isolation: "docker" }, journal: used.recovery?.journal ?? null, reuse: reuseJournal, repair: flags.has("--repair"), ...(severityMap ? { severityMap } : {}), ...(lens ? { plan: { lens: ceo ? CEO_LENS : lens } } : {}), ...(armModels.size ? { armModels: Object.fromEntries(armModels) } : {}), maxTurns, backgroundWaitS, ...(sessionKind ? { sessionKind: "unattended" as const } : {}), ...(orderSeed !== null ? { order: { seed: orderSeed } } : {}), ...(cellItems ? { cellAllowances: Object.fromEntries(Object.entries(cellItems.cells).map(([id, c]) => [id, Math.round(c.allowance_usd * 1_000_000)])), cellCaps: Object.fromEntries(Object.entries(cellItems.cells).map(([id, c]) => [id, Math.round(c.cap_usd * 1_000_000)])), ...(cellItems.retry ? { rerun: { cap: Math.round(cellItems.retry.cap_usd * 1_000_000) } } : {}) } : {}), ...(voiceCli !== null ? { keepSessions: true } : {}), ...(readerMap && "map" in readerMap ? { readers: { map: readerMap.map, sha256: readerMap.sha256 } } : {}), ...(capStops ? { capStops: true } : {}), ...(allowCoverageGaps ? { allowCoverageGaps: true } : {}), ...(noRetainTrees ? { cleanUnitTrees: true } : {}), env }, used, (line) => io.err(line));
+    if (prebuilt) {
+      mkdirSync(out, { recursive: true });
+      writeFileSync(refusedFile, JSON.stringify({ schema: "rm-refused.v1", rule: "pre-run change 2, gate 4, and the Captain's ruling E (2026-11-25 01:00Z): a stripped unit that fails the history check, or whose install, test or clean-tree check fails, is refused for every arm", units: refused }, null, 2) + "\n");
+    }
+    if (!prepared.length) {
+      cleanPreparedTrees();
+      io.err("E_UNIT_IMAGE review-units: every unit was refused, so nothing runs");
+      return 2;
+    }
+    const tasks = join(out, "fixtures", "tasks.json");
+    mkdirSync(dirname(tasks), { recursive: true });
+    writeFileSync(tasks, "[]\n");
+    if (preflightTmpDir !== null && preflightJournalSrc && existsSync(preflightJournalSrc)) {
+      mkdirSync(join(out, "proxy"), { recursive: true });
+      appendFileSync(join(out, PREFLIGHT_JOURNAL_REL), readFileSync(preflightJournalSrc, "utf8"));
+    }
+    writeFileSync(runFile, JSON.stringify({ run_id: runId, ...(host === "codex" ? { host, codex_arms_sha256: codexArms!.sha256 } : {}), ...(upstream !== null ? { upstream: "keyless" } : {}), ...(prebuilt ? { unit_repos_sha256: prebuilt.sha256 } : {}), ...(orderSeed !== null ? { order_seed: orderSeed } : {}), ...(cellItems ? { cell_items_sha256: createHash("sha256").update(readFileSync(cellItemsFile!)).digest("hex") } : {}), ...(removeWebSearch ? { remove_voice_web_search: true } : {}), ...(noVoice ? { voice: false } : {}), ...(capStops ? { cap_stops: true } : {}), ...(queueReservations ? { queue_reservations: true } : {}), ...(stripArmBundles ? { strip_arm_bundles: true } : {}), max_turns: maxTurns, session_kind: sessionKind, ...(armKinds.size ? { arm_session_kinds: Object.fromEntries([...armKinds].sort()) } : {}), background_wait_s: backgroundWaitS, ...(allowanceUsd !== null ? { allowance_usd: allowanceUsd } : {}), ...(mapPin ? { reader_map: { sha256: mapPin.sha256, gstack: mapPin.gstack } } : {}), ...(voices.size ? { arm_voices: Object.fromEntries([...voices].sort()) } : {}), ...(voiceCli !== null ? { voice_cli: voiceCli } : {}) }, null, 2) + "\n");
+    const served = specs.map((a): ArmSpec => {
+      if (a.kind !== "stack") return a;
+      const withRender: ArmSpec = renders.has(a.name) ? { ...a, render: renders.get(a.name) as "interactive" | "unattended" } : a;
+      const skill = skills[a.name];
+      if (!stripArmBundles || stackKind(a.stack) || !skill) return withRender;
+      return { ...withRender, install: { ...withRender.install, [host]: gstackArmInstall(host, { skill, baseCommand: withRender.install[host] }) } };
+    });
+    const resolved: ResolvedArms = { arms: [...served.filter((a) => a.kind !== "placebo"), ...served.filter((a) => a.kind === "placebo")], base: null, skill: null, notes: [] };
+    const call = { host, arms: resolved, tasks, out: { path: out, rule: "--out" }, ledger: ledgerRef, record: recordRef, item, runId, models, policy: policy as LoadedPolicy };
+    const codexConfig = codexArms ? Object.fromEntries(Object.entries(codexArms.arms).filter(([, a]) => Object.keys(a.gstack_config).length).map(([name, a]) => [name, a.gstack_config])) : {};
+    const gstackConfig = { ...(ceo && specs.some((a) => a.name === ENFORCED_ARM) ? { [ENFORCED_ARM]: GATE_CONFIG } : {}), ...codexConfig };
+    const rigOptions = { env: upstream !== null ? { ...env, ANTHROPIC_API_KEY: "stub-not-a-key", OPENAI_API_KEY: "stub-not-a-key", OPENROUTER_API_KEY: "stub-not-a-key" } : env, skill: null, skills, nonce: randomBytes(6).toString("hex"), ...(held ? { lease: held.lease_id } : {}), ...(lens || host === "codex" || noVoice ? { voice: false } : {}), sources: [...sources.values()].map((p) => resolve(p)), ...(Object.keys(gstackConfig).length ? { gstackConfig } : {}), ...(upstream !== null ? { upstream } : {}), ...(host === "codex" ? { requestFields: ["reasoning"] } : {}), ...(queueReservations ? { reservationWaitMs: DEFAULT_RESERVATION_WAIT_MS } : {}), ...(voices.size ? { voices: Object.fromEntries(voices) } : {}), ...(voiceCli !== null ? { voiceCli: { bin_dir: voiceCli } } : {}), ...(removeWebSearch ? { removeVoiceWebSearch: true } : {}) };
+    const sharedSingleLease = !held && !cellItems && preflightLeaseId ? { lease: preflightLeaseId } : {};
+    const build = () => dockerRig(call, { ...rigOptions, ...sharedSingleLease, cap: effectiveItemCap! });
+    const cellRig = async (cellItems: CellItems) => {
+      const opened = new Map<string, ReturnType<typeof dockerRig>>();
+      let retryRig: ReturnType<typeof dockerRig> | null = null;
+      try {
+        for (const a of resolved.arms) for (const m of modelsOf(a.name)) {
+          const id = armId(a.name, m);
+          const c = cellItems.cells[id]!;
+          const cCap = effectiveCellCaps.get(id) ?? Math.round(c.cap_usd * 1_000_000);
+          const sharedCellLease = preflightCellId === id && preflightLeaseId ? { lease: preflightLeaseId } : {};
+          opened.set(id, dockerRig({ ...call, arms: { ...resolved, arms: [a] }, models: [m], item: c.item, runId: cellRunId(runId, id), out: { path: cellRigDir(out, id), rule: "--out" } }, { ...rigOptions, ...sharedCellLease, cap: cCap }));
+        }
+        if (cellItems.retry) retryRig = dockerRig({ ...call, item: cellItems.retry.item, runId: cellItems.retry.run_id, out: { path: cellRigDir(out, "retry"), rule: "--out" } }, { ...rigOptions, cap: effectiveRetryCap ?? Math.round(cellItems.retry.cap_usd * 1_000_000) });
+      } catch (e) {
+        for (const r of [...opened.values(), ...(retryRig ? [retryRig] : [])]) await r.close().catch(() => undefined);
+        throw e;
+      }
+      return composeRigs(opened, retryRig);
+    };
+    let guarded: Awaited<ReturnType<typeof guardedRig>> | null = null;
+    let used: HostRig;
+    try {
+      guarded = held ? await guardedRig(build) : null;
+      if (guarded?.terminated) {
+        await guarded.terminated;
+        cleanPreparedTrees();
+        return 143;
+      }
+      used = guarded?.rig ?? (cellItems ? await cellRig(cellItems) : build());
+      if (preflightRecoveryPath) {
+        rmSync(preflightRecoveryPath, { force: true });
+        preflightRecoveryPath = null;
+      }
+    } catch (e) {
+      cleanPreparedTrees();
+      throw e;
+    }
+    const runCap = cap === null ? null : Math.max(0, (held ? cap : effectiveItemCap!) - preflightCommittedMicros);
+    let run: Awaited<ReturnType<typeof runReviewUnits>>;
+    try {
+      run = await runReviewUnits({ host, ...(codexArms ? { codex: codexArms } : {}), suite: { id: suite.id, sha256: loaded.sha256, sealed: suite.sealed, sealedCatalogs, ...(bound ?? {}) }, units: prepared, arms, models, passes, parallel, timeoutS, cap: runCap, allowanceMicros: allowance, runId, out, date, policy: policy as LoadedPolicy, keyBase: { image_digest: used.imageDigest, recipe: recipeHash(recipeInputs()), host_version: null, adapter_sha256: adapterSha256(host), isolation: "docker" }, journal: used.recovery?.journal ?? null, reuse: reuseJournal, repair: flags.has("--repair"), ...(severityMap ? { severityMap } : {}), ...(lens ? { plan: { lens: ceo ? CEO_LENS : lens } } : {}), ...(armModels.size ? { armModels: Object.fromEntries(armModels) } : {}), maxTurns, backgroundWaitS, ...(sessionKind ? { sessionKind: "unattended" as const } : {}), ...(orderSeed !== null ? { order: { seed: orderSeed } } : {}), ...(cellItems ? { cellAllowances: Object.fromEntries(Object.entries(cellItems.cells).map(([id, c]) => [id, Math.round(c.allowance_usd * 1_000_000)])), cellCaps: Object.fromEntries(Object.entries(cellItems.cells).map(([id, c]) => { const baseCap = effectiveCellCaps.get(id) ?? Math.round(c.cap_usd * 1_000_000); return [id, id === preflightCellId ? Math.max(0, baseCap - preflightCommittedMicros) : baseCap]; })), ...(cellItems.retry ? { rerun: { cap: effectiveRetryCap ?? Math.round(cellItems.retry.cap_usd * 1_000_000) } } : {}) } : {}), ...(voiceCli !== null ? { keepSessions: true } : {}), ...(readerMap && "map" in readerMap ? { readers: { map: readerMap.map, sha256: readerMap.sha256 } } : {}), ...(capStops ? { capStops: true } : {}), ...(allowCoverageGaps ? { allowCoverageGaps: true } : {}), ...(noRetainTrees ? { cleanUnitTrees: true } : {}), env }, used, (line) => io.err(line));
+    } finally {
+      const closed = await used.close();
+      guarded?.release();
+      io.out("lease " + closed.lease_id + " settled: " + usd(closed.committed) + " committed, " + closed.unknown + " unknown calls");
+    }
+    for (const s of run.stale) io.err(s.code + " " + s.message + "\n  fix: " + s.fix);
+    for (const [id, counts] of Object.entries(run.outcomes)) io.out(id + ": " + Object.entries(counts).map(([k, v]) => k + " " + v).join(", "));
+    io.out("spent " + usd(run.spent) + "; arms under " + join(out, "arms"));
+    return reviewUnitsExit(run, held !== null);
   } finally {
-    const closed = await used.close();
-    guarded?.release();
-    io.out("lease " + closed.lease_id + " settled: " + usd(closed.committed) + " committed, " + closed.unknown + " unknown calls");
+    if (preflightOwnedLease && preflightLeaseId) {
+      try {
+        settleReviewLeaseIfNeeded(record, ledgerRef, preflightLeaseId, preflightCapStopScope);
+      } catch {
+        // Best-effort cleanup; original error (if any) must not be masked.
+      }
+      preflightOwnedLease = false;
+    }
+    if (preflightRecoveryPath) {
+      rmSync(preflightRecoveryPath, { force: true });
+      preflightRecoveryPath = null;
+    }
+    if (preflightTmpDir) {
+      rmSync(preflightTmpDir, { recursive: true, force: true });
+      preflightTmpDir = null;
+    }
   }
-  for (const s of run.stale) io.err(s.code + " " + s.message + "\n  fix: " + s.fix);
-  for (const [id, counts] of Object.entries(run.outcomes)) io.out(id + ": " + Object.entries(counts).map(([k, v]) => k + " " + v).join(", "));
-  io.out("spent " + usd(run.spent) + "; arms under " + join(out, "arms"));
-  return reviewUnitsExit(run, held !== null);
 }
 
 /**
