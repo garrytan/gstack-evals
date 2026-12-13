@@ -437,6 +437,301 @@ describe("streaming usage", () => {
     expect(t.ledger.settles[0]![1]).toEqual({ kind: "spent", spent_micros: meter.micros, usage: { input: 100, output: 50, reasoning: 0, cache_read: 2000, cache_write: 0 } });
   });
 
+  // Value: protects=incomplete Anthropic Messages message_delta usage (such as usage:{}) stays unknown and keeps reserved money held rather than settling on message_start's placeholder output_tokens, while explicit 0 and positive counts settle cleanly; fails_when=empty message_delta releases reserved lease money or explicit 0 is treated as missing; seam=sseUsage, usageCost, MeteringProxy stream settlement against LocalLedger
+  test("Anthropic Messages: null, empty, positive, and explicit 0 message_delta usage on a real LocalLedger", async () => {
+    const cases: Array<{ deltaUsage: Record<string, unknown> | null; unknown: number; expectedMicros: number | "reserved"; expectedNext: "CAP_STOP" | "ok"; expectedOutput?: number }> = [
+      { deltaUsage: null, unknown: 1, expectedMicros: "reserved", expectedNext: "CAP_STOP" },
+      { deltaUsage: {}, unknown: 1, expectedMicros: "reserved", expectedNext: "CAP_STOP" },
+      { deltaUsage: { output_tokens: 501 }, unknown: 0, expectedMicros: 100 * 4 + 501 * 20, expectedNext: "CAP_STOP", expectedOutput: 501 },
+      { deltaUsage: { output_tokens: 0 }, unknown: 0, expectedMicros: 100 * 4, expectedNext: "ok", expectedOutput: 0 },
+    ];
+    for (const c of cases) {
+      const dir = mkdtempSync(join(tmpdir(), "gstack-sse-usage-"));
+      dirs.push(dir);
+      const ledger = LocalLedger.open(join(dir, "book.sqlite"));
+      const leaseId = "lease-sse";
+      ledger.addLease({ schema: 1, kind: "lease", item: "sse", seq: 1, lease_id: leaseId, run_id: "r1", machine_id: "m1", reserved_micros: 50_000, expires_at: "2099-01-01T00:00:00.000Z", created_at: "2026-01-01T00:00:00.000Z" });
+      const events: unknown[] = [
+        { type: "message_start", message: { usage: { input_tokens: 100, output_tokens: 1 } } },
+        { type: "content_block_delta", delta: { type: "text_delta", text: "answer ".repeat(100) } },
+      ];
+      if (c.deltaUsage !== null) events.push({ type: "message_delta", usage: c.deltaUsage, delta: { stop_reason: "end_turn" } });
+      const proxy = new MeteringProxy({
+        ledger,
+        leaseId,
+        host: "127.0.0.1",
+        managementSocket: join(dir, "m.sock"),
+        managementToken: MANAGEMENT,
+        journal: join(dir, "j.ndjson"),
+        retry: { attempts: 1, elapsed_ms: 3000 },
+        env: { ANTHROPIC_API_KEY: KEY },
+        fetch: async () => sse(events),
+      });
+      proxy.start();
+      try {
+        const a = proxy.bind({ cell, models: ["anthropic:claude-opus-5-5"], allowance_micros: 50_000 });
+        const body = { model: "claude-opus-5-5", max_tokens: 2000, messages: [], stream: true };
+        const res = await fetch(`http://127.0.0.1:${proxy.port}/${a.slot}/anthropic/v1/messages`, {
+          method: "POST",
+          headers: { "x-api-key": a.token, "content-type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        expect(res.status).toBe(200);
+        await res.text();
+        const meter = await proxy.finalize(a.meter_id);
+        const held = ledger.held(leaseId);
+        const expectedHeld = c.expectedMicros === "reserved" ? reservationMicros(priceRequest("anthropic", { ...body, inference_geo: "global" }, 2000, "/v1/messages")) : c.expectedMicros;
+        expect(meter.unknown).toBe(c.unknown);
+        expect(meter.micros).toBe(expectedHeld);
+        expect(held).toBe(expectedHeld);
+        const next = await ledger.reserve({ lease_id: leaseId, idempotency_key: "second", cell: { ...cell, meter_id: "second" }, max_micros: 49_000 });
+        expect(next.ok ? "ok" : next.code).toBe(c.expectedNext);
+        const journal = readFileSync(join(dir, "j.ndjson"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+        const outcome = journal.find(l => l.kind === "outcome");
+        if (c.unknown === 1) {
+          expect(outcome.outcome).toEqual({ kind: "unknown" });
+          expect(outcome.reason).toBe("the stream ended without usage");
+        } else {
+          expect(outcome.outcome).toEqual({ kind: "spent", spent_micros: expectedHeld, usage: { input: 100, output: c.expectedOutput, reasoning: 0, cache_read: 0, cache_write: 0 } });
+        }
+      } finally {
+        proxy.stop();
+        ledger.close();
+      }
+    }
+  });
+
+  // Value: protects=terminal usage field validation across Anthropic Messages, OpenAI Responses, and OpenAI Chat SSE plus direct usageCost calls, keeping explicit 0 distinct from missing or malformed fields; fails_when=missing output_tokens/completion_tokens or pre-terminal response.created frames settle as known; seam=sseUsage and usageCost across all three wire formats
+  test("SSE and usageCost require complete wire-format terminal counts and keep explicit 0 distinct from missing", async () => {
+    const toSse = (events: unknown[]) => events.map(e => `data: ${JSON.stringify(e)}\n\n`).join("");
+    const msgStart = { type: "message_start", message: { usage: { input_tokens: 100, output_tokens: 1 } } };
+    for (const badDelta of [{}, { output_tokens: null }, { output_tokens: -1 }, { output_tokens: 1.5 }, { output_tokens: "50" }, { input_tokens: 100 }]) {
+      expect(sseUsage(toSse([msgStart, { type: "message_delta", usage: badDelta }]), "anthropic_messages")).toBeNull();
+    }
+    expect(sseUsage(toSse([{ type: "message_delta", usage: { output_tokens: 50 } }]), "anthropic_messages")).toBeNull();
+    expect(sseUsage(toSse([msgStart, { choices: [], usage: { prompt_tokens: 100, completion_tokens: 5 } }]), "anthropic_messages")).toBeNull();
+
+    const cachedZero = sseUsage(
+      toSse([
+        { type: "message_start", message: { usage: { input_tokens: 0, cache_read_input_tokens: 2000, output_tokens: 1 } } },
+        { type: "message_delta", usage: { output_tokens: 0 } },
+      ]),
+      "anthropic_messages",
+    );
+    const anthropicPrice = priceRequest("anthropic", { model: "claude-opus-5-5", max_tokens: 1000, messages: [] }, 1000, "/v1/messages");
+    expect(usageCost(anthropicPrice, cachedZero)).toEqual({ micros: 400, usage: { input: 0, output: 0, reasoning: 0, cache_read: 2000, cache_write: 0 } });
+    expect(usageCost(anthropicPrice, { input_tokens: 100 })).toBeNull();
+    expect(usageCost(anthropicPrice, { input_tokens: 100, output_tokens: 0 })).toEqual({ micros: 400, usage: { input: 100, output: 0, reasoning: 0, cache_read: 0, cache_write: 0 } });
+    expect(usageCost(anthropicPrice, { input_tokens: 0, output_tokens: 0 })).toBeNull();
+
+    const openaiPrice = priceRequest("openai", { model: "gpt-6.1-sol", input: "hi" }, 1000, "/v1/responses");
+    expect(usageCost(openaiPrice, { input_tokens: 100 })).toBeNull();
+    expect(usageCost(openaiPrice, { prompt_tokens: 100 })).toBeNull();
+    expect(usageCost(openaiPrice, { input_tokens: 100, output_tokens: 0 })).toEqual({ micros: 200, usage: { input: 100, output: 0, reasoning: 0, cache_read: 0, cache_write: 0 } });
+    expect(usageCost(openaiPrice, { prompt_tokens: 100, completion_tokens: 0 })).toEqual({ micros: 200, usage: { input: 100, output: 0, reasoning: 0, cache_read: 0, cache_write: 0 } });
+
+    const tResp = setup(() => sse([{ type: "response.created", response: { usage: { input_tokens: 100, output_tokens: 0 } } }]));
+    const aResp = tResp.bind();
+    await (await tResp.call(aResp.slot, aResp.token, "/openai/v1/responses", { model: "gpt-6.1-sol", stream: true, input: "hi" })).text();
+    expect((await tResp.proxy.finalize(aResp.meter_id)).unknown).toBe(1);
+
+    const tRespEmpty = setup(() => sse([{ type: "response.completed", response: { usage: {} } }]));
+    const aRespEmpty = tRespEmpty.bind();
+    await (await tRespEmpty.call(aRespEmpty.slot, aRespEmpty.token, "/openai/v1/responses", { model: "gpt-6.1-sol", stream: true, input: "hi" })).text();
+    expect((await tRespEmpty.proxy.finalize(aRespEmpty.meter_id)).unknown).toBe(1);
+
+    const tRespZero = setup(() => sse([{ type: "response.completed", response: { usage: { input_tokens: 100, output_tokens: 0 } } }]));
+    const aRespZero = tRespZero.bind();
+    await (await tRespZero.call(aRespZero.slot, aRespZero.token, "/openai/v1/responses", { model: "gpt-6.1-sol", stream: true, input: "hi" })).text();
+    const mRespZero = await tRespZero.proxy.finalize(aRespZero.meter_id);
+    expect([mRespZero.unknown, mRespZero.micros]).toEqual([0, 200]);
+
+    const tChatEmpty = setup(() => sse([{ choices: [], usage: {} }]));
+    const aChatEmpty = tChatEmpty.bind();
+    await (await tChatEmpty.call(aChatEmpty.slot, aChatEmpty.token, "/openai/v1/chat/completions", { model: "gpt-6.1-sol", stream: true, messages: [] })).text();
+    expect((await tChatEmpty.proxy.finalize(aChatEmpty.meter_id)).unknown).toBe(1);
+
+    const tChatZero = setup(() => sse([{ choices: [], usage: { prompt_tokens: 100, completion_tokens: 0 } }]));
+    const aChatZero = tChatZero.bind();
+    await (await tChatZero.call(aChatZero.slot, aChatZero.token, "/openai/v1/chat/completions", { model: "gpt-6.1-sol", stream: true, messages: [] })).text();
+    const mChatZero = await tChatZero.proxy.finalize(aChatZero.meter_id);
+    expect([mChatZero.unknown, mChatZero.micros]).toEqual([0, 200]);
+
+    // A non-streaming 5xx or 4xx carrying partial usage stays unknown instead of settling free at $0.
+    const t5xxPartial = setup(
+      () => Response.json({ error: { type: "overloaded" }, usage: { input_tokens: 100 } }, { status: 503 }),
+      { allowanceCode: "DR_ALLOWANCE_STOP", retry: { attempts: 1, elapsed_ms: 3000 } },
+    );
+    const a5xx = t5xxPartial.bind();
+    expect((await t5xxPartial.call(a5xx.slot, a5xx.token, undefined, { model: "claude-opus-5-5", max_tokens: 1000, messages: [] })).status).toBe(502);
+    const m5xx = await t5xxPartial.proxy.finalize(a5xx.meter_id);
+    expect(m5xx.unknown).toBe(1);
+    expect(t5xxPartial.ledger.settles[0]![1]).toEqual({ kind: "unknown" });
+    expect(t5xxPartial.journal().find(l => l.kind === "outcome")).toMatchObject({ reason: "the response carried incomplete usage" });
+    expect(t5xxPartial.journal().find(l => l.kind === "outcome")?.no_usage_5xx).toBeUndefined();
+
+    const t4xxPartial = setup(() => Response.json({ error: { type: "invalid_request_error" }, usage: { input_tokens: 100 } }, { status: 400 }));
+    const a4xx = t4xxPartial.bind();
+    expect((await t4xxPartial.call(a4xx.slot, a4xx.token, undefined, { model: "claude-opus-5-5", max_tokens: 1000, messages: [] })).status).toBe(400);
+    const m4xx = await t4xxPartial.proxy.finalize(a4xx.meter_id);
+    expect(m4xx.unknown).toBe(1);
+    expect(t4xxPartial.ledger.settles[0]![1]).toEqual({ kind: "unknown" });
+
+    // Complete all-zero usage on 4xx or free-no-usage 5xx keeps $0 settlement, while fast-mode usage stays unknown.
+    const t5xxZero = setup(
+      () => Response.json({ error: { type: "overloaded" }, usage: { input_tokens: 0, output_tokens: 0 } }, { status: 503 }),
+      { allowanceCode: "DR_ALLOWANCE_STOP", retry: { attempts: 1, elapsed_ms: 3000 } },
+    );
+    const a5xxZero = t5xxZero.bind();
+    expect((await t5xxZero.call(a5xxZero.slot, a5xxZero.token, undefined, { model: "claude-opus-5-5", max_tokens: 1000, messages: [] })).status).toBe(502);
+    expect((await t5xxZero.proxy.finalize(a5xxZero.meter_id)).unknown).toBe(0);
+    expect(t5xxZero.ledger.settles[0]![1]).toEqual({ kind: "spent", spent_micros: 0, usage: { input: 0, output: 0, reasoning: 0, cache_read: 0, cache_write: 0 } });
+    expect(t5xxZero.journal().find(l => l.kind === "outcome")?.no_usage_5xx).toBe(true);
+
+    const t4xxZero = setup(() => Response.json({ error: { type: "invalid_request_error" }, usage: { input_tokens: 0, output_tokens: 0 } }, { status: 400 }));
+    const a4xxZero = t4xxZero.bind();
+    expect((await t4xxZero.call(a4xxZero.slot, a4xxZero.token, undefined, { model: "claude-opus-5-5", max_tokens: 1000, messages: [] })).status).toBe(400);
+    expect((await t4xxZero.proxy.finalize(a4xxZero.meter_id)).unknown).toBe(0);
+    expect(t4xxZero.ledger.settles[0]![1]).toEqual({ kind: "spent", spent_micros: 0, usage: { input: 0, output: 0, reasoning: 0, cache_read: 0, cache_write: 0 } });
+
+    const t5xxFast = setup(
+      () => Response.json({ error: { type: "overloaded" }, usage: { input_tokens: 10, output_tokens: 5, speed: "fast" } }, { status: 503 }),
+      { allowanceCode: "DR_ALLOWANCE_STOP", retry: { attempts: 1, elapsed_ms: 3000 } },
+    );
+    const a5xxFast = t5xxFast.bind();
+    await t5xxFast.call(a5xxFast.slot, a5xxFast.token, undefined, { model: "claude-opus-5-5", max_tokens: 1000, messages: [] });
+    expect((await t5xxFast.proxy.finalize(a5xxFast.meter_id)).unknown).toBe(1);
+
+    // Non-terminal Chat chunk with finish_reason: null and Anthropic message_delta omitting usage stay unknown.
+    expect(
+      sseUsage(
+        toSse([
+          { choices: [{ delta: { content: "hi" }, finish_reason: null }], usage: { prompt_tokens: 100, completion_tokens: 1 } },
+          { choices: [{ delta: { content: " more" }, finish_reason: null }], usage: null },
+        ]),
+        "openai_chat",
+      ),
+    ).toBeNull();
+    expect(
+      sseUsage(
+        toSse([
+          { choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 100, completion_tokens: 5 } },
+        ]),
+        "openai_chat",
+      ),
+    ).toEqual({ prompt_tokens: 100, completion_tokens: 5 });
+    expect(
+      sseUsage(
+        toSse([
+          msgStart,
+          { type: "message_delta", usage: { output_tokens: 5 } },
+          { type: "message_delta", delta: { stop_reason: "end_turn" } },
+        ]),
+        "anthropic_messages",
+      ),
+    ).toBeNull();
+
+    // Malformed recognized fields survive SSE merging so usageCost rejects them like non-streaming JSON.
+    const malformedSse = sseUsage(
+      toSse([
+        { type: "message_start", message: { usage: { input_tokens: 100, cache_creation_input_tokens: "5000", output_tokens: 1 } } },
+        { type: "message_delta", usage: { output_tokens: 2 } },
+      ]),
+      "anthropic_messages",
+    );
+    expect(usageCost(anthropicPrice, malformedSse)).toBeNull();
+
+    // Mirrored OpenAI Chat and Responses aliases do not double-count cache details, and conflicting aliases reject.
+    const chatOnly = usageCost(openaiPrice, { prompt_tokens: 1000, completion_tokens: 100, prompt_tokens_details: { cached_tokens: 400 } })!;
+    const mirrored = usageCost(openaiPrice, {
+      input_tokens: 1000,
+      output_tokens: 100,
+      input_tokens_details: { cached_tokens: 400 },
+      prompt_tokens: 1000,
+      completion_tokens: 100,
+      prompt_tokens_details: { cached_tokens: 400 },
+    })!;
+    expect(mirrored).toEqual(chatOnly);
+    expect(
+      usageCost(openaiPrice, {
+        input_tokens: 1000,
+        output_tokens: 100,
+        input_tokens_details: { cached_tokens: 400 },
+        prompt_tokens: 1000,
+        completion_tokens: 100,
+        prompt_tokens_details: { cached_tokens: 200 },
+      }),
+    ).toBeNull();
+
+    // OpenRouter explicit bill survives incomplete SSE or JSON token counts and never holds less than billed cost.
+    const orModel = "particle-ai/particle-1";
+    const tOrStream = setup(() => sse([{ choices: [], usage: { prompt_tokens: 100, cost: 0.0042 } }]));
+    const aOrStream = tOrStream.bind({ models: ["openrouter:" + orModel], allowance_micros: 100_000 });
+    await (await tOrStream.call(aOrStream.slot, aOrStream.token, "/openrouter/v1/chat/completions", { model: orModel, max_tokens: 10, stream: true, messages: [{ role: "user", content: "hi" }] })).text();
+    const mOrStream = await tOrStream.proxy.finalize(aOrStream.meter_id);
+    expect(mOrStream.micros).toBe(4200);
+    expect(tOrStream.ledger.settles[0]![1]).toEqual({ kind: "spent", spent_micros: 4200, usage: { input: 0, output: 0, reasoning: 0, cache_read: 0, cache_write: 0 } });
+    expect(tOrStream.journal().find(l => l.kind === "outcome")).toMatchObject({ billed_micros: 4200 });
+
+    const tOrJson = setup(() => Response.json({ usage: { prompt_tokens: 100, cost: 0.0042 } }, { status: 200 }));
+    const aOrJson = tOrJson.bind({ models: ["openrouter:" + orModel], allowance_micros: 100_000 });
+    await tOrJson.call(aOrJson.slot, aOrJson.token, "/openrouter/v1/chat/completions", { model: orModel, max_tokens: 10, messages: [{ role: "user", content: "hi" }] });
+    const mOrJson = await tOrJson.proxy.finalize(aOrJson.meter_id);
+    expect(mOrJson.micros).toBe(4200);
+    expect(tOrJson.ledger.settles[0]![1]).toEqual({ kind: "spent", spent_micros: 4200, usage: { input: 0, output: 0, reasoning: 0, cache_read: 0, cache_write: 0 } });
+    expect(tOrJson.journal().find(l => l.kind === "outcome")).toMatchObject({ billed_micros: 4200 });
+
+    // Split OpenRouter stream (cost on earlier chunk, complete tokens without cost on final chunk) charges max(row, bill).
+    const tOrSplit = setup(() =>
+      sse([
+        { choices: [{ delta: { content: "hi" }, finish_reason: null }], usage: { cost: 0.0042 } },
+        { choices: [], usage: { prompt_tokens: 100, completion_tokens: 5 } },
+      ]),
+    );
+    const aOrSplit = tOrSplit.bind({ models: ["openrouter:" + orModel], allowance_micros: 100_000 });
+    await (await tOrSplit.call(aOrSplit.slot, aOrSplit.token, "/openrouter/v1/chat/completions", { model: orModel, max_tokens: 10, stream: true, messages: [{ role: "user", content: "hi" }] })).text();
+    const mOrSplit = await tOrSplit.proxy.finalize(aOrSplit.meter_id);
+    expect(mOrSplit.micros).toBe(4200);
+    expect(tOrSplit.ledger.settles[0]![1]).toEqual({ kind: "spent", spent_micros: 4200, usage: { input: 100, output: 5, reasoning: 0, cache_read: 0, cache_write: 0 } });
+    expect(tOrSplit.journal().find(l => l.kind === "outcome")).toMatchObject({ billed_micros: 4200 });
+
+    // OpenRouter bill at or below the reservation keeps unknown while journaling billed_micros.
+    const tOrSmall = setup(() => sse([{ choices: [], usage: { prompt_tokens: 100, cost: 0.00001 } }]));
+    const aOrSmall = tOrSmall.bind({ models: ["openrouter:" + orModel], allowance_micros: 100_000 });
+    await (await tOrSmall.call(aOrSmall.slot, aOrSmall.token, "/openrouter/v1/chat/completions", { model: orModel, max_tokens: 1000, stream: true, messages: [{ role: "user", content: "hi" }] })).text();
+    expect((await tOrSmall.proxy.finalize(aOrSmall.meter_id)).unknown).toBe(1);
+    expect(tOrSmall.ledger.settles[0]![1]).toEqual({ kind: "unknown" });
+    expect(tOrSmall.journal().find(l => l.kind === "outcome")).toMatchObject({ billed_micros: 10 });
+
+    // Contradictory zero usage with nonzero detail counts or positive OpenRouter cost stays unknown on 4xx/5xx.
+    const t5xxContradict = setup(
+      () => Response.json({ error: { type: "overloaded" }, usage: { input_tokens: 0, output_tokens: 0, cache_creation: { ephemeral_1h_input_tokens: 5000 } } }, { status: 503 }),
+      { allowanceCode: "DR_ALLOWANCE_STOP", retry: { attempts: 1, elapsed_ms: 3000 } },
+    );
+    const a5xxContradict = t5xxContradict.bind();
+    await t5xxContradict.call(a5xxContradict.slot, a5xxContradict.token, undefined, { model: "claude-opus-5-5", max_tokens: 1000, messages: [] });
+    expect((await t5xxContradict.proxy.finalize(a5xxContradict.meter_id)).unknown).toBe(1);
+    expect(t5xxContradict.ledger.settles[0]![1]).toEqual({ kind: "unknown" });
+
+    const t4xxPosCost = setup(() => Response.json({ error: { message: "bad" }, usage: { prompt_tokens: 0, completion_tokens: 0, cost: 0.00001 } }, { status: 400 }));
+    const a4xxPosCost = t4xxPosCost.bind({ models: ["openrouter:" + orModel], allowance_micros: 100_000 });
+    await t4xxPosCost.call(a4xxPosCost.slot, a4xxPosCost.token, "/openrouter/v1/chat/completions", { model: orModel, max_tokens: 1000, messages: [{ role: "user", content: "hi" }] });
+    expect((await t4xxPosCost.proxy.finalize(a4xxPosCost.meter_id)).unknown).toBe(1);
+    expect(t4xxPosCost.ledger.settles[0]![1]).toEqual({ kind: "unknown" });
+
+    // Chat chunks missing a valid choices array (absent, null, or non-array) never settle as terminal.
+    for (const badChat of [
+      { usage: { prompt_tokens: 100, completion_tokens: 5 } },
+      { choices: null, usage: { prompt_tokens: 100, completion_tokens: 5 } },
+      { choices: {}, usage: { prompt_tokens: 100, completion_tokens: 5 } },
+    ]) {
+      expect(sseUsage(toSse([badChat]), "openai_chat")).toBeNull();
+    }
+
+    // Conflicting base aliases between input_tokens/output_tokens and prompt_tokens/completion_tokens reject.
+    expect(usageCost(openaiPrice, { input_tokens: 1000, output_tokens: 100, prompt_tokens: 900, completion_tokens: 100 })).toBeNull();
+  });
+
   test("a journal write that fails while a stream settles is counted, and the call is still metered and settled", async () => {
     const enc = new TextEncoder();
     let release!: () => void;

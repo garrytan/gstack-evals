@@ -5,8 +5,11 @@
 // A shared budget (a lease file with shared: true) holds no call itself. Named stages spend from it: each stage is a
 // row here with its own lease id and its own plan, admitted by openStage in one BEGIN IMMEDIATE transaction that keeps
 // what closed stages spent and held as unknown, plus every open stage's plan, plus the new plan, at or under the
-// budget. A stage closes alone (stageClose on its id): its reserved calls turn unknown and keep their charge, and no
-// other stage and no record file is touched. The budget's own close sums its stages' closes and waits for all of them.
+// budget. Every reserve on a stage checks both the stage's own plan and the shared budget's total settled spend and
+// active or unknown reservations across all its stages, so an overrun on one stage cannot carry an already-open sibling
+// past the shared budget. A stage closes alone (stageClose on its id): its reserved calls turn unknown and keep their
+// charge, and no other stage and no record file is touched. The budget's own close sums its stages' closes and waits
+// for all of them.
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync } from "node:fs";
@@ -206,6 +209,12 @@ export class LocalLedger implements ReservationLedger {
     return row.held;
   }
 
+  /** Spend and active or unknown reservations held across every stage of a shared budget. */
+  private budgetHeld(budget_lease_id: string): number {
+    const row = this.db.query("SELECT COALESCE(SUM(CASE WHEN r.state = 'settled' THEN r.spent_micros ELSE r.max_micros END), 0) AS held FROM stages s JOIN reservations r ON r.lease_id = s.stage_id WHERE s.budget_lease_id = ?").get(budget_lease_id) as { held: number };
+    return row.held;
+  }
+
   /**
    * Per meter id on the lease: what it holds, counted as held() counts the lease, split into its settled calls' spend
    * and the full reservations of its calls with no recorded cost, the count of those calls, and the token usage of its
@@ -247,6 +256,17 @@ export class LocalLedger implements ReservationLedger {
       const held = this.held(lease_id);
       if (held + max_micros > lease.file.reserved_micros) {
         return refuse("CAP_STOP", "lease " + lease_id + " holds " + usd(held) + " of " + usd(lease.file.reserved_micros) + "; this call needs up to " + usd(max_micros));
+      }
+      const budgetId = this.stageBudget(lease_id);
+      if (budgetId !== null) {
+        const budget = this.getLease(budgetId);
+        if (!budget) return refuse("E_LEDGER_MISSING", "no shared budget " + budgetId + " in the local ledger " + this.path);
+        if (budget.state !== "open") return refuse("E_LEASE_CLOSED", "shared budget " + budgetId + " is " + budget.state);
+        if (this.now() >= new Date(budget.file.expires_at)) return refuse("E_LEASE_CLOSED", "shared budget " + budgetId + " expired at " + budget.file.expires_at);
+        const budgetHeld = this.budgetHeld(budgetId);
+        if (budgetHeld + max_micros > budget.file.reserved_micros) {
+          return refuse("CAP_STOP", "shared budget " + budgetId + " holds " + usd(budgetHeld) + " of " + usd(budget.file.reserved_micros) + " across its stages; this call on stage " + lease_id + " needs up to " + usd(max_micros));
+        }
       }
       const row: Row = { reservation_id: "rsv_" + randomUUID(), idempotency_key, lease_id, cell, max_micros, state: "reserved", spent_micros: null, usage: null };
       this.db.run("INSERT INTO reservations (reservation_id, idempotency_key, lease_id, cell, max_micros, state, created_at) VALUES (?, ?, ?, ?, ?, 'reserved', ?)", [row.reservation_id, idempotency_key, lease_id, cell, max_micros, this.now().toISOString()]);
