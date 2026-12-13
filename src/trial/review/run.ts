@@ -1055,28 +1055,42 @@ export async function runReviewUnits(o: ReviewRunInput, rig: HostRig, log: (line
   const per = Math.max(1, Math.floor(o.parallel / width));
   const capCells: { cell: ReviewCell; how: "stopped" | "unstarted"; usd?: number; wall_s?: number | null }[] = [...carried];
   const unstarted = (from: number) => groups.slice(from).flat().filter((p) => !settled.has(reviewCellId(p.cell))).map((p) => ({ cell: p.cell, how: "unstarted" as const }));
-  for (let i = 0; i < groups.length; i += per) {
-    const fresh = groups.slice(i, i + per).flat().filter((p) => !settled.has(reviewCellId(p.cell)));
-    if (!fresh.length) continue;
-    const worst = fresh.reduce((s, p) => s + allowanceOf(p.cell.arm, p.cell.model), 0) * (pv ? 2 : 1);
+  for (let i = 0; i < groups.length; ) {
+    const batchFor = (count: number) => {
+      const fresh = groups.slice(i, i + count).flat().filter((p) => !settled.has(reviewCellId(p.cell)));
+      const worst = fresh.reduce((s, p) => s + allowanceOf(p.cell.arm, p.cell.model), 0) * (pv ? 2 : 1);
+      const over = Object.entries(o.cellCaps ?? {}).filter(([id, cap]) => (cellSpent.get(id) ?? 0) + fresh.filter((p) => armId(p.cell.arm, p.cell.model) === id).reduce((s, p) => s + allowanceOf(p.cell.arm, p.cell.model), 0) > cap);
+      return { fresh, worst, over };
+    };
+    let take = Math.min(per, groups.length - i);
+    let batch = batchFor(take);
+    while (take > 1 && batch.fresh.length > 0 && ((o.cap !== null && spent + batch.worst > o.cap) || batch.over.length > 0)) {
+      take--;
+      batch = batchFor(take);
+    }
+    const { fresh, worst, over } = batch;
+    if (!fresh.length) {
+      i += take;
+      continue;
+    }
     if (o.cap !== null && spent + worst > o.cap) {
       stops.push({ code: "CAP_STOP", message: "the next round's worst case (" + fresh.length + " sessions at their allowance) does not fit under the cap" });
       appendFileSync(capStopFile(o.out), JSON.stringify({ cell: null, at: new Date().toISOString() }) + "\n");
       capCells.push(...unstarted(i));
       break;
     }
-    const over = Object.entries(o.cellCaps ?? {}).filter(([id, cap]) => (cellSpent.get(id) ?? 0) + fresh.filter((p) => armId(p.cell.arm, p.cell.model) === id).reduce((s, p) => s + allowanceOf(p.cell.arm, p.cell.model), 0) > cap);
     if (over.length) {
       stops.push({ code: "CAP_STOP", message: "the next round's worst case does not fit under the cap of " + over.map(([id, cap]) => id + " (" + usd(cellSpent.get(id) ?? 0) + " spent of " + usd(cap) + ")").join(", ") });
       capCells.push(...unstarted(i));
       break;
     }
-    const done = await pool(fresh, o.parallel, runCell);
+    const done = await pool(fresh, Math.min(o.parallel, fresh.length), runCell);
     if (done.some((e) => e.record.termination.kind === "cap_stop")) {
       stops.push({ code: "CAP_STOP", message: "the proxy stopped a session at the cap" });
-      capCells.push(...done.filter((e) => e.record.termination.kind === "cap_stop").map((e) => ({ cell: e.cell, how: "stopped" as const, usd: e.pv?.usd ?? (e.record.cost_micros ?? 0) / 1_000_000, wall_s: e.ceo_outcome?.wall_s ?? e.pv?.wall_s ?? null })), ...unstarted(i + per));
+      capCells.push(...done.filter((e) => e.record.termination.kind === "cap_stop").map((e) => ({ cell: e.cell, how: "stopped" as const, usd: e.pv?.usd ?? (e.record.cost_micros ?? 0) / 1_000_000, wall_s: e.ceo_outcome?.wall_s ?? e.pv?.wall_s ?? null })), ...unstarted(i + take));
       break;
     }
+    i += take;
   }
   if (carried.length && !stops.some((s) => s.code === "CAP_STOP")) stops.push({ code: "CAP_STOP", message: carried.length + " cell" + (carried.length === 1 ? "" : "s") + " a cap stop ended before this resume, carried with " + (carried.length === 1 ? "its" : "their") + " settled spend and never retried" });
   for (const s of stops) log(s.code + " " + s.message);

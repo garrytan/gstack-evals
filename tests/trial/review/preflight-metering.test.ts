@@ -2,14 +2,15 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openLease, recordApproval, settleLease } from "../../../src/runner/ledger/ledger.ts";
+import { machineId, openLease, recordApproval, settleLease } from "../../../src/runner/ledger/ledger.ts";
 import { LocalLedger } from "../../../src/runner/ledger/local.ts";
 import { capStopRefusal, readItem, type Quote } from "../../../src/runner/ledger/record.ts";
 import { MeteringProxy } from "../../../src/runner/proxy/metering-proxy.ts";
 import { CAP_STOP_EXIT } from "../../../src/runner/spend.ts";
 import { REPO_ROOT } from "../../../src/cli.ts";
 import { removeTree } from "../../../src/trial/cleanup.ts";
-import { main as reviewUnitsMain } from "../../../src/trial/review/cli.ts";
+import { cellRunId } from "../../../src/trial/review/cell-rigs.ts";
+import { main as reviewUnitsMain, preflightStateDir, recoverFreshPreflightRunId } from "../../../src/trial/review/cli.ts";
 
 const dirs: string[] = [];
 const tmp = (prefix: string) => {
@@ -492,8 +493,16 @@ describe("review-units metered live preflight probes", () => {
     expect(leaseCalls).toBe(0);
     expect(leaseErr.join("\n")).toMatch(/^CAP_STOP /);
     expect(existsSync(lOut)).toBe(false);
-    // Caller (compare) owns settling the --lease
+    // Caller (compare) owns settling the --lease, and stageStop ensures the later settle preserves cap_stop
     expect(readItem(lRecord, "ru-lease-tiny").open?.lease_id).toBe(heldLease.lease_id);
+    const lLocal2 = LocalLedger.open(lLedger);
+    try {
+      const closed = settleLease(lRecord, lLocal2, heldLease.lease_id);
+      expect(closed.cap_stop).toBe("cap");
+    } finally {
+      lLocal2.close();
+    }
+    expect(capStopRefusal(readItem(lRecord, "ru-lease-tiny"))).not.toBeNull();
   });
 
   test("--lease mode records metered probe spend in the local ledger without settling the caller lease", async () => {
@@ -747,5 +756,302 @@ describe("review-units metered live preflight probes", () => {
     expect(dryCode).toBe(0);
     expect(dryCalls).toBe(0);
     expect(readItem(record, "ru-clean").leases.length).toBe(0);
+  });
+
+  test("overlapping --resume is refused with E_LEASE_UNSETTLED by the startup flock without settling the active owner's lease", async () => {
+    const dir = tmp("gse-ru-pf-overlap-");
+    const record = join(dir, "record");
+    const ledger = join(dir, "ledger.sqlite");
+    const out = join(dir, "out");
+    const state = join(dir, "state");
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, "run.json"), JSON.stringify({ run_id: "ru-overlap-1", max_turns: 60, session_kind: null }) + "\n");
+    recordApproval(record, { action: "init", item: "ru-overlap", cap_micros: 150_000_000, quotes: [QUOTE], admission: "warn" });
+
+    let releaseFirst!: () => void;
+    const firstEntered = new Promise<void>((res) => {
+      releaseFirst = res;
+    });
+    let allowFirstDone!: () => void;
+    const gateFirst = new Promise<void>((res) => {
+      allowFirstDone = res;
+    });
+
+    const firstErrs: string[] = [];
+    const firstRun = reviewUnitsMain(
+      stackArgs({ record, ledger, out, item: "ru-overlap", spendCap: "100", extra: ["--resume"] }),
+      { out: () => {}, err: (s) => firstErrs.push(s) },
+      stubEnv(state),
+      {
+        preflightSelftest: mockOkSelftest,
+        preflightFetch: async (input) => {
+          if (String(input).includes("anthropic.com")) {
+            releaseFirst();
+            await gateFirst;
+            return okAnthropic(101, 2);
+          }
+          return okOpenAiResponses(50, 3);
+        },
+      },
+    );
+
+    await firstEntered;
+    const openBefore = readItem(record, "ru-overlap").open?.lease_id;
+    expect(openBefore).toBeTruthy();
+
+    // Concurrent second --resume while first is mid-preflight must fail E_LEASE_UNSETTLED without touching the active lease
+    let secondCalls = 0;
+    const secondErrs: string[] = [];
+    const secondCode = await reviewUnitsMain(
+      stackArgs({ record, ledger, out, item: "ru-overlap", spendCap: "100", extra: ["--resume"] }),
+      { out: () => {}, err: (s) => secondErrs.push(s) },
+      stubEnv(state),
+      {
+        preflightSelftest: mockOkSelftest,
+        preflightFetch: async () => {
+          secondCalls += 1;
+          return okAnthropic();
+        },
+      },
+    );
+    expect(secondCode).toBe(2);
+    expect(secondCalls).toBe(0);
+    expect(secondErrs.join("\n")).toMatch(/^E_LEASE_UNSETTLED .*already running preflight or startup/);
+    expect(readItem(record, "ru-overlap").open?.lease_id).toBe(openBefore);
+
+    allowFirstDone();
+    const firstCode = await firstRun;
+    expect(firstCode).toBe(2);
+    expect(firstErrs.join("\n")).not.toContain("E_PROVIDER_PREFLIGHT");
+    const finalState = readItem(record, "ru-overlap");
+    expect(finalState.leases.length).toBe(1);
+    expect(finalState.open).toBeNull();
+    expect(finalState.committed_micros).toBe(574);
+  });
+
+  test("fresh mid-probe crash outside --out auto-recovers on retry, and post-preflight unit failure leaving --out/units stays resumable while deleted --out of a finished run still fails E_ITEM_BOUND", async () => {
+    // 1. Fresh mid-probe crash (no --out dir exists, recovery + pending-run + journal live under stateRoot)
+    const dir = tmp("gse-ru-pf-fresh-crash-");
+    const record = join(dir, "record");
+    const ledger = join(dir, "ledger.sqlite");
+    const out = join(dir, "out");
+    const state = join(dir, "state");
+    const env = stubEnv(state);
+    recordApproval(record, { action: "init", item: "ru-fresh-crash", cap_micros: 150_000_000, quotes: [QUOTE], admission: "warn" });
+
+    const local = LocalLedger.open(ledger);
+    const crashedLease = openLease(record, local, {
+      item: "ru-fresh-crash",
+      run_id: "ru-fresh-crash-1",
+      amount_micros: 100_000_000,
+      holder: { dir: out, nonce: "crash-nonce" },
+    });
+    const stDir = preflightStateDir(env, out);
+    mkdirSync(stDir, { recursive: true });
+    const stJournal = join(stDir, "preflight-journal.ndjson");
+    const sock = join(tmpdir(), "gse-ru-fcrash-" + Math.random().toString(16).slice(2) + ".sock");
+    const proxy = new MeteringProxy({
+      ledger: local,
+      leaseId: crashedLease.lease_id,
+      host: "127.0.0.1",
+      port: 0,
+      managementSocket: sock,
+      managementToken: "0123456789abcdef0123456789abcdef",
+      journal: stJournal,
+      retry: { attempts: 1, elapsed_ms: 5_000 },
+      env: { ANTHROPIC_API_KEY: "test-key" },
+      fetch: async () => okAnthropic(101, 2),
+    });
+    proxy.start();
+    try {
+      const bound = proxy.bind({
+        cell: { run_id: "ru-fresh-crash-1", model: "claude-opus-5-5", arm: "preflight_probe", task: "preflight_probe", trial: 0, attempt: 1 },
+        models: ["anthropic:claude-opus-5-5"],
+        allowance_micros: 1_000_000,
+        call_kind: "preflight_probe",
+      });
+      await fetch("http://127.0.0.1:" + proxy.port + "/" + bound.slot + "/anthropic/v1/messages", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-api-key": bound.token, "anthropic-version": "2023-06-01" },
+        body: JSON.stringify({ model: "claude-opus-5-5", max_tokens: 1, messages: [{ role: "user", content: "ping" }] }),
+      });
+      await proxy.finalize(bound.meter_id);
+    } finally {
+      proxy.stop();
+      local.close();
+    }
+    writeFileSync(
+      join(stDir, "pending-run.json"),
+      JSON.stringify({ schema: 1, run_id: "ru-fresh-crash-1", out, item: "ru-fresh-crash", cell_id: null, machine_id: machineId(), created_at: new Date().toISOString() }) + "\n",
+    );
+    writeFileSync(
+      join(stDir, "preflight-recovery.json"),
+      JSON.stringify({ schema: 1, lease_id: crashedLease.lease_id, journal: stJournal, owned_lease: true, created_at: new Date().toISOString() }) + "\n",
+    );
+    expect(existsSync(out)).toBe(false);
+
+    // Retry on fresh --out automatically reconciles and settles the orphaned lease, recovers run_id, and passes preflight
+    const crashErrs: string[] = [];
+    const crashCode = await reviewUnitsMain(
+      stackArgs({ record, ledger, out, item: "ru-fresh-crash", spendCap: "100" }),
+      { out: () => {}, err: (s) => crashErrs.push(s) },
+      env,
+      {
+        preflightSelftest: mockOkSelftest,
+        preflightFetch: async (input) => (String(input).includes("anthropic.com") ? okAnthropic(101, 2) : okOpenAiResponses(50, 3)),
+      },
+    );
+    expect(crashCode).toBe(2);
+    expect(crashErrs.join("\n")).not.toContain("E_LEASE_UNSETTLED");
+    expect(crashErrs.join("\n")).not.toContain("E_ITEM_BOUND");
+    expect(crashErrs.join("\n")).not.toContain("E_PROVIDER_PREFLIGHT");
+    const afterCrash = readItem(record, "ru-fresh-crash");
+    expect(afterCrash.leases.length).toBe(2);
+    expect(afterCrash.open).toBeNull();
+    expect(afterCrash.committed_micros).toBe(444 + 574);
+
+    // 2. Unit-build failure after passing preflight leaves --out/units without run.json: --resume still recovers run_id
+    mkdirSync(join(out, "units"), { recursive: true });
+    expect(existsSync(join(out, "run.json"))).toBe(false);
+    const unitErrs: string[] = [];
+    const unitCode = await reviewUnitsMain(
+      stackArgs({ record, ledger, out, item: "ru-fresh-crash", spendCap: "100", extra: ["--resume"] }),
+      { out: () => {}, err: (s) => unitErrs.push(s) },
+      env,
+      {
+        preflightSelftest: mockOkSelftest,
+        preflightFetch: async (input) => (String(input).includes("anthropic.com") ? okAnthropic(101, 2) : okOpenAiResponses(50, 3)),
+      },
+    );
+    expect(unitCode).toBe(2);
+    expect(unitErrs.join("\n")).not.toContain("E_ITEM_BOUND");
+    expect(unitErrs.join("\n")).not.toContain("E_PROVIDER_PREFLIGHT");
+    expect(readItem(record, "ru-fresh-crash").leases.length).toBe(3);
+
+    // 3. Once dockerRig starts (deleting pending-run.json), deleting --out and launching fresh at the same path MUST fail E_ITEM_BOUND
+    removeTree(out);
+    removeTree(join(stDir, "pending-run.json"));
+    let hijackCalls = 0;
+    const hijackErrs: string[] = [];
+    const hijackCode = await reviewUnitsMain(
+      stackArgs({ record, ledger, out, item: "ru-fresh-crash", spendCap: "100" }),
+      { out: () => {}, err: (s) => hijackErrs.push(s) },
+      env,
+      {
+        preflightSelftest: mockOkSelftest,
+        preflightFetch: async () => {
+          hijackCalls += 1;
+          return okAnthropic();
+        },
+      },
+    );
+    expect(hijackCode).toBe(2);
+    expect(hijackCalls).toBe(0);
+    expect(hijackErrs.join("\n")).toMatch(/^E_ITEM_BOUND /);
+  });
+
+  test("CAP_STOP on target 1 stops the metered probe loop immediately without sending a cheaper second target", async () => {
+    const dir = tmp("gse-ru-pf-cap-failfast-");
+    const record = join(dir, "record");
+    const ledger = join(dir, "ledger.sqlite");
+    const out = join(dir, "out");
+    mkdirSync(out, { recursive: true });
+    writeFileSync(join(out, "run.json"), JSON.stringify({ run_id: "ru-cap-ff-1", max_turns: 60, session_kind: null, voice: false }) + "\n");
+    recordApproval(record, { action: "init", item: "ru-cap-ff", cap_micros: 100_000_000, quotes: [QUOTE], admission: "warn" });
+
+    // Leave exactly 700 micros: claude-opus-5-5 reserves 972 (> 700 -> CAP_STOP), while particle-1 reserves < 100 (< 700).
+    // failFast=true must stop on CAP_STOP and never send particle-1.
+    const local = LocalLedger.open(ledger);
+    const seed = openLease(record, local, { item: "ru-cap-ff", run_id: "ru-cap-ff-1", amount_micros: 99_999_300 });
+    const r = await local.reserve({
+      idempotency_key: "seed-ff:1",
+      lease_id: seed.lease_id,
+      cell: { run_id: "ru-cap-ff-1", model: "claude-opus-5-5", arm: "seed", task: "seed", trial: 1, attempt: 1, meter_id: "seed-ff" },
+      max_micros: 99_999_300,
+    });
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      await local.settle(r.reservation.reservation_id, {
+        kind: "spent",
+        spent_micros: 99_999_300,
+        usage: { input: 1, output: 1, reasoning: 0, cache_read: 0, cache_write: 0 },
+      });
+    }
+    settleLease(record, local, seed.lease_id);
+    local.close();
+
+    let calls = 0;
+    const errs: string[] = [];
+    const code = await reviewUnitsMain(
+      [
+        "--suite",
+        "gsta167-14pr",
+        "--units",
+        "3593",
+        "--arms",
+        "none",
+        "--models",
+        "claude-opus-5-5",
+        "particle-ai/particle-1",
+        "--no-voice",
+        "--source",
+        "garrytan/gstack=/nowhere",
+        "--record",
+        record,
+        "--ledger",
+        ledger,
+        "--item",
+        "ru-cap-ff",
+        "--spend-cap",
+        "100",
+        "--out",
+        out,
+        "--resume",
+      ],
+      { out: () => {}, err: (s) => errs.push(s) },
+      stubEnv(join(dir, "state")),
+      {
+        preflightSelftest: mockOkSelftest,
+        preflightFetch: async () => {
+          calls += 1;
+          return okAnthropic();
+        },
+      },
+    );
+    expect(code).toBe(2);
+    expect(calls).toBe(0);
+    expect(errs.join("\n")).toMatch(/^CAP_STOP /);
+    expect(readItem(record, "ru-cap-ff").committed_micros).toBe(99_999_300);
+  });
+
+  test("recoverFreshPreflightRunId matches cellRunId's dash separator for --cell-items and refuses mismatched cells or rival --out", () => {
+    const dir = tmp("gse-ru-pf-cell-recover-");
+    const record = join(dir, "record");
+    const ledger = join(dir, "ledger.sqlite");
+    const out = join(dir, "out");
+    const env = stubEnv(join(dir, "state"));
+    const parentRunId = "review-units-20261213-cell01";
+    const cellId = "gstack-opus";
+    recordApproval(record, { action: "init", item: "cell-a", cap_micros: 120_000_000, quotes: [QUOTE], admission: "warn" });
+    const local = LocalLedger.open(ledger);
+    const opened = openLease(record, local, {
+      item: "cell-a",
+      run_id: cellRunId(parentRunId, cellId),
+      amount_micros: 120_000_000,
+      holder: { dir: out, nonce: "cell-nonce" },
+    });
+    settleLease(record, local, opened.lease_id);
+    local.close();
+
+    const stDir = preflightStateDir(env, out);
+    mkdirSync(stDir, { recursive: true });
+    writeFileSync(
+      join(stDir, "pending-run.json"),
+      JSON.stringify({ schema: 1, run_id: parentRunId, out, item: "cell-a", cell_id: cellId, machine_id: machineId(), created_at: new Date().toISOString() }) + "\n",
+    );
+
+    expect(recoverFreshPreflightRunId(record, "cell-a", out, env, cellId)).toBe(parentRunId);
+    expect(recoverFreshPreflightRunId(record, "cell-a", out, env, "none-opus")).toBeNull();
+    expect(recoverFreshPreflightRunId(record, "cell-a", join(dir, "rival-out"), env, cellId)).toBeNull();
   });
 });

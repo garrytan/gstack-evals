@@ -320,5 +320,135 @@ describe("review-units --cap-stops session key and run metadata", () => {
     expect(expMatchErr).toEqual([]);
     expect(existsSync(join(outExp, "run.json"))).toBe(true);
     expect(JSON.parse(readFileSync(join(outExp, "run.json"), "utf8")).cap_stops).toBe(true);
+
+    // Legacy run.json missing cap_stops WITH legacy --cap-stops artifacts (turn_cap in cells.ndjson or cap_stops in arm.json)
+    // must be refused with E_CACHE_STALE both when resuming WITHOUT --cap-stops and WITH --cap-stops.
+    const outLegacyCell = join(root, "out-legacy-cell");
+    mkdirSync(outLegacyCell, { recursive: true });
+    writeFileSync(join(outLegacyCell, "run.json"), JSON.stringify({ run_id: "prior-legacy-cell", max_turns: 60, session_kind: null }) + "\n");
+    writeFileSync(
+      join(outLegacyCell, "cells.ndjson"),
+      JSON.stringify({
+        cell: { model: "claude-opus-5-5", arm: "none", unit: "garrytan/gstack#3593@89156431", pass: 1 },
+        key: { sha256: "0".repeat(64), parts: {} },
+        meter_id: "m1",
+        record: { termination: { kind: "turn_cap", turns: 60 }, turns: 60, cost_micros: 0 },
+        parse: { ok: true, kind: "findings", findings: [] },
+        cost: null,
+      }) + "\n",
+    );
+    const legOffErr: string[] = [];
+    expect(await reviewUnitsMain(baseArgs(outLegacyCell), { out: () => {}, err: (s) => legOffErr.push(s) }, {})).toBe(2);
+    expect(legOffErr.join("\n")).toMatch(/^E_CACHE_STALE review-units: .*legacy --cap-stops/);
+    const legOnErr: string[] = [];
+    expect(await reviewUnitsMain(baseArgs(outLegacyCell, ["--cap-stops"]), { out: () => {}, err: (s) => legOnErr.push(s) }, {})).toBe(2);
+    expect(legOnErr.join("\n")).toMatch(/^E_CACHE_STALE review-units: .*legacy --cap-stops/);
+
+    const outLegacyArm = join(root, "out-legacy-arm");
+    mkdirSync(join(outLegacyArm, "arms", "none-opus"), { recursive: true });
+    writeFileSync(join(outLegacyArm, "run.json"), JSON.stringify({ run_id: "prior-legacy-arm", max_turns: 60, session_kind: null }) + "\n");
+    writeFileSync(join(outLegacyArm, "arms", "none-opus", "arm.json"), JSON.stringify({ cap_stops: { turn_cap: 1, allowance_stop: 0, units: [] } }) + "\n");
+    const legArmErr: string[] = [];
+    expect(await reviewUnitsMain(baseArgs(outLegacyArm), { out: () => {}, err: (s) => legArmErr.push(s) }, {})).toBe(2);
+    expect(legArmErr.join("\n")).toMatch(/^E_CACHE_STALE review-units: .*legacy --cap-stops/);
+  });
+
+  test("runReviewUnits shrinks paired round width when preflight spend trims an exact-sized cap instead of CAP_STOPping before session 1", async () => {
+    const root = tmp("gse-round-shrink-");
+    const u1 = minimalUnit(join(root, "u1"));
+    const u2: PreparedUnit = {
+      ...minimalUnit(join(root, "u2")),
+      unit: {
+        id: "garrytan/gstack#2@bbbbbbbb",
+        repo: "garrytan/gstack",
+        pr: 2,
+        head: "c".repeat(40),
+        base: "b".repeat(40),
+      },
+      task: "garrytan-gstack-2-bbbbbbbb",
+    };
+    const out = join(root, "out");
+    const policy = loadPolicy(DEFAULT_POLICY);
+    if (!("policy" in policy)) throw new Error("bad policy");
+    let ran = 0;
+    let maxInFlight = 0;
+    let inFlight = 0;
+    const baseRig = stubCapRig(() => {});
+    const rig: HostRig = {
+      ...baseRig,
+      arms: {
+        none: { tree_sha256: "a", skill: null, gstack: null, plugins: [], provenance: { kind: "none" } },
+        gstack: { tree_sha256: "b", skill: null, gstack: null, plugins: [], provenance: { kind: "none" } },
+      } as unknown as HostRig["arms"],
+      finalize: async () => ({
+        meter_id: "m",
+        requests: 1,
+        micros: 1_000_000,
+        unknown: 0,
+        refusals: 0,
+        unsettled: 0,
+        allowance_stops: 0,
+        cap_stops: 0,
+        lost_answers: 0,
+        usage: { input: 10, output: 10, reasoning: 0, cache_read: 0, cache_write: 0 },
+        upstream: { statuses: {}, failed: 0 },
+      }) as unknown as Awaited<ReturnType<HostRig["finalize"]>>,
+      driver: (() => ({
+        env: {},
+        run: async () => {
+          ran++;
+          inFlight++;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          await new Promise((r) => setTimeout(r, 15));
+          inFlight--;
+          return {
+            termination: { kind: "completed" as const },
+            turns: ['```json\n[]\n```'],
+            wall_ms: 1,
+            usage: null,
+            transcript_ref: null,
+            host_meta: null,
+            text: "",
+            opened: [],
+            files_read: [],
+            asked: [],
+            cost_micros: null,
+            provider_stop: null,
+            session_id: null,
+          };
+        },
+      })) as unknown as HostRig["driver"],
+    };
+    // 2 units x 2 arms = 4 sessions at $25 allowance = $100 exact, parallel=4, cap trimmed by 444 micros of preflight spend
+    const res = await runReviewUnits(
+      {
+        host: "claude",
+        suite: { id: "shrink-suite", sha256: "0".repeat(64) },
+        units: [u1, u2],
+        arms: [
+          { name: "none", told: "none" },
+          { name: "gstack", told: "none" },
+        ],
+        models: ["claude-opus-5-5"],
+        passes: 1,
+        parallel: 4,
+        timeoutS: 60,
+        cap: 100_000_000 - 444,
+        allowanceMicros: 25_000_000,
+        runId: "shrink-run",
+        out,
+        date: "2026-12-13",
+        policy,
+        keyBase: { image_digest: "img", recipe: "r", host_version: null, adapter_sha256: "a", isolation: "docker" },
+        journal: null,
+        maxTurns: 60,
+        backgroundWaitS: 3600,
+        env: {},
+      },
+      rig,
+    );
+    expect(res.stops).toEqual([]);
+    expect(ran).toBe(4);
+    expect(maxInFlight).toBe(2);
   });
 });
