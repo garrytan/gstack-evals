@@ -11,9 +11,8 @@ import type { FetchLike, PreflightGateReport, PreflightTarget, SelftestRunner } 
 import { readRows, toMicros, type Row } from "../../quick/laneb/runner/ledger.ts";
 import {
   enforceWeeklyPreflightGate as runMeteredWeeklyPreflight,
-  preflightLedgerRows,
-  preflightLedgerRowsForFile,
   preflightSiblingLedgerPath,
+  readAllPreflightRowsForItem,
   WEEKLY_PREFLIGHT_PROBE_ALLOWANCE_MICROS,
   WeeklyPreflightLedger,
   weeklyPreflightSpec,
@@ -21,7 +20,7 @@ import {
   type WeeklyPreflightReceipt,
 } from "./preflight-metering.ts";
 import { ARMS_DIR, armsCheck, contaminationSearch, gstackArmsOf, skillRoutingOf, tarShasOf, treesOf, writeManifests, type SkillSwitch } from "./arms.ts";
-import { approve, baseOf, capOf, dirOf, guard, isoWeek, loadTaskSetFile, markDone, modelsOf, partItems, partNameOf, pilotTaskSetOf, pinnedV2AstraTaskSet, pinnedV2NeonTaskSet, profileFor, projection, resolveModelMultiLangPins, resolveMultiLangPins, solEffortOf, taskSetForModel, taskSetOf, teardownProfileFor, WEEK_DIR_SYM, weekBase, weekPlan, weekSeed, type ModelTaskSetRef, type TaskSetRef, type TaskSetSpec, type WeekState } from "./plan.ts";
+import { approve, baseOf, capOf, dirOf, guard, isoWeek, itemsOf, loadTaskSetFile, markDone, modelsOf, partItems, partNameOf, pilotTaskSetOf, pinnedV2AstraTaskSet, pinnedV2NeonTaskSet, profileFor, projection, resolveModelMultiLangPins, resolveMultiLangPins, solEffortOf, taskSetForModel, taskSetOf, teardownProfileFor, WEEK_DIR_SYM, weekBase, weekPlan, weekSeed, type ModelTaskSetRef, type TaskSetRef, type TaskSetSpec, type WeekState } from "./plan.ts";
 import { armNamesOf, armOfLabel, ASTRA_PILOT, baselineArmOf, CHANGE2, CHANGE6, CHANGE9, CHANGE11, GSTACK_ARMS, isCodexModel, isItem, isModelKey, isPilot, isTaskSetId, labelOf, MODEL_KEYS, MODELS, modelOfItem, partsOf, PILOTS, RECORD, REPO, S390, tarNameOf, V2_TASKS, WEEK_ITEM, weekModels, WEEKLY, WEEKLY_ARM_NAMES, type GstackArm, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
 import { astraContaminated, astraUnsettled, buildWeeklyTable, formatWeeklyReliabilityLines, look, ofModel, pilotCheck, reading, resultsMarkdown, smokeCheck, uniqueTrials, weekRecord, wingOf, type ModelReading, type Verdict, type WeeklyRow } from "./read.ts";
 import { byWeekDesc, decide, resolveWeek, standingHold, type Decision, type Held } from "./resolve.ts";
@@ -290,7 +289,19 @@ export function partCapStops(work: string, model: ModelKey = "opus"): string[] {
 /** Each part's cap stops, each absent expected part dir or part with no result file, and what can't be settled (pre-run change 4 section 6, change 5). */
 export function partProblems(work: string, model: ModelKey = "opus"): { caps: string[]; missing: string[]; unsettled: string[] } {
   const missing: string[] = [], unsettled: string[] = [];
-  for (const p of partDirs(model)) {
+  let expectedBase: string | null = null;
+  if (existsSync(weekFile(work))) {
+    try {
+      const b = readJson(weekFile(work)).base;
+      expectedBase = typeof b === "string" && b.trim() ? b.trim() : "";
+    } catch {
+      expectedBase = "";
+    }
+  }
+  let seenBase: string | null = null;
+  const dirs = partDirs(model);
+  for (let idx = 0; idx < dirs.length; idx++) {
+    const p = dirs[idx]!;
     const dir = join(work, p);
     if (!existsSync(dir)) { missing.push(p); continue; }
     if (!statSync(dir).isDirectory() || !existsSync(join(dir, "plan.json"))) { unsettled.push(p); continue; }
@@ -298,6 +309,18 @@ export function partProblems(work: string, model: ModelKey = "opus"): { caps: st
     let s: ReturnType<typeof partState>;
     try { s = partState(dir); } catch { unsettled.push(p); continue; }
     if (!Array.isArray(s.parts) || s.parts.length === 0) { unsettled.push(p); continue; }
+    const expectedPart = partNameOf(model, "s390-" + (idx + 1));
+    const slotValid =
+      WEEK_ITEM.test(s.item) &&
+      isItem(s.item) &&
+      modelOfItem(s.item) === model &&
+      dirOf(s.item) === p &&
+      (expectedBase !== null
+        ? s.item === itemsOf(expectedBase, model)[idx]
+        : (seenBase === null ? true : baseOf(s.item) === seenBase)) &&
+      s.parts.some((y) => y.name === expectedPart);
+    if (!slotValid) { unsettled.push(p); continue; }
+    if (seenBase === null) seenBase = baseOf(s.item);
     for (const x of s.parts.map((y) => y.name)) {
       if (!s.finished.includes(x)) { missing.push(p + "/" + x); continue; }
       const r = readJson(join(dir, x + ".result.json"));
@@ -363,9 +386,12 @@ const ledgerOf = (work: string, item: string, own?: string) => {
   const dir = process.env.WEEKLY_LEDGERS ?? "", mirror = join(work, "host/ledger.jsonl"), fromDir = dir ? join(dir, item + ".jsonl") : "";
   const basePath = own && existsSync(own) ? own : existsSync(mirror) ? mirror : fromDir && existsSync(fromDir) ? fromDir : null;
   const base = basePath ? readRows(basePath) : [];
-  const workPf = preflightLedgerRows(work, item);
-  const sibPf = basePath ? preflightLedgerRowsForFile(preflightSiblingLedgerPath(basePath), item) : [];
-  const pf = [...workPf, ...sibPf];
+  const pf = readAllPreflightRowsForItem(item, {
+    work,
+    itemLedgerPath: basePath,
+    env: process.env,
+    extra: own ? [preflightSiblingLedgerPath(own)] : [],
+  });
   if (!pf.length) return base;
   if (!base.length) return [{ ts: pf[0]!.ts, item, kind: "approval" as const, id: "approval", usd_micros: toMicros(capOf(item)) }, ...pf];
   return [...base, ...pf];
@@ -485,7 +511,6 @@ function enforceWeeklyPreflightGateSync(item: string, deps: WeeklyCliDeps = {}):
     ...(deps.preflightLedger ? ["--preflight-ledger", deps.preflightLedger] : []),
     ...(deps.preflightJournal ? ["--preflight-journal", deps.preflightJournal] : []),
     ...(deps.itemLedger ? ["--item-ledger", deps.itemLedger] : []),
-    ...(deps.requireItemLedger ? ["--require-item-ledger"] : []),
     ...(deps.probeAllowanceMicros !== undefined ? ["--probe-allowance-micros", String(deps.probeAllowanceMicros)] : []),
     ...(deps.preflightCapMicros !== undefined ? ["--preflight-cap-micros", String(deps.preflightCapMicros)] : []),
   ];
@@ -736,7 +761,7 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
   if (cmd === "approve" || cmd === "done") {
     const ledger = opt("ledger"), it = opt("item") ?? "";
     if (!ledger || !isItem(it)) return usage(USAGE);
-    if (cmd === "done") { markDone(resolve(ledger), it); console.log(it + " marked done on " + ledger); return 0; }
+    if (cmd === "done") { markDone(resolve(ledger), it, opt("work") ? resolve(opt("work")!) : undefined); console.log(it + " marked done on " + ledger); return 0; }
     const u = opt("usd") ?? "";
     if (!/^\d+(\.\d+)?$/.test(u)) return usage(USAGE);
     approve(resolve(ledger), it, Number(u), opt("approved-by") ?? "");

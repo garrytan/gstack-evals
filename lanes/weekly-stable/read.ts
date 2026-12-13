@@ -185,12 +185,20 @@ function expandCodexHomeVars(text: string, home: string): string {
     .replace(/\$\{HOME(?::?[-=?][^}]*)?\}|\$HOME(?![A-Za-z0-9_])/g, home);
 }
 
+function normalizePosixPath(p: string): string {
+  const norm = posix.normalize(p);
+  return norm.length > 1 ? norm.replace(/\/+$/, "") || "/" : norm;
+}
+
 function isInsideDir(normPath: string, dir: string | null): boolean {
-  return dir !== null && (normPath === dir || normPath.startsWith(dir + "/"));
+  if (dir === null) return false;
+  const p = normalizePosixPath(normPath);
+  const d = normalizePosixPath(dir);
+  return d === "/" ? p.startsWith("/") : p === d || p.startsWith(d + "/");
 }
 
 function resolveWorkspaceRoot(cwd: string, home: string, allRoots: readonly string[]): string | null {
-  const norm = posix.normalize(cwd);
+  const norm = normalizePosixPath(cwd);
   if (!norm.startsWith("/") || norm === "/" || norm === home) return null;
   if (allRoots.some((r) => norm === r || norm.startsWith(r + "/"))) return null;
   if (USER_HOME_GSTACK_ROOT.test(norm) || CAPY_DRIVE_PATH.test(norm)) return null;
@@ -317,7 +325,7 @@ function matchCodexAuditPath(
 ): string | null {
   const clean = raw.replace(/^["'{]+|["'}]+$/g, "");
   if (!clean || clean.startsWith("-")) return null;
-  const normalized = clean.startsWith("/") ? posix.normalize(clean) : posix.resolve(cwd, clean);
+  const normalized = normalizePosixPath(clean.startsWith("/") ? clean : posix.resolve(cwd, clean));
   if (CAPY_DRIVE_PATH.test(normalized)) return normalized;
   if (onlyDrive) return null;
   if (roots.some((r) => normalized === r || normalized.startsWith(r + "/"))) return normalized;
@@ -418,7 +426,7 @@ function findCodexAuditHit(
       }
       const target = words[i]?.text ?? home;
       if (target && target !== "-") {
-        const nextCwd = target.startsWith("/") ? posix.normalize(target) : posix.resolve(curCwd, target);
+        const nextCwd = normalizePosixPath(target.startsWith("/") ? target : posix.resolve(curCwd, target));
         const cdHit = matchCodexAuditPath(nextCwd, curCwd, roots, parentRoots, workspaceRoot, onlyDrive, false);
         if (cdHit) return cdHit;
         curCwd = nextCwd;
@@ -433,7 +441,7 @@ function findCodexAuditHit(
       const hit = checkCodexToken(tok, curCwd, roots, parentRoots, workspaceRoot, onlyDrive);
       if (hit) return hit;
       if (segMentionsSkillOrGstack && wi > 0 && !w.redirect && !tok.startsWith("-") && (tok.startsWith("/") || tok === ".." || tok.startsWith("../"))) {
-        const resolved = tok.startsWith("/") ? posix.normalize(tok) : posix.resolve(curCwd, tok);
+        const resolved = normalizePosixPath(tok.startsWith("/") ? tok : posix.resolve(curCwd, tok));
         if (!isInsideDir(resolved, workspaceRoot) && isBroadSearchRoot(resolved, home, parentRoots)) {
           outsideSearchRoot ??= resolved;
         }
@@ -486,7 +494,8 @@ export function codexReadAudit(texts: readonly string[], home = "/root", opts: {
       try { e = JSON.parse(line); } catch { continue; }
       const p = e?.payload ?? {};
       if ((e.type === "session_meta" || e.type === "turn_context") && typeof p.cwd === "string" && p.cwd.trim()) {
-        threadCwd = p.cwd.trim();
+        const expandedThreadWd = expandCodexHomeVars(p.cwd.trim(), cleanHome);
+        threadCwd = normalizePosixPath(expandedThreadWd.startsWith("/") ? expandedThreadWd : posix.resolve(threadCwd, expandedThreadWd));
         workspaceRoot = resolveWorkspaceRoot(threadCwd, cleanHome, allRoots);
         continue;
       }
@@ -495,7 +504,7 @@ export function codexReadAudit(texts: readonly string[], home = "/root", opts: {
         let callCwd = threadCwd;
         if (rawWd) {
           const expandedWd = expandCodexHomeVars(rawWd, cleanHome);
-          callCwd = expandedWd.startsWith("/") ? posix.normalize(expandedWd) : posix.resolve(threadCwd, expandedWd);
+          callCwd = normalizePosixPath(expandedWd.startsWith("/") ? expandedWd : posix.resolve(threadCwd, expandedWd));
           const wdHit = matchCodexAuditPath(callCwd, threadCwd, roots, parentRoots, workspaceRoot, onlyDrive, false);
           if (wdHit) { pushHit(wdHit); continue; }
         }
@@ -509,7 +518,7 @@ export function codexReadAudit(texts: readonly string[], home = "/root", opts: {
         let callCwd = threadCwd;
         if (rawWd) {
           const expandedWd = expandCodexHomeVars(rawWd, cleanHome);
-          callCwd = expandedWd.startsWith("/") ? posix.normalize(expandedWd) : posix.resolve(threadCwd, expandedWd);
+          callCwd = normalizePosixPath(expandedWd.startsWith("/") ? expandedWd : posix.resolve(threadCwd, expandedWd));
           const wdHit = matchCodexAuditPath(callCwd, threadCwd, roots, parentRoots, workspaceRoot, onlyDrive, false);
           if (wdHit) { pushHit(wdHit); continue; }
         }

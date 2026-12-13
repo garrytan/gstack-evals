@@ -1740,10 +1740,10 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       writeFileSync(join(W, "gstack-clone/bin/gstack-eval-plan"), "process.exit(0);\n");
       for (const k of [1, 2, 3]) {
         mkdirSync(join(W, "p" + k), { recursive: true });
-        writeFileSync(join(W, "p" + k, "plan.json"), JSON.stringify({ item: "ws-2026-12-06-" + k, parts: [{ name: "s390-" + k }] }));
+        writeFileSync(join(W, "p" + k, "plan.json"), JSON.stringify({ item: week.base + "-" + k, parts: [{ name: "s390-" + k }] }));
         writeFileSync(join(W, "p" + k, "s390-" + k + ".result.json"), JSON.stringify({ launch_exit: 0, pulled: true, cap_stop: [], loss: [] }));
         mkdirSync(join(W, "s" + k), { recursive: true });
-        writeFileSync(join(W, "s" + k, "plan.json"), JSON.stringify({ item: "ws-2026-12-06-sol-" + k, parts: [{ name: "sol-s390-" + k }] }));
+        writeFileSync(join(W, "s" + k, "plan.json"), JSON.stringify({ item: week.base + "-sol-" + k, parts: [{ name: "sol-s390-" + k }] }));
         writeFileSync(join(W, "s" + k, "sol-s390-" + k + ".result.json"), JSON.stringify({ launch_exit: 0, pulled: true, cap_stop: [], loss: [] }));
       }
 

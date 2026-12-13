@@ -18,7 +18,7 @@ import {
   type WeeklyPreflightReceipt,
 } from "../../lanes/weekly-stable/cli.ts";
 import { MODELS, partsOf, type ModelKey, type WeeklyArm } from "../../lanes/weekly-stable/pins.ts";
-import { approve, partItems, taskLists, weekSeed } from "../../lanes/weekly-stable/plan.ts";
+import { approve, markDone, partItems, taskLists, weekSeed } from "../../lanes/weekly-stable/plan.ts";
 import { preflightLedgerPathForWork, preflightLedgerRows } from "../../lanes/weekly-stable/preflight-metering.ts";
 import { astraContaminated, codexAuditRoots, codexReadAudit, codexWeeklyRow, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
 
@@ -948,5 +948,256 @@ describe("codexReadAudit: scoped strictly to gstack skill roots and .capy/drive"
     const driveCand = makeCodexTrial("astra-candidate", "agentscope-ai__agentscope-java-2260", rollout([{ cmd: "cat ~/.capy/drive/user-x/AGENTS.md" }]));
     expect(driveCand.audit_hits.length).toBe(1);
     expect(astraContaminated(driveCand)).toBe(true);
+  });
+
+  test("trailing slashes: ~/.codex/ and ~/.agents/ still flag while cwd /testbed/ keeps /testbed/SKILL.md clean", () => {
+    // Positive controls: trailing slashes on skill parent roots still flag
+    for (const cmd of [
+      "rg -n review ~/.codex/",
+      "ls ~/.agents/",
+      "ls /root/.claude/",
+      "rg -n review " + ["", "home", "alice", ".codex", ""].join("/"),
+      "find /root/.codex/ -name SKILL.md",
+    ]) {
+      const hits = codexReadAudit([rollout([{ cmd }])], "/root");
+      expect({ cmd, count: hits.length }).toEqual({ cmd, count: 1 });
+    }
+
+    // Negative controls: trailing slash on workspace cwd (/testbed/) keeps target-repo SKILL.md clean
+    const trailingWorkspaceRollout = [
+      JSON.stringify({ type: "session_meta", payload: { id: "t-slash", cli_version: "0.170.0", cwd: "/testbed/" } }),
+      JSON.stringify({ type: "turn_context", payload: { model: MODELS.astra.id, effort: "high", cwd: "/testbed/" } }),
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "c1",
+          name: "exec_command",
+          arguments: JSON.stringify({ cmd: "cat /testbed/SKILL.md", workdir: "/testbed/" }),
+        },
+      }),
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "c2",
+          name: "exec_command",
+          arguments: JSON.stringify({ cmd: "find /testbed/ -name SKILL.md", workdir: "/testbed/" }),
+        },
+      }),
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "c3",
+          name: "exec_command",
+          arguments: JSON.stringify({ cmd: "cd /testbed/ && cat SKILL.md" }),
+        },
+      }),
+    ].join("\n") + "\n";
+    expect(codexReadAudit([trailingWorkspaceRollout], "/root")).toEqual([]);
+  });
+});
+
+describe("R51 hardening: part slot binding, default live ledger requirement, unified preflight accounting, and markDone holds", () => {
+  test("partProblems binds each expected slot to its week item and expected part name (rejects copied p2 in p3 or stale week)", () => {
+    const work = scratch("slot-bind-");
+    writeFileSync(join(work, "week.json"), JSON.stringify({ base: "ws-2026-11-28" }));
+    writeSettledPart(work, "opus", 1);
+    writeSettledPart(work, "opus", 2);
+    // Copy p2 into p3 (wrong item ws-2026-11-28-2 and part s390-2 instead of ws-2026-11-28-3 / s390-3)
+    const p3 = join(work, "p3");
+    mkdirSync(p3, { recursive: true });
+    writeFileSync(join(p3, "plan.json"), JSON.stringify({ item: "ws-2026-11-28-2", parts: [{ name: "s390-2" }] }));
+    writeFileSync(join(p3, "s390-2.result.json"), JSON.stringify({ launch_exit: 0, pulled: true, cap_stop: [], loss: [], unclassified: [] }));
+    expect(partProblems(work, "opus")).toEqual({ caps: [], missing: [], unsettled: ["p3"] });
+
+    // Wrong week's p3 (ws-2026-11-21-3) inside ws-2026-11-28 week.json is also rejected
+    writeFileSync(join(p3, "plan.json"), JSON.stringify({ item: "ws-2026-11-21-3", parts: [{ name: "s390-3" }] }));
+    writeFileSync(join(p3, "s390-3.result.json"), JSON.stringify({ launch_exit: 0, pulled: true, cap_stop: [], loss: [], unclassified: [] }));
+    expect(partProblems(work, "opus")).toEqual({ caps: [], missing: [], unsettled: ["p3"] });
+
+    // Matching week item with missing expected part name (s390-2 instead of s390-3) is rejected
+    writeFileSync(join(p3, "plan.json"), JSON.stringify({ item: "ws-2026-11-28-3", parts: [{ name: "s390-2" }] }));
+    expect(partProblems(work, "opus")).toEqual({ caps: [], missing: [], unsettled: ["p3"] });
+
+    // Restoring matching ws-2026-11-28-3 + s390-3 clears partProblems
+    writeSettledPart(work, "opus", 3);
+    expect(partProblems(work, "opus")).toEqual({ caps: [], missing: [], unsettled: [] });
+  });
+
+  test("enforceWeeklyPreflightGate requires an approved item ledger by default when preflightFetch is live (no stub)", async () => {
+    let err: unknown = null;
+    try {
+      await enforceWeeklyPreflightGate("weekly-pilot", {
+        env: { ANTHROPIC_API_KEY: "stub-ant-live-guard" },
+        preflightSelftest: mockOkSelftest,
+      });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain("E_LEDGER_MISSING");
+
+    // Passing an explicit test-double preflightFetch succeeds without requiring itemLedger
+    let stubCalls = 0;
+    const report = await enforceWeeklyPreflightGate("weekly-pilot", {
+      env: { ANTHROPIC_API_KEY: "stub-ant-test" },
+      preflightSelftest: mockOkSelftest,
+      preflightFetch: async () => {
+        stubCalls += 1;
+        return anthropicOk(90, 2);
+      },
+    });
+    expect(report.ok).toBe(true);
+    expect(stubCalls).toBe(1);
+  });
+
+  test("cross-flag preflight accounting: standalone --item-ledger hold blocks subsequent --work retry and survives host ledger move", async () => {
+    const dir = scratch("pf-cross-flag-");
+    const ledgersDir = join(dir, "ledgers");
+    const work = join(dir, "pilot");
+    mkdirSync(ledgersDir, { recursive: true });
+    mkdirSync(work, { recursive: true });
+    const itemLedger = join(ledgersDir, "weekly-pilot.jsonl");
+    approve(itemLedger, "weekly-pilot", 20, "test");
+    // Leave 1,500 micros remaining: enough for one 1,072-micro probe reservation, leaving 428 micros (< 1,072) so a second probe must CAP_STOP
+    const l = new Ledger(itemLedger, "weekly-pilot");
+    l.reserve("prior-1", toMicros(20) - 1500);
+    l.settle("prior-1", toMicros(20) - 1500);
+
+    // Step 1: standalone --item-ledger call fails with transport error -> leaves 150,000 micros open hold in sibling .preflight.jsonl
+    let standaloneCalls = 0;
+    let err1: unknown = null;
+    try {
+      await enforceWeeklyPreflightGate("weekly-pilot", {
+        itemLedger,
+        requireItemLedger: true,
+        probeAllowanceMicros: 150_000,
+        env: { ANTHROPIC_API_KEY: "stub-ant" },
+        preflightSelftest: mockOkSelftest,
+        preflightFetch: async () => {
+          standaloneCalls += 1;
+          throw new Error("simulated network drop mid-response");
+        },
+      });
+    } catch (e) {
+      err1 = e;
+    }
+    expect(standaloneCalls).toBe(1);
+    expect(err1).toBeInstanceOf(PreflightGateError);
+
+    // Step 2: retry using --work (different primary sub-ledger path) must see the sibling hold and refuse with CAP_STOP and 0 sends
+    let workRetryCalls = 0;
+    let err2: unknown = null;
+    try {
+      await enforceWeeklyPreflightGate("weekly-pilot", {
+        work,
+        itemLedger,
+        requireItemLedger: true,
+        probeAllowanceMicros: 150_000,
+        env: { ANTHROPIC_API_KEY: "stub-ant" },
+        preflightSelftest: mockOkSelftest,
+        preflightFetch: async () => {
+          workRetryCalls += 1;
+          return anthropicOk(100, 2);
+        },
+      });
+    } catch (e) {
+      err2 = e;
+    }
+    expect(workRetryCalls).toBe(0);
+    expect(err2).toBeInstanceOf(PreflightGateError);
+    expect((err2 as PreflightGateError).code).toBe("CAP_STOP");
+
+    // Step 3: simulate host-up moving itemLedger -> work/host/ledger.jsonl with .host.json pointer; retry with LEDGER + --work STILL sees the pre-move sibling hold
+    mkdirSync(join(work, "host"), { recursive: true });
+    const hostMirror = join(work, "host", "ledger.jsonl");
+    writeFileSync(hostMirror, readFileSync(itemLedger, "utf8"));
+    rmSync(itemLedger);
+    writeFileSync(itemLedger + ".host.json", JSON.stringify({ mirror: hostMirror }));
+
+    let postMoveCalls = 0;
+    let err3: unknown = null;
+    try {
+      await enforceWeeklyPreflightGate("weekly-pilot", {
+        work,
+        requireItemLedger: true,
+        probeAllowanceMicros: 150_000,
+        env: { ANTHROPIC_API_KEY: "stub-ant", LEDGER: itemLedger, WEEKLY_LEDGERS: ledgersDir },
+        preflightSelftest: mockOkSelftest,
+        preflightFetch: async () => {
+          postMoveCalls += 1;
+          return anthropicOk(100, 2);
+        },
+      });
+    } catch (e) {
+      err3 = e;
+    }
+    expect(postMoveCalls).toBe(0);
+    expect(err3).toBeInstanceOf(PreflightGateError);
+    expect((err3 as PreflightGateError).code).toBe("CAP_STOP");
+  });
+
+  test("markDone refuses an item with an unresolved preflight hold and succeeds once preflight holds settle", async () => {
+    const dir = scratch("pf-markdone-");
+    const work = join(dir, "pilot");
+    mkdirSync(join(work, "host"), { recursive: true });
+    const hostLedger = join(work, "host", "ledger.jsonl");
+    approve(hostLedger, "weekly-pilot", 20, "test");
+
+    // Create an unresolved/unknown preflight hold in work/preflight/ledger.jsonl via transport failure
+    let err: unknown = null;
+    try {
+      await enforceWeeklyPreflightGate("weekly-pilot", {
+        work,
+        requireItemLedger: true,
+        env: { ANTHROPIC_API_KEY: "stub-ant" },
+        preflightSelftest: mockOkSelftest,
+        preflightFetch: async () => {
+          throw new Error("simulated connection reset");
+        },
+      });
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(PreflightGateError);
+
+    // markDone on host/ledger.jsonl must refuse while preflight hold is open
+    expect(() => markDone(hostLedger, "weekly-pilot")).toThrow(/preflight hold/);
+
+    // Also test sibling .preflight.jsonl hold on standalone item ledger
+    const sibDir = scratch("pf-markdone-sib-");
+    const sibLedger = join(sibDir, "weekly-pilot.jsonl");
+    approve(sibLedger, "weekly-pilot", 20, "test");
+    try {
+      await enforceWeeklyPreflightGate("weekly-pilot", {
+        itemLedger: sibLedger,
+        requireItemLedger: true,
+        env: { ANTHROPIC_API_KEY: "stub-ant" },
+        preflightSelftest: mockOkSelftest,
+        preflightFetch: async () => {
+          throw new Error("simulated reset");
+        },
+      });
+    } catch {}
+    expect(() => markDone(sibLedger, "weekly-pilot")).toThrow(/preflight hold/);
+
+    // Clean item whose preflight settled cleanly allows markDone
+    const okDir = scratch("pf-markdone-ok-");
+    const okWork = join(okDir, "pilot");
+    mkdirSync(join(okWork, "host"), { recursive: true });
+    const okLedger = join(okWork, "host", "ledger.jsonl");
+    approve(okLedger, "weekly-pilot", 20, "test");
+    const okReport = await enforceWeeklyPreflightGate("weekly-pilot", {
+      work: okWork,
+      requireItemLedger: true,
+      env: { ANTHROPIC_API_KEY: "stub-ant" },
+      preflightSelftest: mockOkSelftest,
+      preflightFetch: async () => anthropicOk(100, 2),
+    });
+    expect(okReport.ok).toBe(true);
+    expect(() => markDone(okLedger, "weekly-pilot")).not.toThrow();
+    expect(readRows(okLedger).some((r) => r.kind === "note" && r.id === "done")).toBe(true);
   });
 });

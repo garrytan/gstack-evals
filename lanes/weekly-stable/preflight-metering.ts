@@ -140,6 +140,125 @@ export function preflightLedgerRows(work: string, item: string): Row[] {
   return preflightLedgerRowsForFile(preflightLedgerPathForWork(work), item);
 }
 
+function workDirFromHostMirrorPath(ledgerPath: string): string | null {
+  const abs = resolve(ledgerPath);
+  if (basename(abs) === "ledger.jsonl" && basename(dirname(abs)) === "host") {
+    return dirname(dirname(abs));
+  }
+  return null;
+}
+
+function mirrorPathFromHostPointer(ledgerPath: string): string | null {
+  const ptrPath = resolve(ledgerPath) + ".host.json";
+  if (!existsSync(ptrPath)) return null;
+  try {
+    const ptr = JSON.parse(readRowsRaw(ptrPath)) as { mirror?: unknown };
+    if (typeof ptr.mirror === "string" && ptr.mirror.trim()) return resolve(ptr.mirror);
+  } catch {}
+  return null;
+}
+
+function ledgerApprovalItem(path: string): string | null {
+  if (!existsSync(path)) return null;
+  try {
+    const approval = readRows(path).findLast((r) => r.kind === "approval");
+    return approval ? String(approval.item) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Discovers every durable preflight sub-ledger path associated with an item across work/, the base item ledger
+ *  (and its .host.json mirror or host/ledger.jsonl parent work dir), matching LEDGER, and WEEKLY_LEDGERS. */
+export function preflightLedgerPathsForItem(
+  item: string,
+  opts: {
+    work?: string;
+    itemLedgerPath?: string | null;
+    env?: Record<string, string | undefined>;
+    extra?: readonly (string | undefined)[];
+  } = {},
+): string[] {
+  const seen = new Set<string>();
+  const add = (p: string | null | undefined) => {
+    if (!p) return;
+    const r = resolve(p);
+    if (!seen.has(r)) seen.add(r);
+  };
+  const addForBaseLedger = (basePath: string) => {
+    add(preflightSiblingLedgerPath(basePath));
+    const mirrorWork = workDirFromHostMirrorPath(basePath);
+    if (mirrorWork) add(preflightLedgerPathForWork(mirrorWork));
+    const mirror = mirrorPathFromHostPointer(basePath);
+    if (mirror) {
+      add(preflightSiblingLedgerPath(mirror));
+      const mw = workDirFromHostMirrorPath(mirror);
+      if (mw) add(preflightLedgerPathForWork(mw));
+    }
+  };
+  if (opts.work) add(preflightLedgerPathForWork(opts.work));
+  if (opts.itemLedgerPath) addForBaseLedger(opts.itemLedgerPath);
+  const env = opts.env ?? process.env;
+  const envLedger = env.LEDGER?.trim();
+  if (envLedger) {
+    const absEnv = resolve(envLedger);
+    const sib = preflightSiblingLedgerPath(absEnv);
+    const envMirror = mirrorPathFromHostPointer(absEnv);
+    const matchesItem =
+      ledgerApprovalItem(absEnv) === item ||
+      (envMirror !== null && ledgerApprovalItem(envMirror) === item) ||
+      ledgerApprovalItem(sib) === item;
+    if (matchesItem) addForBaseLedger(absEnv);
+  }
+  const ledgerDir = env.WEEKLY_LEDGERS?.trim();
+  if (ledgerDir) {
+    addForBaseLedger(join(resolve(ledgerDir), item + ".jsonl"));
+  }
+  for (const p of opts.extra ?? []) add(p);
+  return [...seen];
+}
+
+/** Reads and deduplicates all preflight reserve/settle rows across every discovered sub-ledger for an item. */
+export function readAllPreflightRowsForItem(
+  item: string,
+  opts: {
+    work?: string;
+    itemLedgerPath?: string | null;
+    env?: Record<string, string | undefined>;
+    extra?: readonly (string | undefined)[];
+    exclude?: readonly string[];
+  } = {},
+): Row[] {
+  const excluded = new Set((opts.exclude ?? []).map((p) => resolve(p)));
+  const seenKeys = new Set<string>();
+  const out: Row[] = [];
+  for (const p of preflightLedgerPathsForItem(item, opts)) {
+    if (excluded.has(p) || !existsSync(p)) continue;
+    for (const r of preflightLedgerRowsForFile(p, item)) {
+      const key = r.kind + ":" + r.id;
+      if (seenKeys.has(key)) continue;
+      seenKeys.add(key);
+      out.push(r);
+    }
+  }
+  return out;
+}
+
+function rowsUsedMicros(rows: readonly Row[]): number {
+  const reserved = new Map<string, number>();
+  const settled = new Map<string, number>();
+  for (const r of rows) {
+    if (r.kind === "reserve") reserved.set(r.id, r.usd_micros);
+    if (r.kind === "settle") settled.set(r.id, r.usd_micros);
+  }
+  let used = 0;
+  for (const v of settled.values()) used += v;
+  for (const [id, v] of reserved) {
+    if (!settled.has(id)) used += v;
+  }
+  return used;
+}
+
 interface ItemCeiling {
   capMicros: number;
   usedMicros: number;
@@ -212,6 +331,7 @@ export class WeeklyPreflightLedger implements ReservationLedger {
       requireItemLedger?: boolean;
       activeLeaseId: string;
       activeLeaseCapMicros: number;
+      siblingPreflightPaths?: readonly string[];
     },
   ) {
     this.ledger = new Ledger(path, item);
@@ -275,8 +395,22 @@ export class WeeklyPreflightLedger implements ReservationLedger {
 
     const t = ledgerTotals(rows);
     const pfUsed = t.settledMicros + t.openReservedMicros;
+    const selfResolved = resolve(this.path);
+    const seenOther = new Set<string>();
+    const otherRows: Row[] = [];
+    for (const p of this.opts.siblingPreflightPaths ?? []) {
+      const rp = resolve(p);
+      if (rp === selfResolved || !existsSync(rp)) continue;
+      for (const r of preflightLedgerRowsForFile(rp, this.item)) {
+        const key = r.kind + ":" + r.id;
+        if (seenOther.has(key)) continue;
+        seenOther.add(key);
+        otherRows.push(r);
+      }
+    }
+    const totalPfUsed = pfUsed + rowsUsedMicros(otherRows);
     const pfDone = rows.some((r) => r.kind === "note" && r.id === "done");
-    const pfLeft = pfDone ? 0 : t.capMicros - pfUsed;
+    const pfLeft = pfDone ? 0 : t.capMicros - totalPfUsed;
 
     const ceilings = [pfLeft];
     if (request.lease_id === this.opts.activeLeaseId) {
@@ -297,7 +431,7 @@ export class WeeklyPreflightLedger implements ReservationLedger {
     if (this.opts.itemCeiling) {
       const itemLeft = this.opts.itemCeiling.done
         ? 0
-        : this.opts.itemCeiling.capMicros - this.opts.itemCeiling.usedMicros - pfUsed;
+        : this.opts.itemCeiling.capMicros - this.opts.itemCeiling.usedMicros - totalPfUsed;
       ceilings.push(itemLeft);
     }
 
@@ -533,8 +667,9 @@ export async function enforceWeeklyPreflightGate(item: string, opts: WeeklyPrefl
     const k = providerEnvKey[p];
     return Boolean(k && env[k]?.trim());
   });
+  const requireItemLedger = opts.requireItemLedger ?? !opts.preflightFetch;
   const itemLedgerPath = resolveItemLedgerPath(item, work, env, opts.itemLedger);
-  if (opts.requireItemLedger && !itemLedgerPath && hasAnyProviderKey) {
+  if (requireItemLedger && !itemLedgerPath && hasAnyProviderKey) {
     throw new Error(
       "E_LEDGER_MISSING weekly preflight requires an approved item ledger (set LEDGER, WEEKLY_LEDGERS, or host/ledger.jsonl) before live provider checks",
     );
@@ -585,19 +720,27 @@ export async function enforceWeeklyPreflightGate(item: string, opts: WeeklyPrefl
       ? Math.min(opts.preflightCapMicros, Math.max(1, targetCount) * probeAllowanceMicros)
       : Math.max(1, targetCount) * probeAllowanceMicros;
 
+  const siblingPreflightPaths = preflightLedgerPathsForItem(item, {
+    work,
+    itemLedgerPath,
+    env,
+    extra: opts.itemLedger ? [preflightSiblingLedgerPath(resolve(opts.itemLedger))] : [],
+  }).filter((p) => resolve(p) !== resolve(pfLedgerPath));
+
   const pfLedger = new WeeklyPreflightLedger(pfLedgerPath, item, {
     defaultCapMicros,
     itemCeiling,
-    requireItemLedger: opts.requireItemLedger,
+    requireItemLedger,
     activeLeaseId: leaseId,
     activeLeaseCapMicros,
+    siblingPreflightPaths,
   });
 
   let report: PreflightGateReport | null = null;
   try {
     mkdirSync(dirname(pfLedgerPath), { recursive: true });
     mkdirSync(dirname(journalPath), { recursive: true });
-    if (!opts.requireItemLedger || itemLedgerPath) {
+    if (!requireItemLedger || itemLedgerPath) {
       pfLedger.ensureApproved();
     }
     if (existsSync(journalPath)) {
