@@ -28,7 +28,7 @@ import { effectiveLines, resolveCall, SKILL_EVAL_HELP, type Call } from "./call.
 import { planLines } from "./dry-run.ts";
 import { runExample, type ExampleMode } from "./example.ts";
 import { FAKE_ADAPTER_SHA256, finishCalibration, finishRun, runFake } from "./run.ts";
-import { adapterSha256, dockerRig, hostReadiness, readJournal, runOnHost, verifierSha256, type HostRig } from "./run-host.ts";
+import { adapterSha256, dockerRig, hostReadiness, JournalCorruptError, readJournal, runOnHost, verifierSha256, withDirLockSync, type HostRig, type JournalEntry } from "./run-host.ts";
 import { hostFingerprint, rigAdmission } from "../../rig/admission.ts";
 import { recipeHash } from "../../rig/recipe.ts";
 import { openLocalLedger, STAGE_STOP_SCOPE } from "../../runner/ledger/local.ts";
@@ -184,9 +184,46 @@ interface RunPreflightSummary {
   cost_usd: number;
 }
 
+class MeteredPreflightInternalError extends Error {
+  readonly out: string;
+  readonly runId: string;
+  readonly summaryLine: string;
+  readonly sideEffects: string;
+  readonly resourceIds: Record<string, string>;
+  override readonly cause: unknown;
+
+  constructor(
+    message: string,
+    cause: unknown,
+    info: {
+      out: string;
+      runId: string;
+      summaryLine: string;
+      sideEffects: string;
+      resourceIds: Record<string, string>;
+    },
+  ) {
+    super(message);
+    this.name = "MeteredPreflightInternalError";
+    this.cause = cause;
+    this.out = info.out;
+    this.runId = info.runId;
+    this.summaryLine = info.summaryLine;
+    this.sideEffects = info.sideEffects;
+    this.resourceIds = info.resourceIds;
+  }
+}
+
+function journalCorruptStop(error: JournalCorruptError): Stop {
+  const prefix = error.code + ": ";
+  const firstLine = error.message.split("\n")[0] ?? error.message;
+  const message = firstLine.startsWith(prefix) ? firstLine.slice(prefix.length) : firstLine;
+  return { code: error.code, message };
+}
+
 type MeteredPreflightOutcome =
   | { ran: false; ok: true }
-  | { ran: false; ok: false; stops: Stop[] }
+  | { ran: false; ok: false; stops: Stop[]; occupied?: boolean }
   | {
       ran: true;
       ok: boolean;
@@ -210,8 +247,15 @@ const fmtUsd = (micros: number): string => "$" + (micros / 1e6).toFixed(6);
 function atomicWriteJson(path: string, value: unknown): void {
   mkdirSync(dirname(path), { recursive: true });
   const tmp = path + ".tmp-" + process.pid + "-" + randomUUID().slice(0, 8);
-  writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n");
-  renameSync(tmp, path);
+  try {
+    writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n");
+    renameSync(tmp, path);
+  } catch (error) {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {}
+    throw error;
+  }
 }
 
 function buildPreflightReceipt(
@@ -270,71 +314,147 @@ function buildPreflightReceipt(
   };
 }
 
-function preflightAccountingSummary(receipt: PreflightReceipt, receiptPath: string): {
+function preflightAccountingSummary(
+  receipt: PreflightReceipt,
+  receiptPath: string,
+  writeState: {
+    receiptState?: "written" | "write_failed" | "not_attempted";
+    runFileWritten?: boolean;
+    leaseSettled?: boolean;
+    probeCountsKnown?: boolean;
+    spendKnown?: boolean;
+    settlementError?: string | null;
+  } = {},
+): {
   summaryLine: string;
   sideEffects: string;
   resourceIds: Record<string, string>;
   runSummary: RunPreflightSummary;
 } {
+  const receiptState = writeState.receiptState ?? "written";
+  const receiptWritten = receiptState === "written";
+  const runFileWritten = writeState.runFileWritten !== false;
+  const leaseSettled = writeState.leaseSettled !== false;
+  const probeCountsKnown = writeState.probeCountsKnown !== false;
+  const spendKnown = writeState.spendKnown ?? leaseSettled;
+  const settlementError = writeState.settlementError ?? null;
   const resumeDir = dirname(receiptPath);
+  const runFile = join(resumeDir, "run.json");
+  const hasLedgerTotals = receipt.spent_micros > 0 || receipt.unknown_micros > 0;
+  const receiptSuffix =
+    receiptState === "written"
+      ? ""
+      : receiptState === "write_failed"
+        ? " (write failed)"
+        : " (not written)";
+  const leasePhrase = leaseSettled
+    ? "settled lease " + receipt.lease_id
+    : "open lease " +
+      receipt.lease_id +
+      " (settlement pending" +
+      (settlementError ? ": " + settlementError : "") +
+      "; run --resume " +
+      resumeDir +
+      " to settle)";
+  const countsPhrase = probeCountsKnown
+    ? receipt.attempted + " attempted (" + receipt.succeeded + " succeeded, " + receipt.failed + " failed)"
+    : "probes started";
+  const spendSummaryPhrase = spendKnown
+    ? "spent " +
+      fmtUsd(receipt.spent_micros) +
+      (receipt.unknown_micros ? ", unknown " + fmtUsd(receipt.unknown_micros) : "")
+    : hasLedgerTotals
+      ? "spend pending settlement (ledger shows " +
+        fmtUsd(receipt.spent_micros) +
+        " settled" +
+        (receipt.unknown_micros ? ", " + fmtUsd(receipt.unknown_micros) + " held as unknown" : "") +
+        ")"
+      : "spend unknown until lease settles";
   const summaryLine =
     "preflight probes metered: " +
-    receipt.attempted +
-    " attempted (" +
-    receipt.succeeded +
-    " succeeded, " +
-    receipt.failed +
-    " failed); spent " +
-    fmtUsd(receipt.spent_micros) +
-    (receipt.unknown_micros ? ", unknown " + fmtUsd(receipt.unknown_micros) : "") +
-    "; lease " +
-    receipt.lease_id +
+    countsPhrase +
+    "; " +
+    spendSummaryPhrase +
+    "; " +
+    (leaseSettled ? "lease " + receipt.lease_id : leasePhrase) +
     "; receipt " +
     receiptPath +
+    receiptSuffix +
     "; journal " +
     receipt.journal +
     "; retry or continue with --resume " +
     resumeDir;
+  const receiptFailureVerb = receiptState === "write_failed" ? "preflight.json write failed" : "preflight.json was not written";
+  const whereRecorded = receiptWritten
+    ? "recorded in " + receiptPath + " and " + receipt.journal + "."
+    : !leaseSettled
+      ? runFileWritten
+        ? receiptFailureVerb + " and lease settlement failed; recovery metadata remains in " + runFile + " and " + receipt.journal + "."
+        : receiptFailureVerb + ", run.json is unavailable, and lease settlement failed; inspect ledger lease " + receipt.lease_id + " and " + receipt.journal + "."
+      : receiptState === "write_failed"
+        ? runFileWritten
+          ? "preflight.json write failed, spend recorded in " + runFile + " and " + receipt.journal + "."
+          : "preflight.json and run.json writes failed, spend recorded in ledger lease " + receipt.lease_id + " and " + receipt.journal + "."
+        : runFileWritten
+          ? "preflight.json was not written, spend recorded in " + runFile + " and " + receipt.journal + "."
+          : "preflight.json was not written and run.json write failed, spend recorded in ledger lease " + receipt.lease_id + " and " + receipt.journal + ".";
   const anySpendOrSuccess = receipt.spent_micros > 0 || receipt.unknown_micros > 0 || receipt.succeeded > 0;
-  const sideEffects = anySpendOrSuccess
-    ? "No eval wave was started, but " +
-      receipt.attempted +
-      " live preflight probe(s) ran before stopping (" +
-      receipt.succeeded +
-      " succeeded, " +
-      receipt.failed +
-      " failed): " +
-      fmtUsd(receipt.spent_micros) +
+  const spendClause = spendKnown
+    ? fmtUsd(receipt.spent_micros) +
       " committed" +
-      (receipt.unknown_micros ? " and " + fmtUsd(receipt.unknown_micros) + " held as unknown" : "") +
-      " on settled lease " +
-      receipt.lease_id +
-      "; recorded in " +
-      receiptPath +
-      " and " +
-      receipt.journal +
-      "."
+      (receipt.unknown_micros ? " and " + fmtUsd(receipt.unknown_micros) + " held as unknown" : "")
+    : hasLedgerTotals
+      ? "final spend is pending settlement (ledger shows " +
+        fmtUsd(receipt.spent_micros) +
+        " settled" +
+        (receipt.unknown_micros ? " and " + fmtUsd(receipt.unknown_micros) + " held as unknown" : "") +
+        ")"
+      : "final spend is unknown until settlement";
+  const sideEffects = anySpendOrSuccess || !leaseSettled
+    ? "No eval wave was started, but " +
+      (probeCountsKnown
+        ? receipt.attempted + " live preflight probe(s) ran before stopping (" + receipt.succeeded + " succeeded, " + receipt.failed + " failed): "
+        : "live preflight probes ran before stopping: ") +
+      spendClause +
+      " on " +
+      leasePhrase +
+      "; " +
+      whereRecorded
     : "No eval wave was started. " +
-      receipt.attempted +
-      " preflight probe(s) were attempted with " +
+      (probeCountsKnown ? receipt.attempted + " preflight probe(s) were attempted" : "Preflight probes started") +
+      " with " +
       fmtUsd(0) +
-      " spent on settled lease " +
-      receipt.lease_id +
-      "; recorded in " +
-      receiptPath +
-      " and " +
-      receipt.journal +
-      ".";
+      " spent on " +
+      leasePhrase +
+      "; " +
+      whereRecorded;
   const resourceIds: Record<string, string> = {
-    preflight_receipt: receiptPath,
+    ...(receiptWritten ? { preflight_receipt: receiptPath } : runFileWritten ? { run_file: runFile } : {}),
     proxy_journal: receipt.journal,
     preflight_lease_id: receipt.lease_id,
-    preflight_probes_attempted: String(receipt.attempted),
-    preflight_probes_succeeded: String(receipt.succeeded),
-    preflight_probes_failed: String(receipt.failed),
-    preflight_spent_micros: String(receipt.spent_micros),
-    preflight_unknown_micros: String(receipt.unknown_micros),
-    preflight_cost_usd: ((receipt.spent_micros + receipt.unknown_micros) / 1e6).toFixed(6),
+    preflight_lease_settled: String(leaseSettled),
+    ...(probeCountsKnown
+      ? {
+          preflight_probes_attempted: String(receipt.attempted),
+          preflight_probes_succeeded: String(receipt.succeeded),
+          preflight_probes_failed: String(receipt.failed),
+        }
+      : {}),
+    ...(spendKnown
+      ? {
+          preflight_spent_micros: String(receipt.spent_micros),
+          preflight_unknown_micros: String(receipt.unknown_micros),
+          preflight_cost_usd: ((receipt.spent_micros + receipt.unknown_micros) / 1e6).toFixed(6),
+        }
+      : {
+          preflight_spend_status: "unknown_until_settled",
+          ...(hasLedgerTotals
+            ? {
+                preflight_ledger_settled_micros: String(receipt.spent_micros),
+                preflight_ledger_unknown_micros: String(receipt.unknown_micros),
+              }
+            : {}),
+        }),
   };
   const runSummary: RunPreflightSummary = {
     kind: "preflight_probe",
@@ -401,10 +521,49 @@ async function recoverPriorRun(
       ...(settled.unknown_calls ? { unknown: settled.unknown_calls } : {}),
     };
     prior.recovery = null;
-    atomicWriteJson(runFile, prior);
+    withDirLockSync(dirname(runFile), () => {
+      atomicWriteJson(runFile, prior);
+    });
   } finally {
     local.close();
   }
+}
+
+function readValidRunFile(runFile: string, dir: string): RunFile | null {
+  if (!existsSync(runFile)) return null;
+  try {
+    const parsed = withDirLockSync(dir, () => JSON.parse(readFileSync(runFile, "utf8")));
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed) ||
+      typeof (parsed as Partial<RunFile>).run_id !== "string" ||
+      !(parsed as Partial<RunFile>).run_id!.length
+    ) {
+      return null;
+    }
+    return parsed as RunFile;
+  } catch {
+    return null;
+  }
+}
+
+function isResumableRunDirOwned(dir: string): boolean {
+  return readValidRunFile(join(dir, "run.json"), dir) !== null;
+}
+
+function isOutDirOccupiedByAnotherRun(out: string, runId: string): boolean {
+  const runFile = join(out, "run.json");
+  if (existsSync(runFile)) {
+    try {
+      const existing = JSON.parse(readFileSync(runFile, "utf8")) as Partial<RunFile>;
+      if (existing?.run_id === runId) return false;
+    } catch {
+      return true;
+    }
+    return checkFreshOutDir(runFile, out, runId) !== null;
+  }
+  return existsSync(join(out, PREFLIGHT_RECEIPT_FILE)) || existsSync(join(out, "cells.ndjson"));
 }
 
 function checkFreshOutDir(runFile: string, out: string, runId: string): Stop | null {
@@ -502,7 +661,7 @@ async function runMeteredSkillEvalPreflight(
     const occupied = checkFreshOutDir(runFile, opts.out, opts.runId);
     if (occupied) {
       report.stops.push(occupied);
-      return { ran: false, ok: false, stops: [occupied] };
+      return { ran: false, ok: false, stops: [occupied], occupied: true };
     }
   }
 
@@ -510,6 +669,8 @@ async function runMeteredSkillEvalPreflight(
   const local = openLocalLedger(call.ledger);
   let leaseId: string | null = null;
   let leaseSettled = false;
+  let probesStarted = false;
+  let settledGate: PreflightGateReport | null = null;
   const journal = join(opts.out, "proxy", "journal.ndjson");
   const receiptPath = join(opts.out, PREFLIGHT_RECEIPT_FILE);
 
@@ -546,7 +707,7 @@ async function runMeteredSkillEvalPreflight(
             message: opts.out + " was claimed by another run; pass --resume " + opts.out + " or choose a fresh --out directory",
           };
           report.stops.push(occupied);
-          return { ran: false, ok: false, stops: [occupied] };
+          return { ran: false, ok: false, stops: [occupied], occupied: true };
         }
         throw err;
       }
@@ -603,20 +764,23 @@ async function runMeteredSkillEvalPreflight(
     // Create the journal file before publishing recovery metadata so a SIGKILL before MeteringProxy.start() never hits ENOENT on --resume.
     writeFileSync(journal, "", { flag: "a" });
     // Persist recovery metadata BEFORE the first live probe sends so a mid-probe crash settles cleanly on --resume.
-    atomicWriteJson(runFile, {
-      schema_version: 1,
-      run_id: opts.runId,
-      verdict_id: opts.verdictId,
-      started_at: opts.startedAt,
-      committed_before: opts.committedBefore,
-      ...(opts.heldBefore ? { held_before: opts.heldBefore } : {}),
-      ...(opts.unknownBefore ? { unknown_before: opts.unknownBefore } : {}),
-      repair: opts.repair,
-      recovery: { lease_id: leaseId, proxy_container: "", journal },
-    } satisfies RunFile);
+    withDirLockSync(opts.out, () => {
+      atomicWriteJson(runFile, {
+        schema_version: 1,
+        run_id: opts.runId,
+        verdict_id: opts.verdictId,
+        started_at: opts.startedAt,
+        committed_before: opts.committedBefore,
+        ...(opts.heldBefore ? { held_before: opts.heldBefore } : {}),
+        ...(opts.unknownBefore ? { unknown_before: opts.unknownBefore } : {}),
+        repair: opts.repair,
+        recovery: { lease_id: leaseId!, proxy_container: "", journal },
+      } satisfies RunFile);
+    });
 
     const stopsBefore = report.stops.length;
     const passedBefore = report.passed.length;
+    probesStarted = true;
     const gate = await runLivePreflightGate(call, report, {
       env: opts.env,
       fetchImpl: opts.gateOpts.preflightFetch,
@@ -634,26 +798,29 @@ async function runMeteredSkillEvalPreflight(
     if (!gate) {
       const closed = settleLease(call.record.path, local, leaseId);
       leaseSettled = true;
-      atomicWriteJson(runFile, {
-        schema_version: 1,
-        run_id: opts.runId,
-        verdict_id: opts.verdictId,
-        started_at: opts.startedAt,
-        committed_before: opts.committedBefore,
-        ...(opts.heldBefore ? { held_before: opts.heldBefore } : {}),
-        ...(opts.unknownBefore ? { unknown_before: opts.unknownBefore } : {}),
-        repair: opts.repair,
-        recovery: null,
-        ended: {
-          exit_code: 0,
-          reasons: [],
-          committed: closed.spent_micros,
-          ...(closed.unknown_micros ? { held: closed.unknown_micros } : {}),
-          ...(closed.unknown_calls ? { unknown: closed.unknown_calls } : {}),
-        },
-      } satisfies RunFile);
+      withDirLockSync(opts.out, () => {
+        atomicWriteJson(runFile, {
+          schema_version: 1,
+          run_id: opts.runId,
+          verdict_id: opts.verdictId,
+          started_at: opts.startedAt,
+          committed_before: opts.committedBefore,
+          ...(opts.heldBefore ? { held_before: opts.heldBefore } : {}),
+          ...(opts.unknownBefore ? { unknown_before: opts.unknownBefore } : {}),
+          repair: opts.repair,
+          recovery: null,
+          ended: {
+            exit_code: 0,
+            reasons: [],
+            committed: closed.spent_micros,
+            ...(closed.unknown_micros ? { held: closed.unknown_micros } : {}),
+            ...(closed.unknown_calls ? { unknown: closed.unknown_calls } : {}),
+          },
+        } satisfies RunFile);
+      });
       return { ran: false, ok: true };
     }
+    settledGate = gate;
 
     if (existsSync(journal)) {
       await reconcileJournal(journal, local);
@@ -671,30 +838,147 @@ async function runMeteredSkillEvalPreflight(
     }
 
     const receipt = buildPreflightReceipt(opts.runId, leaseId, journal, gate, settled);
-    atomicWriteJson(receiptPath, receipt);
     const { summaryLine, sideEffects, resourceIds, runSummary } = preflightAccountingSummary(receipt, receiptPath);
+    const runRecordBase = {
+      schema_version: 1 as const,
+      run_id: opts.runId,
+      verdict_id: opts.verdictId,
+      started_at: opts.startedAt,
+      committed_before: opts.committedBefore,
+      ...(opts.heldBefore ? { held_before: opts.heldBefore } : {}),
+      ...(opts.unknownBefore ? { unknown_before: opts.unknownBefore } : {}),
+      repair: opts.repair,
+      recovery: null,
+    };
 
-    if (settled) {
-      atomicWriteJson(runFile, {
-        schema_version: 1,
-        run_id: opts.runId,
-        verdict_id: opts.verdictId,
-        started_at: opts.startedAt,
-        committed_before: opts.committedBefore,
-        ...(opts.heldBefore ? { held_before: opts.heldBefore } : {}),
-        ...(opts.unknownBefore ? { unknown_before: opts.unknownBefore } : {}),
-        repair: opts.repair,
-        recovery: null,
-        preflight: runSummary,
-        ended: {
-          exit_code: gate.ok ? 0 : 2,
-          reasons: newStops.map((s) => s.code + " " + s.message),
-          committed: settled.spent_micros,
-          ...(settled.unknown_micros ? { held: settled.unknown_micros } : {}),
-          ...(settled.unknown_calls ? { unknown: settled.unknown_calls } : {}),
-        },
-      } satisfies RunFile);
-    }
+    // Serialize finalization under an exclusive directory flock so a concurrent --resume cannot interleave between
+    // persisting settled spend in run.json, writing preflight.json, and attaching the preflight summary to run.json.
+    withDirLockSync(opts.out, () => {
+      let runFilePersisted = false;
+      let interimRunText: string | null = null;
+      if (settled) {
+        const interimRecord: RunFile = {
+          ...runRecordBase,
+          ended: {
+            exit_code: gate.ok ? 0 : 2,
+            reasons: newStops.map((s) => s.code + " " + s.message),
+            committed: settled.spent_micros,
+            ...(settled.unknown_micros ? { held: settled.unknown_micros } : {}),
+            ...(settled.unknown_calls ? { unknown: settled.unknown_calls } : {}),
+          },
+        };
+        try {
+          atomicWriteJson(runFile, interimRecord);
+          interimRunText = JSON.stringify(interimRecord, null, 2) + "\n";
+          runFilePersisted = true;
+        } catch (runWriteError) {
+          const failedAccounting = preflightAccountingSummary(receipt, receiptPath, {
+            receiptState: "not_attempted",
+            runFileWritten: false,
+            leaseSettled: true,
+          });
+          throw new MeteredPreflightInternalError(
+            "failed to write " + runFile + ": " + String((runWriteError as Error)?.message ?? runWriteError),
+            runWriteError,
+            {
+              out: opts.out,
+              runId: opts.runId,
+              summaryLine: failedAccounting.summaryLine,
+              sideEffects: failedAccounting.sideEffects,
+              resourceIds: failedAccounting.resourceIds,
+            },
+          );
+        }
+      }
+
+      try {
+        atomicWriteJson(receiptPath, receipt);
+      } catch (receiptError) {
+        let settleErrMsg: string | null = null;
+        if (!leaseSettled) {
+          try {
+            const journaled = existsSync(journal) ? journalCapStops(journal) : [];
+            const stopScope = journaled.includes(leaseId!) && call.stage ? STAGE_STOP_SCOPE : journaledStop(local, leaseId!, { cap_stops: journaled });
+            settled = settleLease(call.record.path, local, leaseId!, undefined, stopScope);
+            leaseSettled = true;
+          } catch (settleErr) {
+            settleErrMsg = String((settleErr as Error)?.message ?? settleErr);
+          }
+        }
+        const errMsg = String((receiptError as Error)?.message ?? receiptError);
+        const failReasons = [
+          ...newStops.map((s) => s.code + " " + s.message),
+          "E_INTERNAL failed to write " + receiptPath + ": " + errMsg,
+          ...(settleErrMsg ? ["E_INTERNAL failed to settle lease " + leaseId + ": " + settleErrMsg] : []),
+        ];
+        if (settled) {
+          try {
+            const unchanged = interimRunText === null || (existsSync(runFile) && readFileSync(runFile, "utf8") === interimRunText);
+            if (unchanged) {
+              atomicWriteJson(runFile, {
+                ...runRecordBase,
+                ended: {
+                  exit_code: 2,
+                  reasons: failReasons,
+                  committed: settled.spent_micros,
+                  ...(settled.unknown_micros ? { held: settled.unknown_micros } : {}),
+                  ...(settled.unknown_calls ? { unknown: settled.unknown_calls } : {}),
+                },
+              } satisfies RunFile);
+              runFilePersisted = true;
+            }
+          } catch {
+            // Interim run.json already recorded settled spend on disk when runFilePersisted is true.
+          }
+        }
+        const finalReceipt = buildPreflightReceipt(opts.runId, leaseId!, journal, gate, settled);
+        const finalAccounting = preflightAccountingSummary(finalReceipt, receiptPath, {
+          receiptState: "write_failed",
+          runFileWritten: runFilePersisted,
+          leaseSettled: settled !== null,
+          settlementError: settleErrMsg,
+        });
+        throw new MeteredPreflightInternalError(
+          "failed to write preflight receipt " + receiptPath + ": " + errMsg + (settleErrMsg ? " (lease settlement also failed: " + settleErrMsg + ")" : ""),
+          receiptError,
+          {
+            out: opts.out,
+            runId: opts.runId,
+            summaryLine: finalAccounting.summaryLine,
+            sideEffects: finalAccounting.sideEffects,
+            resourceIds: finalAccounting.resourceIds,
+          },
+        );
+      }
+
+      if (settled && interimRunText !== null && existsSync(runFile) && readFileSync(runFile, "utf8") === interimRunText) {
+        try {
+          atomicWriteJson(runFile, {
+            ...runRecordBase,
+            preflight: runSummary,
+            ended: {
+              exit_code: gate.ok ? 0 : 2,
+              reasons: newStops.map((s) => s.code + " " + s.message),
+              committed: settled.spent_micros,
+              ...(settled.unknown_micros ? { held: settled.unknown_micros } : {}),
+              ...(settled.unknown_calls ? { unknown: settled.unknown_calls } : {}),
+            },
+          } satisfies RunFile);
+        } catch (runUpdateError) {
+          throw new MeteredPreflightInternalError(
+            "failed to update " + runFile + ": " + String((runUpdateError as Error)?.message ?? runUpdateError),
+            runUpdateError,
+            {
+              out: opts.out,
+              runId: opts.runId,
+              summaryLine,
+              sideEffects,
+              resourceIds,
+            },
+          );
+        }
+      }
+    });
 
     return {
       ran: true,
@@ -713,45 +997,149 @@ async function runMeteredSkillEvalPreflight(
       passedLine,
     };
   } catch (error) {
+    if (error instanceof MeteredPreflightInternalError) throw error;
     if (leaseId && !leaseSettled) {
       let closed: CloseFile | null = null;
       let journalReadable = true;
       let stopScope: string | undefined;
+      let settleErrMsg: string | null = null;
       try {
         if (existsSync(journal)) {
           await reconcileJournal(journal, local);
           const journaled = journalCapStops(journal);
           stopScope = journaled.includes(leaseId) && call.stage ? STAGE_STOP_SCOPE : journaledStop(local, leaseId, { cap_stops: journaled });
         }
-      } catch {
+      } catch (reconcileErr) {
         journalReadable = false;
+        settleErrMsg = String((reconcileErr as Error)?.message ?? reconcileErr);
       }
       if (journalReadable) {
         try {
           closed = settleLease(call.record.path, local, leaseId, undefined, stopScope);
-        } catch {}
+        } catch (settleErr) {
+          settleErrMsg = String((settleErr as Error)?.message ?? settleErr);
+        }
       }
       if (closed) {
+        let runSaved = false;
         try {
-          atomicWriteJson(join(opts.out, "run.json"), {
-            schema_version: 1,
-            run_id: opts.runId,
-            verdict_id: opts.verdictId,
-            started_at: opts.startedAt,
-            committed_before: opts.committedBefore,
-            ...(opts.heldBefore ? { held_before: opts.heldBefore } : {}),
-            ...(opts.unknownBefore ? { unknown_before: opts.unknownBefore } : {}),
-            repair: opts.repair,
-            recovery: null,
-            ended: {
-              exit_code: 2,
-              reasons: [String((error as Error)?.message ?? error)],
-              committed: closed.spent_micros,
-              ...(closed.unknown_micros ? { held: closed.unknown_micros } : {}),
-              ...(closed.unknown_calls ? { unknown: closed.unknown_calls } : {}),
+          withDirLockSync(opts.out, () => {
+            atomicWriteJson(runFile, {
+              schema_version: 1,
+              run_id: opts.runId,
+              verdict_id: opts.verdictId,
+              started_at: opts.startedAt,
+              committed_before: opts.committedBefore,
+              ...(opts.heldBefore ? { held_before: opts.heldBefore } : {}),
+              ...(opts.unknownBefore ? { unknown_before: opts.unknownBefore } : {}),
+              repair: opts.repair,
+              recovery: null,
+              ended: {
+                exit_code: 2,
+                reasons: [String((error as Error)?.message ?? error)],
+                committed: closed!.spent_micros,
+                ...(closed!.unknown_micros ? { held: closed!.unknown_micros } : {}),
+                ...(closed!.unknown_calls ? { unknown: closed!.unknown_calls } : {}),
+              },
+            } satisfies RunFile);
+          });
+          runSaved = true;
+        } catch {
+          // Ledger already recorded the settled close; report runFileWritten=false below.
+        }
+        if (closed.spent_micros > 0 || closed.unknown_micros > 0 || closed.unknown_calls > 0 || probesStarted) {
+          const fallbackReceipt: PreflightReceipt = settledGate
+            ? buildPreflightReceipt(opts.runId, leaseId, journal, settledGate, closed)
+            : {
+                schema_version: 1,
+                kind: "preflight_probe",
+                run_id: opts.runId,
+                lease_id: leaseId,
+                journal,
+                recorded_at: new Date().toISOString(),
+                ok: false,
+                code: "E_INTERNAL",
+                attempted: 0,
+                succeeded: 0,
+                failed: 0,
+                reserved_micros: 0,
+                spent_micros: closed.spent_micros,
+                unknown_micros: closed.unknown_micros,
+                unknown_calls: closed.unknown_calls,
+                cost_usd: Number(((closed.spent_micros + closed.unknown_micros) / 1e6).toFixed(6)),
+                probes: [],
+              };
+          const fallbackAccounting = preflightAccountingSummary(fallbackReceipt, receiptPath, {
+            receiptState: "not_attempted",
+            runFileWritten: runSaved,
+            leaseSettled: true,
+            probeCountsKnown: settledGate !== null,
+          });
+          throw new MeteredPreflightInternalError(
+            String((error as Error)?.message ?? error),
+            error,
+            {
+              out: opts.out,
+              runId: opts.runId,
+              summaryLine: fallbackAccounting.summaryLine,
+              sideEffects: fallbackAccounting.sideEffects,
+              resourceIds: fallbackAccounting.resourceIds,
             },
-          } satisfies RunFile);
-        } catch {}
+          );
+        }
+      } else if (probesStarted) {
+        let ledgerSpent = 0;
+        let ledgerUnknown = 0;
+        let ledgerUnknownCalls = 0;
+        try {
+          for (const m of local.meters(leaseId).values()) {
+            ledgerSpent += m.spent_micros;
+            ledgerUnknown += m.unknown_micros;
+            ledgerUnknownCalls += m.unknown_calls;
+          }
+        } catch {
+          // Keep unknown status if the local ledger cannot be queried.
+        }
+        const openReceipt: PreflightReceipt = settledGate
+          ? buildPreflightReceipt(opts.runId, leaseId, journal, settledGate, null)
+          : {
+              schema_version: 1,
+              kind: "preflight_probe",
+              run_id: opts.runId,
+              lease_id: leaseId,
+              journal,
+              recorded_at: new Date().toISOString(),
+              ok: false,
+              code: "E_INTERNAL",
+              attempted: 0,
+              succeeded: 0,
+              failed: 0,
+              reserved_micros: ledgerSpent + ledgerUnknown,
+              spent_micros: ledgerSpent,
+              unknown_micros: ledgerUnknown,
+              unknown_calls: ledgerUnknownCalls,
+              cost_usd: Number(((ledgerSpent + ledgerUnknown) / 1e6).toFixed(6)),
+              probes: [],
+            };
+        const openAccounting = preflightAccountingSummary(openReceipt, receiptPath, {
+          receiptState: "not_attempted",
+          runFileWritten: existsSync(runFile),
+          leaseSettled: false,
+          probeCountsKnown: settledGate !== null,
+          spendKnown: false,
+          settlementError: settleErrMsg,
+        });
+        throw new MeteredPreflightInternalError(
+          String((error as Error)?.message ?? error) + (settleErrMsg ? " (lease settlement failed: " + settleErrMsg + ")" : ""),
+          error,
+          {
+            out: opts.out,
+            runId: opts.runId,
+            summaryLine: openAccounting.summaryLine,
+            sideEffects: openAccounting.sideEffects,
+            resourceIds: openAccounting.resourceIds,
+          },
+        );
       }
     }
     throw error;
@@ -803,46 +1191,114 @@ export async function skillEvalCommand(argv: string[], io: Io = consoleIo, env: 
     const isolated = call.isolation === "docker" && !call.dryRun ? containerRunner(dirname(resolve(call.tasks)), env) : null;
     report = preflight(call, { env, dryRun: call.dryRun, host: hostCheck(call, env), ...(isFakeHost(env) || call.dryRun ? {} : { disk: diskReadings(env) }), ...(isolated ? ("runner" in isolated ? { runner: isolated.runner } : { isolationStop: isolated.stop }) : {}) });
     for (const w of report.warnings) io.err(w.code + " " + w.message);
-    const refuse = (stops: readonly Stop[], names: string[]): number => {
+    const refuse = (
+      stops: readonly Stop[],
+      names: string[],
+      outDir: string | null = call.out.path,
+      runIdOverride?: string,
+    ): number => {
       printStops(io, stops);
-      if (json) writeErrorRecord(call.out.path, errorRecord({ code: stops[0]!.code, operation: "preflight", message: stops.map((s) => s.code + " " + s.message).join("\n"), context: errorContext(call, names, env) }, env), io.out);
+      if (json) {
+        const baseCtx = errorContext(call, names, env);
+        const context: ErrorContext =
+          outDir !== null || runIdOverride !== undefined
+            ? {
+                ...baseCtx,
+                resource_ids: {
+                  ...baseCtx.resource_ids,
+                  ...(outDir !== null ? { out: outDir } : {}),
+                  ...(runIdOverride !== undefined ? { run_id: runIdOverride } : {}),
+                },
+              }
+            : baseCtx;
+        writeErrorRecord(
+          outDir,
+          errorRecord({ code: stops[0]!.code, operation: "preflight", message: stops.map((s) => s.code + " " + s.message).join("\n"), context }, env),
+          io.out,
+        );
+      }
       return 2;
     };
+    const preflightOut = call.resume?.dir ?? call.out.path;
+    let preflightRunId = call.runId;
+    let pfPrior: RunFile | null = null;
+    const resolveRefuseTarget = (occupied: boolean): { outDir: string | null; runId?: string } => {
+      if (call.resume) {
+        if (occupied) return { outDir: null };
+        if (!pfPrior) {
+          pfPrior = readValidRunFile(join(preflightOut, "run.json"), preflightOut);
+          if (pfPrior) preflightRunId = pfPrior.run_id;
+        }
+        return pfPrior ? { outDir: preflightOut, runId: preflightRunId } : { outDir: null };
+      }
+      return {
+        outDir: occupied || isOutDirOccupiedByAnotherRun(call.out.path, call.runId) ? null : call.out.path,
+      };
+    };
     if (call.dryRun) {
-      if (report.stops.length) return refuse(report.stops, report.env_names);
+      if (report.stops.length) {
+        const target = resolveRefuseTarget(false);
+        return refuse(report.stops, report.env_names, target.outDir, target.runId);
+      }
       io.out(json ? JSON.stringify(report.plan) : planLines(report.plan!, call.parallel).join("\n"));
       return 0;
     }
     let preflightMetered: Extract<MeteredPreflightOutcome, { ran: true }> | null = null;
-    const preflightOut = call.resume?.dir ?? call.out.path;
-    let preflightRunId = call.runId;
+    let preflightOccupied = false;
+    const meteredEligible = shouldEnforcePreflightGate({ budgetCapMicros: call.spendCap });
     if (mode === "preflight" && !call.dryRun && !isFakeHost(env) && report.stops.length === 0) {
-      if (!shouldEnforcePreflightGate({ budgetCapMicros: call.spendCap })) {
-        // Under $100, preflight stays strictly $0 by running Check A (keyless planted-bug selftest) only.
-        const st = await (gateOpts.preflightSelftest ?? runPreflightSelftest)();
-        if (!st.ok) {
-          const failed = st.checks.filter((c) => !c.ok).map((c) => c.id + ": " + c.detail);
-          report.stops.push({ code: "E_PREFLIGHT_SELFTEST", message: failed.join("; ") || "keyless planted-bug selftest failed" });
+      if (call.resume) {
+        const pfRunFile = join(preflightOut, "run.json");
+        if (!existsSync(pfRunFile)) {
+          report.stops.push({ code: "E_NOT_RESUMABLE", message: preflightOut + " holds no run.json, so there is no real-host run to resume", fix: "Point --resume at the out directory of a run on --host claude or codex." });
         } else {
-          report.passed.push("preflight-gate: keyless planted-bug selftest passed ($0 API)");
-        }
-      } else {
-        let pfPrior: RunFile | null = null;
-        if (call.resume) {
-          const pfRunFile = join(preflightOut, "run.json");
-          if (!existsSync(pfRunFile)) {
-            report.stops.push({ code: "E_NOT_RESUMABLE", message: preflightOut + " holds no run.json, so there is no real-host run to resume", fix: "Point --resume at the out directory of a run on --host claude or codex." });
+          pfPrior = readValidRunFile(pfRunFile, preflightOut);
+          if (!pfPrior) {
+            report.stops.push({ code: "E_NOT_RESUMABLE", message: preflightOut + " holds an unreadable run.json, so there is no real-host run to resume", fix: "Inspect run.json or start a new run in a fresh --out directory." });
           } else {
-            pfPrior = JSON.parse(readFileSync(pfRunFile, "utf8")) as RunFile;
+            preflightRunId = pfPrior.run_id;
             const terminal = (pfPrior.ended?.reasons ?? []).map((r) => r.split(" ")[0]!).filter((c) => TERMINAL.includes(c));
             if (terminal.length) {
               report.stops.push({ code: "E_NOT_RESUMABLE", message: "the run ended on " + terminal.join(", ") + ", which continuing cannot change" });
+            } else if (!meteredEligible && pfPrior.recovery && !pfPrior.ended) {
+              // Sub-$100 preflight stays strictly read-only: never stop a potentially active proxy or settle an open lease.
+              preflightOccupied = true;
+              report.stops.push({
+                code: "E_LEASE_UNSETTLED",
+                message:
+                  preflightOut +
+                  " holds an active or unsettled run (" +
+                  pfPrior.run_id +
+                  ", lease " +
+                  pfPrior.recovery.lease_id +
+                  "); sub-$100 preflight does not stop proxies or settle open leases",
+                fix: "Wait for an active run to finish, or resume with `gstack-evals skill-eval --resume " + preflightOut + "` to recover a crashed run.",
+              });
             } else {
-              await recoverPriorRun(call, pfRunFile, pfPrior, env);
+              if (meteredEligible) {
+                await recoverPriorRun(call, pfRunFile, pfPrior, env);
+              }
+              try {
+                readJournal(preflightOut, (line) => io.err(line));
+              } catch (error) {
+                if (!(error instanceof JournalCorruptError)) throw error;
+                report.stops.push(journalCorruptStop(error));
+              }
             }
           }
         }
-        if (report.stops.length === 0) {
+      }
+      if (report.stops.length === 0) {
+        if (!meteredEligible) {
+          // Under $100, preflight stays strictly $0 by running Check A (keyless planted-bug selftest) only.
+          const st = await (gateOpts.preflightSelftest ?? runPreflightSelftest)();
+          if (!st.ok) {
+            const failed = st.checks.filter((c) => !c.ok).map((c) => c.id + ": " + c.detail);
+            report.stops.push({ code: "E_PREFLIGHT_SELFTEST", message: failed.join("; ") || "keyless planted-bug selftest failed" });
+          } else {
+            report.passed.push("preflight-gate: keyless planted-bug selftest passed ($0 API)");
+          }
+        } else {
           const pfCommittedBefore = pfPrior ? pfPrior.committed_before + (pfPrior.ended?.committed ?? 0) : 0;
           const pfHeldBefore = pfPrior ? (pfPrior.held_before ?? 0) + (pfPrior.ended?.held ?? 0) : 0;
           const pfUnknownBefore = pfPrior ? (pfPrior.unknown_before ?? 0) + (pfPrior.ended?.unknown ?? 0) : 0;
@@ -863,6 +1319,7 @@ export async function skillEvalCommand(argv: string[], io: Io = consoleIo, env: 
             gateOpts,
           });
           if (metered.ran) preflightMetered = metered;
+          else if (!metered.ok && metered.occupied) preflightOccupied = true;
         }
       }
     }
@@ -893,7 +1350,8 @@ export async function skillEvalCommand(argv: string[], io: Io = consoleIo, env: 
         }
         return 2;
       }
-      return refuse(report.stops, report.env_names);
+      const target = resolveRefuseTarget(preflightOccupied);
+      return refuse(report.stops, report.env_names, target.outDir, target.runId);
     }
     if (mode === "preflight") {
       const spendNote = preflightMetered
@@ -940,11 +1398,12 @@ export async function skillEvalCommand(argv: string[], io: Io = consoleIo, env: 
       fake ||
       exit !== 2 ||
       (() => {
-        const rf = join(call.resume?.dir ?? call.out.path, "run.json");
+        if (call.resume) return isResumableRunDirOwned(call.resume.dir);
+        const rf = join(call.out.path, "run.json");
         if (!existsSync(rf)) return false;
         try {
           const parsed = JSON.parse(readFileSync(rf, "utf8")) as Partial<RunFile>;
-          return Boolean(call.resume) || parsed.run_id === call.runId;
+          return parsed.run_id === call.runId;
         } catch {
           return false;
         }
@@ -1039,18 +1498,54 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
   const out = resume?.dir ?? call.out.path;
   const runFile = join(out, "run.json");
   let prior: RunFile | null = null;
+  let reuse: Map<string, JournalEntry> | undefined;
   if (resume) {
     if (!existsSync(runFile)) {
-      printStops(io, [{ code: "E_NOT_RESUMABLE", message: out + " holds no run.json, so there is no real-host run to resume", fix: "Point --resume at the out directory of a run on --host claude or codex." }]);
+      const stop: Stop = { code: "E_NOT_RESUMABLE", message: out + " holds no run.json, so there is no real-host run to resume", fix: "Point --resume at the out directory of a run on --host claude or codex." };
+      printStops(io, [stop]);
+      if (json) writeErrorRecord(null, errorRecord({ code: stop.code, operation: "resume", message: stop.code + " " + stop.message, context: errorContext(call, report.env_names, env) }, env), io.out);
       return 2;
     }
-    prior = JSON.parse(readFileSync(runFile, "utf8")) as RunFile;
+    prior = readValidRunFile(runFile, out);
+    if (!prior) {
+      const stop: Stop = { code: "E_NOT_RESUMABLE", message: out + " holds an unreadable run.json, so there is no real-host run to resume", fix: "Inspect run.json or start a new run in a fresh --out directory." };
+      printStops(io, [stop]);
+      if (json) writeErrorRecord(null, errorRecord({ code: stop.code, operation: "resume", message: stop.code + " " + stop.message, context: errorContext(call, report.env_names, env) }, env), io.out);
+      return 2;
+    }
     const terminal = (prior.ended?.reasons ?? []).map((r) => r.split(" ")[0]!).filter((c) => TERMINAL.includes(c));
     if (terminal.length) {
       printStops(io, [{ code: "E_NOT_RESUMABLE", message: "the run ended on " + terminal.join(", ") + ", which continuing cannot change" }]);
       return 2;
     }
     await recoverPriorRun(call, runFile, prior, env);
+    try {
+      reuse = readJournal(out, (line) => io.err(line));
+    } catch (error) {
+      if (!(error instanceof JournalCorruptError)) throw error;
+      const stop = journalCorruptStop(error);
+      printStops(io, [stop]);
+      if (json) {
+        const baseCtx = errorContext(call, report.env_names, env);
+        writeErrorRecord(
+          out,
+          errorRecord(
+            {
+              code: stop.code,
+              operation: "resume",
+              message: stop.message,
+              context: {
+                ...baseCtx,
+                resource_ids: { ...baseCtx.resource_ids, out, run_id: prior.run_id ?? call.runId },
+              },
+            },
+            env,
+          ),
+          io.out,
+        );
+      }
+      return 2;
+    }
   } else {
     const occupied = checkFreshOutDir(runFile, out, call.runId);
     if (occupied) {
@@ -1129,7 +1624,7 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
     printStops(io, preflightOutcome.stops);
     if (json) {
       writeErrorRecord(
-        out,
+        preflightOutcome.occupied ? null : out,
         errorRecord(
           {
             code: preflightOutcome.stops[0]!.code,
@@ -1186,25 +1681,28 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
       const unknownOnFail = sharedLeaseId
         ? (closedShared?.unknown_calls ?? preflightOutcome.receipt.unknown_calls)
         : (preflightOutcome.settled?.unknown_calls ?? preflightOutcome.receipt.unknown_calls);
-      atomicWriteJson(runFile, {
-        schema_version: 1,
-        run_id: runId,
-        verdict_id: verdictId,
-        started_at: runStartedAt,
-        committed_before: priorCommittedBefore,
-        ...(priorHeldBefore ? { held_before: priorHeldBefore } : {}),
-        ...(priorUnknownBefore ? { unknown_before: priorUnknownBefore } : {}),
-        repair: resume?.repair ?? null,
-        recovery: null,
-        preflight: preflightRunSummary,
-        ended: {
-          exit_code: 2,
-          reasons: [isReasonCode(code) ? code + " " + (error instanceof LedgerError ? message : message.slice(code.length + 1).trim()) : message],
-          committed: committedOnFail,
-          ...(heldOnFail ? { held: heldOnFail } : {}),
-          ...(unknownOnFail ? { unknown: unknownOnFail } : {}),
-        },
-      } satisfies RunFile);
+      mkdirSync(out, { recursive: true });
+      withDirLockSync(out, () => {
+        atomicWriteJson(runFile, {
+          schema_version: 1,
+          run_id: runId,
+          verdict_id: verdictId,
+          started_at: runStartedAt,
+          committed_before: priorCommittedBefore,
+          ...(priorHeldBefore ? { held_before: priorHeldBefore } : {}),
+          ...(priorUnknownBefore ? { unknown_before: priorUnknownBefore } : {}),
+          repair: resume?.repair ?? null,
+          recovery: null,
+          preflight: preflightRunSummary,
+          ended: {
+            exit_code: 2,
+            reasons: [isReasonCode(code) ? code + " " + (error instanceof LedgerError ? message : message.slice(code.length + 1).trim()) : message],
+            committed: committedOnFail,
+            ...(heldOnFail ? { held: heldOnFail } : {}),
+            ...(unknownOnFail ? { unknown: unknownOnFail } : {}),
+          },
+        } satisfies RunFile);
+      });
     }
     if (!isReasonCode(code)) throw error;
     printStops(io, [{ code, message: error instanceof LedgerError ? message : message.slice(code.length + 1).trim() }]);
@@ -1212,11 +1710,9 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
   }
   const effectiveRecovery = rig.recovery ?? (sharedLeaseId && preflightOutcome.ran ? { lease_id: sharedLeaseId, proxy_container: "", journal: preflightOutcome.journal } : null);
   const record: RunFile = { schema_version: 1, run_id: runId, verdict_id: verdictId, started_at: runStartedAt, committed_before: committedBefore, ...(heldBefore ? { held_before: heldBefore } : {}), ...(unknownBefore ? { unknown_before: unknownBefore } : {}), repair: resume?.repair ?? null, recovery: effectiveRecovery, ...(preflightRunSummary ? { preflight: preflightRunSummary } : {}) };
-  mkdirSync(out, { recursive: true });
-  writeFileSync(runFile, JSON.stringify(record, null, 2) + "\n");
-  const pins = JSON.parse(readFileSync(join(REPO_ROOT, "docker", "host-cli.json"), "utf8")) as Record<string, string | null>;
-  const hostVersion = call.host === "codex" ? codexHostVersion(call.models, pins.codex ?? null) : (pins[call.host] ?? null);
+  let hostVersion: string | null = null;
   let run;
+  let runJournalCorrupt: JournalCorruptError | null = null;
   let spend: Awaited<ReturnType<HostRig["close"]>>;
   const artifacts: ArtifactBoundsConfig = {
     maxToolOutputBytes: call.maxToolOutputBytes ?? DEFAULT_MAX_TOOL_OUTPUT_BYTES,
@@ -1224,7 +1720,19 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
   };
   const resolverMode = call.resolverMode ?? DEFAULT_RESOLVER_MODE;
   try {
-    run = await runOnHost({ host: call.host, models: call.models, trials: call.trials, parallel: call.parallel, timeoutS: call.timeoutS, cap, runId, out, tasksDir: dirname(resolve(call.tasks)), policy: call.policy, arms: call.arms.arms, skill, tasks: report.tasks, verdict: tasks, entries: report.contract!.ext?.sidecar?.tasks ?? {}, sidecar: report.contract!.ext?.path ?? null, nonce, calibrateOnly: call.calibrate, judgeModel: call.judgeModel, usersimModel: call.usersimModel, outputCaps, resolverMode, artifacts, keyBase: { image_digest: rig.imageDigest, recipe: recipeHash(), host_version: hostVersion, adapter_sha256: adapterSha256(call.host), isolation: call.isolation, verifier: verifierSha256() }, ...(resume ? { reuse: readJournal(out), repair: resume.repair !== null } : {}), ...(report.lock?.gate ? { gate: report.lock.gate } : {}) }, rig, (line) => io.err(line));
+    mkdirSync(out, { recursive: true });
+    withDirLockSync(out, () => {
+      atomicWriteJson(runFile, record);
+    });
+    const pins = JSON.parse(readFileSync(join(REPO_ROOT, "docker", "host-cli.json"), "utf8")) as Record<string, string | null>;
+    hostVersion = call.host === "codex" ? codexHostVersion(call.models, pins.codex ?? null) : (pins[call.host] ?? null);
+    run = await runOnHost({ host: call.host, models: call.models, trials: call.trials, parallel: call.parallel, timeoutS: call.timeoutS, cap, runId, out, tasksDir: dirname(resolve(call.tasks)), policy: call.policy, arms: call.arms.arms, skill, tasks: report.tasks, verdict: tasks, entries: report.contract!.ext?.sidecar?.tasks ?? {}, sidecar: report.contract!.ext?.path ?? null, nonce, calibrateOnly: call.calibrate, judgeModel: call.judgeModel, usersimModel: call.usersimModel, outputCaps, resolverMode, artifacts, keyBase: { image_digest: rig.imageDigest, recipe: recipeHash(), host_version: hostVersion, adapter_sha256: adapterSha256(call.host), isolation: call.isolation, verifier: verifierSha256() }, ...(reuse ? { reuse, repair: resume!.repair !== null } : {}), ...(report.lock?.gate ? { gate: report.lock.gate } : {}) }, rig, (line) => io.err(line));
+  } catch (error) {
+    if (error instanceof JournalCorruptError) {
+      runJournalCorrupt = error;
+    } else {
+      throw error;
+    }
   } finally {
     // A stage whose run stopped on its cap settles with the stop, in the write that closes it, so no later stage of the
     // shared budget is admitted: a cap stop is not retried under another stage's name.
@@ -1242,15 +1750,66 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
       }
     }
   }
-  if (run.stale.length) {
-    printStops(io, run.stale);
-    writeFileSync(runFile, JSON.stringify({ ...record, ended: { exit_code: 2, reasons: ["E_CACHE_STALE"], committed: spend.committed, ...(spend.held ? { held: spend.held } : {}), ...(spend.unknown ? { unknown: spend.unknown } : {}) } }, null, 2) + "\n");
+  if (runJournalCorrupt) {
+    const stop = journalCorruptStop(runJournalCorrupt);
+    printStops(io, [stop]);
+    withDirLockSync(out, () => {
+      atomicWriteJson(runFile, {
+        ...record,
+        recovery: null,
+        ended: {
+          exit_code: 2,
+          reasons: ["E_JOURNAL_CORRUPT " + stop.message],
+          committed: spend.committed,
+          ...(spend.held ? { held: spend.held } : {}),
+          ...(spend.unknown ? { unknown: spend.unknown } : {}),
+        },
+      } satisfies RunFile);
+    });
+    if (json) {
+      const baseCtx = errorContext(call, report.env_names, env);
+      writeErrorRecord(
+        out,
+        errorRecord(
+          {
+            code: stop.code,
+            operation: "run",
+            message: stop.message,
+            side_effects:
+              "Stopped on corrupt cells.ndjson; settled spend for this attempt is " +
+              fmtUsd(spend.committed) +
+              (spend.held ? " committed and " + fmtUsd(spend.held) + " held as unknown" : "") +
+              (spend.lease_id ? " on lease " + spend.lease_id : "") +
+              ", recorded in " +
+              runFile +
+              ".",
+            context: {
+              ...baseCtx,
+              resource_ids: { ...baseCtx.resource_ids, out, run_id: runId, ...(spend.lease_id ? { lease_id: spend.lease_id } : {}) },
+            },
+          },
+          env,
+        ),
+        io.out,
+      );
+    }
     return 2;
   }
-  for (const f of run.calibrationFailures) io.err(codeLines(f.code, [f.message], f.fix));
+  if (!run) throw new Error("E_INTERNAL: runOnHost returned no result");
+  const finishedRun = run;
+  if (finishedRun.stale.length) {
+    printStops(io, finishedRun.stale);
+    withDirLockSync(out, () => {
+      atomicWriteJson(runFile, { ...record, ended: { exit_code: 2, reasons: ["E_CACHE_STALE"], committed: spend.committed, ...(spend.held ? { held: spend.held } : {}), ...(spend.unknown ? { unknown: spend.unknown } : {}) } } satisfies RunFile);
+    });
+    return 2;
+  }
+  for (const f of finishedRun.calibrationFailures) io.err(codeLines(f.code, [f.message], f.fix));
   if (call.calibrate) {
-    const exit = finishCalibration(run, run.calibrationFailures, { committed: committedBefore + spend.committed, unknown: unknownBefore + spend.unknown, lease_id: spend.lease_id, cap: call.spendCap! }, out, io, json);
-    writeFileSync(runFile, JSON.stringify({ ...record, ended: { exit_code: exit, reasons: run.calibrationFailures.map((f) => f.code), committed: spend.committed, ...(spend.held ? { held: spend.held } : {}), ...(spend.unknown ? { unknown: spend.unknown } : {}) } }, null, 2) + "\n");
+    const exit = finishCalibration(finishedRun, finishedRun.calibrationFailures, { committed: committedBefore + spend.committed, unknown: unknownBefore + spend.unknown, lease_id: spend.lease_id, cap: call.spendCap! }, out, io, json);
+    withDirLockSync(out, () => {
+      atomicWriteJson(runFile, { ...record, ended: { exit_code: exit, reasons: finishedRun.calibrationFailures.map((f) => f.code), committed: spend.committed, ...(spend.held ? { held: spend.held } : {}), ...(spend.unknown ? { unknown: spend.unknown } : {}) } } satisfies RunFile);
+    });
     return exit;
   }
   const judged = tasks.some((t) => t.judge);
@@ -1272,23 +1831,59 @@ export async function runOnRealHost(call: Call, report: PreflightReport, io: Io,
   };
   const exit = finishRun(run, context, out, io, json, { ...DEFAULT_OPTIONS, margin_points: call.margin });
   const verdict = JSON.parse(readFileSync(join(out, "verdict.json"), "utf8")) as { reasons?: string[] };
-  writeFileSync(runFile, JSON.stringify({ ...record, ended: { exit_code: exit, reasons: verdict.reasons ?? [], committed: spend.committed, ...(spend.held ? { held: spend.held } : {}), ...(spend.unknown ? { unknown: spend.unknown } : {}) } }, null, 2) + "\n");
+  withDirLockSync(out, () => {
+    atomicWriteJson(runFile, { ...record, ended: { exit_code: exit, reasons: verdict.reasons ?? [], committed: spend.committed, ...(spend.held ? { held: spend.held } : {}), ...(spend.unknown ? { unknown: spend.unknown } : {}) } } satisfies RunFile);
+  });
   return exit;
 }
 
 /** An unexpected error: an E_INTERNAL record with secrets scrubbed, a correlation id and a trace file in <out>. */
 export function internal(io: Io, call: Call, error: unknown, envNames: string[], env: Env, json: boolean, operation: string): number {
+  const metered = error instanceof MeteredPreflightInternalError ? error : null;
+  const rawOutDir = metered?.out ?? call.resume?.dir ?? call.out.path;
+  const outOccupied = !metered && (call.resume ? !isResumableRunDirOwned(rawOutDir) : isOutDirOccupiedByAnotherRun(rawOutDir, call.runId));
+  const outDir: string | null = outOccupied ? null : rawOutDir;
   const correlation = randomUUID();
-  let trace: string | null = join(call.out.path, "trace-" + correlation + ".txt");
-  try {
-    mkdirSync(call.out.path, { recursive: true });
-    writeFileSync(trace, scrubSecrets(String((error as Error)?.stack ?? error), env) + "\n");
-  } catch {
-    trace = null;
+  let trace: string | null = outDir ? join(outDir, "trace-" + correlation + ".txt") : null;
+  if (outDir && trace) {
+    try {
+      mkdirSync(outDir, { recursive: true });
+      const rawCause = metered?.cause ?? error;
+      writeFileSync(trace, scrubSecrets(String((rawCause as Error)?.stack ?? rawCause), env) + "\n");
+    } catch {
+      trace = null;
+    }
   }
-  const record = errorRecord({ code: "E_INTERNAL", operation, message: "skill-eval " + operation + " hit an unexpected error; nothing was spent before preflight passed", cause: error, context: errorContext(call, envNames, env), correlation_id: correlation, trace }, env);
+  const baseCtx = errorContext(call, envNames, env);
+  const context: ErrorContext = metered
+    ? {
+        ...baseCtx,
+        resource_ids: {
+          ...baseCtx.resource_ids,
+          out: metered.out,
+          run_id: metered.runId,
+          ...metered.resourceIds,
+        },
+      }
+    : baseCtx;
+  const message = metered
+    ? "skill-eval " + operation + " hit an unexpected error after live preflight probes ran (" + metered.message + ")\n" + metered.summaryLine
+    : "skill-eval " + operation + " hit an unexpected error; nothing was spent before preflight passed";
+  const record = errorRecord(
+    {
+      code: "E_INTERNAL",
+      operation,
+      message,
+      ...(metered ? { side_effects: metered.sideEffects } : {}),
+      cause: metered?.cause ?? error,
+      context,
+      correlation_id: correlation,
+      trace,
+    },
+    env,
+  );
   io.err(errorLines(record).join("\n"));
-  if (json) writeErrorRecord(call.out.path, record, io.out);
+  if (json) writeErrorRecord(outDir, record, io.out);
   return 2;
 }
 

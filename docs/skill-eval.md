@@ -6,7 +6,7 @@ This page is for callers: /write-skill (the gstack Captain), the harness Captain
 
 ## What runs today
 
-- Every check before spend: the contract, the host, the model policy, keys by name, the vacuity check, the lock, the ledger, the spend cap and the pre-fleet gate.
+- Every preflight check: the contract, the host, the model policy, keys by name, the vacuity check, the lock, the ledger, the spend cap and the pre-fleet gate (keyless under $100; metered live provider probes on a ledger lease at $100 or more).
 - `--dry-run`, `--example`, `doctor`, `explain`, `validate`, `init` and `--lock`.
 - Full runs on the keyless fake host, which writes a real verdict through the verdict engine.
 
@@ -24,7 +24,7 @@ gstack-evals skill-eval init --skill <dir>        # scaffold tasks.json with a s
 gstack-evals skill-eval --lock --tasks <tasks.json>
 git add <tasks dir> && git commit -m "test: lock <skill> eval tasks"
 gstack-evals skill-eval <call> --dry-run          # matrix and worst-case cost in parts; spends nothing
-gstack-evals preflight <call>                     # every check before spend, then stop
+gstack-evals preflight <call>                     # every preflight check (metered live probes at >= $100), then stop
 gstack-evals explain <CODE>                       # a reason code's meaning, fix, side effects and retry safety
 ```
 
@@ -82,13 +82,13 @@ A flag row marked "not built" is refused with E_USAGE naming the unit that build
 | `--resolver-mode` | static | How an arm's skills are offered to a session: `static` (the offline, deterministic default) or `none` on the standalone CLI; `vector`, `keyword` and `hybrid` require an arm-scoped index or evaluator-side resolver via `HostRunInput.offering` and are refused on the standalone CLI with `E_USAGE` before spending. Non-static modes and per-arm offering settings join the session cache key, and per-turn offering telemetry writes `offering.jsonl` with custody-safe counters in `offering_summary`. |
 | `--max-tool-output-bytes` | `GSTACK_EVALS_MAX_TOOL_OUTPUT_BYTES`, else 262144 | The most bytes of one tool output a stored trial artifact keeps before it is replaced with `{ truncated: true, original_bytes, sha256 }`. Live tool outputs returned to the agent are never clipped. Non-default bounds join the session cache key. |
 | `--artifact-max-bytes` | `GSTACK_EVALS_ARTIFACT_MAX_BYTES`, else 33554432 (32 MiB) | The most uncompressed bytes one trial's zstd-compressed stored artifacts may hold (up to 64 MiB so bounded archive verification can always decode them). Trial receipts and custody manifests record `artifact_bytes_compressed`, `artifact_bytes_raw` and `artifact_sha256`; sealed archive pointers keep sizes inside the encrypted manifest. |
-| `--json` | off | Stdout carries JSON only: the verdict, the plan or the preflight result. Every failure writes `<out>/error.json`. |
+| `--json` | off | Stdout carries JSON only: the verdict, the plan or the preflight result. Failures write `<out>/error.json`, or stdout only when `--out` is refused as occupied or unwritable. |
 | `--example` | off | A keyless fake-host example; takes only `--out` and `--json`. |
 | `--help` | off | Print the call and every flag. |
 
 ## Preflight
 
-`gstack-evals preflight <call>` and every `skill-eval` call run these steps before any spend, in order. Every step that can run does, so one call reports every stop.
+`gstack-evals preflight <call>` and every `skill-eval` call run these steps in order before starting any eval wave. Steps 1 through 10 spend nothing, and every check that can run does so one call reports every stop. Step 11 stays keyless under a $100 `--spend-cap` and sends metered live provider probes on a ledger lease at $100 or more.
 
 1. **Contract.** The tasks file and sidecar follow the contract's rules (E_TASKS_INVALID); `--tasks-only` names real ids.
 2. **Host.** Each model's provider runs on the host. On `--host codex`, a call with interactive tasks stops if any model is outside the five that get `request_user_input_async` (the `--host` row above), and the whole run is refused, not just that model (E_INTERACTIVE_HOST).
@@ -100,7 +100,7 @@ A flag row marked "not built" is refused with E_USAGE naming the unit that build
 8. **PDF flag.** A task that sends a PDF gets the PDF_INPUT warning.
 9. **Disk.** On a real host, the filesystems the call fills need room for its peak: 10 GB free for the state root and 10 GB for Docker's root dir, or 20 GB when they share one (E_DISK_LOW; docs/rig.md, Disk space). The fake host and `--dry-run` skip it.
 10. **Host adapter.** The fake host is ready. A real host is ready for every arm kind but loadout under `--isolation docker`; a loadout arm or a persona task stops here with E_USAGE.
-11. **Pre-fleet gate.** On a real host, without `--dry-run`, and only when every step above passed (src/rig/preflight-gate.ts). `preflight` with a `--spend-cap` under $100 runs only the keyless planted-bug selftest, which makes no API call (E_PREFLIGHT_SELFTEST); a `skill-eval` run under $100 skips the gate. At $100 or more, `preflight` and `skill-eval` also send one minimal token-capped probe per provider and model the call uses: the models under test, Claude stack arms' second-model voices, the judge when a task is judged and the user simulator when one is interactive (typically under $0.001, at most about $0.01 on priced routes). A missing or blank key, HTTP 401, 402, 403, 429 or 5xx, a timeout or an empty 200 stops the call (E_PROVIDER_PREFLIGHT). There is no bypass flag. A `--resume` run settles its crash recovery first, then runs the gate. `gstack-evals preflight-gate` runs the same checks on their own.
+11. **Pre-fleet gate.** On a real host, without `--dry-run`, and only when every step above passed (src/rig/preflight-gate.ts). `preflight` with a `--spend-cap` under $100 runs only the keyless planted-bug selftest, which makes no API call (E_PREFLIGHT_SELFTEST); a `skill-eval` run under $100 skips the gate. At $100 or more, `preflight` and `skill-eval` run the keyless selftest, then open a ledger lease against the `--item` cap, persist recovery metadata in `<out>/run.json`, and route one minimal token-capped probe per provider and model through the metering proxy: the models under test, Claude stack arms' second-model voices, the judge when a task is judged and the user simulator when one is interactive (typically under $0.001, at most about $0.01 on priced routes). Every probe attempt writes to `<out>/proxy/journal.ndjson` and summarizes spend in `<out>/preflight.json`. Probing stops on the first failure (a missing or blank key, HTTP 401, 402, 403, 429 or 5xx, a timeout, an empty 200 or `CAP_STOP`) without calling remaining providers (E_PROVIDER_PREFLIGHT or CAP_STOP), settles the lease immediately, and records actual spend in `<out>/run.json`, `<out>/preflight.json` and (with `--json`) `<out>/error.json`. When `skill-eval` continues into the Docker rig, the open lease stays attached to the run under the same `--item` cap. There is no bypass flag. Without `--resume`, both `preflight` and `skill-eval` refuse an occupied `--out` that already holds a `run.json` (E_LEASE_UNSETTLED or E_USAGE) without touching the existing directory, and with `--json` write that refusal to stdout only. Both `preflight --resume <out>` and `skill-eval --resume <out>` settle prior crash recovery first, deduct prior committed and held spend from the remaining cap, and then run the gate. `gstack-evals preflight-gate` runs the same checks on their own.
 
 `skill-eval --lock` runs the contract and vacuity checks first and refuses to lock a set that fails them, so a rebuilt task set is checked and locked fresh. It runs the controls in containers on the pinned trial image when Docker answers, and otherwise as you with the trial's env allowlist; its vacuity line says which.
 
