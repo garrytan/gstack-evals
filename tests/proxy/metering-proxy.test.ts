@@ -576,6 +576,110 @@ describe("streaming usage", () => {
     const m4xx = await t4xxPartial.proxy.finalize(a4xx.meter_id);
     expect(m4xx.unknown).toBe(1);
     expect(t4xxPartial.ledger.settles[0]![1]).toEqual({ kind: "unknown" });
+
+    // Complete all-zero usage on 4xx or free-no-usage 5xx keeps $0 settlement, while fast-mode usage stays unknown.
+    const t5xxZero = setup(
+      () => Response.json({ error: { type: "overloaded" }, usage: { input_tokens: 0, output_tokens: 0 } }, { status: 503 }),
+      { allowanceCode: "DR_ALLOWANCE_STOP", retry: { attempts: 1, elapsed_ms: 3000 } },
+    );
+    const a5xxZero = t5xxZero.bind();
+    expect((await t5xxZero.call(a5xxZero.slot, a5xxZero.token, undefined, { model: "claude-opus-5-5", max_tokens: 1000, messages: [] })).status).toBe(502);
+    expect((await t5xxZero.proxy.finalize(a5xxZero.meter_id)).unknown).toBe(0);
+    expect(t5xxZero.ledger.settles[0]![1]).toEqual({ kind: "spent", spent_micros: 0, usage: { input: 0, output: 0, reasoning: 0, cache_read: 0, cache_write: 0 } });
+    expect(t5xxZero.journal().find(l => l.kind === "outcome")?.no_usage_5xx).toBe(true);
+
+    const t4xxZero = setup(() => Response.json({ error: { type: "invalid_request_error" }, usage: { input_tokens: 0, output_tokens: 0 } }, { status: 400 }));
+    const a4xxZero = t4xxZero.bind();
+    expect((await t4xxZero.call(a4xxZero.slot, a4xxZero.token, undefined, { model: "claude-opus-5-5", max_tokens: 1000, messages: [] })).status).toBe(400);
+    expect((await t4xxZero.proxy.finalize(a4xxZero.meter_id)).unknown).toBe(0);
+    expect(t4xxZero.ledger.settles[0]![1]).toEqual({ kind: "spent", spent_micros: 0, usage: { input: 0, output: 0, reasoning: 0, cache_read: 0, cache_write: 0 } });
+
+    const t5xxFast = setup(
+      () => Response.json({ error: { type: "overloaded" }, usage: { input_tokens: 10, output_tokens: 5, speed: "fast" } }, { status: 503 }),
+      { allowanceCode: "DR_ALLOWANCE_STOP", retry: { attempts: 1, elapsed_ms: 3000 } },
+    );
+    const a5xxFast = t5xxFast.bind();
+    await t5xxFast.call(a5xxFast.slot, a5xxFast.token, undefined, { model: "claude-opus-5-5", max_tokens: 1000, messages: [] });
+    expect((await t5xxFast.proxy.finalize(a5xxFast.meter_id)).unknown).toBe(1);
+
+    // Non-terminal Chat chunk with finish_reason: null and Anthropic message_delta omitting usage stay unknown.
+    expect(
+      sseUsage(
+        toSse([
+          { choices: [{ delta: { content: "hi" }, finish_reason: null }], usage: { prompt_tokens: 100, completion_tokens: 1 } },
+          { choices: [{ delta: { content: " more" }, finish_reason: null }], usage: null },
+        ]),
+        "openai_chat",
+      ),
+    ).toBeNull();
+    expect(
+      sseUsage(
+        toSse([
+          { choices: [{ delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 100, completion_tokens: 5 } },
+        ]),
+        "openai_chat",
+      ),
+    ).toEqual({ prompt_tokens: 100, completion_tokens: 5 });
+    expect(
+      sseUsage(
+        toSse([
+          msgStart,
+          { type: "message_delta", usage: { output_tokens: 5 } },
+          { type: "message_delta", delta: { stop_reason: "end_turn" } },
+        ]),
+        "anthropic_messages",
+      ),
+    ).toBeNull();
+
+    // Malformed recognized fields survive SSE merging so usageCost rejects them like non-streaming JSON.
+    const malformedSse = sseUsage(
+      toSse([
+        { type: "message_start", message: { usage: { input_tokens: 100, cache_creation_input_tokens: "5000", output_tokens: 1 } } },
+        { type: "message_delta", usage: { output_tokens: 2 } },
+      ]),
+      "anthropic_messages",
+    );
+    expect(usageCost(anthropicPrice, malformedSse)).toBeNull();
+
+    // Mirrored OpenAI Chat and Responses aliases do not double-count cache details, and conflicting aliases reject.
+    const chatOnly = usageCost(openaiPrice, { prompt_tokens: 1000, completion_tokens: 100, prompt_tokens_details: { cached_tokens: 400 } })!;
+    const mirrored = usageCost(openaiPrice, {
+      input_tokens: 1000,
+      output_tokens: 100,
+      input_tokens_details: { cached_tokens: 400 },
+      prompt_tokens: 1000,
+      completion_tokens: 100,
+      prompt_tokens_details: { cached_tokens: 400 },
+    })!;
+    expect(mirrored).toEqual(chatOnly);
+    expect(
+      usageCost(openaiPrice, {
+        input_tokens: 1000,
+        output_tokens: 100,
+        input_tokens_details: { cached_tokens: 400 },
+        prompt_tokens: 1000,
+        completion_tokens: 100,
+        prompt_tokens_details: { cached_tokens: 200 },
+      }),
+    ).toBeNull();
+
+    // OpenRouter explicit bill survives incomplete SSE or JSON token counts and never holds less than billed cost.
+    const orModel = "particle-ai/particle-1";
+    const tOrStream = setup(() => sse([{ choices: [], usage: { prompt_tokens: 100, cost: 0.0042 } }]));
+    const aOrStream = tOrStream.bind({ models: ["openrouter:" + orModel], allowance_micros: 100_000 });
+    await (await tOrStream.call(aOrStream.slot, aOrStream.token, "/openrouter/v1/chat/completions", { model: orModel, max_tokens: 10, stream: true, messages: [{ role: "user", content: "hi" }] })).text();
+    const mOrStream = await tOrStream.proxy.finalize(aOrStream.meter_id);
+    expect(mOrStream.micros).toBe(4200);
+    expect(tOrStream.ledger.settles[0]![1]).toEqual({ kind: "spent", spent_micros: 4200, usage: { input: 0, output: 0, reasoning: 0, cache_read: 0, cache_write: 0 } });
+    expect(tOrStream.journal().find(l => l.kind === "outcome")).toMatchObject({ billed_micros: 4200 });
+
+    const tOrJson = setup(() => Response.json({ usage: { prompt_tokens: 100, cost: 0.0042 } }, { status: 200 }));
+    const aOrJson = tOrJson.bind({ models: ["openrouter:" + orModel], allowance_micros: 100_000 });
+    await tOrJson.call(aOrJson.slot, aOrJson.token, "/openrouter/v1/chat/completions", { model: orModel, max_tokens: 10, messages: [{ role: "user", content: "hi" }] });
+    const mOrJson = await tOrJson.proxy.finalize(aOrJson.meter_id);
+    expect(mOrJson.micros).toBe(4200);
+    expect(tOrJson.ledger.settles[0]![1]).toEqual({ kind: "spent", spent_micros: 4200, usage: { input: 0, output: 0, reasoning: 0, cache_read: 0, cache_write: 0 } });
+    expect(tOrJson.journal().find(l => l.kind === "outcome")).toMatchObject({ billed_micros: 4200 });
   });
 
   test("a journal write that fails while a stream settles is counted, and the call is still metered and settled", async () => {

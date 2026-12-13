@@ -563,9 +563,79 @@ const RESPONSES_TERMINAL_EVENTS = new Set(["response.completed", "response.incom
 const copyUsage = (dst: Record<string, unknown>, src: Record<string, unknown>, skipOutput: boolean): void => {
   for (const [k, v] of Object.entries(src)) {
     if (skipOutput && (k === "output_tokens" || k === "output_tokens_details")) continue;
-    if ((typeof v === "number" && Number.isFinite(v)) || isRecord(v) || (k === "speed" && typeof v === "string")) dst[k] = v;
+    if (v !== undefined && v !== null) dst[k] = v;
   }
 };
+
+const isTerminalChatChunk = (event: Record<string, unknown>): boolean => {
+  if (!Array.isArray(event.choices) || event.choices.length === 0) return true;
+  return event.choices.every(c => isRecord(c) && typeof c.finish_reason === "string" && c.finish_reason.length > 0);
+};
+
+const sameOrSingle = (a: number | null | undefined, b: number | null | undefined): number | null | undefined => {
+  if (a === null || b === null) return null;
+  if (a !== undefined && b !== undefined) return a === b ? a : null;
+  return a ?? b;
+};
+
+interface ParsedUsage {
+  allInput: number;
+  allOutput: number;
+  fresh: number;
+  cacheRead: number;
+  cacheWrite: number;
+  write1h: number;
+  reasoning: number;
+}
+
+function parseUsage(price: RequestPrice, usage: unknown): ParsedUsage | null {
+  if (!isRecord(usage)) return null;
+  const u = usage;
+  if (u.speed === "fast") return null;
+  const optPresent = (v: unknown): number | null | undefined => (v === undefined || v === null ? undefined : isTokenCount(v) ? v : null);
+  const subPresent = (key: string, field: string): number | null | undefined => {
+    const obj = u[key];
+    if (obj === undefined || obj === null) return undefined;
+    if (!isRecord(obj)) return null;
+    return optPresent(obj[field]);
+  };
+  const inA = optPresent(u.input_tokens);
+  const outA = optPresent(u.output_tokens);
+  const inC = optPresent(u.prompt_tokens);
+  const outC = optPresent(u.completion_tokens);
+  if (inA === null || outA === null || inC === null || outC === null) return null;
+  const hasAnthropicPair = inA !== undefined && outA !== undefined;
+  const hasOpenAiChatPair = inC !== undefined && outC !== undefined;
+  if (price.format === "anthropic" ? !hasAnthropicPair : !hasAnthropicPair && !hasOpenAiChatPair) return null;
+  const baseIn = price.format === "anthropic" ? inA : sameOrSingle(inA, inC);
+  const baseOut = price.format === "anthropic" ? outA : sameOrSingle(outA, outC);
+  if (baseIn === null || baseOut === null || baseIn === undefined || baseOut === undefined) return null;
+  const cacheReadOpenAi = sameOrSingle(subPresent("input_tokens_details", "cached_tokens"), subPresent("prompt_tokens_details", "cached_tokens"));
+  const cacheWriteOpenAi = sameOrSingle(subPresent("input_tokens_details", "cache_write_tokens"), subPresent("prompt_tokens_details", "cache_write_tokens"));
+  const cacheReadMaybe = sameOrSingle(optPresent(u.cache_read_input_tokens), cacheReadOpenAi);
+  const cacheWriteMaybe = sameOrSingle(optPresent(u.cache_creation_input_tokens), cacheWriteOpenAi);
+  const write1hRaw = subPresent("cache_creation", "ephemeral_1h_input_tokens");
+  const rReason = sameOrSingle(subPresent("output_tokens_details", "reasoning_tokens"), subPresent("completion_tokens_details", "reasoning_tokens"));
+  const rThink = sameOrSingle(subPresent("output_tokens_details", "thinking_tokens"), subPresent("completion_tokens_details", "thinking_tokens"));
+  if (cacheReadMaybe === null || cacheWriteMaybe === null || write1hRaw === null || rReason === null || rThink === null) return null;
+  // Anthropic reports cache reads and writes beside input_tokens; OpenAI counts them inside input_tokens or prompt_tokens.
+  const cacheRead = cacheReadMaybe ?? 0;
+  const cacheWrite = cacheWriteMaybe ?? 0;
+  const write1h = Math.min(write1hRaw ?? 0, cacheWrite);
+  const allInput = price.format === "anthropic" ? baseIn + cacheRead + cacheWrite : baseIn;
+  const allOutput = baseOut;
+  const fresh = allInput - cacheRead - cacheWrite;
+  if (fresh < 0) return null;
+  const reasoning = Math.min(allOutput, (rReason ?? 0) + (rThink ?? 0));
+  return { allInput, allOutput, fresh, cacheRead, cacheWrite, write1h, reasoning };
+}
+
+/** True when usage is a complete, well-formed all-zero token payload with no positive provider bill. */
+export function isZeroUsage(price: RequestPrice, usage: unknown): boolean {
+  const parsed = parseUsage(price, usage);
+  if (!parsed || parsed.allInput !== 0 || parsed.allOutput !== 0) return false;
+  return (openRouterBilledMicros(usage) ?? 0) <= 0;
+}
 
 /**
  * Cost in integer micro-dollars (rounded up) and tokens from provider-reported usage, or null when it reports none,
@@ -574,58 +644,9 @@ const copyUsage = (dst: Record<string, unknown>, src: Record<string, unknown>, s
  * and the usage.cost OpenRouter billed, so a fee outside the tokens is never under-recorded.
  */
 export function usageCost(price: RequestPrice, usage: unknown): { micros: number; usage: TokenUsage } | null {
-  if (!isRecord(usage)) return null;
-  const u = usage;
-  if (u.speed === "fast") return null;
-  const hasAnthropicPair = isTokenCount(u.input_tokens) && isTokenCount(u.output_tokens);
-  const hasOpenAiChatPair = isTokenCount(u.prompt_tokens) && isTokenCount(u.completion_tokens);
-  if (price.format === "anthropic" ? !hasAnthropicPair : !hasAnthropicPair && !hasOpenAiChatPair) return null;
-  const opt = (v: unknown): number | null => (v === undefined || v === null ? 0 : isTokenCount(v) ? v : null);
-  const sub = (key: string, field: string): number | null => {
-    const obj = u[key];
-    if (obj === undefined || obj === null) return 0;
-    if (!isRecord(obj)) return null;
-    return opt(obj[field]);
-  };
-  const cacheReadAnthropic = opt(u.cache_read_input_tokens);
-  const cacheReadResp = sub("input_tokens_details", "cached_tokens");
-  const cacheReadChat = sub("prompt_tokens_details", "cached_tokens");
-  const cacheWriteAnthropic = opt(u.cache_creation_input_tokens);
-  const cacheWriteResp = sub("input_tokens_details", "cache_write_tokens");
-  const cacheWriteChat = sub("prompt_tokens_details", "cache_write_tokens");
-  const write1hRaw = sub("cache_creation", "ephemeral_1h_input_tokens");
-  const r1 = sub("output_tokens_details", "reasoning_tokens");
-  const r2 = sub("completion_tokens_details", "reasoning_tokens");
-  const r3 = sub("output_tokens_details", "thinking_tokens");
-  const r4 = sub("completion_tokens_details", "thinking_tokens");
-  if (
-    cacheReadAnthropic === null || cacheReadResp === null || cacheReadChat === null ||
-    cacheWriteAnthropic === null || cacheWriteResp === null || cacheWriteChat === null ||
-    write1hRaw === null || r1 === null || r2 === null || r3 === null || r4 === null
-  ) return null;
-  // Anthropic reports cache reads and writes beside input_tokens; OpenAI counts them inside input_tokens or prompt_tokens.
-  const cacheRead = cacheReadAnthropic + cacheReadResp + cacheReadChat;
-  const cacheWrite = cacheWriteAnthropic + cacheWriteResp + cacheWriteChat;
-  const write1h = Math.min(write1hRaw, cacheWrite);
-  const allInput = price.format === "anthropic"
-    ? (u.input_tokens as number) + cacheRead + cacheWrite
-    : hasAnthropicPair && hasOpenAiChatPair
-      ? Math.max(u.input_tokens as number, u.prompt_tokens as number)
-      : hasAnthropicPair
-        ? (u.input_tokens as number)
-        : (u.prompt_tokens as number);
-  const allOutput = price.format === "anthropic"
-    ? (u.output_tokens as number)
-    : hasAnthropicPair && hasOpenAiChatPair
-      ? Math.max(u.output_tokens as number, u.completion_tokens as number)
-      : hasAnthropicPair
-        ? (u.output_tokens as number)
-        : (u.completion_tokens as number);
-  if (allInput === 0 && allOutput === 0) return null;
-  const fresh = allInput - cacheRead - cacheWrite;
-  if (fresh < 0) return null;
-  const rawReasoning = r1 + r2 + r3 + r4;
-  const reasoning = Math.min(allOutput, rawReasoning);
+  const parsed = parseUsage(price, usage);
+  if (!parsed || (parsed.allInput === 0 && parsed.allOutput === 0)) return null;
+  const { allInput, allOutput, fresh, cacheRead, cacheWrite, write1h, reasoning } = parsed;
   const rates = price.long && allInput > price.long.above_input_tokens ? price.long : price;
   const micros =
     fresh * rates.input +
@@ -633,7 +654,7 @@ export function usageCost(price: RequestPrice, usage: unknown): { micros: number
     (cacheWrite - write1h) * (rates.cache_write ?? rates.input) +
     write1h * rates.input * ANTHROPIC_CACHE_WRITE_1H_MULT +
     allOutput * rates.output;
-  const billed = price.provider === "openrouter" ? (openRouterBilledMicros(u) ?? 0) : 0;
+  const billed = price.provider === "openrouter" ? (openRouterBilledMicros(usage) ?? 0) : 0;
   return { micros: Math.max(Math.ceil(micros), billed), usage: { input: fresh, output: allOutput - reasoning, reasoning, cache_read: cacheRead, cache_write: cacheWrite } };
 }
 
@@ -643,13 +664,40 @@ export function openRouterBilledMicros(usage: unknown): number | null {
   return typeof cost === "number" && Number.isFinite(cost) ? Math.ceil(Number((cost * 1e6).toFixed(3))) : null;
 }
 
+/** Last OpenRouter usage.cost in micro-dollars carried anywhere in an SSE body, independent of token completeness. */
+export function sseBilledMicros(text: string): number | null {
+  let billed: number | null = null;
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.startsWith("data:")) continue;
+    const data = line.slice(5).trim();
+    if (!data || data === "[DONE]") continue;
+    let event: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(data);
+      if (!isRecord(parsed)) continue;
+      event = parsed;
+    } catch {
+      continue;
+    }
+    for (const candidate of [
+      isRecord(event.message) ? event.message.usage : undefined,
+      isRecord(event.response) ? event.response.usage : undefined,
+      event.usage,
+    ]) {
+      const b = openRouterBilledMicros(candidate);
+      if (b !== null) billed = b;
+    }
+  }
+  return billed;
+}
+
 /**
  * Final usage from a server-sent-events body. Anthropic splits it between message_start (input counts only; its
  * output_tokens is a placeholder and ignored) and the cumulative message_delta (which must carry a valid numeric
  * output_tokens, explicit 0 included). OpenAI Responses sends complete input_tokens and output_tokens in
  * response.completed, response.incomplete or response.failed, and an OpenAI chat stream sends complete prompt_tokens
- * and completion_tokens in its final usage chunk when include_usage is set. A stream that never sent complete terminal
- * usage for its wire format returns null, so it keeps its reservation as unknown.
+ * and completion_tokens in a terminal chunk (empty choices or finished choices) when include_usage is set. A stream
+ * that never sent complete terminal usage for its wire format returns null, so it keeps its reservation as unknown.
  */
 export function sseUsage(text: string, wire?: SseWireFormat): Record<string, unknown> | null {
   const merged: Record<string, unknown> = {};
@@ -675,19 +723,17 @@ export function sseUsage(text: string, wire?: SseWireFormat): Record<string, unk
         continue;
       }
       if (type === "message_delta") {
-        if (event.usage !== undefined) {
-          if (isRecord(event.usage)) {
-            copyUsage(merged, event.usage, false);
-            if (isTokenCount(event.usage.output_tokens)) {
-              sawAnthropicDeltaOutput = true;
-            } else {
-              delete merged.output_tokens;
-              sawAnthropicDeltaOutput = false;
-            }
+        if (isRecord(event.usage)) {
+          copyUsage(merged, event.usage, false);
+          if (isTokenCount(event.usage.output_tokens)) {
+            sawAnthropicDeltaOutput = true;
           } else {
             delete merged.output_tokens;
             sawAnthropicDeltaOutput = false;
           }
+        } else {
+          delete merged.output_tokens;
+          sawAnthropicDeltaOutput = false;
         }
         continue;
       }
@@ -705,12 +751,18 @@ export function sseUsage(text: string, wire?: SseWireFormat): Record<string, unk
       }
     }
     if (wire === undefined || wire === "openai_chat") {
-      if (type === undefined && event.usage !== undefined && event.usage !== null) {
-        if (isRecord(event.usage) && isTokenCount(event.usage.prompt_tokens) && isTokenCount(event.usage.completion_tokens)) {
-          copyUsage(merged, event.usage, false);
-          sawChatFinal = true;
-        } else {
+      if (type === undefined) {
+        if (!isTerminalChatChunk(event)) {
           sawChatFinal = false;
+          continue;
+        }
+        if (event.usage !== undefined && event.usage !== null) {
+          if (isRecord(event.usage) && isTokenCount(event.usage.prompt_tokens) && isTokenCount(event.usage.completion_tokens)) {
+            copyUsage(merged, event.usage, false);
+            sawChatFinal = true;
+          } else {
+            sawChatFinal = false;
+          }
         }
         continue;
       }

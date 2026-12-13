@@ -111,7 +111,7 @@ import { zstdDecompressSync } from "node:zlib";
 import { docAnchor, type ReasonCode } from "../../errors/codes.ts";
 import type { CallOutcome, CellAttempt, LedgerReply, ReservationLedger, TokenUsage } from "../../types.ts";
 import { countedInputTokens, countPlan } from "../pricing/input-count.ts";
-import { chatPrice, DEFAULT_CACHE_RESERVE_MARGIN, maskMarkers, openRouterBilledMicros, openRouterRouting, outputCapFields, PriceError, priceRequest, quoteClientValue, refuseRequestShape, removeWebSearchTools, reservationMicros, sseUsage, UNQUOTED, usageCost, warmReservationMicros, type MeteredProvider, type RequestPrice, type SseWireFormat } from "../pricing/prices.ts";
+import { chatPrice, DEFAULT_CACHE_RESERVE_MARGIN, isZeroUsage, maskMarkers, openRouterBilledMicros, openRouterRouting, outputCapFields, PriceError, priceRequest, quoteClientValue, refuseRequestShape, removeWebSearchTools, reservationMicros, sseBilledMicros, sseUsage, UNQUOTED, usageCost, warmReservationMicros, type MeteredProvider, type RequestPrice, type SseWireFormat } from "../pricing/prices.ts";
 import { findLeaks } from "./sanitize.ts";
 
 export const UPSTREAM: Record<MeteredProvider, string> = { anthropic: "https://api.anthropic.com", openai: "https://api.openai.com", openrouter: "https://openrouter.ai/api", typesafe: "https://api.typesafe.ai" };
@@ -1382,7 +1382,15 @@ export class MeteringProxy {
             text => {
               const usage = sseUsage(text, wire);
               const cost = usageCost(price, usage);
-              return this.settle(ctx, rid, maxMicros, cost ? { kind: "spent", spent_micros: cost.micros, usage: cost.usage } : { kind: "unknown" }, res.status, cost ? undefined : "the stream ended without usage", undefined, undefined, openRouterBilledMicros(usage), answered(text, true));
+              const billed = openRouterBilledMicros(usage) ?? (provider === "openrouter" ? sseBilledMicros(text) : null);
+              const explicitStreamBill = !cost && provider === "openrouter" && typeof billed === "number" && billed > maxMicros ? billed : 0;
+              const outcome: CallOutcome = cost
+                ? { kind: "spent", spent_micros: cost.micros, usage: cost.usage }
+                : explicitStreamBill > 0
+                  ? { kind: "spent", spent_micros: explicitStreamBill, usage: NO_TOKENS }
+                  : { kind: "unknown" };
+              const reason = cost ? undefined : explicitStreamBill > 0 ? "the stream ended without complete usage; charged at OpenRouter billed cost" : "the stream ended without usage";
+              return this.settle(ctx, rid, maxMicros, outcome, res.status, reason, undefined, undefined, billed, answered(text, true));
             },
             e => {
               meter.lost_answers = (meter.lost_answers ?? 0) + 1;
@@ -1424,13 +1432,15 @@ export class MeteringProxy {
       const cost = usageCost(price, reported);
       const billed = openRouterBilledMicros(reported);
       const explicitFiveXxBill = res.status >= 500 && !cost && provider === "openrouter" && typeof billed === "number" && billed > 0 ? billed : 0;
+      const explicitOverReserveBill = !cost && explicitFiveXxBill === 0 && provider === "openrouter" && typeof billed === "number" && billed > maxMicros ? billed : 0;
       const retryable = res.status === 429 || res.status >= 500;
       const delay = retryable ? retryDelayMs(res, attempt) : 0;
       let outcome: CallOutcome;
-      const hasIncompleteUsage = !cost && reported !== null && reported !== undefined && typeof reported === "object" && !Array.isArray(reported) && Object.keys(reported).length > 0;
+      const hasIncompleteUsage = !cost && !isZeroUsage(price, reported) && reported !== null && reported !== undefined && typeof reported === "object" && !Array.isArray(reported) && Object.keys(reported).length > 0;
       const freeFiveXx = res.status >= 500 && !cost && !hasIncompleteUsage && explicitFiveXxBill === 0 && (o.allowanceCode === "DR_ALLOWANCE_STOP" || o.freeNoUsage5xx === true);
       if (cost) outcome = { kind: "spent", spent_micros: cost.micros, usage: cost.usage };
       else if (explicitFiveXxBill > 0) outcome = { kind: "spent", spent_micros: explicitFiveXxBill, usage: NO_TOKENS };
+      else if (explicitOverReserveBill > 0) outcome = { kind: "spent", spent_micros: explicitOverReserveBill, usage: NO_TOKENS };
       else if (hasIncompleteUsage) outcome = { kind: "unknown" };
       else if (res.status >= 400 && res.status < 500) outcome = { kind: "spent", spent_micros: 0, usage: NO_TOKENS };
       else if (res.status >= 500) outcome = { kind: "spent", spent_micros: freeFiveXx ? 0 : maxMicros, usage: NO_TOKENS };
@@ -1439,11 +1449,13 @@ export class MeteringProxy {
         ? o.allowanceCode === "DR_ALLOWANCE_STOP"
           ? NO_USAGE_5XX_REASON
           : "a 5xx without usage settles at $0; shadow_micros is the reservation it would have charged"
-        : hasIncompleteUsage
-          ? "the response carried incomplete usage"
-          : res.status >= 500 && !cost && explicitFiveXxBill === 0
-            ? "a 5xx without usage is charged at its reservation"
-            : undefined;
+        : explicitOverReserveBill > 0
+          ? "the response carried incomplete usage; charged at OpenRouter billed cost"
+          : hasIncompleteUsage
+            ? "the response carried incomplete usage"
+            : res.status >= 500 && !cost && explicitFiveXxBill === 0
+              ? "a 5xx without usage is charged at its reservation"
+              : undefined;
       if (res.status === 429) this.pausedUntil[provider] = Math.max(this.pausedUntil[provider], Date.now() + delay);
       await this.settle(ctx, rid, maxMicros, outcome, res.status, reason, res.ok ? undefined : upstreamBody(text, body, ctx.secrets), freeFiveXx ? { no_usage_5xx: true, shadow_micros: maxMicros } : undefined, billed, answered(text, false));
       if (res.status === 401 || res.status === 403) return problem("E_KEY_REJECTED", 502, `${provider} answered ${res.status} to the proxy's key`);
