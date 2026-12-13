@@ -1,0 +1,479 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import Ajv from "ajv/dist/2020";
+import { spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { FetchLike, SelftestReport } from "../../src/rig/preflight-gate.ts";
+import { recordApproval } from "../../src/runner/ledger/ledger.ts";
+import { readItem } from "../../src/runner/ledger/record.ts";
+import { recipeHash, recipeInputs } from "../../src/rig/recipe.ts";
+import { parseFlags, SKILL_EVAL_FLAGS } from "../../src/skill-eval/cli/flags.ts";
+import { resolveCall } from "../../src/skill-eval/cli/call.ts";
+import { preflight } from "../../src/skill-eval/cli/preflight.ts";
+import type { HostRig } from "../../src/skill-eval/cli/run-host.ts";
+import { runOnRealHost, skillEvalCommand, type PreflightReceipt } from "../../src/skill-eval/cli/skill-eval.ts";
+import { lockCommand } from "../../src/skill-eval/lock/cli.ts";
+import { trialTag } from "../../src/trial/image.ts";
+import { localSandbox } from "../adapters/harness.ts";
+
+const REPO_ROOT = join(import.meta.dir, "..", "..");
+const VERDICT_SCHEMA = JSON.parse(readFileSync(join(REPO_ROOT, "schema", "verdict.schema.json"), "utf8"));
+const ajv = new Ajv({ allErrors: true, strict: false });
+const validateVerdict = ajv.compile(VERDICT_SCHEMA);
+const validateErrorRecord = ajv.compile({
+  $schema: VERDICT_SCHEMA.$schema,
+  $defs: VERDICT_SCHEMA.$defs,
+  $ref: "#/$defs/error",
+});
+
+const cleanupDirs: string[] = [];
+const activeServers: Array<ReturnType<typeof Bun.serve>> = [];
+
+afterEach(() => {
+  for (const s of activeServers.splice(0)) {
+    try {
+      s.stop(true);
+    } catch {}
+  }
+  for (const d of cleanupDirs.splice(0)) {
+    rmSync(d, { recursive: true, force: true });
+  }
+});
+
+function makeTempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  cleanupDirs.push(dir);
+  return dir;
+}
+
+const mockOkSelftest = async (): Promise<SelftestReport> => ({
+  ok: true,
+  code: null,
+  checks: [],
+  durationMs: 1,
+});
+
+function setupFakeDockerEnv(baseDir: string): Record<string, string> {
+  const xdg = join(baseDir, "xdg-state");
+  const state = join(xdg, "gstack-evals");
+  const recipe = recipeHash(recipeInputs(REPO_ROOT));
+  const digest = "sha256:" + "d".repeat(64);
+  const tag = trialTag(recipe);
+  const pinPath = join(state, "images", "trial-" + recipe + ".json");
+  mkdirSync(join(state, "images"), { recursive: true });
+  writeFileSync(
+    pinPath,
+    JSON.stringify({ schema_version: 1, recipe_sha256: recipe, tag, digest, built_at: new Date().toISOString(), from_pins: [] }, null, 2) + "\n",
+  );
+  const binPath = join(baseDir, "fake-docker.sh");
+  writeFileSync(
+    binPath,
+    [
+      "#!/usr/bin/env bash",
+      'if [ "$1" = "version" ]; then echo "28.0.0"; exit 0; fi',
+      'if [ "$1" = "info" ]; then echo "' + state + '"; exit 0; fi',
+      'if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then echo "' + digest + " " + recipe + '"; exit 0; fi',
+      "exit 1",
+    ].join("\n") + "\n",
+  );
+  chmodSync(binPath, 0o755);
+  return {
+    XDG_STATE_HOME: xdg,
+    GSTACK_EVALS_DOCKER_BIN: binPath,
+  };
+}
+
+function startMockProviderServer(
+  handler: (pathname: string) => Response,
+): { hits: string[]; fetchImpl: FetchLike } {
+  const hits: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch(req) {
+      const url = new URL(req.url);
+      hits.push(url.pathname);
+      return handler(url.pathname);
+    },
+  });
+  activeServers.push(server);
+  const fetchImpl: FetchLike = (input, init) => {
+    const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const parsed = new URL(rawUrl);
+    return fetch("http://127.0.0.1:" + server.port + parsed.pathname + parsed.search, init);
+  };
+  return { hits, fetchImpl };
+}
+
+function anthropicOkResponse(inputTokens = 18, outputTokens = 4): Response {
+  return Response.json({
+    id: "msg_mock_pf_edge",
+    type: "message",
+    role: "assistant",
+    model: "claude-opus-5-5",
+    content: [{ type: "text", text: "OK" }],
+    stop_reason: "end_turn",
+    usage: { input_tokens: inputTokens, output_tokens: outputTokens },
+  });
+}
+
+function openaiOkResponse(inputTokens = 14, outputTokens = 5): Response {
+  return Response.json({
+    id: "resp_mock_pf_edge",
+    object: "response",
+    status: "completed",
+    model: "gpt-6.3-astra",
+    output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "OK" }] }],
+    usage: { input_tokens: inputTokens, output_tokens: outputTokens, total_tokens: inputTokens + outputTokens },
+  });
+}
+
+async function setupLockedWorkspace(opts: { item: string; judged?: boolean }) {
+  const dir = makeTempDir("pf-edge-");
+  const skillDir = join(dir, "skill");
+  mkdirSync(skillDir, { recursive: true });
+  writeFileSync(join(skillDir, "SKILL.md"), "---\nname: demo-skill\ndescription: demo\n---\n# Demo\n");
+  const contractPath = join(dir, "tasks.json");
+  const extPath = join(dir, "tasks.ext.json");
+  writeFileSync(contractPath, JSON.stringify([{ id: "t1", prompt: "say ok", must: ["OK"] }]));
+  if (opts.judged) {
+    writeFileSync(extPath, JSON.stringify({ schema_version: 1, tasks: { t1: { judge: "Pass if OK." } } }));
+  }
+  const lockCode = await lockCommand(
+    ["--tasks", contractPath, ...(opts.judged ? ["--ext", extPath] : []), "--before", skillDir],
+    { out: () => {}, err: () => {} },
+  );
+  if (lockCode !== 0) throw new Error("lockCommand failed with " + lockCode);
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "test",
+    GIT_AUTHOR_EMAIL: "test@example.com",
+    GIT_COMMITTER_NAME: "test",
+    GIT_COMMITTER_EMAIL: "test@example.com",
+  };
+  for (const args of [
+    ["init", "-q", "."],
+    ["add", "tasks.json", "tasks.lock.json", ...(opts.judged ? ["tasks.ext.json"] : [])],
+    ["commit", "-q", "-m", "lock"],
+  ]) {
+    const r = spawnSync("git", args, { cwd: dir, env: gitEnv, encoding: "utf8" });
+    if (r.status !== 0) throw new Error(r.stderr);
+  }
+  const ledgerPath = join(dir, "ledger.sqlite");
+  const recordPath = join(dir, "record");
+  const outDir = join(dir, "out");
+  recordApproval(recordPath, {
+    action: "init",
+    item: opts.item,
+    cap_micros: 200_000_000,
+    quotes: [{ by: "test", source: "test", words: "keyless preflight edge-case test" }],
+    admission: "warn",
+  });
+  const dockerEnv = setupFakeDockerEnv(dir);
+  const env: Record<string, string | undefined> = {
+    ANTHROPIC_API_KEY: "sk-ant-stub-pf-edge-00001",
+    OPENAI_API_KEY: "sk-openai-stub-pf-edge-00001",
+    ...dockerEnv,
+  };
+  const argv = (extra: string[] = [], customOut = outDir) => [
+    "--arms", "before=" + skillDir + ",after=" + skillDir + ",none",
+    "--tasks", contractPath,
+    ...(opts.judged ? ["--ext", extPath] : []),
+    "--host", "claude",
+    "--model", "claude-opus-5-5",
+    "--judge-model", "gpt-6.3-astra",
+    "--trials", "1",
+    "--spend-cap", "110",
+    "--item", opts.item,
+    "--ledger", ledgerPath,
+    "--ledger-record", recordPath,
+    "--isolation", "docker",
+    "--no-noise-floor",
+    "--out", customOut,
+    ...extra,
+  ];
+  return { dir, skillDir, contractPath, extPath, ledgerPath, recordPath, outDir, env, argv };
+}
+
+function makeMockRig(sessionSpentMicros = 2_000): typeof import("../../src/skill-eval/cli/run-host.ts").dockerRig {
+  return ((call: { arms: { arms: Array<{ name: string }> } }, o: { cap: number; lease?: string }): HostRig => {
+    let slot = 0;
+    const sb = localSandbox(() => {});
+    const arms = Object.fromEntries(call.arms.arms.map((a) => [a.name, { tree_sha256: "a".repeat(64), skill: null, gstack: "" }]));
+    return {
+      baseUrl: "http://127.0.0.1:1",
+      network: null,
+      imageDigest: null,
+      recovery: null,
+      arms,
+      bind: async () => ({ slot: "s" + ++slot, token: "tok", meter_id: "m_" + String(slot).padStart(24, "0") }),
+      finalize: async (meterId) => ({
+        meter_id: meterId,
+        micros: 0,
+        requests: 1,
+        unknown: 0,
+        refused: 0,
+        refusals: [],
+        allowance_stops: 0,
+        unsettled: 0,
+        by_model: {},
+        upstream: { statuses: { "200": 1 }, failed: 0 },
+        undrained: 0,
+        peak_inflight_micros: 0,
+        peak_inflight_calls: 0,
+        largest_prompt: null,
+        bytes_per_token: null,
+        cache_write: [],
+      }),
+      sandbox: () => sb,
+      judgeSandbox: () => sb,
+      egress: () => ({ open: false, detail: "blocked" }),
+      driver: () => ({
+        run: async (_session, task) => {
+          const sentinelMatch = /prints:\s*(\S+)/.exec(task.prompt);
+          return {
+            turns: [sentinelMatch ? sentinelMatch[1]! : "OK"],
+            termination: { kind: "completed" as const },
+            opened: false,
+            files_read: [],
+            asked: [],
+            usage: { input: 10, output: 5, reasoning: 0, cache_read: 0, cache_write: 0 },
+            cost_micros: 0,
+            agent_turns: 1,
+            loaded_bytes: 0,
+            model_output: true,
+            text_output: true,
+          };
+        },
+      }),
+      close: async () => ({ committed: sessionSpentMicros, unknown: 0, lease_id: o.lease ?? "l_mock" }),
+    };
+  }) as unknown as typeof import("../../src/skill-eval/cli/run-host.ts").dockerRig;
+}
+
+describe("standalone preflight --json occupied --out writes refusal to stdout only (keyless)", () => {
+  test("unrecovered, completed, and unreadable rival run.json directories remain untouched while stdout receives valid error.json", async () => {
+    const ws = await setupLockedWorkspace({ item: "occupied-stdout-only" });
+    const mock = startMockProviderServer(() => anthropicOkResponse());
+
+    const cases: Array<{ name: string; runJson: string; expectedCode: string }> = [
+      {
+        name: "unrecovered rival run",
+        runJson: JSON.stringify({
+          schema_version: 1,
+          run_id: "r_rival_live",
+          verdict_id: "r_rival_live",
+          started_at: "2026-12-12T00:00:00.000Z",
+          committed_before: 500,
+          repair: null,
+          recovery: { lease_id: "lease_rival", proxy_container: "", journal: join(ws.outDir, "proxy", "journal.ndjson") },
+        }, null, 2) + "\n",
+        expectedCode: "E_LEASE_UNSETTLED",
+      },
+      {
+        name: "completed rival run",
+        runJson: JSON.stringify({
+          schema_version: 1,
+          run_id: "r_rival_done",
+          verdict_id: "r_rival_done",
+          started_at: "2026-12-12T00:00:00.000Z",
+          committed_before: 0,
+          repair: null,
+          recovery: null,
+          ended: { exit_code: 0, reasons: [], committed: 42 },
+        }, null, 2) + "\n",
+        expectedCode: "E_USAGE",
+      },
+      {
+        name: "unreadable rival run.json",
+        runJson: "{corrupt-rival-run-json",
+        expectedCode: "E_USAGE",
+      },
+    ];
+
+    for (const tc of cases) {
+      const rivalOut = join(ws.dir, "rival-" + tc.name.replaceAll(/[^a-z0-9]+/gi, "-"));
+      mkdirSync(rivalOut, { recursive: true });
+      writeFileSync(join(rivalOut, "run.json"), tc.runJson);
+      const beforeEntries = readdirSync(rivalOut).sort();
+
+      const stdout: string[] = [];
+      const stderr: string[] = [];
+      const exit = await skillEvalCommand(
+        ws.argv(["--json"], rivalOut),
+        { out: (s) => stdout.push(s), err: (s) => stderr.push(s) },
+        ws.env,
+        "preflight",
+        { preflightSelftest: mockOkSelftest, preflightFetch: mock.fetchImpl },
+      );
+
+      expect(exit, tc.name).toBe(2);
+      expect(mock.hits, tc.name).toHaveLength(0);
+      expect(stderr.join("\n"), tc.name).toContain(tc.expectedCode);
+      // Rival directory is completely untouched: no error.json, no preflight.json, no proxy/, run.json byte-identical
+      expect(readdirSync(rivalOut).sort(), tc.name).toEqual(beforeEntries);
+      expect(existsSync(join(rivalOut, "error.json")), tc.name).toBe(false);
+      expect(readFileSync(join(rivalOut, "run.json"), "utf8"), tc.name).toBe(tc.runJson);
+      expect(readItem(ws.recordPath, "occupied-stdout-only").leases, tc.name).toHaveLength(0);
+
+      // Stdout carries the single schema-valid error record JSON
+      expect(stdout, tc.name).toHaveLength(1);
+      const errRec = JSON.parse(stdout[0]!);
+      expect(validateErrorRecord(errRec), tc.name).toBe(true);
+      expect(errRec.code, tc.name).toBe(tc.expectedCode);
+      expect(errRec.operation, tc.name).toBe("preflight");
+    }
+
+    // Control: fresh empty --out with failing provider probe DOES write <out>/error.json
+    const freshOut = join(ws.dir, "fresh-out-control");
+    const failMock = startMockProviderServer(() => new Response('{"error":{"message":"denied"}}', { status: 401 }));
+    const ctrlOut: string[] = [];
+    const ctrlExit = await skillEvalCommand(
+      ws.argv(["--json"], freshOut),
+      { out: (s) => ctrlOut.push(s), err: () => {} },
+      ws.env,
+      "preflight",
+      { preflightSelftest: mockOkSelftest, preflightFetch: failMock.fetchImpl },
+    );
+    expect(ctrlExit).toBe(2);
+    expect(existsSync(join(freshOut, "error.json"))).toBe(true);
+    expect(existsSync(join(freshOut, "preflight.json"))).toBe(true);
+  });
+});
+
+describe("settled preflight spend persists in run.json before writing preflight.json (keyless)", () => {
+  test("standalone preflight --json: filesystem error writing preflight.json preserves settled spend in run.json, reports actual spend (never zero-spend), and resumes cleanly", async () => {
+    const ws = await setupLockedWorkspace({ item: "receipt-write-fail-pf" });
+    // Pre-create preflight.json as a directory so atomicWriteJson(receiptPath, ...) fails on renameSync
+    mkdirSync(join(ws.outDir, "preflight.json"), { recursive: true });
+    const mock = startMockProviderServer(() => anthropicOkResponse(18, 4));
+
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const exit = await skillEvalCommand(
+      ws.argv(["--json"]),
+      { out: (s) => stdout.push(s), err: (s) => stderr.push(s) },
+      ws.env,
+      "preflight",
+      { preflightSelftest: mockOkSelftest, preflightFetch: mock.fetchImpl },
+    );
+
+    expect(exit).toBe(2);
+    expect(mock.hits).toHaveLength(1);
+
+    // Ledger settled with exact probe spend
+    const state = readItem(ws.recordPath, "receipt-write-fail-pf");
+    expect(state.open).toBeNull();
+    expect(state.committed_micros).toBeGreaterThan(0);
+    const actualSpend = state.committed_micros;
+
+    // run.json recorded settled spend and cleared recovery before receipt write failed; no stray tmp file remains
+    const runJson = JSON.parse(readFileSync(join(ws.outDir, "run.json"), "utf8"));
+    expect(runJson.recovery).toBeNull();
+    expect(runJson.ended.exit_code).toBe(2);
+    expect(runJson.ended.committed).toBe(actualSpend);
+    expect(runJson.preflight).toBeUndefined();
+    expect(readdirSync(ws.outDir).filter((f) => f.includes(".tmp-"))).toEqual([]);
+
+    // error.json and stderr report actual spend rather than internal()'s zero-spend message
+    const errRec = JSON.parse(readFileSync(join(ws.outDir, "error.json"), "utf8"));
+    expect(validateErrorRecord(errRec)).toBe(true);
+    expect(errRec.code).toBe("E_INTERNAL");
+    expect(errRec.message).not.toMatch(/nothing was spent/i);
+    expect(errRec.side_effects).not.toMatch(/nothing was spent/i);
+    expect(errRec.side_effects).toContain("$" + (actualSpend / 1e6).toFixed(6));
+    expect(errRec.side_effects).toContain("1 succeeded, 0 failed");
+    expect(errRec.context.resource_ids.preflight_spent_micros).toBe(String(actualSpend));
+    expect(stderr.join("\n")).not.toMatch(/nothing was spent/i);
+    expect(stderr.join("\n")).toContain("$" + (actualSpend / 1e6).toFixed(6));
+
+    // Removing the blocking directory and resuming carries attempt 1's spend cleanly into verdict.json without loss or double-count
+    rmSync(join(ws.outDir, "preflight.json"), { recursive: true, force: true });
+    const resumeArgs = ws.argv(["--resume", ws.outDir, "--json"]);
+    const parsed = parseFlags(resumeArgs, SKILL_EVAL_FLAGS, ws.env);
+    if (typeof parsed === "string") throw new Error(parsed);
+    const call = resolveCall(parsed, ws.env);
+    if ("code" in call) throw new Error(call.message);
+    const report = preflight(call, {
+      env: ws.env,
+      disk: [
+        { what: "state", path: ws.dir, free: 50e9, need: 10e9 },
+        { what: "docker", path: ws.dir, free: 50e9, need: 10e9 },
+      ],
+      host: () => null,
+    });
+    const resumeExit = await runOnRealHost(
+      call,
+      report,
+      { out: () => {}, err: () => {} },
+      ws.env,
+      true,
+      makeMockRig(2_000),
+      { preflightSelftest: mockOkSelftest, preflightFetch: mock.fetchImpl },
+    );
+    expect([0, 3]).toContain(resumeExit);
+    const receipt2 = JSON.parse(readFileSync(join(ws.outDir, "preflight.json"), "utf8")) as PreflightReceipt;
+    const verdict = JSON.parse(readFileSync(join(ws.outDir, "verdict.json"), "utf8"));
+    expect(validateVerdict(verdict)).toBe(true);
+    expect(verdict.spend.committed).toBe(actualSpend + receipt2.spent_micros + 2_000);
+  });
+
+  test("partial provider failure + preflight.json write error and shared-lease run path both settle, record run.json spend, and report actual spend", async () => {
+    // 1. Judged run where provider 1 succeeds, provider 2 returns 500, AND preflight.json write fails
+    const ws1 = await setupLockedWorkspace({ item: "receipt-fail-partial", judged: true });
+    mkdirSync(join(ws1.outDir, "preflight.json"), { recursive: true });
+    const partialMock = startMockProviderServer((pathname) => {
+      if (pathname === "/v1/messages") return anthropicOkResponse(18, 4);
+      return new Response('{"error":{"message":"boom"}}', { status: 500, headers: { "content-type": "application/json" } });
+    });
+
+    const err1: string[] = [];
+    const exit1 = await skillEvalCommand(
+      ws1.argv(["--json"]),
+      { out: () => {}, err: (s) => err1.push(s) },
+      ws1.env,
+      "preflight",
+      { preflightSelftest: mockOkSelftest, preflightFetch: partialMock.fetchImpl },
+    );
+    expect(exit1).toBe(2);
+    const state1 = readItem(ws1.recordPath, "receipt-fail-partial");
+    expect(state1.open).toBeNull();
+    expect(state1.committed_micros).toBeGreaterThan(0);
+    const run1 = JSON.parse(readFileSync(join(ws1.outDir, "run.json"), "utf8"));
+    expect(run1.recovery).toBeNull();
+    expect(run1.ended.committed).toBe(state1.committed_micros);
+    const errJson1 = JSON.parse(readFileSync(join(ws1.outDir, "error.json"), "utf8"));
+    expect(validateErrorRecord(errJson1)).toBe(true);
+    expect(errJson1.code).toBe("E_INTERNAL");
+    expect(errJson1.side_effects).toContain("1 succeeded, 1 failed");
+    expect(errJson1.side_effects).toContain("$" + (state1.committed_micros / 1e6).toFixed(6));
+    expect(err1.join("\n")).not.toMatch(/nothing was spent/i);
+
+    // 2. skill-eval run with shared lease (reusePreflightLease: true) when preflight.json write fails
+    const ws2 = await setupLockedWorkspace({ item: "receipt-fail-shared", judged: false });
+    mkdirSync(join(ws2.outDir, "preflight.json"), { recursive: true });
+    const sharedMock = startMockProviderServer(() => anthropicOkResponse(18, 4));
+    const err2: string[] = [];
+    const exit2 = await skillEvalCommand(
+      ws2.argv(["--json"]),
+      { out: () => {}, err: (s) => err2.push(s) },
+      ws2.env,
+      "run",
+      { preflightSelftest: mockOkSelftest, preflightFetch: sharedMock.fetchImpl, reusePreflightLease: true },
+    );
+    expect(exit2).toBe(2);
+    const state2 = readItem(ws2.recordPath, "receipt-fail-shared");
+    expect(state2.open).toBeNull();
+    expect(state2.committed_micros).toBeGreaterThan(0);
+    const run2 = JSON.parse(readFileSync(join(ws2.outDir, "run.json"), "utf8"));
+    expect(run2.recovery).toBeNull();
+    expect(run2.ended.committed).toBe(state2.committed_micros);
+    const errJson2 = JSON.parse(readFileSync(join(ws2.outDir, "error.json"), "utf8"));
+    expect(validateErrorRecord(errJson2)).toBe(true);
+    expect(errJson2.code).toBe("E_INTERNAL");
+    expect(errJson2.message).not.toMatch(/nothing was spent/i);
+    expect(errJson2.side_effects).toContain("$" + (state2.committed_micros / 1e6).toFixed(6));
+    expect(err2.join("\n")).not.toMatch(/nothing was spent/i);
+  });
+});

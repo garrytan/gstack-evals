@@ -50,8 +50,9 @@
 //   line gets one metered retry on the same slot; if that fails too the judgment is dropped (incomplete:judge_format),
 //   counted in judge_format_drops, and the redacted start of each reply is kept under <out>/diagnostics/, which no
 //   mirror copies.
+import { dlopen, FFIType } from "bun:ffi";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, posix, relative, resolve, sep } from "node:path";
 import { calibrationProbes, judgeCalibration, sentinelFor, withSentinel, type CalibrationFailure, type ProbeRun } from "../../adapters/calibration.ts";
@@ -186,19 +187,219 @@ export interface JournalEntry {
 export const cellId = (c: Cell): string => JSON.stringify([c.model, c.arm, c.task, c.round, c.trial]);
 const cellName = (c: Cell): string => c.model + " " + c.arm + " " + c.task + " round " + c.round + " trial " + c.trial;
 
-/** The journal of finished sessions a run keeps in its out directory. */
-export function readJournal(out: string): Map<string, JournalEntry> {
+/** Raised when a terminated non-empty line in cells.ndjson is not valid UTF-8, not valid JSON, or not a valid skill-eval journal entry. */
+export class JournalCorruptError extends Error {
+  readonly code = "E_JOURNAL_CORRUPT" as const;
+  readonly file: string;
+  readonly line: number;
+
+  constructor(file: string, line: number, reason: "utf8" | "json" | "shape") {
+    const detail = reason === "utf8"
+      ? "is not valid UTF-8"
+      : reason === "json"
+        ? "is not valid JSON"
+        : "is not a valid skill-eval journal entry";
+    super("E_JOURNAL_CORRUPT: " + file + " line " + line + " " + detail + "\n  fix: inspect the named line in cells.ndjson, restore it from backup, or start a new run in a new --out");
+    this.name = "JournalCorruptError";
+    this.file = file;
+    this.line = line;
+  }
+}
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+}
+
+function isStringArray(v: unknown): boolean {
+  return Array.isArray(v) && v.every((item) => typeof item === "string");
+}
+
+/** Whether a parsed JSON value is a complete reusable skill-eval JournalEntry (cell, key, record, optional delta and judge_key). */
+export function isValidJournalEntry(v: unknown): v is JournalEntry {
+  if (!isPlainObject(v)) return false;
+  const cell = v.cell;
+  if (!isPlainObject(cell)) return false;
+  if (
+    typeof cell.model !== "string" ||
+    typeof cell.arm !== "string" ||
+    typeof cell.task !== "string" ||
+    (cell.round !== 1 && cell.round !== 2) ||
+    typeof cell.trial !== "number" ||
+    !Number.isInteger(cell.trial) ||
+    cell.trial < 0
+  ) {
+    return false;
+  }
+  const key = v.key;
+  if (!isPlainObject(key) || typeof key.sha256 !== "string" || !isPlainObject(key.parts)) return false;
+  const rec = v.record;
+  if (!isPlainObject(rec)) return false;
+  const term = rec.termination;
+  if (!isPlainObject(term) || typeof term.kind !== "string") return false;
+  if (v.delta !== undefined && v.delta !== null) {
+    if (!isPlainObject(v.delta) || !isStringArray(v.delta.added) || !isStringArray(v.delta.changed) || !isStringArray(v.delta.deleted)) {
+      return false;
+    }
+  }
+  if (v.judge_key !== undefined && v.judge_key !== null && typeof v.judge_key !== "string") {
+    return false;
+  }
+  return true;
+}
+
+const UTF8_FATAL = new TextDecoder("utf-8", { fatal: true });
+
+type ParsedJournalLine =
+  | { kind: "blank" }
+  | { kind: "ok"; entry: JournalEntry }
+  | { kind: "invalid"; reason: "utf8" | "json" | "shape" };
+
+function parseJournalLineBytes(lineBytes: Uint8Array): ParsedJournalLine {
+  let text: string;
+  try {
+    text = UTF8_FATAL.decode(lineBytes);
+  } catch {
+    return { kind: "invalid", reason: "utf8" };
+  }
+  if (!text.trim()) return { kind: "blank" };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { kind: "invalid", reason: "json" };
+  }
+  if (!isValidJournalEntry(parsed)) return { kind: "invalid", reason: "shape" };
+  return { kind: "ok", entry: parsed };
+}
+
+let journalLibc: { symbols: { flock: (fd: number, operation: number) => number } } | null = null;
+const JOURNAL_LOCK_EX = 2;
+
+function lockJournalFd(fd: number, file: string): void {
+  journalLibc ??= dlopen(process.platform === "darwin" ? "libc.dylib" : "libc.so.6", {
+    flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
+  });
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (journalLibc.symbols.flock(fd, JOURNAL_LOCK_EX) === 0) return;
+  }
+  throw new Error("E_INTERNAL: could not acquire exclusive lock on skill-eval journal " + file);
+}
+
+export interface SkillJournalRead {
+  entries: JournalEntry[];
+  /** Non-null when the final non-empty line lacked a trailing newline (either valid JSON or a torn partial tail). */
+  unterminated: { line: number; valid: boolean } | null;
+}
+
+/**
+ * Reads every entry of a skill-eval journal (cells.ndjson) in order. Terminated non-empty lines that are not valid
+ * UTF-8, valid JSON, or a valid skill-eval journal entry throw E_JOURNAL_CORRUPT naming the 1-based line number
+ * without quoting raw line text. Only an unterminated final line (missing trailing newline) is tolerated and visibly
+ * reported.
+ */
+export function readJournalEntries(
+  out: string,
+  onWarning: (line: string) => void = console.error,
+): SkillJournalRead {
   const file = join(out, "cells.ndjson");
-  const map = new Map<string, JournalEntry>();
-  if (!existsSync(file)) return map;
-  for (const line of readFileSync(file, "utf8").split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      const e = JSON.parse(line) as JournalEntry;
-      map.set(cellId(e.cell), e);
-    } catch {
+  if (!existsSync(file)) return { entries: [], unterminated: null };
+  const raw = readFileSync(file);
+  if (!raw.length) return { entries: [], unterminated: null };
+  const entries: JournalEntry[] = [];
+  let unterminated: { line: number; valid: boolean } | null = null;
+  let lineStart = 0;
+  let lineNumber = 0;
+  while (lineStart < raw.length) {
+    const nl = raw.indexOf(0x0a, lineStart);
+    const terminated = nl !== -1;
+    const lineEnd = terminated ? nl : raw.length;
+    lineNumber++;
+    const lineBytes = raw.subarray(lineStart, lineEnd);
+    lineStart = terminated ? nl + 1 : raw.length;
+
+    const parsed = parseJournalLineBytes(lineBytes);
+    if (parsed.kind === "blank") continue;
+    if (parsed.kind === "ok") {
+      entries.push(parsed.entry);
+      if (!terminated) {
+        unterminated = { line: lineNumber, valid: true };
+        onWarning("cells.ndjson warning: " + file + " line " + lineNumber + " is missing a trailing newline; its entry is preserved and the next append will start on a new line");
+      }
       continue;
     }
+    if (!terminated && (parsed.reason === "utf8" || parsed.reason === "json")) {
+      unterminated = { line: lineNumber, valid: false };
+      onWarning("cells.ndjson warning: " + file + " line " + lineNumber + " is an unterminated torn final line and was ignored; completed prior cells are preserved");
+      continue;
+    }
+    throw new JournalCorruptError(file, lineNumber, parsed.reason);
+  }
+  return { entries, unterminated };
+}
+
+/**
+ * Appends one entry to cells.ndjson under an exclusive flock on the journal file descriptor. If the existing file does
+ * not end with a newline, a valid unterminated final entry (or trailing whitespace) is preserved behind a leading
+ * newline separator, while an unparseable torn final line is truncated at its byte offset and reported so subsequent
+ * reads and resumes stay valid.
+ */
+export function appendJournal(file: string, entry: JournalEntry, log?: (line: string) => void): void {
+  const line = JSON.stringify(entry) + "\n";
+  mkdirSync(dirname(file), { recursive: true });
+  const fd = openSync(file, "a+");
+  try {
+    lockJournalFd(fd, file);
+    let prefix = "";
+    const { size } = fstatSync(fd);
+    if (size > 0) {
+      const last = Buffer.alloc(1);
+      if (readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a) {
+        const buf = Buffer.alloc(size);
+        let read = 0;
+        while (read < size) {
+          const n = readSync(fd, buf, read, size - read, read);
+          if (n <= 0) break;
+          read += n;
+        }
+        const slice = buf.subarray(0, read);
+        if (slice.length > 0 && slice[slice.length - 1] !== 0x0a) {
+          const lastNl = slice.lastIndexOf(0x0a);
+          const tailStart = lastNl === -1 ? 0 : lastNl + 1;
+          const tailBytes = slice.subarray(tailStart);
+          const parsedTail = parseJournalLineBytes(tailBytes);
+          if (parsedTail.kind === "blank" || parsedTail.kind === "ok") {
+            prefix = "\n";
+          } else {
+            let lineNumber = 1;
+            for (let i = 0; i < tailStart; i++) {
+              if (slice[i] === 0x0a) lineNumber++;
+            }
+            if (parsedTail.reason === "shape") {
+              throw new JournalCorruptError(file, lineNumber, "shape");
+            }
+            ftruncateSync(fd, tailStart);
+            log?.("cells.ndjson warning: " + file + " line " + lineNumber + " had an unterminated torn final line; truncated the incomplete tail before appending the next entry");
+          }
+        }
+      }
+    }
+    const payload = Buffer.from(prefix + line, "utf8");
+    for (let written = 0; written < payload.length; ) {
+      const n = writeSync(fd, payload, written, payload.length - written);
+      if (n <= 0) throw new Error("E_INTERNAL: short write appending to " + file);
+      written += n;
+    }
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** The journal of finished sessions a run keeps in its out directory. */
+export function readJournal(out: string, onWarning: (line: string) => void = console.error): Map<string, JournalEntry> {
+  const map = new Map<string, JournalEntry>();
+  for (const e of readJournalEntries(out, onWarning).entries) {
+    map.set(cellId(e.cell), e);
   }
   return map;
 }
@@ -669,7 +870,7 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
           file(c.task, reused.record);
           // The session's trial.json follows the new judgment, as the journal line below does, so the two never disagree.
           saveRecord(dir, reused.record);
-          if (reused.record.judge !== null) appendFileSync(journal, JSON.stringify({ ...reused, judge_key: judgeKeyOf(c.task.id) } satisfies JournalEntry) + "\n");
+          if (reused.record.judge !== null) appendJournal(journal, { ...reused, judge_key: judgeKeyOf(c.task.id) }, log);
           return reused.record;
         }
         const run = await session({ host: o.host, model: c.cell.model, arm: c.arm, round: r, trial, task: byId.get(c.task.id)!, ...(o.entries[c.task.id] ? { entry: o.entries[c.task.id] } : {}), interactive: c.task.interactive, sandbox: rig.sandbox(c.arm.name, false, c.cell.model), allowance: allowance(c.cell.model), watchSkill: false, dir, tasksDir: o.tasksDir });
@@ -681,7 +882,7 @@ export async function runOnHost(o: HostRunInput, rig: HostRig, log: (line: strin
         progress = recordSession(progress, cellName(c.cell), counted, wall / 1000 / (records.length + 1), o.parallel);
         writeProgress(o.out, progress);
         const unjudged = judges(c.task) && run.record.termination.kind === "completed" && run.record.judge === null;
-        if (run.record.termination.kind !== "cap_stop" && !unjudged) appendFileSync(journal, JSON.stringify({ cell: c.cell, key: keyOf(c.cell.model, c.arm, byId.get(c.task.id)!), record: run.record, delta, judge_key: judges(c.task) ? judgeKeyOf(c.task.id) : null } satisfies JournalEntry) + "\n");
+        if (run.record.termination.kind !== "cap_stop" && !unjudged) appendJournal(journal, { cell: c.cell, key: keyOf(c.cell.model, c.arm, byId.get(c.task.id)!), record: run.record, delta, judge_key: judges(c.task) ? judgeKeyOf(c.task.id) : null }, log);
         return run.record;
       });
       records.push(...runs);
