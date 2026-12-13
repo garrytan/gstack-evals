@@ -120,9 +120,12 @@ export function weeklyPreflightSpec(item: string): {
 /** Path to a weekly part work directory's durable preflight JSONL ledger. */
 export const preflightLedgerPathForWork = (work: string) => join(work, "preflight", "ledger.jsonl");
 
-/** Non-approval preflight reserve/settle rows recorded for a weekly work directory, for guardWork spend accounting. */
-export function preflightLedgerRows(work: string, item: string): Row[] {
-  const path = preflightLedgerPathForWork(work);
+/** Path to the durable sibling preflight JSONL ledger beside an item ledger (used when no --work is passed). */
+export const preflightSiblingLedgerPath = (itemLedgerPath: string) =>
+  join(dirname(itemLedgerPath), basename(itemLedgerPath, ".jsonl") + ".preflight.jsonl");
+
+/** Non-approval preflight reserve/settle rows recorded in a specific preflight JSONL ledger file. */
+export function preflightLedgerRowsForFile(path: string, item: string): Row[] {
   if (!existsSync(path)) return [];
   const rows = readRows(path);
   const approval = rows.findLast((r) => r.kind === "approval");
@@ -130,6 +133,11 @@ export function preflightLedgerRows(work: string, item: string): Row[] {
     throw new Error("E_USAGE preflight ledger " + path + " belongs to " + approval.item + ", not " + item);
   }
   return rows.filter((r) => r.kind === "reserve" || r.kind === "settle");
+}
+
+/** Non-approval preflight reserve/settle rows recorded for a weekly work directory, for guardWork spend accounting. */
+export function preflightLedgerRows(work: string, item: string): Row[] {
+  return preflightLedgerRowsForFile(preflightLedgerPathForWork(work), item);
 }
 
 interface ItemCeiling {
@@ -201,6 +209,7 @@ export class WeeklyPreflightLedger implements ReservationLedger {
     private readonly opts: {
       defaultCapMicros: number;
       itemCeiling: ItemCeiling | null;
+      requireItemLedger?: boolean;
       activeLeaseId: string;
       activeLeaseCapMicros: number;
     },
@@ -251,6 +260,9 @@ export class WeeklyPreflightLedger implements ReservationLedger {
   async reserve(request: { idempotency_key: string; lease_id: string; cell: CellAttempt; max_micros: number }): Promise<LedgerReply> {
     if (!isNonNegInt(request.max_micros)) {
       return { ok: false, code: "E_INTERNAL", message: "max_micros must be a non-negative integer" };
+    }
+    if (this.opts.requireItemLedger && !this.opts.itemCeiling) {
+      return { ok: false, code: "E_LEDGER_MISSING", message: "weekly preflight requires an approved item ledger for " + this.item };
     }
     const rows = readRows(this.path);
     const prior = rows.find((r) => r.kind === "reserve" && r.idempotency_key === request.idempotency_key);
@@ -508,8 +520,21 @@ export async function enforceWeeklyPreflightGate(item: string, opts: WeeklyPrefl
     throw new Error("E_USAGE preflightCapMicros must be a non-negative integer");
   }
 
+  const providerEnvKey: Record<string, string> = {
+    anthropic: "ANTHROPIC_API_KEY",
+    openai: "OPENAI_API_KEY",
+    openrouter: "OPENROUTER_API_KEY",
+    gemini: "GEMINI_API_KEY",
+  };
+  const activeProviders = opts.preflightTargets
+    ? [...new Set(opts.preflightTargets.map((t) => t.provider))]
+    : spec.providers;
+  const hasAnyProviderKey = activeProviders.some((p) => {
+    const k = providerEnvKey[p];
+    return Boolean(k && env[k]?.trim());
+  });
   const itemLedgerPath = resolveItemLedgerPath(item, work, env, opts.itemLedger);
-  if (opts.requireItemLedger && !itemLedgerPath && !opts.preflightLedger) {
+  if (opts.requireItemLedger && !itemLedgerPath && hasAnyProviderKey) {
     throw new Error(
       "E_LEDGER_MISSING weekly preflight requires an approved item ledger (set LEDGER, WEEKLY_LEDGERS, or host/ledger.jsonl) before live provider checks",
     );
@@ -534,7 +559,7 @@ export async function enforceWeeklyPreflightGate(item: string, opts: WeeklyPrefl
   } else if (itemLedgerPath) {
     const stem = basename(itemLedgerPath, ".jsonl");
     const dir = dirname(itemLedgerPath);
-    pfLedgerPath = join(dir, stem + ".preflight.jsonl");
+    pfLedgerPath = preflightSiblingLedgerPath(itemLedgerPath);
     journalPath = opts.preflightJournal ? resolve(opts.preflightJournal) : join(dir, stem + ".preflight.journal.ndjson");
     receiptPath = join(dir, stem + ".preflight.receipt.json");
   } else {
@@ -563,6 +588,7 @@ export async function enforceWeeklyPreflightGate(item: string, opts: WeeklyPrefl
   const pfLedger = new WeeklyPreflightLedger(pfLedgerPath, item, {
     defaultCapMicros,
     itemCeiling,
+    requireItemLedger: opts.requireItemLedger,
     activeLeaseId: leaseId,
     activeLeaseCapMicros,
   });
@@ -571,7 +597,9 @@ export async function enforceWeeklyPreflightGate(item: string, opts: WeeklyPrefl
   try {
     mkdirSync(dirname(pfLedgerPath), { recursive: true });
     mkdirSync(dirname(journalPath), { recursive: true });
-    pfLedger.ensureApproved();
+    if (!opts.requireItemLedger || itemLedgerPath) {
+      pfLedger.ensureApproved();
+    }
     if (existsSync(journalPath)) {
       const priorReconcile = await reconcileJournal(journalPath, pfLedger);
       if (priorReconcile.refused.length > 0) {
@@ -617,7 +645,9 @@ export async function enforceWeeklyPreflightGate(item: string, opts: WeeklyPrefl
     }
 
     if (receiptPath) {
-      const st = pfLedger.status();
+      const st = existsSync(pfLedgerPath)
+        ? pfLedger.status()
+        : { settledMicros: 0, openReservedMicros: 0 };
       const m = report.providers?.metering;
       const receipt: WeeklyPreflightReceipt = {
         kind: "preflight_probe",
@@ -706,7 +736,7 @@ async function runCli(argv: string[]): Promise<number> {
     const workArg = opt("work");
     const pfLedgerArg = opt("preflight-ledger");
     const itemLedgerArg = opt("item-ledger");
-    const requireItemLedger = argv.includes("--require-item-ledger");
+    const requireItemLedger = true;
     if (!workArg && !pfLedgerArg) {
       const resolvedItem = resolveItemLedgerPath(item, undefined, process.env, itemLedgerArg);
       if (!resolvedItem) {

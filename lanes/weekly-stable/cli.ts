@@ -12,6 +12,8 @@ import { readRows, toMicros, type Row } from "../../quick/laneb/runner/ledger.ts
 import {
   enforceWeeklyPreflightGate as runMeteredWeeklyPreflight,
   preflightLedgerRows,
+  preflightLedgerRowsForFile,
+  preflightSiblingLedgerPath,
   WEEKLY_PREFLIGHT_PROBE_ALLOWANCE_MICROS,
   WeeklyPreflightLedger,
   weeklyPreflightSpec,
@@ -358,9 +360,12 @@ function partState(work: string, relaunching?: string) {
   return { item: String(plan.item), parts, finished: parts.map((p) => p.name).filter((n) => n !== relaunching && existsSync(join(work, n + ".result.json"))) };
 }
 const ledgerOf = (work: string, item: string, own?: string) => {
-  const dir = process.env.WEEKLY_LEDGERS ?? "", mirror = join(work, "host/ledger.jsonl");
-  const base = own && existsSync(own) ? readRows(own) : existsSync(mirror) ? readRows(mirror) : dir && existsSync(join(dir, item + ".jsonl")) ? readRows(join(dir, item + ".jsonl")) : [];
-  const pf = preflightLedgerRows(work, item);
+  const dir = process.env.WEEKLY_LEDGERS ?? "", mirror = join(work, "host/ledger.jsonl"), fromDir = dir ? join(dir, item + ".jsonl") : "";
+  const basePath = own && existsSync(own) ? own : existsSync(mirror) ? mirror : fromDir && existsSync(fromDir) ? fromDir : null;
+  const base = basePath ? readRows(basePath) : [];
+  const workPf = preflightLedgerRows(work, item);
+  const sibPf = basePath ? preflightLedgerRowsForFile(preflightSiblingLedgerPath(basePath), item) : [];
+  const pf = [...workPf, ...sibPf];
   if (!pf.length) return base;
   if (!base.length) return [{ ts: pf[0]!.ts, item, kind: "approval" as const, id: "approval", usd_micros: toMicros(capOf(item)) }, ...pf];
   return [...base, ...pf];

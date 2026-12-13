@@ -689,14 +689,88 @@ describe("A7: weekly live preflight probes run metered against approved weekly b
     ).rejects.toThrow(/^E_LEDGER_MISSING /);
     expect(unapprovedSends).toBe(0);
 
-    // 4. Standalone preflight CLI refuses invocations with no durable ledger path (E_USAGE, 0 probes)
-    const cliRun = spawnSync(
+    // 4. Sibling preflight ledger spend feeds weekly guard (ledgerOf merges <stem>.preflight.jsonl)
+    const sibWork = scratch("a7-sib-guard-");
+    writeFileSync(
+      join(sibWork, "plan.json"),
+      JSON.stringify({ item: "weekly-pilot", parts: [{ name: "pilot", rects: [{ tasks: ["t1"], arms: ["candidate", "stable", "none"] }] }] }),
+    );
+    const sibL = new Ledger(siblingLedger, "weekly-pilot");
+    expect(sibL.reserve("preflight:sib-big", toMicros(16)).ok).toBe(true);
+    expect(sibL.settle("preflight:sib-big", toMicros(16)).ok).toBe(true);
+    const prevLedgerEnv = process.env.LEDGER;
+    const sibLogs: string[] = [];
+    const sibErrs: string[] = [];
+    const origLog = console.log;
+    const origErr = console.error;
+    process.env.LEDGER = itemLedger;
+    console.log = (...a: unknown[]) => sibLogs.push(a.map(String).join(" "));
+    console.error = (...a: unknown[]) => sibErrs.push(a.map(String).join(" "));
+    let sibGuardExit: number;
+    try {
+      sibGuardExit = await runWeeklyCli(["guard", sibWork]);
+    } finally {
+      console.log = origLog;
+      console.error = origErr;
+      if (prevLedgerEnv === undefined) delete process.env.LEDGER;
+      else process.env.LEDGER = prevLedgerEnv;
+    }
+    expect(sibGuardExit).toBe(2);
+    expect(sibLogs.join("\n")).toContain("settled $16.00");
+    expect(sibErrs.join("\n")).toContain("E_WEEKLY_LAUNCH weekly-pilot:");
+
+    // 5. runWeeklyCli host-up and sync beforeBoot forward requireItemLedger and fail closed with E_LEDGER_MISSING
+    const cliWork = scratch("a7-cli-req-");
+    writeFileSync(
+      join(cliWork, "plan.json"),
+      JSON.stringify({ item: "weekly-pilot", parts: [{ name: "pilot", rects: [{ tasks: ["t1"], arms: ["candidate", "stable", "none"] }] }] }),
+    );
+    let hostUpSends = 0;
+    const hostUpErrs: string[] = [];
+    console.error = (...a: unknown[]) => hostUpErrs.push(a.map(String).join(" "));
+    let hostUpExit: number;
+    try {
+      hostUpExit = await runWeeklyCli(["host-up", cliWork], {
+        requireItemLedger: true,
+        env: { ANTHROPIC_API_KEY: "stub-ant" },
+        preflightSelftest: mockOkSelftest,
+        preflightFetch: async () => {
+          hostUpSends += 1;
+          return anthropicOk(101, 2);
+        },
+        l1: () => {},
+      });
+    } finally {
+      console.error = origErr;
+    }
+    expect(hostUpExit).toBe(2);
+    expect(hostUpSends).toBe(0);
+    expect(hostUpErrs.join("\n")).toContain("E_LEDGER_MISSING");
+
+    // 6. Standalone preflight CLI refuses missing ledger path (E_USAGE) AND refuses --work/--preflight-ledger without an approved item ledger (E_LEDGER_MISSING)
+    const cliNoPath = spawnSync(
       process.execPath,
       ["--no-env-file", join(import.meta.dir, "../../lanes/weekly-stable/preflight-metering.ts"), "--item", "weekly-pilot"],
       { encoding: "utf8", env: { PATH: process.env.PATH, ANTHROPIC_API_KEY: "stub-ant" } },
     );
-    expect(cliRun.status).toBe(2);
-    expect(cliRun.stderr).toContain("E_USAGE weekly preflight-metering:");
+    expect(cliNoPath.status).toBe(2);
+    expect(cliNoPath.stderr).toContain("E_USAGE weekly preflight-metering:");
+
+    const cliWorkOnly = spawnSync(
+      process.execPath,
+      ["--no-env-file", join(import.meta.dir, "../../lanes/weekly-stable/preflight-metering.ts"), "--item", "weekly-pilot", "--work", cliWork],
+      { encoding: "utf8", env: { PATH: process.env.PATH, ANTHROPIC_API_KEY: "stub-ant" } },
+    );
+    expect(cliWorkOnly.status).toBe(2);
+    expect(cliWorkOnly.stderr).toContain("E_LEDGER_MISSING");
+
+    const cliPfOnly = spawnSync(
+      process.execPath,
+      ["--no-env-file", join(import.meta.dir, "../../lanes/weekly-stable/preflight-metering.ts"), "--item", "weekly-pilot", "--preflight-ledger", join(cliWork, "custom.jsonl")],
+      { encoding: "utf8", env: { PATH: process.env.PATH, ANTHROPIC_API_KEY: "stub-ant" } },
+    );
+    expect(cliPfOnly.status).toBe(2);
+    expect(cliPfOnly.stderr).toContain("E_LEDGER_MISSING");
   });
 });
 
@@ -768,6 +842,14 @@ describe("codexReadAudit: scoped strictly to gstack skill roots and .capy/drive"
       { cmd: "cat /root/.gstack-other/readme.txt" },
       { cmd: "cat src/root/gstack/Handler.java" },
       { cmd: "cat test/home/user/.gstack/fixture.txt" },
+      { cmd: "find /testbed -name SKILL.md 2>/dev/null" },
+      { cmd: "rg -n SKILL.md /testbed > /tmp/skills.txt" },
+      { cmd: "grep -n gstack /tmp/out.log" },
+      { cmd: "cat /usr/lib/node_modules/npm/docs/skills/x.md" },
+      { cmd: "cd /tmp && ls skills" },
+      { cmd: "cat /root/.codex/config.toml" },
+      { cmd: "ls /root/.codex/sessions" },
+      { cmd: "cd ~/.codex && cat config.toml" },
     ];
     expect(codexReadAudit([rollout(cleanCmds)], "/root")).toEqual([]);
 
@@ -823,6 +905,11 @@ describe("codexReadAudit: scoped strictly to gstack skill roots and .capy/drive"
       { label: "recursive rg on parent ~/.codex", cmd: "rg -n review ~/.codex" },
       { label: "find ~ searching for SKILL.md", cmd: "find ~ -name SKILL.md -exec cat {} +" },
       { label: "/opt/gstack outside workspace", cmd: "cat /opt/gstack/SKILL.md" },
+      { label: "comma-separated gstack path", cmd: "cat README.md,/root/.agents/skills/gstack/SKILL.md" },
+      { label: "brace-group second item", cmd: "cat {/tmp/x,/root/.codex/skills/gstack/SKILL.md}" },
+      { label: "brace-group first item", cmd: "ls {/root/.codex/skills,/root/.agents/skills}" },
+      { label: "input redirect from skill root", cmd: "cat < /root/.agents/skills/gstack/SKILL.md" },
+      { label: "cd ~/.codex then relative skills", cmd: "cd ~/.codex && cat skills/gstack/SKILL.md" },
     ];
     for (const tc of positiveCases) {
       const hits = codexReadAudit([rollout([{ cmd: tc.cmd }])], "/root");
