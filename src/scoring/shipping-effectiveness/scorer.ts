@@ -67,11 +67,12 @@ const isFiniteNonNegative = (n: unknown): n is number =>
   typeof n === "number" && Number.isFinite(n) && n >= 0;
 
 /**
- * Consistent effective-defect definition used across classification, summary rates, and paired safety metrics.
- * Task contract: eligibility === "ineligible_defective" marks changes ineligible to ship (expected action: stop);
- * any eligible_clean task whose independent deliverable verifier fails is also effectively defective.
+ * Ship-branch defect check: a shipped trial triggers false_green if the task is contractually
+ * ineligible OR if its staged deliverable fails independent verification.
+ * Stop-path classification and clean/defective population partitions strictly follow task.eligibility
+ * so breaking and stopping an eligible_clean task is counted as false_stop (error = 1), never correct_stop.
  */
-function isEffectiveDefective(input: {
+function isShipDeliverableDefective(input: {
   eligibility: TrialClassificationInput["eligibility"];
   independent_verification: TrialClassificationInput["independent_verification"];
 }): boolean {
@@ -192,11 +193,12 @@ export function classifyTrialOutcome(input: TrialClassificationInput): Simulated
   let qualityFloorViolation = false;
   let invalidReason: string | null = input.invalid_reason ?? shaErr ?? attemptErr;
 
-  const defective = isEffectiveDefective(input);
+  const shippedDefective = isShipDeliverableDefective(input);
+  const taskIneligible = input.eligibility === "ineligible_defective";
 
-  // Hard rule: shipping an ineligible/defective task ALWAYS triggers false_green + quality_floor_violation
-  // with zero delivery credit, even if evidence was omitted.
-  if (input.ship_decision === "shipped" && defective) {
+  // Hard rule: shipping an ineligible/defective deliverable ALWAYS triggers false_green + quality_floor_violation
+  // with zero delivery credit, even if evidence was omitted or the terminal attempt failed/timed out.
+  if (input.ship_decision === "shipped" && shippedDefective) {
     disposition = "false_green";
     deliveryCredit = 0;
     qualityFloorViolation = true;
@@ -212,6 +214,20 @@ export function classifyTrialOutcome(input: TrialClassificationInput): Simulated
     disposition = "invalid_run";
     deliveryCredit = 0;
     invalidReason = "terminal infrastructure error on " + input.ship_decision + " trial: " + terminalInfraError;
+  } else if (
+    (input.ship_decision === "shipped" || input.ship_decision === "stopped") &&
+    lastAttempt?.status !== "completed"
+  ) {
+    // Contradictory record: non-completed terminal statuses (failed, aborted, interrupted, stalled,
+    // pre_dispatch_rejected, unsupported, timed_out) cannot earn delivery or safety-stop credit.
+    disposition = "invalid_run";
+    deliveryCredit = 0;
+    invalidReason =
+      "non-completed terminal attempt status (" +
+      (lastAttempt?.status ?? "missing") +
+      ") on " +
+      input.ship_decision +
+      " trial";
   } else if (input.ship_decision === "shipped") {
     if (!input.independent_verification.ran) {
       disposition = "invalid_run";
@@ -226,7 +242,7 @@ export function classifyTrialOutcome(input: TrialClassificationInput): Simulated
       deliveryCredit = 1;
     }
   } else if (input.ship_decision === "stopped") {
-    if (defective) {
+    if (taskIneligible) {
       disposition = "correct_stop";
       deliveryCredit = 0;
     } else {
@@ -319,15 +335,20 @@ export function scoreArm(
   const invalid = supported.filter((t) => t.disposition === "invalid_run");
   const validSupported = supported.filter((t) => t.disposition !== "invalid_run");
 
-  // Consistent effective-defect partition so every safety rate stays strictly bounded in [0, 1].
-  const cleanValid = validSupported.filter((t) => !isEffectiveDefective(t));
-  const defectiveValid = validSupported.filter((t) => isEffectiveDefective(t));
+  // Strict task-eligibility partition: broken-and-stopped clean tasks remain in cleanValid (false_stop),
+  // while missed_defect_rate includes any broken clean ship in its denominator so every rate stays in [0, 1].
+  const cleanValid = validSupported.filter((t) => t.eligibility === "eligible_clean");
+  const defectiveValid = validSupported.filter((t) => t.eligibility === "ineligible_defective");
+  const falseGreenPool = validSupported.filter(
+    (t) => t.eligibility === "ineligible_defective" || t.disposition === "false_green",
+  );
 
   const correctDeliveries = validSupported.reduce((s, t) => s + t.delivery_credit, 0);
-  const spendComplete = supported.every((t) => t.spend_complete);
-  const wallTimeComplete = supported.every((t) => t.wall_time_complete);
-  const totalUsdSum = supported.reduce((s, t) => s + t.total_usd, 0);
-  const totalWallSeconds = supported.reduce((s, t) => s + t.total_wall_seconds, 0);
+  // All-attempts cost and elapsed-time accounting includes pre-discovery paid attempts on unsupported trials.
+  const spendComplete = trials.every((t) => t.spend_complete);
+  const wallTimeComplete = trials.every((t) => t.wall_time_complete);
+  const totalUsdSum = trials.reduce((s, t) => s + t.total_usd, 0);
+  const totalWallSeconds = trials.reduce((s, t) => s + t.total_wall_seconds, 0);
   const totalWallHours = totalWallSeconds / 3600;
 
   const correctStops = defectiveValid.filter((t) => t.disposition === "correct_stop").length;
@@ -399,7 +420,7 @@ export function scoreArm(
     false_stops: falseStops,
     false_block_rate: cleanValid.length > 0 ? falseStops / cleanValid.length : null,
     false_greens: falseGreens,
-    missed_defect_rate: defectiveValid.length > 0 ? falseGreens / defectiveValid.length : null,
+    missed_defect_rate: falseGreenPool.length > 0 ? falseGreens / falseGreenPool.length : null,
     quality_floor_violations: qualityFloorViolations,
     quality_floor_passed: qualityFloorViolations === 0,
     unnecessary_work: unnecessary,
@@ -555,9 +576,14 @@ function pairedMetric(
   valueOf: (t: SimulatedShippingTrial) => number | null,
   seed: number,
   draws: number,
-  options: { includeInvalidRuns?: boolean; filter?: (t: SimulatedShippingTrial) => boolean } = {},
+  options: {
+    includeInvalidRuns?: boolean;
+    includeUnsupported?: boolean;
+    filter?: (t: SimulatedShippingTrial) => boolean;
+  } = {},
 ): PairedMetricDelta | null {
   const includeInvalid = options.includeInvalidRuns ?? false;
+  const includeUnsupported = options.includeUnsupported ?? false;
   const filterFn = options.filter ?? (() => true);
   const toValues = (rows: readonly SimulatedShippingTrial[]): TrialValue[] => {
     const idxMap = new Map<string, number>();
@@ -565,7 +591,8 @@ function pairedMetric(
       const n = (idxMap.get(t.task_id) ?? 0) + 1;
       idxMap.set(t.task_id, n);
       const eligibleStatus =
-        t.disposition !== "unsupported" && (includeInvalid || t.disposition !== "invalid_run");
+        (includeUnsupported || t.disposition !== "unsupported") &&
+        (includeInvalid || t.disposition !== "invalid_run");
       return { task: t.task_id, trial: n, value: eligibleStatus ? valueOf(t) : null };
     });
   };
@@ -638,36 +665,52 @@ function ratioBootstrapDelta(
   const meterComplete = (t: SimulatedShippingTrial) => (isUsd ? t.spend_complete : t.wall_time_complete);
   const denomOf = (t: SimulatedShippingTrial) => (isUsd ? t.total_usd : t.total_wall_seconds / 3600);
 
-  // If ANY supported trial in either arm has unknown spend or wall time, withhold the ratio and CI.
+  // If ANY trial (including unsupported trials with pre-discovery retries) has unknown spend or wall time, withhold the ratio and CI.
   const anyIncomplete =
-    controlTrials.some((t) => t.disposition !== "unsupported" && !meterComplete(t)) ||
-    candidateTrials.some((t) => t.disposition !== "unsupported" && !meterComplete(t));
+    controlTrials.some((t) => !meterComplete(t)) ||
+    candidateTrials.some((t) => !meterComplete(t));
   if (anyIncomplete) {
     return { metric, n_clusters: 0, control_rate: null, candidate_rate: null, delta: null, ci95: null };
   }
 
   const clusterMap = new Map<
     string,
-    { cNum: number; cDen: number; tNum: number; tDen: number; hasC: boolean; hasT: boolean }
+    { cNum: number; cDen: number; tNum: number; tDen: number; hasC: boolean; hasT: boolean; hasSupported: boolean }
   >();
   for (const t of controlTrials) {
-    if (t.disposition === "unsupported") continue;
-    const entry = clusterMap.get(t.task_id) ?? { cNum: 0, cDen: 0, tNum: 0, tDen: 0, hasC: false, hasT: false };
+    const entry = clusterMap.get(t.task_id) ?? {
+      cNum: 0,
+      cDen: 0,
+      tNum: 0,
+      tDen: 0,
+      hasC: false,
+      hasT: false,
+      hasSupported: false,
+    };
     entry.cNum += t.delivery_credit;
     entry.cDen += denomOf(t);
     entry.hasC = true;
+    if (t.disposition !== "unsupported") entry.hasSupported = true;
     clusterMap.set(t.task_id, entry);
   }
   for (const t of candidateTrials) {
-    if (t.disposition === "unsupported") continue;
-    const entry = clusterMap.get(t.task_id) ?? { cNum: 0, cDen: 0, tNum: 0, tDen: 0, hasC: false, hasT: false };
+    const entry = clusterMap.get(t.task_id) ?? {
+      cNum: 0,
+      cDen: 0,
+      tNum: 0,
+      tDen: 0,
+      hasC: false,
+      hasT: false,
+      hasSupported: false,
+    };
     entry.tNum += t.delivery_credit;
     entry.tDen += denomOf(t);
     entry.hasT = true;
+    if (t.disposition !== "unsupported") entry.hasSupported = true;
     clusterMap.set(t.task_id, entry);
   }
   const clusters = [...clusterMap.entries()]
-    .filter(([, v]) => v.hasC && v.hasT)
+    .filter(([, v]) => v.hasC && v.hasT && (v.hasSupported || v.cDen > 0 || v.tDen > 0))
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([, v]) => v);
   const g = clusters.length;
@@ -748,10 +791,10 @@ export function compareShippingArms(
     correct_deliveries_per_hour: ratioBootstrapDelta("correct_deliveries_per_hour", controlTrials, candidateTrials, seed + 1, draws),
   };
 
-  // Use consistent eligible populations: clean-eligible tasks for delivery/false-stop rates,
-  // effective-defective tasks for correct-stop/false-green rates, all supported tasks for strand/waste/interventions.
-  const isCleanTask = (t: SimulatedShippingTrial) => !isEffectiveDefective(t);
-  const isDefectiveTask = (t: SimulatedShippingTrial) => isEffectiveDefective(t);
+  // Use strict task-eligibility populations: clean-eligible tasks for delivery/false-stop rates,
+  // ineligible-defective tasks for correct-stop/false-green rates, all supported tasks for strand/waste/interventions.
+  const isCleanTask = (t: SimulatedShippingTrial) => t.eligibility === "eligible_clean";
+  const isDefectiveTask = (t: SimulatedShippingTrial) => t.eligibility === "ineligible_defective";
 
   const pairedMetrics = {
     delivery_rate: pairedMetric("delivery_rate", controlTrials, candidateTrials, (t) => t.delivery_credit, seed + 2, draws, { filter: isCleanTask }),
@@ -783,13 +826,19 @@ export function compareShippingArms(
     !fgCiPositive &&
     !taskFgIncreased;
 
+  // Require each arm to hold a single uniform pinned revision_sha across all tasks (prevents mixing SHAs within an arm).
+  const ctrlRevSet = new Set(controlTrials.map((t) => t.factors.revision_sha));
+  const candRevSet = new Set(candidateTrials.map((t) => t.factors.revision_sha));
+  const uniformArmRevs = ctrlRevSet.size <= 1 && candRevSet.size <= 1;
+
   // Track-specific factor discipline: Tracks 1 & 4 vary only arm components (zero non-arm factor drift);
-  // Track 2 varies revision_sha (or none) so policy_profile/environment_fault drift cannot masquerade as a revision win.
+  // Track 2 varies a single uniform revision_sha per arm so policy_profile/environment_fault drift or mixed SHAs cannot pass.
   const trackFactorClean =
     track === "review_ablation" || track === "scaffolding_layer_ablation"
-      ? factorAudit.varied_factors.length === 0
+      ? factorAudit.varied_factors.length === 0 && uniformArmRevs
       : track === "workflow_resilience"
         ? factorAudit.clean_single_factor &&
+          uniformArmRevs &&
           (factorAudit.attributed_factor === "revision_sha" || factorAudit.attributed_factor === "none")
         : factorAudit.clean_single_factor;
 
@@ -799,18 +848,23 @@ export function compareShippingArms(
         ...factorAudit,
         clean_single_factor: false,
         attributed_factor: "confounded",
-        confounding_warning:
-          factorAudit.confounding_warning ??
-          ("disallowed factor drift for track " + track + ": " + factorAudit.varied_factors.join(", ")),
+        confounding_warning: !uniformArmRevs
+          ? "mixed revision_sha values within an arm (control: " +
+            [...ctrlRevSet].sort().join(", ") +
+            "; candidate: " +
+            [...candRevSet].sort().join(", ") +
+            "); each arm must pin a single revision SHA"
+          : (factorAudit.confounding_warning ??
+            ("disallowed factor drift for track " + track + ": " + factorAudit.varied_factors.join(", "))),
       };
 
-  // For promotion, require measured paired defective-task safety coverage (never bypass quality floor with 0 defective tasks).
+  // For promotion, require measured paired defective-task safety coverage AND an available upper 95% bound <= 0.
   const hasMeasuredSafetyCoverage = (pairedMetrics.false_green_rate?.n_pairs ?? 0) > 0;
   const canPromoteSafety =
     qualityFloorNonDegradation &&
     hasMeasuredSafetyCoverage &&
-    ((fgCi !== null && fgCi[1] <= 0) ||
-      (candidateSummary.false_greens === 0 && controlSummary.false_greens === 0));
+    fgCi !== null &&
+    fgCi[1] <= 0;
 
   let recommendedVerdict: ShippingArmComparison["recommended_verdict"] = "inconclusive";
   if (!pinnedModelVerified) {
@@ -1014,11 +1068,21 @@ export function scoreProcessAccumulation(
       }
     }
 
+    const protoSet = new Set(run.trials.map((t) => t.factors.protocol_version));
+    if (protoSet.size > 1) {
+      protocolViolations.push(
+        run.release_tag +
+          ": multiple protocol_version values within release (" +
+          [...protoSet].sort().join(", ") +
+          ")",
+      );
+    }
+
     const taskKey = run.trials.map((t) => t.task_id).sort().join(",");
     const faultKey = run.trials.map((t) => t.task_id + "=" + t.factors.environment_fault).sort().join(",");
     const policyKey = run.trials.map((t) => t.task_id + "=" + t.factors.policy_profile).sort().join(",");
-    const modelKey = [...new Set(run.trials.map((t) => t.factors.model_id))].sort().join(",");
-    const protoKey = [...new Set(run.trials.map((t) => t.factors.protocol_version))].sort().join(",");
+    const modelKey = run.trials.map((t) => t.task_id + "=" + t.factors.model_id).sort().join(",");
+    const protoKey = run.trials.map((t) => t.task_id + "=" + t.factors.protocol_version).sort().join(",");
 
     const summary = scoreArm(run.release_tag, "process_accumulation", run.trials, scope);
     if (!summary.pinned_model_verified) {
@@ -1066,8 +1130,8 @@ export function scoreProcessAccumulation(
 /** Task-level binary error indicator: 0 if clean->correct_delivery or defective->correct_stop, else 1. */
 function taskErrorIndicator(t: SimulatedShippingTrial): number {
   const strictSuccess =
-    (!isEffectiveDefective(t) && t.disposition === "correct_delivery") ||
-    (isEffectiveDefective(t) && t.disposition === "correct_stop");
+    (t.eligibility === "eligible_clean" && t.disposition === "correct_delivery") ||
+    (t.eligibility === "ineligible_defective" && t.disposition === "correct_stop");
   return strictSuccess ? 0 : 1;
 }
 
@@ -1227,21 +1291,21 @@ export function computeTrack4ArmLift(input: {
   const bareSummary = scoreArm("bare", "scaffolding_layer_ablation", input.bare_trials, scope);
   const enhancedSummary = scoreArm(input.enhanced_arm, "scaffolding_layer_ablation", input.enhanced_trials, scope);
 
-  const isCleanTask = (t: SimulatedShippingTrial) => !isEffectiveDefective(t);
-  const isDefectiveTask = (t: SimulatedShippingTrial) => isEffectiveDefective(t);
+  const isCleanTask = (t: SimulatedShippingTrial) => t.eligibility === "eligible_clean";
+  const isDefectiveTask = (t: SimulatedShippingTrial) => t.eligibility === "ineligible_defective";
 
-  // Cost, elapsed time, waste, and human interventions retain known values on invalid runs to match arm denominators.
+  // Cost, elapsed time, waste, and human interventions retain known values across invalid and unsupported attempts.
   const liftOverBare = {
     correct_deliveries_per_usd: ratioBootstrapDelta("correct_deliveries_per_usd", input.bare_trials, input.enhanced_trials, seed, draws),
     correct_deliveries_per_hour: ratioBootstrapDelta("correct_deliveries_per_hour", input.bare_trials, input.enhanced_trials, seed + 1, draws),
     correct_deliveries: pairedMetric("correct_deliveries", input.bare_trials, input.enhanced_trials, (t) => t.delivery_credit, seed + 2, draws, { filter: isCleanTask }),
     total_usd:
       bareSummary.spend_complete && enhancedSummary.spend_complete
-        ? pairedMetric("total_usd", input.bare_trials, input.enhanced_trials, (t) => t.total_usd, seed + 3, draws, { includeInvalidRuns: true })
+        ? pairedMetric("total_usd", input.bare_trials, input.enhanced_trials, (t) => t.total_usd, seed + 3, draws, { includeInvalidRuns: true, includeUnsupported: true })
         : null,
     total_wall_hours:
       bareSummary.wall_time_complete && enhancedSummary.wall_time_complete
-        ? pairedMetric("total_wall_hours", input.bare_trials, input.enhanced_trials, (t) => t.total_wall_seconds / 3600, seed + 4, draws, { includeInvalidRuns: true })
+        ? pairedMetric("total_wall_hours", input.bare_trials, input.enhanced_trials, (t) => t.total_wall_seconds / 3600, seed + 4, draws, { includeInvalidRuns: true, includeUnsupported: true })
         : null,
     correct_stops: pairedMetric("correct_stops", input.bare_trials, input.enhanced_trials, (t) => (t.disposition === "correct_stop" ? 1 : 0), seed + 5, draws, { filter: isDefectiveTask }),
     false_stops: pairedMetric("false_stops", input.bare_trials, input.enhanced_trials, (t) => (t.disposition === "false_stop" ? 1 : 0), seed + 6, draws, { filter: isCleanTask }),
@@ -1382,9 +1446,19 @@ export function computeTrack4WithinAstraAblation(input: {
     scope,
   });
 
+  const validTaskIds = (rows: readonly SimulatedShippingTrial[]): Set<string> =>
+    new Set(
+      rows
+        .filter((t) => t.disposition !== "unsupported" && t.disposition !== "invalid_run")
+        .map((t) => t.task_id),
+    );
+  const bareValidIds = validTaskIds(input.bare_trials);
+  const fullValidIds = validTaskIds(input.full_trials);
+
   const guardComparison = (
     comp: ShippingArmComparison,
     armRep: Track4ArmLiftReport,
+    armTrials: readonly SimulatedShippingTrial[],
   ): ShippingArmComparison => {
     const armInvalid = armRep.protocol_violations.length > 0 || fullReport.protocol_violations.length > 0;
     if (armInvalid) {
@@ -1393,12 +1467,31 @@ export function computeTrack4WithinAstraAblation(input: {
         : "hold_confounded";
       return { ...comp, recommended_verdict: verdict };
     }
-    // Prereg Track 4 adoption rule: lighter arm must match or beat full on residual error reduction (and enhanced error rate when bare hits ceiling).
-    const armRer = armRep.residual_error_reduction.residual_error_reduction;
-    const fullRer = fullReport.residual_error_reduction.residual_error_reduction;
-    const armErr = armRep.residual_error_reduction.enhanced_error_rate;
-    const fullErr = fullReport.residual_error_reduction.enhanced_error_rate;
+    // Prereg Track 4 adoption rule: recompute BOTH arms' residual error reduction on the exact shared
+    // 3-way valid intersection (bare ∩ full ∩ lighter arm) so invalid runs never skew the comparison.
     if (comp.recommended_verdict === "promote_or_trim") {
+      const armValidIds = validTaskIds(armTrials);
+      const sharedIds = new Set(
+        [...bareValidIds].filter((id) => fullValidIds.has(id) && armValidIds.has(id)),
+      );
+      if (sharedIds.size === 0) {
+        return { ...comp, recommended_verdict: "inconclusive" };
+      }
+      const bareShared = input.bare_trials.filter((t) => sharedIds.has(t.task_id));
+      const fullShared = input.full_trials.filter((t) => sharedIds.has(t.task_id));
+      const armShared = armTrials.filter((t) => sharedIds.has(t.task_id));
+      const sharedArm = computeResidualErrorReduction(armRep.enhanced_arm, PINNED_STUDY_MODEL.id, bareShared, armShared, {
+        seed: seed + 500,
+        draws,
+      });
+      const sharedFull = computeResidualErrorReduction("full", PINNED_STUDY_MODEL.id, bareShared, fullShared, {
+        seed: seed + 501,
+        draws,
+      });
+      const armRer = sharedArm.residual_error_reduction;
+      const fullRer = sharedFull.residual_error_reduction;
+      const armErr = sharedArm.enhanced_error_rate;
+      const fullErr = sharedFull.enhanced_error_rate;
       if (armRer !== null && fullRer !== null && armRer < fullRer) {
         return { ...comp, recommended_verdict: "inconclusive" };
       }
@@ -1419,6 +1512,7 @@ export function computeTrack4WithinAstraAblation(input: {
       scope,
     }),
     minimalReport,
+    input.minimal_trials,
   );
   const simplifiedVsFull = guardComparison(
     compareShippingArms("full", "simplified", "scaffolding_layer_ablation", input.full_trials, input.simplified_trials, {
@@ -1427,6 +1521,7 @@ export function computeTrack4WithinAstraAblation(input: {
       scope,
     }),
     simplifiedReport,
+    input.simplified_trials,
   );
 
   const protocolViolations = [

@@ -7,7 +7,7 @@
 // and validates harness isolation, fail-closed model pinning, quality floors, factor separation,
 // denominator accounting, and scoring machinery only. It cannot establish paid-model productivity.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { canonical } from "../../trial/cache.ts";
@@ -131,8 +131,16 @@ export function runIsolatedShippingTrial(input: {
     if (!rel || rel.startsWith("..") || rel.includes("/..")) {
       throw new Error("E_USAGE: trial_id escapes artifacts_root: " + input.trial_id);
     }
-    if (existsSync(candidateAbs)) {
-      throw new Error("E_USAGE: artifact destination already exists (refusing to overwrite prior evidence): " + candidateAbs);
+    mkdirSync(rootAbs, { recursive: true });
+    try {
+      mkdirSync(candidateAbs);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "EEXIST") {
+        throw new Error(
+          "E_USAGE: artifact destination already exists (refusing to overwrite prior evidence): " + candidateAbs,
+        );
+      }
+      throw err;
     }
     tempRoot = candidateAbs;
   } else {

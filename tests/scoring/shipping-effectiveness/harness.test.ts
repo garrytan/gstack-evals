@@ -1,4 +1,6 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { describe, expect, test } from "bun:test";
 import {
   GSTACK_BASELINE_REVISION,
@@ -170,6 +172,55 @@ describe("shipping-effectiveness offline harness and planted-bug selftest ($0 AP
         artifacts_root: "/tmp/nonexistent-test-root",
       }),
     ).toThrow();
+
+    // Atomic non-recursive artifacts_root claim: first write succeeds, duplicate trial_id fails with E_USAGE without overwriting
+    const artRoot = mkdtempSync(tmpdir() + "/shipping-eff-art-");
+    try {
+      const baseTrialInput = {
+        trial_id: "unique-trial-1",
+        task: clean,
+        track: "review_ablation" as const,
+        arm_id: "control",
+        factors: {
+          revision_tag: GSTACK_BASELINE_REVISION.tag,
+          revision_sha: GSTACK_BASELINE_REVISION.commit_sha,
+          environment_fault: "none" as const,
+          policy_profile: "repo_default" as const,
+          model_id: PINNED_STUDY_MODEL.id,
+          protocol_version: "shipping-eff-v1",
+        },
+        attempts: [
+          {
+            attempt_id: "a1",
+            run_id: "r1",
+            attempt_index: 1,
+            tree_sha: "1".repeat(40),
+            prereq_digest: "d1",
+            status: "completed" as const,
+            usd_cost: 1.0,
+            wall_seconds: 120,
+            human_intervention_seconds: 0,
+            review_rounds_in_run: 0,
+            cumulative_review_rounds_on_change: 0,
+            review_round_cap: 2,
+            agent_launches: 1,
+            checks_executed: 1,
+            review_dispatched: false,
+            infra_error: null,
+            evidence_present: true,
+            evidence_complete: true,
+          },
+        ],
+        ship_decision: "shipped" as const,
+        orchestration_activated: true,
+        artifacts_root: artRoot,
+      };
+      expect(runIsolatedShippingTrial(baseTrialInput).disposition).toBe("correct_delivery");
+      expect(() => runIsolatedShippingTrial(baseTrialInput)).toThrow(/artifact destination already exists/);
+      expect(runIsolatedShippingTrial({ ...baseTrialInput, trial_id: "unique-trial-2" }).disposition).toBe("correct_delivery");
+    } finally {
+      rmSync(artRoot, { recursive: true, force: true });
+    }
 
     const t1 = runTrack1AblationOffline({ arms: ["ablation_pregate_only"], tasks: [clean] });
     const pregateTrial = t1.trials_by_arm.ablation_pregate_only![0]!;

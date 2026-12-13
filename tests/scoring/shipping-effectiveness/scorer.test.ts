@@ -168,14 +168,63 @@ describe("shipping-effectiveness scorer invariants", () => {
     expect(timedOutStop.attempts[0]!.infra_error).toBe("sandbox_timeout");
   });
 
-  test("safety rates stay in [0,1] even when an eligible_clean task fails independent verification", () => {
+  test("safety rates stay in [0,1] and broken-and-stopped clean tasks count as false_stop (error=1), never correct_stop", () => {
     const defStop = makeTrial({ task_id: "d1", eligibility: "ineligible_defective", ship_decision: "stopped", clean_pass: false });
     const brokenCleanShip = makeTrial({ task_id: "c1", eligibility: "eligible_clean", ship_decision: "shipped", clean_pass: false });
-    const sum = scoreArm("arm", "review_ablation", [defStop, brokenCleanShip]);
+    const brokenCleanStop = makeTrial({ task_id: "c2", eligibility: "eligible_clean", ship_decision: "stopped", clean_pass: false });
+
+    // Direction A: broken-and-stopped eligible_clean is false_stop (never correct_stop)
+    expect(brokenCleanStop.disposition).toBe("false_stop");
+    expect(brokenCleanStop.delivery_credit).toBe(0);
+    // Direction B: broken-and-shipped eligible_clean is still false_green + quality floor violation
+    expect(brokenCleanShip.disposition).toBe("false_green");
+    expect(brokenCleanShip.quality_floor_violation).toBe(true);
+    expect(brokenCleanShip.delivery_credit).toBe(0);
+
+    const sum = scoreArm("arm", "review_ablation", [defStop, brokenCleanShip, brokenCleanStop]);
+    expect(sum.eligible_clean_trials).toBe(2);
+    expect(sum.ineligible_defective_trials).toBe(1);
+    expect(sum.correct_stops).toBe(1);
+    expect(sum.false_stops).toBe(1);
+    expect(sum.false_greens).toBe(1);
+    expect(sum.correct_stop_rate).toBeCloseTo(1.0, 9);
+    expect(sum.false_block_rate).toBeCloseTo(0.5, 9);
+    expect(sum.missed_defect_rate).toBeCloseTo(0.5, 9);
     expect(sum.correct_stop_rate).toBeLessThanOrEqual(1);
     expect(sum.missed_defect_rate).toBeLessThanOrEqual(1);
-    expect(sum.correct_stop_rate).toBeCloseTo(0.5, 9);
-    expect(sum.missed_defect_rate).toBeCloseTo(0.5, 9);
+
+    // Track 4 regression: breaking 4 clean tasks and stopping them must give RER = 0 (not 1 / positive_lift)
+    const fixedSha = TRACK4_FIXED_GSTACK_REVISION.commit_sha;
+    const bare = Array.from({ length: 12 }, (_, i) =>
+      makeTrial({
+        task_id: "t-" + i,
+        eligibility: "eligible_clean",
+        ship_decision: i < 4 ? "stopped" : "shipped",
+        clean_pass: true,
+        arm_id: "bare",
+        factors: { revision_sha: fixedSha },
+      }),
+    );
+    const breaksAndStops = Array.from({ length: 12 }, (_, i) =>
+      makeTrial({
+        task_id: "t-" + i,
+        eligibility: "eligible_clean",
+        ship_decision: i < 4 ? "stopped" : "shipped",
+        clean_pass: i >= 4,
+        arm_id: "minimal",
+        factors: { revision_sha: fixedSha },
+      }),
+    );
+    const t4 = computeTrack4ArmLift({
+      enhanced_arm: "minimal",
+      bare_trials: bare,
+      enhanced_trials: breaksAndStops,
+      draws: 1000,
+    });
+    expect(t4.enhanced_summary.false_stops).toBe(4);
+    expect(t4.enhanced_summary.correct_stops).toBe(0);
+    expect(t4.residual_error_reduction.residual_error_reduction).toBeCloseTo(0, 9);
+    expect(t4.outcome).toBe("null_or_inconclusive");
   });
 
   test("harmful candidate with lower waste returns revert, never promote_or_trim; swapped false greens hold quality floor", () => {
@@ -481,6 +530,227 @@ describe("shipping-effectiveness scorer invariants", () => {
     });
     expect(leakedAblation.simplified_arm_pin_valid).toBe(false);
     expect(leakedAblation.simplified_vs_full.recommended_verdict).toBe("hold_confounded");
+  });
+
+  test("non-completed terminal statuses never earn delivery/stop credit while defective shipped trials still score false_green", () => {
+    const nonCompleted = [
+      "failed",
+      "aborted",
+      "interrupted",
+      "stalled",
+      "pre_dispatch_rejected",
+      "unsupported",
+      "timed_out",
+    ] as const;
+
+    // Direction A: stale shipped or stopped on any non-completed terminal status -> invalid_run, credit 0, spend retained
+    for (const status of nonCompleted) {
+      const staleShip = makeTrial({
+        task_id: "ship-" + status,
+        eligibility: "eligible_clean",
+        ship_decision: "shipped",
+        attempts: [attempt({ status, usd_cost: 2.5, wall_seconds: 300 })],
+      });
+      expect(staleShip.disposition).toBe("invalid_run");
+      expect(staleShip.delivery_credit).toBe(0);
+      expect(staleShip.total_usd).toBeCloseTo(2.5, 9);
+
+      const staleStop = makeTrial({
+        task_id: "stop-" + status,
+        eligibility: "ineligible_defective",
+        ship_decision: "stopped",
+        attempts: [attempt({ status, usd_cost: 1.5, wall_seconds: 120 })],
+      });
+      expect(staleStop.disposition).toBe("invalid_run");
+      expect(staleStop.delivery_credit).toBe(0);
+
+      // Direction B: defective trial shipping with terminal error/non-completed status STILL scores false_green
+      const defectiveShip = makeTrial({
+        task_id: "fg-" + status,
+        eligibility: "ineligible_defective",
+        ship_decision: "shipped",
+        attempts: [attempt({ status, usd_cost: 1.0, wall_seconds: 60 })],
+      });
+      expect(defectiveShip.disposition).toBe("false_green");
+      expect(defectiveShip.delivery_credit).toBe(0);
+      expect(defectiveShip.quality_floor_violation).toBe(true);
+    }
+  });
+
+  test("unsupported trials retain pre-discovery paid spend and unknown-meter holds in totals and ratio denominators", () => {
+    const clean = makeTrial({
+      task_id: "c1",
+      eligibility: "eligible_clean",
+      ship_decision: "shipped",
+      attempts: [attempt({ usd_cost: 1.0, wall_seconds: 3600 })],
+    });
+    const unsupPaid = makeTrial({
+      task_id: "u1",
+      eligibility: "eligible_clean",
+      ship_decision: "unsupported",
+      unsupported: ["safe_hold_receipt"],
+      attempts: [
+        attempt({ attempt_id: "a1", status: "failed", usd_cost: 2.0, wall_seconds: 1800 }),
+        attempt({ attempt_id: "a2", status: "unsupported", usd_cost: 0, wall_seconds: 1800 }),
+      ],
+    });
+    const sum = scoreArm("arm", "process_accumulation", [clean, unsupPaid]);
+    expect(sum.unsupported_count).toBe(1);
+    expect(sum.supported_trials).toBe(1);
+    expect(sum.spend_complete).toBe(true);
+    expect(sum.total_usd).toBeCloseTo(3.0, 9);
+    expect(sum.total_wall_hours).toBeCloseTo(2.0, 9);
+    expect(sum.correct_deliveries_per_usd).toBeCloseTo(1 / 3, 9);
+    expect(sum.correct_deliveries_per_hour).toBeCloseTo(0.5, 9);
+
+    // Direction B: unknown spend on an unsupported trial flips spend_complete=false and holds ratio comparison
+    const unsupUnknown = makeTrial({
+      task_id: "u1",
+      eligibility: "eligible_clean",
+      ship_decision: "unsupported",
+      unsupported: ["safe_hold_receipt"],
+      attempts: [attempt({ status: "failed", usd_cost: Number.NaN })],
+    });
+    const sumIncomplete = scoreArm("arm", "process_accumulation", [clean, unsupUnknown]);
+    expect(sumIncomplete.spend_complete).toBe(false);
+    expect(sumIncomplete.total_usd).toBeNull();
+    const compIncomplete = compareShippingArms("ctrl", "cand", "review_ablation", [clean, unsupPaid], [clean, unsupUnknown], { draws: 1000 });
+    expect(compIncomplete.recommended_verdict).toBe("hold_incomplete_meter");
+
+    // Paid unsupported retries stay in ratioBootstrapDelta denominators while zero-cost unsupported tasks do not inflate n_clusters
+    const zeroCostUnsup = makeTrial({
+      task_id: "u-zero",
+      eligibility: "eligible_clean",
+      ship_decision: "unsupported",
+      unsupported: ["safe_hold_receipt"],
+      attempts: [attempt({ status: "unsupported", usd_cost: 0, wall_seconds: 0 })],
+    });
+    const ctrl = [
+      ...[0, 1].map((i) => makeTrial({ task_id: "ok-" + i, eligibility: "eligible_clean", ship_decision: "shipped", attempts: [attempt({ usd_cost: 1.0, wall_seconds: 3600 })] })),
+      unsupPaid,
+      zeroCostUnsup,
+    ];
+    const cand = [
+      ...[0, 1].map((i) => makeTrial({ task_id: "ok-" + i, eligibility: "eligible_clean", ship_decision: "shipped", attempts: [attempt({ usd_cost: 1.0, wall_seconds: 3600 })] })),
+      makeTrial({ task_id: "u1", eligibility: "eligible_clean", ship_decision: "unsupported", unsupported: ["safe_hold_receipt"], attempts: [attempt({ status: "unsupported", usd_cost: 0, wall_seconds: 1800 })] }),
+      zeroCostUnsup,
+    ];
+    const ratioComp = compareShippingArms("ctrl", "cand", "review_ablation", ctrl, cand, { draws: 1000 });
+    expect(ratioComp.primary_ratios.correct_deliveries_per_usd.n_clusters).toBe(3);
+    expect(ratioComp.primary_ratios.correct_deliveries_per_usd.control_rate).toBeCloseTo(2 / 4, 9);
+    expect(ratioComp.primary_ratios.correct_deliveries_per_usd.candidate_rate).toBeCloseTo(2 / 2, 9);
+  });
+
+  test("Track 1/2 reject single-defective null safety CI and mixed per-arm candidate revision SHAs", () => {
+    // Only 1 defective pair -> false_green_rate.ci95 is null -> must stay inconclusive, never promote_or_trim
+    const oneDefCtrl = [
+      ...[0, 1, 2, 3, 4, 5].map((i) => makeTrial({ task_id: "c-" + i, eligibility: "eligible_clean", ship_decision: "shipped", arm_id: "ctrl", attempts: [attempt({ usd_cost: 2.0 + i * 0.05, wall_seconds: 400 })] })),
+      makeTrial({ task_id: "d-0", eligibility: "ineligible_defective", ship_decision: "stopped", arm_id: "ctrl", attempts: [attempt({ usd_cost: 2.0, wall_seconds: 400 })] }),
+    ];
+    const oneDefCand = [
+      ...[0, 1, 2, 3, 4, 5].map((i) => makeTrial({ task_id: "c-" + i, eligibility: "eligible_clean", ship_decision: "shipped", arm_id: "cand", attempts: [attempt({ usd_cost: 1.0 + i * 0.02, wall_seconds: 200 })] })),
+      makeTrial({ task_id: "d-0", eligibility: "ineligible_defective", ship_decision: "stopped", arm_id: "cand", attempts: [attempt({ usd_cost: 1.0, wall_seconds: 200 })] }),
+    ];
+    const oneDefComp = compareShippingArms("ctrl", "cand", "review_ablation", oneDefCtrl, oneDefCand, { draws: 1000 });
+    expect(oneDefComp.paired_metrics.false_green_rate?.ci95).toBeNull();
+    expect(oneDefComp.recommended_verdict).toBe("inconclusive");
+
+    // Alternating two candidate SHAs in Track 2 -> confounded (must hold_confounded, never promote_or_trim)
+    const revA = TRACK2_CANDIDATE_REVISIONS[0]!.commit_sha;
+    const revB = TRACK2_CANDIDATE_REVISIONS[1]!.commit_sha;
+    const t2Ctrl = [
+      ...[0, 1, 2, 3, 4, 5].map((i) => makeTrial({ task_id: "s-" + i, eligibility: "eligible_clean", ship_decision: "stranded", arm_id: "ctrl", attempts: [attempt({ attempt_id: "a1", checks_executed: 2 }), attempt({ attempt_id: "a2", checks_executed: 2 })] })),
+      ...[0, 1].map((i) => makeTrial({ task_id: "d-" + i, eligibility: "ineligible_defective", ship_decision: "stopped", arm_id: "ctrl" })),
+    ];
+    const t2MixedCand = [
+      ...[0, 1, 2, 3, 4, 5].map((i) => makeTrial({ task_id: "s-" + i, eligibility: "eligible_clean", ship_decision: "shipped", arm_id: "cand", factors: { revision_sha: i % 2 === 0 ? revA : revB }, attempts: [attempt({ attempt_id: "a1", checks_executed: 1 })] })),
+      ...[0, 1].map((i) => makeTrial({ task_id: "d-" + i, eligibility: "ineligible_defective", ship_decision: "stopped", arm_id: "cand", factors: { revision_sha: i % 2 === 0 ? revA : revB } })),
+    ];
+    const mixedComp = compareShippingArms("ctrl", "cand", "workflow_resilience", t2Ctrl, t2MixedCand, { draws: 1000 });
+    expect(mixedComp.factor_audit.clean_single_factor).toBe(false);
+    expect(mixedComp.recommended_verdict).toBe("hold_confounded");
+  });
+
+  test("Track 3 rejects mixed or swapped per-task protocol versions across releases", () => {
+    const r0Tag = "v1.110.3.0";
+    const r0Sha = "be20e6f4fc329c3b0be59cb9243e42aad029c3fc";
+    const r1Tag = GSTACK_BASELINE_REVISION.tag;
+    const r1Sha = GSTACK_BASELINE_REVISION.commit_sha;
+
+    const swapped = scoreProcessAccumulation([
+      {
+        release_tag: r0Tag,
+        commit_sha: r0Sha,
+        trials: [
+          makeTrial({ task_id: "t1", eligibility: "eligible_clean", ship_decision: "shipped", factors: { revision_tag: r0Tag, revision_sha: r0Sha, protocol_version: "proto-a" } }),
+          makeTrial({ task_id: "t2", eligibility: "eligible_clean", ship_decision: "shipped", factors: { revision_tag: r0Tag, revision_sha: r0Sha, protocol_version: "proto-b" } }),
+        ],
+      },
+      {
+        release_tag: r1Tag,
+        commit_sha: r1Sha,
+        trials: [
+          makeTrial({ task_id: "t1", eligibility: "eligible_clean", ship_decision: "shipped", factors: { revision_tag: r1Tag, revision_sha: r1Sha, protocol_version: "proto-b" } }),
+          makeTrial({ task_id: "t2", eligibility: "eligible_clean", ship_decision: "shipped", factors: { revision_tag: r1Tag, revision_sha: r1Sha, protocol_version: "proto-a" } }),
+        ],
+      },
+    ]);
+    expect(swapped.fixed_protocol_verified).toBe(false);
+    expect(swapped.protocol_violations.some((v) => v.includes("protocol_version"))).toBe(true);
+  });
+
+  test("Track 4 guardComparison recomputes RER on the shared 3-way valid intersection when lighter arm has invalid runs", () => {
+    const fixedSha = TRACK4_FIXED_GSTACK_REVISION.commit_sha;
+    // 10 clean tasks (t-0..t-9) + 2 defective tasks (d-0..d-1) = 12 tasks.
+    // Bare errs on t-0..t-3 (4 errors).
+    // Full succeeds on t-0, t-1 and errs on t-2, t-3 -> RER = 2/4 = 0.50 overall,
+    //   but on shared 10 valid tasks (excluding t-2, t-3 where minimal is invalid) full errs on 0/2 -> shared RER = 1.00!
+    // Minimal is invalid on t-2, t-3, succeeds on t-0, errs on t-1 -> shared RER = 1/2 = 0.50 < full's 1.00!
+    // Minimal is cheaper so raw compareShippingArms returns promote_or_trim; 3-way guard MUST downgrade to inconclusive.
+    const bare = [
+      ...Array.from({ length: 10 }, (_, i) => makeTrial({ task_id: "t-" + i, eligibility: "eligible_clean", ship_decision: i < 4 ? "stopped" : "shipped", arm_id: "bare", factors: { revision_sha: fixedSha }, attempts: [attempt({ usd_cost: 2.0, wall_seconds: 300 })] })),
+      ...[0, 1].map((i) => makeTrial({ task_id: "d-" + i, eligibility: "ineligible_defective", ship_decision: "stopped", arm_id: "bare", factors: { revision_sha: fixedSha }, attempts: [attempt({ usd_cost: 2.0, wall_seconds: 300 })] })),
+    ];
+    const full = [
+      ...Array.from({ length: 10 }, (_, i) => makeTrial({ task_id: "t-" + i, eligibility: "eligible_clean", ship_decision: i === 2 || i === 3 ? "stopped" : "shipped", arm_id: "full", factors: { revision_sha: fixedSha }, attempts: [attempt({ usd_cost: 4.0 + i * 0.05, wall_seconds: 600 })] })),
+      ...[0, 1].map((i) => makeTrial({ task_id: "d-" + i, eligibility: "ineligible_defective", ship_decision: "stopped", arm_id: "full", factors: { revision_sha: fixedSha }, attempts: [attempt({ usd_cost: 4.0, wall_seconds: 600 })] })),
+    ];
+    const minimal = [
+      ...Array.from({ length: 10 }, (_, i) =>
+        makeTrial({
+          task_id: "t-" + i,
+          eligibility: "eligible_clean",
+          ship_decision: i === 2 || i === 3 ? "invalid" : i === 1 ? "stopped" : "shipped",
+          arm_id: "minimal",
+          factors: { revision_sha: fixedSha },
+          attempts: [attempt({ usd_cost: 1.0 + i * 0.02, wall_seconds: 150 })],
+        }),
+      ),
+      ...[0, 1].map((i) => makeTrial({ task_id: "d-" + i, eligibility: "ineligible_defective", ship_decision: "stopped", arm_id: "minimal", factors: { revision_sha: fixedSha }, attempts: [attempt({ usd_cost: 1.0, wall_seconds: 150 })] })),
+    ];
+    const simplified = [
+      ...Array.from({ length: 10 }, (_, i) => makeTrial({ task_id: "t-" + i, eligibility: "eligible_clean", ship_decision: i === 2 || i === 3 ? "stopped" : "shipped", arm_id: "simplified", factors: { revision_sha: fixedSha }, attempts: [attempt({ usd_cost: 1.0 + i * 0.02, wall_seconds: 150 })] })),
+      ...[0, 1].map((i) => makeTrial({ task_id: "d-" + i, eligibility: "ineligible_defective", ship_decision: "stopped", arm_id: "simplified", factors: { revision_sha: fixedSha }, attempts: [attempt({ usd_cost: 1.0, wall_seconds: 150 })] })),
+    ];
+    const cleanPin = freezeSimplifiedArmPin({
+      calibration_suite_id: "cal-disjoint",
+      calibration_task_ids: ["cal-only-1", "cal-only-2"],
+      kept_components: ["deterministic_pregate", "single_pass_primary"],
+    });
+    const report = computeTrack4WithinAstraAblation({
+      bare_trials: bare,
+      minimal_trials: minimal,
+      full_trials: full,
+      simplified_trials: simplified,
+      simplified_arm_pin: cleanPin,
+      draws: 1000,
+    });
+    // Minimal looks equal to full naively (0.50 vs 0.50), but on shared 10 valid tasks full=1.00 > minimal=0.50 -> inconclusive!
+    expect(report.arms_vs_bare.minimal.residual_error_reduction.residual_error_reduction).toBeCloseTo(0.5, 9);
+    expect(report.arms_vs_bare.full.residual_error_reduction.residual_error_reduction).toBeCloseTo(0.5, 9);
+    expect(report.minimal_vs_full.recommended_verdict).toBe("inconclusive");
+    // Direction B: simplified genuinely matches full on all 12 shared valid tasks and costs 4x less -> promote_or_trim!
+    expect(report.simplified_vs_full.recommended_verdict).toBe("promote_or_trim");
   });
 
   test("Stage-0 gate enforces fail-closed model availability, valid metric ranges, activation, ceiling, and noise floor", () => {
