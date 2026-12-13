@@ -339,13 +339,15 @@ export function runShippingEffectivenessSelftest(): ShippingSelftestReport {
     record("track3-unsupported-not-coerced-to-zero", ok, "oldest release separates unsupported_count=" + oldest.summary.unsupported_count + " on pinned gpt-6.3-astra");
   }
 
-  // 9. Holdout manifest refuses embedded task bodies and accepts digest-only manifests
+  // 9. Holdout manifest is strictly opaque digest-only and refuses bodies, task_ids, or ship/stop eligibility labels
   {
     const cleanManifest = buildHoldoutManifest("shipping-holdout-v1", SYNTHETIC_PAIRED_TASKS);
     const okClean = verifyHoldoutManifest(cleanManifest).ok;
-    const leaked = { ...cleanManifest, entries: [{ ...cleanManifest.entries[0]!, baseline_files: { "a.ts": "secret" } }] };
-    const leakedRes = verifyHoldoutManifest(leaked);
-    record("holdout-manifest-body-leak-refused", okClean && !leakedRes.ok, "digest-only manifest passes; embedded baseline_files refused");
+    const leakedBody = { ...cleanManifest, entries: [{ ...cleanManifest.entries[0]!, baseline_files: { "a.ts": "secret" } }] };
+    const leakedLabel = { ...cleanManifest, entries: [{ ...cleanManifest.entries[0]!, eligibility: "eligible_clean" }] };
+    const leakedRes = verifyHoldoutManifest(leakedBody);
+    const labelRes = verifyHoldoutManifest(leakedLabel);
+    record("holdout-manifest-body-leak-refused", okClean && !leakedRes.ok && !labelRes.ok, "opaque digest-only manifest passes; embedded bodies and eligibility labels refused");
   }
 
   // 10. Fail-closed pinned model (openai/gpt-6.3-astra ONLY, zero fallback) enforced across harness, scorer, and secondary grading
@@ -389,14 +391,14 @@ export function runShippingEffectivenessSelftest(): ShippingSelftestReport {
     record("fail-closed-pinned-model-no-fallback", ok, "openai/gpt-6.3-astra pin fails closed on substitute models or unavailability with zero fallback");
   }
 
-  // 11. Stage-0 model pin, ceiling saturation, low activation, and noise > MDD gates fail closed
+  // 11. Stage-0 model pin, availability, ceiling saturation, low activation, and noise > MDD gates fail closed
   {
-    const badModel = evaluateStage0Gate({ model_id: "vendor/other", activation_rate: 0.9, plain_ceiling_rate: 0.5, aa_noise_delta: 0.02, target_mdd: 0.15, selftest_passed: true });
+    const badModel = evaluateStage0Gate({ model_id: "vendor/other", model_available: true, activation_rate: 0.9, plain_ceiling_rate: 0.5, aa_noise_delta: 0.02, target_mdd: 0.15, selftest_passed: true });
     const unavail = evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, model_available: false, activation_rate: 0.9, plain_ceiling_rate: 0.5, aa_noise_delta: 0.02, target_mdd: 0.15, selftest_passed: true });
-    const sat = evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, activation_rate: 0.9, plain_ceiling_rate: 1.0, aa_noise_delta: 0.02, target_mdd: 0.15, selftest_passed: true });
-    const lowAct = evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, activation_rate: 0.25, plain_ceiling_rate: 0.5, aa_noise_delta: 0.02, target_mdd: 0.15, selftest_passed: true });
-    const noisy = evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, activation_rate: 0.8, plain_ceiling_rate: 0.5, aa_noise_delta: 0.25, target_mdd: 0.15, selftest_passed: true });
-    const pass = evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, activation_rate: 0.85, plain_ceiling_rate: 0.55, aa_noise_delta: 0.04, target_mdd: 0.15, selftest_passed: true });
+    const sat = evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, model_available: true, activation_rate: 0.9, plain_ceiling_rate: 1.0, aa_noise_delta: 0.02, target_mdd: 0.15, selftest_passed: true });
+    const lowAct = evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, model_available: true, activation_rate: 0.25, plain_ceiling_rate: 0.5, aa_noise_delta: 0.02, target_mdd: 0.15, selftest_passed: true });
+    const noisy = evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, model_available: true, activation_rate: 0.8, plain_ceiling_rate: 0.5, aa_noise_delta: 0.25, target_mdd: 0.15, selftest_passed: true });
+    const pass = evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, model_available: true, activation_rate: 0.85, plain_ceiling_rate: 0.55, aa_noise_delta: 0.04, target_mdd: 0.15, selftest_passed: true });
     const ok =
       !badModel.passed && badModel.verdict === "MODEL_PIN_VIOLATION" &&
       !unavail.passed && unavail.verdict === "MODEL_UNAVAILABLE_STOP" &&

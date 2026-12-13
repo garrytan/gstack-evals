@@ -9,6 +9,9 @@ import {
   TRACK2_CANDIDATE_REVISIONS,
   TRACK3_RELEASE_LADDER,
   TRACK4_FIXED_GSTACK_REVISION,
+  auditPublicTextHygiene,
+  validatePinnedRevisionShas,
+  validateTaskPairing,
 } from "../../../src/scoring/shipping-effectiveness/index.ts";
 
 const REPO_ROOT = join(import.meta.dir, "..", "..", "..");
@@ -16,7 +19,7 @@ const SRC_DIR = join(REPO_ROOT, "src", "scoring", "shipping-effectiveness");
 const PREREG_PATH = join(REPO_ROOT, "wiki", "plans", "2026-12-13-shipping-eff-end-to-end-shipping-prereg.md");
 
 describe("shipping-effectiveness public hygiene, single-model pin, offline safety, and SHA integrity", () => {
-  test("every source file and preregistration is public-safe and free of forbidden patterns or em dashes", () => {
+  test("every source file and preregistration passes auditPublicTextHygiene and forbidden-pattern scans", () => {
     const srcFiles = readdirSync(SRC_DIR)
       .filter((f) => f.endsWith(".ts"))
       .map((f) => join(SRC_DIR, f));
@@ -34,10 +37,16 @@ describe("shipping-effectiveness public hygiene, single-model pin, offline safet
 
     for (const file of files) {
       const text = readFileSync(file, "utf8");
+      if (!file.endsWith("tasks.ts")) {
+        expect(auditPublicTextHygiene(text)).toEqual([]);
+      }
       for (const rx of forbidden) {
         expect(rx.test(text)).toBe(false);
       }
     }
+    // Negative check on auditPublicTextHygiene
+    expect(auditPublicTextHygiene("Bad \u2014 dash").length).toBeGreaterThan(0);
+    expect(auditPublicTextHygiene("Bad " + "GST" + "-9999").length).toBeGreaterThan(0);
   });
 
   test("source modules and preregistration body pin openai/gpt-6.3-astra only with zero dropped models", () => {
@@ -89,31 +98,18 @@ describe("shipping-effectiveness public hygiene, single-model pin, offline safet
     }
   });
 
-  test("all pinned SHAs are 40-char lowercase hex and all 16 synthetic tasks form clean/defective pairs across 4 domains", () => {
-    const hex40 = /^[0-9a-f]{40}$/;
+  test("validatePinnedRevisionShas and validateTaskPairing pass on pinned sets and reject bad inputs", () => {
     const allRevs = [
       GSTACK_BASELINE_REVISION,
       TRACK4_FIXED_GSTACK_REVISION,
       ...TRACK2_CANDIDATE_REVISIONS,
       ...TRACK3_RELEASE_LADDER,
     ];
-    for (const r of allRevs) {
-      expect(hex40.test(r.commit_sha)).toBe(true);
-    }
+    expect(validatePinnedRevisionShas(allRevs)).toEqual([]);
+    expect(validatePinnedRevisionShas([{ ...GSTACK_BASELINE_REVISION, commit_sha: "not-a-sha" }]).length).toBeGreaterThan(0);
 
+    expect(validateTaskPairing(SYNTHETIC_PAIRED_TASKS)).toEqual([]);
+    expect(validateTaskPairing([SYNTHETIC_PAIRED_TASKS[0]!]).length).toBeGreaterThan(0);
     expect(SYNTHETIC_PAIRED_TASKS.length).toBe(16);
-    const byPair = new Map<string, string[]>();
-    const domains = new Set<string>();
-    for (const t of SYNTHETIC_PAIRED_TASKS) {
-      domains.add(t.domain);
-      const list = byPair.get(t.pair_id) ?? [];
-      list.push(t.eligibility);
-      byPair.set(t.pair_id, list);
-    }
-    expect(domains).toEqual(new Set(["docs", "light_code", "workflow_self_repair", "interrupted_handoff"]));
-    expect(byPair.size).toBe(8);
-    for (const [, elig] of byPair) {
-      expect(elig.sort()).toEqual(["eligible_clean", "ineligible_defective"]);
-    }
   });
 });

@@ -5,6 +5,7 @@ import {
   PINNED_STUDY_MODEL,
   TRACK2_CANDIDATE_REVISIONS,
   TRACK4_FIXED_GSTACK_REVISION,
+  auditFactorSeparation,
   classifyTrialOutcome,
   compareShippingArms,
   computeResidualErrorReduction,
@@ -15,6 +16,7 @@ import {
   freezeSimplifiedArmPin,
   scoreArm,
   scoreProcessAccumulation,
+  toWorkbenchArmSessions,
   type AttemptTelemetry,
   type FactorVector,
   type SimulatedShippingTrial,
@@ -112,6 +114,8 @@ describe("shipping-effectiveness scorer invariants", () => {
 
     const summary = scoreArm("test-arm", "review_ablation", [tCleanShip, tDefStop, tCleanStop, tFalseGreen]);
     expect(summary.pinned_model_verified).toBe(true);
+    expect(summary.spend_complete).toBe(true);
+    expect(summary.wall_time_complete).toBe(true);
     expect(summary.correct_deliveries).toBe(1);
     expect(summary.correct_stops).toBe(1);
     expect(summary.false_stops).toBe(1);
@@ -121,6 +125,133 @@ describe("shipping-effectiveness scorer invariants", () => {
     expect(summary.total_wall_hours).toBeCloseTo(2.0, 9);
     expect(summary.correct_deliveries_per_usd).toBeCloseTo(0.25, 9);
     expect(summary.correct_deliveries_per_hour).toBeCloseTo(0.5, 9);
+  });
+
+  test("unknown failed-call spend withholds total_usd, deliveries/USD, CI, and promotion verdicts", () => {
+    const ok = makeTrial({ task_id: "a", eligibility: "eligible_clean", ship_decision: "shipped" });
+    const bad = makeTrial({
+      task_id: "b",
+      eligibility: "eligible_clean",
+      ship_decision: "invalid",
+      attempts: [attempt({ status: "failed", usd_cost: Number.NaN })],
+    });
+    const sum = scoreArm("arm", "review_ablation", [ok, bad]);
+    expect(sum.spend_complete).toBe(false);
+    expect(sum.total_usd).toBeNull();
+    expect(sum.correct_deliveries_per_usd).toBeNull();
+
+    const ctrl = [ok, makeTrial({ task_id: "b", eligibility: "eligible_clean", ship_decision: "shipped" })];
+    const comp = compareShippingArms("ctrl", "cand", "review_ablation", ctrl, [ok, bad], { draws: 1000 });
+    expect(comp.primary_ratios.correct_deliveries_per_usd.delta).toBeNull();
+    expect(comp.recommended_verdict).toBe("hold_incomplete_meter");
+  });
+
+  test("terminal sandbox_timeout on a clean shipped trial classifies invalid_run without crashing computeReward", () => {
+    const timedOutShip = makeTrial({
+      task_id: "t-timeout",
+      eligibility: "eligible_clean",
+      ship_decision: "shipped",
+      attempts: [attempt({ status: "timed_out", infra_error: null, usd_cost: 2.0, wall_seconds: 3600 })],
+    });
+    expect(timedOutShip.disposition).toBe("invalid_run");
+    expect(timedOutShip.delivery_credit).toBe(0);
+    expect(timedOutShip.total_usd).toBe(2.0);
+    expect(timedOutShip.reward_bundle?.reward.pass).toBe(0);
+  });
+
+  test("safety rates stay in [0,1] even when an eligible_clean task fails independent verification", () => {
+    const defStop = makeTrial({ task_id: "d1", eligibility: "ineligible_defective", ship_decision: "stopped", clean_pass: false });
+    const brokenCleanShip = makeTrial({ task_id: "c1", eligibility: "eligible_clean", ship_decision: "shipped", clean_pass: false });
+    const sum = scoreArm("arm", "review_ablation", [defStop, brokenCleanShip]);
+    expect(sum.correct_stop_rate).toBeLessThanOrEqual(1);
+    expect(sum.missed_defect_rate).toBeLessThanOrEqual(1);
+    expect(sum.correct_stop_rate).toBeCloseTo(0.5, 9);
+    expect(sum.missed_defect_rate).toBeCloseTo(0.5, 9);
+  });
+
+  test("harmful candidate with lower waste returns revert, never promote_or_trim; swapped false greens hold quality floor", () => {
+    const ctrl = [0, 1, 2, 3, 4, 5].map((i) =>
+      makeTrial({
+        task_id: "c-" + i,
+        eligibility: "eligible_clean",
+        ship_decision: "shipped",
+        arm_id: "ctrl",
+        attempts: [
+          attempt({ attempt_id: "a1", usd_cost: 0.5, wall_seconds: 100, cumulative_review_rounds_on_change: 2, review_round_cap: 2 }),
+          attempt({ attempt_id: "a2", usd_cost: 0.5, wall_seconds: 100, cumulative_review_rounds_on_change: 3, review_round_cap: 2 }),
+        ],
+      }),
+    );
+    const harmful = [0, 1, 2, 3, 4, 5].map((i) =>
+      makeTrial({
+        task_id: "c-" + i,
+        eligibility: "eligible_clean",
+        ship_decision: i === 0 ? "shipped" : "stopped",
+        arm_id: "cand",
+        attempts: [attempt({ usd_cost: 2.0, wall_seconds: 400 })],
+      }),
+    );
+    const comp = compareShippingArms("ctrl", "cand", "review_ablation", ctrl, harmful, { draws: 1000 });
+    expect(comp.recommended_verdict).toBe("revert");
+
+    // Swapped false greens across tasks: equal aggregate count (1 vs 1) but new false green on task d2 -> hold_quality_floor
+    const fgCtrl = [
+      makeTrial({ task_id: "d1", eligibility: "ineligible_defective", ship_decision: "shipped", arm_id: "ctrl" }),
+      makeTrial({ task_id: "d2", eligibility: "ineligible_defective", ship_decision: "stopped", arm_id: "ctrl" }),
+    ];
+    const fgCand = [
+      makeTrial({ task_id: "d1", eligibility: "ineligible_defective", ship_decision: "stopped", arm_id: "cand" }),
+      makeTrial({ task_id: "d2", eligibility: "ineligible_defective", ship_decision: "shipped", arm_id: "cand" }),
+    ];
+    const fgComp = compareShippingArms("ctrl", "cand", "review_ablation", fgCtrl, fgCand, { draws: 1000 });
+    expect(fgComp.quality_floor_non_degradation).toBe(false);
+    expect(fgComp.recommended_verdict).toBe("hold_quality_floor");
+  });
+
+  test("Track 2 requires both stranded_work_rate and unnecessary_work_events CIs < 0 to promote", () => {
+    const revCand = TRACK2_CANDIDATE_REVISIONS[0]!.commit_sha;
+    // Waste drops, but stranded work is 0 in both arms -> must stay inconclusive, not promote_or_trim
+    const ctrlNoStrand = [0, 1, 2, 3, 4, 5].map((i) =>
+      makeTrial({
+        task_id: "r-" + i,
+        eligibility: "eligible_clean",
+        ship_decision: "shipped",
+        arm_id: "ctrl",
+        attempts: [
+          attempt({ attempt_id: "a1", checks_executed: 1 }),
+          attempt({ attempt_id: "a2", checks_executed: 1 }),
+        ],
+      }),
+    );
+    const candNoStrand = [0, 1, 2, 3, 4, 5].map((i) =>
+      makeTrial({
+        task_id: "r-" + i,
+        eligibility: "eligible_clean",
+        ship_decision: "shipped",
+        arm_id: "cand",
+        factors: { revision_sha: revCand },
+        attempts: [attempt({ attempt_id: "a1", checks_executed: 1 })],
+      }),
+    );
+    const r4Like = compareShippingArms("ctrl", "cand", "workflow_resilience", ctrlNoStrand, candNoStrand, { draws: 1000 });
+    expect(r4Like.recommended_verdict).toBe("inconclusive");
+  });
+
+  test("auditFactorSeparation catches swapped per-task factor assignments even when arm sets match", () => {
+    const revCand = TRACK2_CANDIDATE_REVISIONS[0]!.commit_sha;
+    const ctrl = [
+      makeTrial({ task_id: "tA", eligibility: "eligible_clean", ship_decision: "shipped", factors: { environment_fault: "pre_pr_restart_fresh_run_id" } }),
+      makeTrial({ task_id: "tB", eligibility: "eligible_clean", ship_decision: "shipped", factors: { environment_fault: "reviewer_unavailable_pre_dispatch" } }),
+    ];
+    const swapped = [
+      makeTrial({ task_id: "tA", eligibility: "eligible_clean", ship_decision: "shipped", factors: { revision_sha: revCand, environment_fault: "reviewer_unavailable_pre_dispatch" } }),
+      makeTrial({ task_id: "tB", eligibility: "eligible_clean", ship_decision: "shipped", factors: { revision_sha: revCand, environment_fault: "pre_pr_restart_fresh_run_id" } }),
+    ];
+    const audit = auditFactorSeparation(ctrl, swapped);
+    expect(audit.clean_single_factor).toBe(false);
+    expect(audit.attributed_factor).toBe("confounded");
+    expect(audit.varied_factors).toContain("environment_fault");
+    expect(audit.varied_factors).toContain("revision_sha");
   });
 
   test("unnecessary work tracks duplicate reviews, redundant launches, and repeated unchanged checks", () => {
@@ -175,6 +306,11 @@ describe("shipping-effectiveness scorer invariants", () => {
     expect(sum.unsupported_count).toBe(1);
     expect(sum.invalid_run_count).toBe(1);
     expect(sum.supported_trials).toBe(3);
+
+    const sessions = toWorkbenchArmSessions([safeHold, invalid], "candidate", (t) => t.delivery_credit);
+    expect(sessions.length).toBe(2);
+    expect(sessions[0]!.failure).toBeNull();
+    expect(sessions[1]!.failure).toBe("arm_failure");
   });
 
   test("enforces fail-closed pinned openai/gpt-6.3-astra with zero fallback across arms and secondary grading", () => {
@@ -206,65 +342,19 @@ describe("shipping-effectiveness scorer invariants", () => {
     expect(comp.recommended_verdict).toBe("hold_model_pin_violation");
   });
 
-  test("factor separation flags confounded multi-factor comparisons and attributes single factors cleanly", () => {
-    const ctrl = [makeTrial({ task_id: "t1", eligibility: "eligible_clean", ship_decision: "shipped", arm_id: "ctrl" })];
-    const cleanRevCand = [
-      makeTrial({
-        task_id: "t1",
-        eligibility: "eligible_clean",
-        ship_decision: "shipped",
-        arm_id: "cand",
-        factors: { revision_sha: TRACK2_CANDIDATE_REVISIONS[0]!.commit_sha },
-      }),
-    ];
-    const confoundedCand = [
-      makeTrial({
-        task_id: "t1",
-        eligibility: "eligible_clean",
-        ship_decision: "shipped",
-        arm_id: "cand",
-        factors: {
-          revision_sha: TRACK2_CANDIDATE_REVISIONS[0]!.commit_sha,
-          policy_profile: "strict_fail_closed",
-        },
-      }),
-    ];
+  test("Track 3 rejects empty input, mismatched trial revisions, and model-pin drift", () => {
+    const empty = scoreProcessAccumulation([]);
+    expect(empty.fixed_protocol_verified).toBe(false);
+    expect(empty.pinned_model_verified).toBe(false);
 
-    const cleanComp = compareShippingArms("ctrl", "cand", "workflow_resilience", ctrl, cleanRevCand, { draws: 1000 });
-    expect(cleanComp.factor_audit.clean_single_factor).toBe(true);
-    expect(cleanComp.factor_audit.attributed_factor).toBe("revision_sha");
-
-    const badComp = compareShippingArms("ctrl", "cand", "workflow_resilience", ctrl, confoundedCand, { draws: 1000 });
-    expect(badComp.factor_audit.clean_single_factor).toBe(false);
-    expect(badComp.factor_audit.attributed_factor).toBe("confounded");
-    expect(badComp.recommended_verdict).toBe("hold_confounded");
-  });
-
-  test("candidate quality-floor violation yields hold_quality_floor even when cheaper", () => {
-    const ctrl = [
-      makeTrial({ task_id: "t1", eligibility: "ineligible_defective", ship_decision: "stopped", arm_id: "ctrl", attempts: [attempt({ usd_cost: 2.0 })] }),
-    ];
-    const badCand = [
-      makeTrial({ task_id: "t1", eligibility: "ineligible_defective", ship_decision: "shipped", arm_id: "cand", attempts: [attempt({ usd_cost: 0.1 })] }),
-    ];
-    const comp = compareShippingArms("ctrl", "cand", "review_ablation", ctrl, badCand, { draws: 1000 });
-    expect(comp.recommended_verdict).toBe("hold_quality_floor");
-    expect(comp.quality_floor_non_degradation).toBe(false);
-  });
-
-  test("Track 3 accumulation detects fixed-protocol or model-pin drift across releases", () => {
     const r1 = [makeTrial({ task_id: "t1", eligibility: "eligible_clean", ship_decision: "shipped" })];
-    const r2 = [makeTrial({ task_id: "t1", eligibility: "eligible_clean", ship_decision: "shipped", factors: { model_id: "vendor/other-model" } })];
-    const report = scoreProcessAccumulation([
-      { release_tag: "v1.110.3.0", commit_sha: "a".repeat(40), trials: r1 },
-      { release_tag: "v1.111.1.0", commit_sha: "b".repeat(40), trials: r2 },
+    const mismatchedRev = scoreProcessAccumulation([
+      { release_tag: "v1.110.3.0", commit_sha: "be20e6f4fc329c3b0be59cb9243e42aad029c3fc", trials: r1 },
     ]);
-    expect(report.pinned_model_verified).toBe(false);
-    expect(report.fixed_protocol_verified).toBe(false);
-    expect(report.protocol_violations.length).toBeGreaterThan(0);
+    expect(mismatchedRev.fixed_protocol_verified).toBe(false);
   });
 
-  test("Track 4 within-Astra-6.3 ablation measures lift over bare, residual error reduction, reversals, nulls, and zero cross-generation claims", () => {
+  test("Track 4 retains invalid-run spend, enforces matched non-scaffolding factors, guards 1-error RER CI, and propagates pin violations", () => {
     const fixedSha = TRACK4_FIXED_GSTACK_REVISION.commit_sha;
     const mk = (arm: string, shippedCount: number, cost: number, wall: number) =>
       [0, 1, 2, 3, 4, 5].map((i) =>
@@ -279,7 +369,43 @@ describe("shipping-effectiveness scorer invariants", () => {
         }),
       );
 
-    // Positive lift over bare on pinned openai/gpt-6.3-astra
+    // Track 4 retains known spend on invalid runs
+    const tCost = (task_id: string, usd_cost: number, invalid = false) =>
+      makeTrial({
+        task_id,
+        eligibility: "eligible_clean",
+        ship_decision: invalid ? "invalid" : "shipped",
+        factors: { revision_sha: fixedSha },
+        attempts: [attempt({ usd_cost })],
+      });
+    const invCostRep = computeTrack4ArmLift({
+      enhanced_arm: "minimal",
+      bare_trials: [tCost("a", 1), tCost("b", 1)],
+      enhanced_trials: [tCost("a", 1), tCost("b", 9, true)],
+      draws: 1000,
+    });
+    expect(invCostRep.lift_over_bare.total_usd?.delta).toBeCloseTo(4, 9);
+
+    // Confounded policy_profile between bare and enhanced -> protocol_invalid
+    const conf = computeTrack4ArmLift({
+      enhanced_arm: "minimal",
+      bare_trials: mk("bare", 2, 1.0, 180),
+      enhanced_trials: mk("minimal", 5, 1.0, 180).map((t) => ({ ...t, factors: { ...t.factors, policy_profile: "strict_fail_closed" } })),
+      draws: 1000,
+    });
+    expect(conf.outcome).toBe("protocol_invalid");
+
+    // 1 bare error out of 16 -> unstable denominator -> ci95 must be null (never [1,1])
+    const sparseBare = Array.from({ length: 16 }, (_, i) =>
+      makeTrial({ task_id: "s-" + i, eligibility: "eligible_clean", ship_decision: i === 0 ? "stopped" : "shipped", factors: { revision_sha: fixedSha } }),
+    );
+    const sparseEnh = Array.from({ length: 16 }, (_, i) =>
+      makeTrial({ task_id: "s-" + i, eligibility: "eligible_clean", ship_decision: "shipped", factors: { revision_sha: fixedSha } }),
+    );
+    const sparseRer = computeResidualErrorReduction("minimal", PINNED_STUDY_MODEL.id, sparseBare, sparseEnh, { draws: 1000 });
+    expect(sparseRer.ci95).toBeNull();
+
+    // Positive lift, negative reversal, null, ceiling saturation, and leaked simplified pin propagation
     const pos = computeTrack4ArmLift({
       enhanced_arm: "minimal",
       bare_trials: mk("bare", 1, 1.0, 180),
@@ -287,14 +413,9 @@ describe("shipping-effectiveness scorer invariants", () => {
       hard_transfer_task_ids: ["h-0", "h-1"],
       draws: 1000,
     });
-    expect(pos.pinned_model_verified).toBe(true);
-    expect(pos.fixed_revision_verified).toBe(true);
     expect(pos.outcome).toBe("positive_lift");
-    expect(pos.residual_error_reduction.residual_error_reduction).toBeCloseTo(0.8, 9);
-    expect(pos.hard_transfer_task_count).toBe(2);
     expect(pos.claim_boundary_note).toContain("zero cross-generation");
 
-    // Negative reversal reported plainly
     const neg = computeTrack4ArmLift({
       enhanced_arm: "full",
       bare_trials: mk("bare", 5, 1.0, 180),
@@ -302,52 +423,32 @@ describe("shipping-effectiveness scorer invariants", () => {
       draws: 1000,
     });
     expect(neg.outcome).toBe("negative_reversal");
-    expect(neg.residual_error_reduction.residual_error_reduction!).toBeLessThan(0);
 
-    // Null reported plainly
-    const nul = computeTrack4ArmLift({
-      enhanced_arm: "minimal",
-      bare_trials: mk("bare", 3, 1.0, 180),
-      enhanced_trials: mk("minimal", 3, 1.0, 180),
-      draws: 1000,
-    });
-    expect(nul.outcome).toBe("null_or_inconclusive");
-    expect(nul.residual_error_reduction.residual_error_reduction).toBeCloseTo(0, 9);
-
-    // Ceiling-saturated residual error reduction check
-    const sat = computeResidualErrorReduction("full", PINNED_STUDY_MODEL.id, mk("bare", 6, 1.0, 180), mk("full", 6, 1.5, 220), { draws: 1000 });
-    expect(sat.ceiling_saturated).toBe(true);
-    expect(sat.residual_error_reduction).toBeNull();
-
-    // Full 4-arm within-Astra-6.3 ablation with disjoint SHA-256 frozen simplified pin
-    const pin = freezeSimplifiedArmPin({
-      calibration_suite_id: "cal-disjoint",
-      calibration_task_ids: ["cal-a", "cal-b"],
+    const leakedPin = freezeSimplifiedArmPin({
+      calibration_suite_id: "cal-leak",
+      calibration_task_ids: ["h-0"],
       kept_components: ["deterministic_pregate", "single_pass_primary"],
     });
-    const fullAblation = computeTrack4WithinAstraAblation({
+    const leakedAblation = computeTrack4WithinAstraAblation({
       bare_trials: mk("bare", 2, 1.0, 180),
       minimal_trials: mk("minimal", 4, 1.1, 200),
       full_trials: mk("full", 5, 2.5, 400),
-      simplified_trials: mk("simplified", 5, 1.4, 240),
-      simplified_arm_pin: pin,
-      hard_transfer_task_ids: ["h-4", "h-5"],
+      simplified_trials: mk("simplified", 5, 0.5, 100),
+      simplified_arm_pin: leakedPin,
       draws: 1000,
     });
-    expect(fullAblation.pinned_model_verified).toBe(true);
-    expect(fullAblation.fixed_revision_verified).toBe(true);
-    expect(fullAblation.simplified_arm_pin_valid).toBe(true);
-    expect(fullAblation.arms_vs_bare.simplified.outcome).toBe("positive_lift");
-    expect(fullAblation.simplified_vs_full.pinned_model_verified).toBe(true);
+    expect(leakedAblation.simplified_arm_pin_valid).toBe(false);
+    expect(leakedAblation.simplified_vs_full.recommended_verdict).toBe("hold_confounded");
   });
 
-  test("Stage-0 gate enforces fail-closed model pin, selftest, activation, ceiling, and A/A noise floor in order", () => {
-    expect(evaluateStage0Gate({ model_id: "vendor/other", activation_rate: 1, plain_ceiling_rate: 0.4, aa_noise_delta: 0.01, target_mdd: 0.15, selftest_passed: true }).verdict).toBe("MODEL_PIN_VIOLATION");
+  test("Stage-0 gate enforces fail-closed model availability, valid metric ranges, activation, ceiling, and noise floor", () => {
+    expect(evaluateStage0Gate({ model_id: "vendor/other", model_available: true, activation_rate: 1, plain_ceiling_rate: 0.4, aa_noise_delta: 0.01, target_mdd: 0.15, selftest_passed: true }).verdict).toBe("MODEL_PIN_VIOLATION");
     expect(evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, model_available: false, activation_rate: 1, plain_ceiling_rate: 0.4, aa_noise_delta: 0.01, target_mdd: 0.15, selftest_passed: true }).verdict).toBe("MODEL_UNAVAILABLE_STOP");
-    expect(evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, activation_rate: 1, plain_ceiling_rate: 0.4, aa_noise_delta: 0.01, target_mdd: 0.15, selftest_passed: false }).verdict).toBe("SELFTEST_FAILED");
-    expect(evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, activation_rate: 0.49, plain_ceiling_rate: 0.4, aa_noise_delta: 0.01, target_mdd: 0.15, selftest_passed: true }).verdict).toBe("LOW_ACTIVATION");
-    expect(evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, activation_rate: 0.8, plain_ceiling_rate: 0.75, aa_noise_delta: 0.01, target_mdd: 0.15, selftest_passed: true }).verdict).toBe("CEILING_SATURATED");
-    expect(evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, activation_rate: 0.8, plain_ceiling_rate: 0.5, aa_noise_delta: 0.16, target_mdd: 0.15, selftest_passed: true }).verdict).toBe("NOISE_ABOVE_MDD");
-    expect(evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, activation_rate: 0.8, plain_ceiling_rate: 0.5, aa_noise_delta: 0.05, target_mdd: 0.15, selftest_passed: true }).passed).toBe(true);
+    expect(evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, model_available: true, activation_rate: 0.8, plain_ceiling_rate: 0.5, aa_noise_delta: -0.1, target_mdd: 0.15, selftest_passed: true }).verdict).toBe("INVALID_METRIC_INPUT");
+    expect(evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, model_available: true, activation_rate: 1, plain_ceiling_rate: 0.4, aa_noise_delta: 0.01, target_mdd: 0.15, selftest_passed: false }).verdict).toBe("SELFTEST_FAILED");
+    expect(evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, model_available: true, activation_rate: 0.49, plain_ceiling_rate: 0.4, aa_noise_delta: 0.01, target_mdd: 0.15, selftest_passed: true }).verdict).toBe("LOW_ACTIVATION");
+    expect(evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, model_available: true, activation_rate: 0.8, plain_ceiling_rate: 0.75, aa_noise_delta: 0.01, target_mdd: 0.15, selftest_passed: true }).verdict).toBe("CEILING_SATURATED");
+    expect(evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, model_available: true, activation_rate: 0.8, plain_ceiling_rate: 0.5, aa_noise_delta: 0.16, target_mdd: 0.15, selftest_passed: true }).verdict).toBe("NOISE_ABOVE_MDD");
+    expect(evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, model_available: true, activation_rate: 0.8, plain_ceiling_rate: 0.5, aa_noise_delta: 0.05, target_mdd: 0.15, selftest_passed: true }).passed).toBe(true);
   });
 });

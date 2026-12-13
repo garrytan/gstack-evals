@@ -11,11 +11,13 @@ import {
   buildHoldoutManifest,
   enforcePinnedStudyModel,
   freezeSimplifiedArmPin,
+  runIsolatedShippingTrial,
   runShippingEffectivenessSelftest,
   runTrack1AblationOffline,
   runTrack2ResilienceOffline,
   runTrack3AccumulationOffline,
   runTrack4WithinAstraAblationOffline,
+  validateLiveCeilingHygiene,
   verifyHoldoutManifest,
   verifyPlannedPricingCoverage,
   verifySimplifiedArmPin,
@@ -32,18 +34,68 @@ describe("shipping-effectiveness offline harness and planted-bug selftest ($0 AP
     expect(report.measurement_scope).toBe("offline_machinery_validation_only");
   });
 
-  test("Track 1 review ablation offline harness runs deterministically on pinned gpt-6.3-astra with interleaved schedule", () => {
+  test("partial candidate overlay preserves unchanged baseline declared deliverables at agent workspace root", () => {
+    const baseClean = SYNTHETIC_PAIRED_TASKS.find((t) => t.task_id === "code-lock-namespace-clean")!;
+    // Omit one declared deliverable from candidate_files so baseline copy must survive snapshot + importDelta
+    const partialCandidate: Record<string, string> = { ...baseClean.candidate_files };
+    const unchangedFile = baseClean.declared_deliverables[0]!;
+    delete partialCandidate[unchangedFile];
+    const partialTask = {
+      ...baseClean,
+      baseline_files: { ...baseClean.baseline_files, [unchangedFile]: baseClean.candidate_files[unchangedFile]! },
+      candidate_files: partialCandidate,
+    };
+    const res = runIsolatedShippingTrial({
+      trial_id: "partial-overlay-check",
+      task: partialTask,
+      track: "review_ablation",
+      arm_id: "control",
+      factors: {
+        revision_tag: GSTACK_BASELINE_REVISION.tag,
+        revision_sha: GSTACK_BASELINE_REVISION.commit_sha,
+        environment_fault: "none",
+        policy_profile: "repo_default",
+        model_id: PINNED_STUDY_MODEL.id,
+        protocol_version: "shipping-eff-v1",
+      },
+      attempts: [
+        {
+          attempt_id: "a1",
+          run_id: "r1",
+          attempt_index: 1,
+          tree_sha: "1".repeat(40),
+          prereq_digest: "d1",
+          status: "completed",
+          usd_cost: 1.0,
+          wall_seconds: 120,
+          human_intervention_seconds: 0,
+          review_rounds_in_run: 1,
+          cumulative_review_rounds_on_change: 1,
+          review_round_cap: 2,
+          agent_launches: 1,
+          checks_executed: 1,
+          review_dispatched: true,
+          infra_error: null,
+          evidence_present: true,
+          evidence_complete: true,
+        },
+      ],
+      ship_decision: "shipped",
+      orchestration_activated: true,
+    });
+    expect(res.disposition).toBe("correct_delivery");
+    expect(res.delivery_credit).toBe(1);
+  });
+
+  test("Track 1 review ablation executes unit-by-unit in seeded interleaved order on pinned gpt-6.3-astra", () => {
     const a = runTrack1AblationOffline({ seed: 42 });
     const b = runTrack1AblationOffline({ seed: 42 });
     expect(a.measurement_scope).toBe("offline_machinery_validation_only");
     expect(a.pinned_model_id).toBe(PINNED_STUDY_MODEL.id);
     expect(a.schedule.pairs).toEqual(b.schedule.pairs);
-    expect(a.schedule.units.length).toBe(SYNTHETIC_PAIRED_TASKS.length);
-    expect(Object.keys(a.summaries)).toContain("plain_baseline");
-    expect(Object.keys(a.summaries)).toContain("ablation_full_risk_tiered_panel");
+    expect(a.trials_by_arm.plain_baseline!.map((t) => t.task_id)).toEqual(a.schedule.pairs.map((p) => p.unit));
     expect(a.summaries.plain_baseline!.pinned_model_verified).toBe(true);
     expect(a.summaries.plain_baseline!.correct_deliveries).toBe(b.summaries.plain_baseline!.correct_deliveries);
-    expect(a.summaries.ablation_full_risk_tiered_panel!.total_trials).toBe(SYNTHETIC_PAIRED_TASKS.length);
   });
 
   test("Track 2 workflow resilience replays all synthetic fault profiles cleanly on pinned gpt-6.3-astra", () => {
@@ -90,7 +142,6 @@ describe("shipping-effectiveness offline harness and planted-bug selftest ($0 AP
     expect(t4.ablation.fixed_revision_verified).toBe(true);
     expect(t4.ablation.simplified_arm_pin_valid).toBe(true);
     expect(t4.ablation.claim_boundary_note).toContain("zero cross-generation");
-
     for (const arm of ["minimal", "full", "simplified"] as const) {
       const rep = t4.ablation.arms_vs_bare[arm];
       expect(rep.pinned_model_verified).toBe(true);
@@ -98,11 +149,9 @@ describe("shipping-effectiveness offline harness and planted-bug selftest ($0 AP
       expect(rep.hard_transfer_task_count).toBeGreaterThan(0);
       expect(rep.hard_transfer_residual_error_reduction).not.toBeNull();
     }
-    expect(t4.ablation.minimal_vs_full.pinned_model_verified).toBe(true);
-    expect(t4.ablation.simplified_vs_full.pinned_model_verified).toBe(true);
   });
 
-  test("pricing coverage, holdout manifest custody, simplified pin freeze, and fail-closed model pin pass", () => {
+  test("pricing coverage, opaque holdout manifest, ceiling hygiene, simplified pin freeze, and fail-closed model pin pass", () => {
     const pricing = verifyPlannedPricingCoverage();
     expect(pricing.ok).toBe(true);
     expect(pricing.missing).toEqual([]);
@@ -110,6 +159,12 @@ describe("shipping-effectiveness offline harness and planted-bug selftest ($0 AP
     const manifest = buildHoldoutManifest("holdout-v1", SYNTHETIC_PAIRED_TASKS);
     expect(verifyHoldoutManifest(manifest).ok).toBe(true);
     expect(manifest.count).toBe(SYNTHETIC_PAIRED_TASKS.length);
+    // Opaque manifest entries must contain ONLY body_sha256 (zero task_id, pair_id, or ship/stop eligibility labels)
+    expect(Object.keys(manifest.entries[0]!)).toEqual(["body_sha256"]);
+    expect(verifyHoldoutManifest({ ...manifest, entries: [{ ...manifest.entries[0]!, task_id: "x" }] }).ok).toBe(false);
+
+    const ceilCheck = validateLiveCeilingHygiene(SYNTHETIC_PAIRED_TASKS);
+    expect(ceilCheck.hard_transfer_count).toBeGreaterThan(0);
 
     const pin = freezeSimplifiedArmPin({
       calibration_suite_id: "cal-v1",

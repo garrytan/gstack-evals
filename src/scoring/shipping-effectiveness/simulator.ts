@@ -91,7 +91,7 @@ function assertPinnedModelOrThrow(options: OfflineSimulationOptions): "openai/gp
     role: "subject",
   });
   if (!check.ok) {
-    throw new Error("E_MODEL_PIN_STOP: " + (check.reason ?? "pinned model check failed"));
+    throw new Error("E_USAGE: " + (check.reason ?? "pinned model check failed"));
   }
   return check.pinned_model_id;
 }
@@ -122,6 +122,9 @@ export function runIsolatedShippingTrial(input: {
     : mkdtempSync(join(tmpdir(), "shipping-eff-trial-"));
   const keepArtifacts = Boolean(input.artifacts_root);
 
+  if (keepArtifacts) {
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
   try {
     const baselineDir = join(tempRoot, "baseline");
     const agentDir = join(tempRoot, "agent");
@@ -129,7 +132,6 @@ export function runIsolatedShippingTrial(input: {
     const stagedDir = join(tempRoot, "staged");
     const rewardDir = join(tempRoot, "reward");
     mkdirSync(baselineDir, { recursive: true });
-    mkdirSync(agentDir, { recursive: true });
     mkdirSync(stagedDir, { recursive: true });
     mkdirSync(rewardDir, { recursive: true });
 
@@ -164,12 +166,15 @@ export function runIsolatedShippingTrial(input: {
       invalid_reason: input.invalid_reason,
     });
 
+    const lastAttempt = preliminary.attempts.at(-1);
+    const normalizedInfra =
+      lastAttempt?.infra_error ?? (lastAttempt?.status === "timed_out" ? "sandbox_timeout" : null);
     const bundle = writeRewardBundle(rewardDir, {
-      pass: preliminary.delivery_credit === 1,
+      pass: preliminary.delivery_credit === 1 && normalizedInfra === null,
       submission_exists: staged.submission_exists,
       build_ok: verification.clean_pass,
       checks: verification.checks,
-      infra_error: preliminary.attempts.at(-1)?.infra_error ?? null,
+      infra_error: normalizedInfra,
       regrade_inputs_sha256: staged.regrade_inputs_sha256,
       staged_artifacts: staged.artifacts,
       task_id: input.task.task_id,
@@ -605,12 +610,16 @@ export function runTrack1AblationOffline(
     tasks.map((t) => t.task_id),
     "track1-seed-" + seed,
   );
+  const taskById = new Map(tasks.map((t) => [t.task_id, t]));
   const trialsByArm: Record<string, SimulatedShippingTrial[]> = {};
+  for (const arm of armSpecs) trialsByArm[arm.arm_id] = [];
   const summaries: Record<string, ArmScoreSummary> = {};
 
-  for (const arm of armSpecs) {
-    const armTrials: SimulatedShippingTrial[] = [];
-    for (const task of tasks) {
+  // Execute unit-by-unit following the seeded interleaved schedule's pair order (alternating arm sweep direction per unit).
+  for (const pair of schedule.pairs) {
+    const task = taskById.get(pair.unit)!;
+    const orderedArms = pair.first === "best" ? armSpecs : [...armSpecs].reverse();
+    for (const arm of orderedArms) {
       const sim = simulateAttemptsAndDecision({
         task,
         revision: GSTACK_BASELINE_REVISION,
@@ -640,10 +649,11 @@ export function runTrack1AblationOffline(
         unsupported_capabilities: sim.unsupported,
         artifacts_root: options.artifacts_root,
       });
-      armTrials.push(trial);
+      trialsByArm[arm.arm_id]!.push(trial);
     }
-    trialsByArm[arm.arm_id] = armTrials;
-    summaries[arm.arm_id] = scoreArm(arm.arm_id, "review_ablation", armTrials, "offline_machinery_validation_only");
+  }
+  for (const arm of armSpecs) {
+    summaries[arm.arm_id] = scoreArm(arm.arm_id, "review_ablation", trialsByArm[arm.arm_id]!, "offline_machinery_validation_only");
   }
 
   const comparisonsVsFull: Record<string, ShippingArmComparison> = {};
@@ -714,7 +724,7 @@ export function runTrack2ResilienceOffline(
         armId,
       });
       return runIsolatedShippingTrial({
-        trial_id: "t2-" + armId + "-" + fault + "-" + task.task_id,
+        trial_id: "t2-" + armId + "-" + rev.commit_sha.slice(0, 8) + "-" + fault + "-" + task.task_id,
         task,
         track: "workflow_resilience",
         arm_id: armId,

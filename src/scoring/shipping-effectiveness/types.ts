@@ -238,6 +238,10 @@ export interface SimulatedShippingTrial {
   total_usd: number;
   total_wall_seconds: number;
   human_intervention_seconds: number;
+  /** False if any attempt had missing/non-finite/negative spend; withholds cost totals & deliveries/USD until reconciled. */
+  spend_complete: boolean;
+  /** False if any attempt had missing/non-finite/negative wall time; withholds wall totals & deliveries/hour until reconciled. */
+  wall_time_complete: boolean;
   reward_bundle?: { reward: RewardJson; grading: GradingJson };
 }
 
@@ -254,10 +258,12 @@ export interface ArmScoreSummary {
   ineligible_defective_trials: number;
   /** Independently verified correct deliveries only; correct stops never enter this numerator. */
   correct_deliveries: number;
-  /** Total USD across ALL attempts (including failed attempts, stalls, retries, timeouts, stopped, held, and stranded runs). */
-  total_usd: number;
-  /** Total elapsed wall hours across ALL attempts (including failed attempts, stalls, retries, timeouts, stopped, held, and stranded runs). */
-  total_wall_hours: number;
+  spend_complete: boolean;
+  wall_time_complete: boolean;
+  /** Total USD across ALL attempts when spend_complete is true; null when any attempt has unknown spend. */
+  total_usd: number | null;
+  /** Total elapsed wall hours across ALL attempts when wall_time_complete is true; null when any attempt has unknown time. */
+  total_wall_hours: number | null;
   correct_deliveries_per_usd: number | null;
   correct_deliveries_per_hour: number | null;
   /** Safety outcomes reported strictly separately from deliveries. */
@@ -333,6 +339,7 @@ export interface ShippingArmComparison {
     correct_stop_rate: PairedMetricDelta | null;
     false_stop_rate: PairedMetricDelta | null;
     false_green_rate: PairedMetricDelta | null;
+    stranded_work_rate: PairedMetricDelta | null;
     unnecessary_work_events: PairedMetricDelta | null;
     human_intervention_seconds: PairedMetricDelta | null;
   };
@@ -342,13 +349,15 @@ export interface ShippingArmComparison {
     | "hold_quality_floor"
     | "hold_confounded"
     | "hold_model_pin_violation"
+    | "hold_incomplete_meter"
     | "inconclusive"
     | "revert";
 }
 
 export interface Stage0GateInput {
   model_id: string;
-  model_available?: boolean;
+  /** Required live 1-call preflight availability result; fails closed when false. */
+  model_available: boolean;
   activation_rate: number;
   plain_ceiling_rate: number;
   aa_noise_delta: number;
@@ -365,6 +374,7 @@ export interface Stage0GateResult {
     | "MODEL_PIN_VIOLATION"
     | "MODEL_UNAVAILABLE_STOP"
     | "SELFTEST_FAILED"
+    | "INVALID_METRIC_INPUT"
     | "LOW_ACTIVATION"
     | "CEILING_SATURATED"
     | "NOISE_ABOVE_MDD";
@@ -376,12 +386,8 @@ export interface Stage0GateResult {
   target_mdd: number;
 }
 
+/** Opaque digest-only holdout record: never discloses task IDs, pair mappings, or ship/stop eligibility labels. */
 export interface HoldoutManifestEntry {
-  task_id: string;
-  pair_id: string;
-  track: EvalTrack;
-  domain: TaskDomain;
-  eligibility: TaskEligibility;
   body_sha256: string;
 }
 

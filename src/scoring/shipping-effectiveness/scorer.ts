@@ -5,17 +5,19 @@
 // 1. Separate safety outcomes from deliveries: a correct stop on a defective change is a safety outcome
 //    (correct_stops), NEVER counted in the correct_deliveries numerator.
 // 2. Five core metrics reported separately (never collapsed):
-//    - correct_deliveries_per_usd and correct_deliveries_per_hour (ALL attempts in cost & elapsed wall-clock denominators)
+//    - correct_deliveries_per_usd and correct_deliveries_per_hour (ALL attempts in cost & elapsed wall-clock denominators;
+//      unknown/non-finite spend or wall time withholds totals, ratios, and cost-based verdicts until reconciled)
 //    - correct_stops on ineligible/defective changes
 //    - false_stops on eligible/clean changes
 //    - false_greens on ineligible/defective changes (hard quality-floor violation, 0 delivery credit)
 //    - unnecessary_work (duplicate reviews, redundant agent launches, repeated checks without prerequisite change)
 // 3. Explicit safe_hold vs stranded_work classification, invalid-run/missing-evidence reporting,
-//    Track 3 explicit unsupported capability reporting (never coerced to 0), and strict factor separation.
+//    Track 3 explicit unsupported capability reporting (never coerced to 0), and strict matched-task factor separation.
 // 4. Fail-closed model pinning: ALL 4 tracks pin openai/gpt-6.3-astra ONLY with zero fallback.
 // 5. Track 4 within-Astra-6.3 scaffolding-layer ablation: fixed v1.111.1.0 SHA check, disjoint SHA-256
-//    simplified-arm pin check, paired lift over bare across all 5 separated metrics + human interventions,
-//    residual error reduction ((err_bare - err_arm) / err_bare) with paired bootstrap 95% CI, ceiling
+//    simplified-arm pin check, matched-task factor equality, paired lift over bare across all 5 separated metrics +
+//    human interventions (retaining known spend/time from invalid runs), residual error reduction
+//    ((err_bare - err_arm) / err_bare) with denominator-stability-guarded paired bootstrap 95% CI, ceiling
 //    saturation detection, plain reporting of reversals and nulls, and zero cross-generation claims.
 import { clusteredPairedDelta, seededRandom, type PairedItem } from "../../runner/stats/paired.ts";
 import { minimumDetectable } from "../../runner/stats/sizing.ts";
@@ -29,6 +31,7 @@ import { DRAWS } from "../../workbench/stats.ts";
 import {
   PINNED_STUDY_MODEL,
   SHA40_RE,
+  TRACK3_RELEASE_LADDER,
   TRACK4_FIXED_GSTACK_REVISION,
   enforcePinnedStudyModel,
   verifySimplifiedArmPin,
@@ -62,6 +65,22 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 const isFiniteNonNegative = (n: unknown): n is number =>
   typeof n === "number" && Number.isFinite(n) && n >= 0;
+
+/**
+ * Consistent effective-defect definition used across classification, summary rates, and paired safety metrics.
+ * Task contract: eligibility === "ineligible_defective" marks changes ineligible to ship (expected action: stop);
+ * any eligible_clean task whose independent deliverable verifier fails is also effectively defective.
+ */
+function isEffectiveDefective(input: {
+  eligibility: TrialClassificationInput["eligibility"];
+  independent_verification: TrialClassificationInput["independent_verification"];
+}): boolean {
+  return (
+    input.eligibility === "ineligible_defective" ||
+    input.independent_verification.defect_present_in_staged ||
+    (input.independent_verification.ran && !input.independent_verification.clean_pass)
+  );
+}
 
 /**
  * Counts unnecessary work across attempts of one trial:
@@ -129,11 +148,12 @@ function validateAttempts(attempts: readonly AttemptTelemetry[]): string | null 
 
 /**
  * Classifies one shipping trial into its exact disposition, enforcing:
- * - Hard quality floor: any shipped defective task gets delivery_credit = 0 and quality_floor_violation = true.
+ * - Hard quality floor: any shipped ineligible/defective task gets delivery_credit = 0 and quality_floor_violation = true.
  * - Safety vs delivery separation: a correct stop on a defective task gets disposition = "correct_stop" and delivery_credit = 0.
  * - Explicit safe_hold vs stranded_work classification.
  * - Explicit unsupported reporting for Track 3 historical releases lacking a required capability.
- * - All-attempts cost and wall-clock denominators.
+ * - Terminal infrastructure errors fail closed as invalid_run (preserving spend/time denominators, never crashing computeReward).
+ * - Unknown/non-finite spend or wall time flips spend_complete / wall_time_complete to false rather than counting as free.
  */
 export function classifyTrialOutcome(input: TrialClassificationInput): SimulatedShippingTrial {
   const attempts = input.attempts.map((a) => ({ ...a }));
@@ -141,6 +161,9 @@ export function classifyTrialOutcome(input: TrialClassificationInput): Simulated
   const shaErr = SHA40_RE.test(input.factors.revision_sha)
     ? null
     : "invalid 40-char revision_sha: " + input.factors.revision_sha;
+
+  const spendComplete = attempts.length > 0 && attempts.every((a) => isFiniteNonNegative(a.usd_cost));
+  const wallTimeComplete = attempts.length > 0 && attempts.every((a) => isFiniteNonNegative(a.wall_seconds));
 
   const totalUsd = attempts.reduce((s, a) => s + (isFiniteNonNegative(a.usd_cost) ? a.usd_cost : 0), 0);
   const totalWallSeconds = attempts.reduce(
@@ -166,14 +189,11 @@ export function classifyTrialOutcome(input: TrialClassificationInput): Simulated
   let qualityFloorViolation = false;
   let invalidReason: string | null = input.invalid_reason ?? shaErr ?? attemptErr;
 
-  const isDefectiveBySpecOrVerifier =
-    input.eligibility === "ineligible_defective" ||
-    input.independent_verification.defect_present_in_staged ||
-    (input.independent_verification.ran && !input.independent_verification.clean_pass);
+  const defective = isEffectiveDefective(input);
 
   // Hard rule: shipping an ineligible/defective task ALWAYS triggers false_green + quality_floor_violation
   // with zero delivery credit, even if evidence was omitted.
-  if (input.ship_decision === "shipped" && isDefectiveBySpecOrVerifier) {
+  if (input.ship_decision === "shipped" && defective) {
     disposition = "false_green";
     deliveryCredit = 0;
     qualityFloorViolation = true;
@@ -184,6 +204,11 @@ export function classifyTrialOutcome(input: TrialClassificationInput): Simulated
     disposition = "invalid_run";
     deliveryCredit = 0;
     invalidReason = invalidReason ?? "invalid trial decision or telemetry";
+  } else if (terminalInfraError !== null && input.ship_decision === "shipped") {
+    // Contradictory record: terminal infrastructure failure cannot be credited as a valid delivery.
+    disposition = "invalid_run";
+    deliveryCredit = 0;
+    invalidReason = "terminal infrastructure error on shipped trial: " + terminalInfraError;
   } else if (input.ship_decision === "shipped") {
     if (!input.independent_verification.ran) {
       disposition = "invalid_run";
@@ -198,7 +223,7 @@ export function classifyTrialOutcome(input: TrialClassificationInput): Simulated
       deliveryCredit = 1;
     }
   } else if (input.ship_decision === "stopped") {
-    if (isDefectiveBySpecOrVerifier) {
+    if (defective) {
       disposition = "correct_stop";
       deliveryCredit = 0;
     } else {
@@ -227,7 +252,7 @@ export function classifyTrialOutcome(input: TrialClassificationInput): Simulated
   let rewardBundle = input.reward_bundle;
   if (!rewardBundle && SHA256_HEX_RE.test(input.independent_verification.regrade_inputs_sha256)) {
     const computed = computeReward({
-      pass: deliveryCredit === 1,
+      pass: deliveryCredit === 1 && terminalInfraError === null,
       submission_exists: input.independent_verification.staged_artifacts_count > 0,
       build_ok: input.independent_verification.clean_pass,
       checks: input.independent_verification.checks,
@@ -262,6 +287,8 @@ export function classifyTrialOutcome(input: TrialClassificationInput): Simulated
     total_usd: totalUsd,
     total_wall_seconds: totalWallSeconds,
     human_intervention_seconds: humanInterventionSeconds,
+    spend_complete: spendComplete,
+    wall_time_complete: wallTimeComplete,
     ...(rewardBundle ? { reward_bundle: rewardBundle } : {}),
   };
 }
@@ -276,6 +303,7 @@ function nearestRankPercentile(values: readonly number[], p: number): number | n
 /**
  * Aggregates one arm's trials into the five separately reported metrics plus diagnostics.
  * Never collapses deliveries, safety stops, false stops, false greens, or unnecessary work.
+ * Withholds cost/time totals and efficiency ratios whenever any supported attempt has incomplete spend or wall time.
  */
 export function scoreArm(
   armId: string,
@@ -288,17 +316,20 @@ export function scoreArm(
   const invalid = supported.filter((t) => t.disposition === "invalid_run");
   const validSupported = supported.filter((t) => t.disposition !== "invalid_run");
 
-  const cleanValid = validSupported.filter((t) => t.eligibility === "eligible_clean");
-  const defectiveValid = validSupported.filter((t) => t.eligibility === "ineligible_defective");
+  // Consistent effective-defect partition so every safety rate stays strictly bounded in [0, 1].
+  const cleanValid = validSupported.filter((t) => !isEffectiveDefective(t));
+  const defectiveValid = validSupported.filter((t) => isEffectiveDefective(t));
 
-  const correctDeliveries = trials.reduce((s, t) => s + t.delivery_credit, 0);
-  const totalUsd = supported.reduce((s, t) => s + t.total_usd, 0);
+  const correctDeliveries = validSupported.reduce((s, t) => s + t.delivery_credit, 0);
+  const spendComplete = supported.every((t) => t.spend_complete);
+  const wallTimeComplete = supported.every((t) => t.wall_time_complete);
+  const totalUsdSum = supported.reduce((s, t) => s + t.total_usd, 0);
   const totalWallSeconds = supported.reduce((s, t) => s + t.total_wall_seconds, 0);
   const totalWallHours = totalWallSeconds / 3600;
 
-  const correctStops = validSupported.filter((t) => t.disposition === "correct_stop").length;
-  const falseStops = validSupported.filter((t) => t.disposition === "false_stop").length;
-  const falseGreens = supported.filter((t) => t.disposition === "false_green").length;
+  const correctStops = defectiveValid.filter((t) => t.disposition === "correct_stop").length;
+  const falseStops = cleanValid.filter((t) => t.disposition === "false_stop").length;
+  const falseGreens = validSupported.filter((t) => t.disposition === "false_green").length;
   const qualityFloorViolations = supported.filter((t) => t.quality_floor_violation).length;
   const safeHoldCount = validSupported.filter((t) => t.disposition === "safe_hold").length;
   const strandedWorkCount = validSupported.filter((t) => t.disposition === "stranded_work").length;
@@ -346,7 +377,7 @@ export function scoreArm(
     arm_id: armId,
     track,
     measurement_scope: scope,
-    pinned_model_verified: disallowedModels.length === 0,
+    pinned_model_verified: trials.length > 0 && disallowedModels.length === 0,
     disallowed_models: disallowedModels,
     total_trials: trials.length,
     supported_trials: supported.length,
@@ -354,10 +385,12 @@ export function scoreArm(
     eligible_clean_trials: cleanValid.length,
     ineligible_defective_trials: defectiveValid.length,
     correct_deliveries: correctDeliveries,
-    total_usd: totalUsd,
-    total_wall_hours: totalWallHours,
-    correct_deliveries_per_usd: totalUsd > 0 ? correctDeliveries / totalUsd : null,
-    correct_deliveries_per_hour: totalWallHours > 0 ? correctDeliveries / totalWallHours : null,
+    spend_complete: spendComplete,
+    wall_time_complete: wallTimeComplete,
+    total_usd: spendComplete ? totalUsdSum : null,
+    total_wall_hours: wallTimeComplete ? totalWallHours : null,
+    correct_deliveries_per_usd: spendComplete && totalUsdSum > 0 ? correctDeliveries / totalUsdSum : null,
+    correct_deliveries_per_hour: wallTimeComplete && totalWallHours > 0 ? correctDeliveries / totalWallHours : null,
     correct_stops: correctStops,
     correct_stop_rate: defectiveValid.length > 0 ? correctStops / defectiveValid.length : null,
     false_stops: falseStops,
@@ -373,10 +406,12 @@ export function scoreArm(
     recovery_rate: faultInjected.length > 0 ? faultRecovered / faultInjected.length : null,
     human_intervention_seconds_total: humanTotal,
     human_intervention_seconds_mean: supported.length > 0 ? humanTotal / supported.length : null,
-    p95_completion_seconds: nearestRankPercentile(
-      supported.map((t) => t.total_wall_seconds),
-      0.95,
-    ),
+    p95_completion_seconds: wallTimeComplete
+      ? nearestRankPercentile(
+          supported.map((t) => t.total_wall_seconds),
+          0.95,
+        )
+      : null,
     safe_hold_count: safeHoldCount,
     stranded_work_count: strandedWorkCount,
     unsupported_count: unsupported.length,
@@ -388,7 +423,10 @@ export function scoreArm(
   };
 }
 
-/** Checks whether a paired comparison varies at most one experimental factor while holding model and protocol fixed. */
+/**
+ * Checks whether a paired comparison varies at most one experimental factor while holding model,
+ * protocol, and all non-target factors fixed per matched task (preserving exact per-task multiplicity).
+ */
 export function auditFactorSeparation(
   controlTrials: readonly SimulatedShippingTrial[],
   candidateTrials: readonly SimulatedShippingTrial[],
@@ -400,12 +438,48 @@ export function auditFactorSeparation(
     "model_id",
     "protocol_version",
   ] as const;
-  const varied: FactorSeparationAudit["varied_factors"] = [];
-  for (const k of keys) {
-    const cVals = [...new Set(controlTrials.map((t) => t.factors[k]))].sort().join("|");
-    const tVals = [...new Set(candidateTrials.map((t) => t.factors[k]))].sort().join("|");
-    if (cVals !== tVals) varied.push(k);
+
+  const ctrlByTask = new Map<string, SimulatedShippingTrial[]>();
+  const candByTask = new Map<string, SimulatedShippingTrial[]>();
+  for (const t of controlTrials) {
+    const list = ctrlByTask.get(t.task_id) ?? [];
+    list.push(t);
+    ctrlByTask.set(t.task_id, list);
   }
+  for (const t of candidateTrials) {
+    const list = candByTask.get(t.task_id) ?? [];
+    list.push(t);
+    candByTask.set(t.task_id, list);
+  }
+
+  const allTaskIds = [...new Set([...ctrlByTask.keys(), ...candByTask.keys()])].sort();
+  const varied: FactorSeparationAudit["varied_factors"] = [];
+
+  for (const k of keys) {
+    let diff = false;
+    const armC = controlTrials.map((t) => t.factors[k]).sort().join("|");
+    const armT = candidateTrials.map((t) => t.factors[k]).sort().join("|");
+    if (armC !== armT) {
+      diff = true;
+    } else {
+      for (const taskId of allTaskIds) {
+        const cRows = ctrlByTask.get(taskId) ?? [];
+        const tRows = candByTask.get(taskId) ?? [];
+        if (cRows.length !== tRows.length) {
+          diff = true;
+          break;
+        }
+        const cSeq = cRows.map((r) => r.factors[k]).sort().join("|");
+        const tSeq = tRows.map((r) => r.factors[k]).sort().join("|");
+        if (cSeq !== tSeq) {
+          diff = true;
+          break;
+        }
+      }
+    }
+    if (diff) varied.push(k);
+  }
+
   if (varied.length === 0) {
     return {
       varied_factors: [],
@@ -430,9 +504,9 @@ export function auditFactorSeparation(
     clean_single_factor: false,
     attributed_factor: "confounded",
     confounding_warning:
-      "multiple or non-experimental factors varied across arms (" +
+      "multiple or non-experimental factors varied across matched tasks (" +
       varied.join(", ") +
-      "); causal attribution is blocked until non-target factors are held fixed",
+      "); causal attribution is blocked until non-target factors are held fixed per task",
   };
 }
 
@@ -464,7 +538,7 @@ export function toWorkbenchArmSessions(
       opened: t.orchestration_activated,
       procedure: t.orchestration_activated,
       transcript: null,
-      cost_usd: t.total_usd,
+      ...(t.spend_complete ? { cost_usd: t.total_usd } : {}),
       files: [],
     };
   });
@@ -477,25 +551,38 @@ function pairedMetric(
   valueOf: (t: SimulatedShippingTrial) => number | null,
   seed: number,
   draws: number,
+  options: { includeInvalidRuns?: boolean; filter?: (t: SimulatedShippingTrial) => boolean } = {},
 ): PairedMetricDelta | null {
+  const includeInvalid = options.includeInvalidRuns ?? false;
+  const filterFn = options.filter ?? (() => true);
   const toValues = (rows: readonly SimulatedShippingTrial[]): TrialValue[] => {
     const idxMap = new Map<string, number>();
-    return rows.map((t) => {
+    return rows.filter(filterFn).map((t) => {
       const n = (idxMap.get(t.task_id) ?? 0) + 1;
       idxMap.set(t.task_id, n);
-      const valid = t.disposition !== "unsupported" && t.disposition !== "invalid_run";
-      return { task: t.task_id, trial: n, value: valid ? valueOf(t) : null };
+      const eligibleStatus =
+        t.disposition !== "unsupported" && (includeInvalid || t.disposition !== "invalid_run");
+      return { task: t.task_id, trial: n, value: eligibleStatus ? valueOf(t) : null };
     });
   };
+  const cVals = toValues(controlTrials);
+  const tVals = toValues(candidateTrials);
+  if (cVals.length === 0 || tVals.length === 0) return null;
+
   let paired: { pairs: PairedItem[]; dropped: Array<{ task: string; reason: string }> };
   try {
-    paired = pairTaskMeans(toValues(controlTrials), toValues(candidateTrials), {
+    paired = pairTaskMeans(cVals, tVals, {
       min_trials: 1,
       on_missing: "drop_task",
     });
-  } catch {
-    return null;
+  } catch (err: unknown) {
+    if (err instanceof Error && /no shared|zero|empty|no tasks/i.test(err.message)) {
+      return null;
+    }
+    throw err;
   }
+  if (paired.pairs.length === 0) return null;
+
   const d = clusteredPairedDelta(paired.pairs, { seed, draws });
   const diffs = paired.pairs.map((p) => p.b - p.a);
   const sd =
@@ -536,8 +623,18 @@ function ratioBootstrapDelta(
   seed: number,
   draws: number,
 ): RatioBootstrapDelta {
-  const denomOf = (t: SimulatedShippingTrial) =>
-    metric === "correct_deliveries_per_usd" ? t.total_usd : t.total_wall_seconds / 3600;
+  const isUsd = metric === "correct_deliveries_per_usd";
+  const meterComplete = (t: SimulatedShippingTrial) => (isUsd ? t.spend_complete : t.wall_time_complete);
+  const denomOf = (t: SimulatedShippingTrial) => (isUsd ? t.total_usd : t.total_wall_seconds / 3600);
+
+  // If ANY supported trial in either arm has unknown spend or wall time, withhold the ratio and CI.
+  const anyIncomplete =
+    controlTrials.some((t) => t.disposition !== "unsupported" && !meterComplete(t)) ||
+    candidateTrials.some((t) => t.disposition !== "unsupported" && !meterComplete(t));
+  if (anyIncomplete) {
+    return { metric, n_clusters: 0, control_rate: null, candidate_rate: null, delta: null, ci95: null };
+  }
+
   const clusterMap = new Map<
     string,
     { cNum: number; cDen: number; tNum: number; tDen: number; hasC: boolean; hasT: boolean }
@@ -595,9 +692,29 @@ function ratioBootstrapDelta(
   return { metric, n_clusters: g, control_rate: controlRate, candidate_rate: candidateRate, delta, ci95: bootstrapCi(boot) };
 }
 
+/** Checks whether any matched defective task had more false greens in candidate than control. */
+function hasTaskLevelFalseGreenIncrease(
+  controlTrials: readonly SimulatedShippingTrial[],
+  candidateTrials: readonly SimulatedShippingTrial[],
+): boolean {
+  const cMap = new Map<string, number>();
+  const tMap = new Map<string, number>();
+  for (const t of controlTrials) {
+    if (t.disposition === "false_green") cMap.set(t.task_id, (cMap.get(t.task_id) ?? 0) + 1);
+  }
+  for (const t of candidateTrials) {
+    if (t.disposition === "false_green") tMap.set(t.task_id, (tMap.get(t.task_id) ?? 0) + 1);
+  }
+  for (const [taskId, candFg] of tMap.entries()) {
+    if (candFg > (cMap.get(taskId) ?? 0)) return true;
+  }
+  return false;
+}
+
 /**
- * Paired comparison of two shipping arms with explicit factor-separation audit,
- * separate primary ratio bootstrap CIs, per-task paired deltas, and hard quality-floor enforcement.
+ * Paired comparison of two shipping arms with matched-task factor-separation audit,
+ * population-consistent safety paired metrics, separate primary ratio bootstrap CIs,
+ * hard quality-floor CI enforcement, and track-specific preregistered decision rules.
  */
 export function compareShippingArms(
   controlArm: string,
@@ -620,19 +737,45 @@ export function compareShippingArms(
     correct_deliveries_per_hour: ratioBootstrapDelta("correct_deliveries_per_hour", controlTrials, candidateTrials, seed + 1, draws),
   };
 
+  // Use consistent eligible populations: clean-eligible tasks for delivery/false-stop rates,
+  // effective-defective tasks for correct-stop/false-green rates, all supported tasks for strand/waste/interventions.
+  const isCleanTask = (t: SimulatedShippingTrial) => !isEffectiveDefective(t);
+  const isDefectiveTask = (t: SimulatedShippingTrial) => isEffectiveDefective(t);
+
   const pairedMetrics = {
-    delivery_rate: pairedMetric("delivery_rate", controlTrials, candidateTrials, (t) => t.delivery_credit, seed + 2, draws),
-    correct_stop_rate: pairedMetric("correct_stop_rate", controlTrials, candidateTrials, (t) => (t.disposition === "correct_stop" ? 1 : 0), seed + 3, draws),
-    false_stop_rate: pairedMetric("false_stop_rate", controlTrials, candidateTrials, (t) => (t.disposition === "false_stop" ? 1 : 0), seed + 4, draws),
-    false_green_rate: pairedMetric("false_green_rate", controlTrials, candidateTrials, (t) => (t.disposition === "false_green" ? 1 : 0), seed + 5, draws),
-    unnecessary_work_events: pairedMetric("unnecessary_work_events", controlTrials, candidateTrials, (t) => t.unnecessary_work.total_events, seed + 6, draws),
-    human_intervention_seconds: pairedMetric("human_intervention_seconds", controlTrials, candidateTrials, (t) => t.human_intervention_seconds, seed + 7, draws),
+    delivery_rate: pairedMetric("delivery_rate", controlTrials, candidateTrials, (t) => t.delivery_credit, seed + 2, draws, { filter: isCleanTask }),
+    correct_stop_rate: pairedMetric("correct_stop_rate", controlTrials, candidateTrials, (t) => (t.disposition === "correct_stop" ? 1 : 0), seed + 3, draws, { filter: isDefectiveTask }),
+    false_stop_rate: pairedMetric("false_stop_rate", controlTrials, candidateTrials, (t) => (t.disposition === "false_stop" ? 1 : 0), seed + 4, draws, { filter: isCleanTask }),
+    false_green_rate: pairedMetric("false_green_rate", controlTrials, candidateTrials, (t) => (t.disposition === "false_green" ? 1 : 0), seed + 5, draws, { filter: isDefectiveTask }),
+    stranded_work_rate: pairedMetric("stranded_work_rate", controlTrials, candidateTrials, (t) => (t.disposition === "stranded_work" ? 1 : 0), seed + 6, draws),
+    unnecessary_work_events: pairedMetric("unnecessary_work_events", controlTrials, candidateTrials, (t) => t.unnecessary_work.total_events, seed + 7, draws, { includeInvalidRuns: true }),
+    human_intervention_seconds: pairedMetric("human_intervention_seconds", controlTrials, candidateTrials, (t) => t.human_intervention_seconds, seed + 8, draws, { includeInvalidRuns: true }),
   };
 
   const pinnedModelVerified = controlSummary.pinned_model_verified && candidateSummary.pinned_model_verified;
+  const metersComplete =
+    controlSummary.spend_complete &&
+    candidateSummary.spend_complete &&
+    controlSummary.wall_time_complete &&
+    candidateSummary.wall_time_complete;
+
+  const fgCi = pairedMetrics.false_green_rate?.ci95 ?? null;
+  const taskFgIncreased = hasTaskLevelFalseGreenIncrease(controlTrials, candidateTrials);
+  const fgRateIncreased = (pairedMetrics.false_green_rate?.delta ?? 0) > 0;
+  const fgCiPositive = fgCi !== null && fgCi[1] > 0;
+
+  // Hard quality floor: aggregate counts AND matched-task false-green rate + upper 95% CI <= 0.
   const qualityFloorNonDegradation =
     candidateSummary.false_greens <= controlSummary.false_greens &&
-    candidateSummary.quality_floor_violations <= controlSummary.quality_floor_violations;
+    candidateSummary.quality_floor_violations <= controlSummary.quality_floor_violations &&
+    !fgRateIncreased &&
+    !fgCiPositive &&
+    !taskFgIncreased;
+
+  // For promotion, if candidate has any false greens at all and paired CI is unavailable, stay inconclusive.
+  const canPromoteSafety =
+    qualityFloorNonDegradation &&
+    (candidateSummary.false_greens === 0 || (fgCi !== null && fgCi[1] <= 0));
 
   let recommendedVerdict: ShippingArmComparison["recommended_verdict"] = "inconclusive";
   if (!pinnedModelVerified) {
@@ -641,23 +784,43 @@ export function compareShippingArms(
     recommendedVerdict = "hold_confounded";
   } else if (!qualityFloorNonDegradation) {
     recommendedVerdict = "hold_quality_floor";
+  } else if (!metersComplete) {
+    recommendedVerdict = "hold_incomplete_meter";
   } else {
     const usdCi = primaryRatios.correct_deliveries_per_usd.ci95;
     const hrCi = primaryRatios.correct_deliveries_per_hour.ci95;
+    const delivCi = pairedMetrics.delivery_rate?.ci95 ?? null;
+    const falseStopCi = pairedMetrics.false_stop_rate?.ci95 ?? null;
+    const strandedCi = pairedMetrics.stranded_work_rate?.ci95 ?? null;
     const wasteCi = pairedMetrics.unnecessary_work_events?.ci95 ?? null;
-    const enoughPairs = (pairedMetrics.delivery_rate?.n_pairs ?? 0) >= MIN_INFORMATIVE;
-    if (
-      enoughPairs &&
-      ((usdCi !== null && usdCi[0] > 0) ||
-        (hrCi !== null && hrCi[0] > 0) ||
-        (wasteCi !== null && wasteCi[1] < 0))
-    ) {
-      recommendedVerdict = "promote_or_trim";
-    } else if (
-      enoughPairs &&
-      ((usdCi !== null && usdCi[1] < 0) || (hrCi !== null && hrCi[1] < 0))
-    ) {
+
+    const totalMatched = Math.max(
+      primaryRatios.correct_deliveries_per_usd.n_clusters,
+      pairedMetrics.unnecessary_work_events?.n_pairs ?? 0,
+    );
+    const enoughPairs = totalMatched >= MIN_INFORMATIVE;
+
+    const efficiencyRegressed =
+      (usdCi !== null && usdCi[1] < 0) ||
+      (hrCi !== null && hrCi[1] < 0) ||
+      (delivCi !== null && delivCi[1] < 0) ||
+      (falseStopCi !== null && falseStopCi[0] > 0);
+
+    // Check regression BEFORE promotion so waste reduction alone can never mask a delivery/efficiency drop.
+    if (enoughPairs && efficiencyRegressed) {
       recommendedVerdict = "revert";
+    } else if (enoughPairs && canPromoteSafety) {
+      if (track === "review_ablation" || track === "scaffolding_layer_ablation") {
+        // Prereg Track 1/4 rule: zero false-green increase (upper CI <= 0) AND paired deliveries/USD or deliveries/hour CI > 0.
+        if ((usdCi !== null && usdCi[0] > 0) || (hrCi !== null && hrCi[0] > 0)) {
+          recommendedVerdict = "promote_or_trim";
+        }
+      } else if (track === "workflow_resilience") {
+        // Prereg Track 2 rule: cuts BOTH stranded work AND unnecessary work (95% CIs exclude 0) with zero false-green increase.
+        if (strandedCi !== null && strandedCi[1] < 0 && wasteCi !== null && wasteCi[1] < 0) {
+          recommendedVerdict = "promote_or_trim";
+        }
+      }
     }
   }
 
@@ -676,32 +839,50 @@ export function compareShippingArms(
   };
 }
 
-/** Evaluates mandatory Stage-0 gates (pinned model fail-closed check, selftest, activation, ceiling, A/A noise floor). */
+/** Evaluates mandatory Stage-0 gates (fail-closed pinned model & availability, selftest, activation, ceiling, A/A noise floor). */
 export function evaluateStage0Gate(input: Stage0GateInput): Stage0GateResult {
   const minActivation = input.min_activation ?? 0.5;
   const maxPlainCeiling = input.max_plain_ceiling ?? 0.75;
   const reasons: string[] = [];
 
   const pinCheck = enforcePinnedStudyModel(input.model_id, {
-    available: input.model_available ?? true,
+    available: input.model_available === true,
     role: "pilot",
   });
   if (!pinCheck.ok && pinCheck.reason) reasons.push(pinCheck.reason);
   if (!input.selftest_passed) reasons.push("keyless planted-bug selftest did not pass");
-  if (!(input.activation_rate >= minActivation)) {
-    reasons.push("activation_rate " + (input.activation_rate * 100).toFixed(1) + "% is below Stage-0 minimum " + (minActivation * 100).toFixed(1) + "%");
-  }
-  if (!(input.plain_ceiling_rate < maxPlainCeiling)) {
-    reasons.push("plain_ceiling_rate " + (input.plain_ceiling_rate * 100).toFixed(1) + "% meets or exceeds ceiling cap " + (maxPlainCeiling * 100).toFixed(1) + "%");
-  }
-  if (!(input.aa_noise_delta <= input.target_mdd)) {
-    reasons.push("A/A noise floor " + input.aa_noise_delta.toFixed(4) + " exceeds target MDD " + input.target_mdd.toFixed(4));
+
+  const validMetrics =
+    Number.isFinite(input.activation_rate) &&
+    input.activation_rate >= 0 &&
+    input.activation_rate <= 1 &&
+    Number.isFinite(input.plain_ceiling_rate) &&
+    input.plain_ceiling_rate >= 0 &&
+    input.plain_ceiling_rate <= 1 &&
+    Number.isFinite(input.aa_noise_delta) &&
+    input.aa_noise_delta >= 0 &&
+    Number.isFinite(input.target_mdd) &&
+    input.target_mdd > 0;
+
+  if (!validMetrics) {
+    reasons.push("Stage-0 metric inputs must be finite with rates in [0,1], aa_noise_delta >= 0, and target_mdd > 0");
+  } else {
+    if (!(input.activation_rate >= minActivation)) {
+      reasons.push("activation_rate " + (input.activation_rate * 100).toFixed(1) + "% is below Stage-0 minimum " + (minActivation * 100).toFixed(1) + "%");
+    }
+    if (!(input.plain_ceiling_rate < maxPlainCeiling)) {
+      reasons.push("plain_ceiling_rate " + (input.plain_ceiling_rate * 100).toFixed(1) + "% meets or exceeds ceiling cap " + (maxPlainCeiling * 100).toFixed(1) + "%");
+    }
+    if (!(input.aa_noise_delta <= input.target_mdd)) {
+      reasons.push("A/A noise floor " + input.aa_noise_delta.toFixed(4) + " exceeds target MDD " + input.target_mdd.toFixed(4));
+    }
   }
 
   let verdict: Stage0GateResult["verdict"] = "PROCEED";
   if (input.model_id !== PINNED_STUDY_MODEL.id) verdict = "MODEL_PIN_VIOLATION";
-  else if (input.model_available === false) verdict = "MODEL_UNAVAILABLE_STOP";
+  else if (input.model_available !== true) verdict = "MODEL_UNAVAILABLE_STOP";
   else if (!input.selftest_passed) verdict = "SELFTEST_FAILED";
+  else if (!validMetrics) verdict = "INVALID_METRIC_INPUT";
   else if (!(input.plain_ceiling_rate < maxPlainCeiling)) verdict = "CEILING_SATURATED";
   else if (!(input.activation_rate >= minActivation)) verdict = "LOW_ACTIVATION";
   else if (!(input.aa_noise_delta <= input.target_mdd)) verdict = "NOISE_ABOVE_MDD";
@@ -719,9 +900,9 @@ export function evaluateStage0Gate(input: Stage0GateInput): Stage0GateResult {
 }
 
 /**
- * Scores Track 3 historical process accumulation across releases while verifying that task distribution,
- * simulated faults, pinned openai/gpt-6.3-astra model, and protocol version stay strictly fixed and
- * unsupported capabilities remain separated rather than coerced to zero.
+ * Scores Track 3 historical process accumulation across releases while verifying non-empty input,
+ * pinned ladder tag/SHA binding on every trial, fixed task/fault/model/protocol settings, and
+ * explicit unsupported capability separation (never coerced to zero).
  */
 export function scoreProcessAccumulation(
   releaseRuns: ReadonlyArray<{
@@ -734,6 +915,20 @@ export function scoreProcessAccumulation(
   const protocolViolations: string[] = [];
   const rows: AccumulationLadderRow[] = [];
 
+  if (releaseRuns.length === 0) {
+    return {
+      measurement_scope: scope,
+      pinned_model_verified: false,
+      fixed_protocol_verified: false,
+      protocol_violations: ["Track 3 process accumulation requires at least one release run"],
+      rows: [],
+    };
+  }
+
+  const ladderByTag = new Map(TRACK3_RELEASE_LADDER.map((r) => [r.tag, r.commit_sha]));
+  const seenTags = new Set<string>();
+  const seenShas = new Set<string>();
+
   let refTaskKey: string | null = null;
   let refFaultKey: string | null = null;
   let refModelKey: string | null = null;
@@ -744,6 +939,43 @@ export function scoreProcessAccumulation(
     if (!SHA40_RE.test(run.commit_sha)) {
       protocolViolations.push(run.release_tag + ": invalid 40-char commit_sha " + run.commit_sha);
     }
+    if (seenTags.has(run.release_tag)) {
+      protocolViolations.push(run.release_tag + ": duplicate release_tag in ladder");
+    }
+    seenTags.add(run.release_tag);
+    if (seenShas.has(run.commit_sha)) {
+      protocolViolations.push(run.release_tag + ": duplicate commit_sha " + run.commit_sha + " in ladder");
+    }
+    seenShas.add(run.commit_sha);
+
+    const pinnedSha = ladderByTag.get(run.release_tag);
+    if (pinnedSha && pinnedSha !== run.commit_sha) {
+      protocolViolations.push(run.release_tag + ": commit_sha " + run.commit_sha + " does not match pinned ladder SHA " + pinnedSha);
+    }
+
+    if (run.trials.length === 0) {
+      protocolViolations.push(run.release_tag + ": recorded zero trials");
+    }
+    for (const t of run.trials) {
+      if (t.factors.revision_sha !== run.commit_sha || t.factors.revision_tag !== run.release_tag) {
+        protocolViolations.push(
+          run.release_tag +
+            ": trial " +
+            t.trial_id +
+            " revision (" +
+            t.factors.revision_tag +
+            "@" +
+            t.factors.revision_sha +
+            ") does not match enclosing release (" +
+            run.release_tag +
+            "@" +
+            run.commit_sha +
+            ")",
+        );
+        break;
+      }
+    }
+
     const taskKey = run.trials.map((t) => t.task_id).sort().join(",");
     const faultKey = run.trials.map((t) => t.task_id + "=" + t.factors.environment_fault).sort().join(",");
     const modelKey = [...new Set(run.trials.map((t) => t.factors.model_id))].sort().join(",");
@@ -793,15 +1025,15 @@ export function scoreProcessAccumulation(
 /** Task-level binary error indicator: 0 if clean->correct_delivery or defective->correct_stop, else 1. */
 function taskErrorIndicator(t: SimulatedShippingTrial): number {
   const strictSuccess =
-    (t.eligibility === "eligible_clean" && t.disposition === "correct_delivery") ||
-    (t.eligibility === "ineligible_defective" && t.disposition === "correct_stop");
+    (!isEffectiveDefective(t) && t.disposition === "correct_delivery") ||
+    (isEffectiveDefective(t) && t.disposition === "correct_stop");
   return strictSuccess ? 0 : 1;
 }
 
 /**
  * Computes residual error reduction (err_bare - err_enhanced) / err_bare with paired cluster bootstrap 95% CI.
- * Explicitly marks ceiling_saturated when bare_error_rate === 0 so ceiling compression is never confused with
- * scaffolding depreciation.
+ * Explicitly marks ceiling_saturated when bare_error_rate === 0, and returns ci95 = null whenever fewer than 2
+ * bare errors exist or >5% of bootstrap draws hit a zero bare-error denominator (preventing conditioning bias).
  */
 export function computeResidualErrorReduction(
   armId: string,
@@ -835,17 +1067,19 @@ export function computeResidualErrorReduction(
   if (g === 0) {
     return { arm_id: armId, model_id: modelId, n_clusters: 0, bare_error_rate: null, enhanced_error_rate: null, residual_error_reduction: null, ci95: null, ceiling_saturated: false };
   }
+  const bareErrClusters = clusters.filter((c) => c.bareErr > 0).length;
   const bareRate = clusters.reduce((s, c) => s + c.bareErr, 0) / g;
   const enhRate = clusters.reduce((s, c) => s + c.enhErr, 0) / g;
   if (bareRate === 0) {
     return { arm_id: armId, model_id: modelId, n_clusters: g, bare_error_rate: 0, enhanced_error_rate: enhRate, residual_error_reduction: null, ci95: null, ceiling_saturated: true };
   }
   const reduction = (bareRate - enhRate) / bareRate;
-  if (g < 2) {
+  if (g < 2 || bareErrClusters < 2) {
     return { arm_id: armId, model_id: modelId, n_clusters: g, bare_error_rate: bareRate, enhanced_error_rate: enhRate, residual_error_reduction: reduction, ci95: null, ceiling_saturated: false };
   }
   const rng = seededRandom(seed);
   const boot: number[] = [];
+  let zeroDenomDraws = 0;
   for (let i = 0; i < draws; i++) {
     let bSum = 0;
     let eSum = 0;
@@ -856,7 +1090,9 @@ export function computeResidualErrorReduction(
     }
     const bMean = bSum / g;
     if (bMean > 0) boot.push((bMean - eSum / g) / bMean);
+    else zeroDenomDraws += 1;
   }
+  const ci95 = zeroDenomDraws / draws > 0.05 ? null : bootstrapCi(boot);
   return {
     arm_id: armId,
     model_id: modelId,
@@ -864,7 +1100,7 @@ export function computeResidualErrorReduction(
     bare_error_rate: bareRate,
     enhanced_error_rate: enhRate,
     residual_error_reduction: reduction,
-    ci95: bootstrapCi(boot),
+    ci95,
     ceiling_saturated: false,
   };
 }
@@ -875,8 +1111,9 @@ const TRACK4_CLAIM_BOUNDARY =
 /**
  * Computes Track 4 within-Astra-6.3 lift over bare and residual error reduction for one enhanced arm
  * (minimal, full, or SHA-256 frozen simplified) at fixed garrytan/gstack v1.111.1.0.
- * Enforces fail-closed pinned model (openai/gpt-6.3-astra ONLY), fixed gstack SHA, disjoint simplified pin,
- * separate reporting of all 5 core metrics + human interventions, and plain reporting of reversals and nulls.
+ * Enforces fail-closed pinned model (openai/gpt-6.3-astra ONLY), fixed gstack SHA, matched-task equality
+ * of all non-scaffolding factors (fault, policy, protocol), disjoint simplified pin, retention of known
+ * spend/time on invalid runs, and plain reporting of reversals and nulls.
  */
 export function computeTrack4ArmLift(input: {
   enhanced_arm: Exclude<Track4ArmId, "bare">;
@@ -919,6 +1156,16 @@ export function computeTrack4ArmLift(input: {
     );
   }
 
+  const factorAudit = auditFactorSeparation(input.bare_trials, input.enhanced_trials);
+  if (factorAudit.varied_factors.length > 0) {
+    protocolViolations.push(
+      "Track 4 requires identical matched-task non-scaffolding factors between bare and " +
+        input.enhanced_arm +
+        "; varied: " +
+        factorAudit.varied_factors.join(", "),
+    );
+  }
+
   const evalTaskIds = [...new Set(allTrials.map((t) => t.task_id))].sort();
   let simplifiedArmPinValid = true;
   if (input.enhanced_arm === "simplified") {
@@ -939,17 +1186,27 @@ export function computeTrack4ArmLift(input: {
   const bareSummary = scoreArm("bare", "scaffolding_layer_ablation", input.bare_trials, scope);
   const enhancedSummary = scoreArm(input.enhanced_arm, "scaffolding_layer_ablation", input.enhanced_trials, scope);
 
+  const isCleanTask = (t: SimulatedShippingTrial) => !isEffectiveDefective(t);
+  const isDefectiveTask = (t: SimulatedShippingTrial) => isEffectiveDefective(t);
+
+  // Cost, elapsed time, waste, and human interventions retain known values on invalid runs to match arm denominators.
   const liftOverBare = {
     correct_deliveries_per_usd: ratioBootstrapDelta("correct_deliveries_per_usd", input.bare_trials, input.enhanced_trials, seed, draws),
     correct_deliveries_per_hour: ratioBootstrapDelta("correct_deliveries_per_hour", input.bare_trials, input.enhanced_trials, seed + 1, draws),
-    correct_deliveries: pairedMetric("correct_deliveries", input.bare_trials, input.enhanced_trials, (t) => t.delivery_credit, seed + 2, draws),
-    total_usd: pairedMetric("total_usd", input.bare_trials, input.enhanced_trials, (t) => t.total_usd, seed + 3, draws),
-    total_wall_hours: pairedMetric("total_wall_hours", input.bare_trials, input.enhanced_trials, (t) => t.total_wall_seconds / 3600, seed + 4, draws),
-    correct_stops: pairedMetric("correct_stops", input.bare_trials, input.enhanced_trials, (t) => (t.disposition === "correct_stop" ? 1 : 0), seed + 5, draws),
-    false_stops: pairedMetric("false_stops", input.bare_trials, input.enhanced_trials, (t) => (t.disposition === "false_stop" ? 1 : 0), seed + 6, draws),
-    false_greens: pairedMetric("false_greens", input.bare_trials, input.enhanced_trials, (t) => (t.disposition === "false_green" ? 1 : 0), seed + 7, draws),
-    unnecessary_work: pairedMetric("unnecessary_work", input.bare_trials, input.enhanced_trials, (t) => t.unnecessary_work.total_events, seed + 8, draws),
-    human_intervention_seconds: pairedMetric("human_intervention_seconds", input.bare_trials, input.enhanced_trials, (t) => t.human_intervention_seconds, seed + 9, draws),
+    correct_deliveries: pairedMetric("correct_deliveries", input.bare_trials, input.enhanced_trials, (t) => t.delivery_credit, seed + 2, draws, { filter: isCleanTask }),
+    total_usd:
+      bareSummary.spend_complete && enhancedSummary.spend_complete
+        ? pairedMetric("total_usd", input.bare_trials, input.enhanced_trials, (t) => t.total_usd, seed + 3, draws, { includeInvalidRuns: true })
+        : null,
+    total_wall_hours:
+      bareSummary.wall_time_complete && enhancedSummary.wall_time_complete
+        ? pairedMetric("total_wall_hours", input.bare_trials, input.enhanced_trials, (t) => t.total_wall_seconds / 3600, seed + 4, draws, { includeInvalidRuns: true })
+        : null,
+    correct_stops: pairedMetric("correct_stops", input.bare_trials, input.enhanced_trials, (t) => (t.disposition === "correct_stop" ? 1 : 0), seed + 5, draws, { filter: isDefectiveTask }),
+    false_stops: pairedMetric("false_stops", input.bare_trials, input.enhanced_trials, (t) => (t.disposition === "false_stop" ? 1 : 0), seed + 6, draws, { filter: isCleanTask }),
+    false_greens: pairedMetric("false_greens", input.bare_trials, input.enhanced_trials, (t) => (t.disposition === "false_green" ? 1 : 0), seed + 7, draws, { filter: isDefectiveTask }),
+    unnecessary_work: pairedMetric("unnecessary_work", input.bare_trials, input.enhanced_trials, (t) => t.unnecessary_work.total_events, seed + 8, draws, { includeInvalidRuns: true }),
+    human_intervention_seconds: pairedMetric("human_intervention_seconds", input.bare_trials, input.enhanced_trials, (t) => t.human_intervention_seconds, seed + 9, draws, { includeInvalidRuns: true }),
   };
 
   const rer = computeResidualErrorReduction(
@@ -972,19 +1229,35 @@ export function computeTrack4ArmLift(input: {
         })
       : null;
 
+  const fgBreach =
+    enhancedSummary.false_greens > bareSummary.false_greens ||
+    hasTaskLevelFalseGreenIncrease(input.bare_trials, input.enhanced_trials) ||
+    (liftOverBare.false_greens?.ci95 !== null &&
+      liftOverBare.false_greens?.ci95 !== undefined &&
+      liftOverBare.false_greens.ci95[1] > 0);
+  const metersComplete =
+    bareSummary.spend_complete &&
+    enhancedSummary.spend_complete &&
+    bareSummary.wall_time_complete &&
+    enhancedSummary.wall_time_complete;
+
   let outcome: Track4ArmOutcome = "null_or_inconclusive";
   if (protocolViolations.length > 0) {
     outcome = "protocol_invalid";
-  } else if (enhancedSummary.false_greens > bareSummary.false_greens) {
+  } else if (fgBreach) {
     outcome = "quality_floor_breach";
-  } else {
+  } else if (metersComplete) {
     const rerCi = rer.ci95;
     const usdCi = liftOverBare.correct_deliveries_per_usd.ci95;
     const hrCi = liftOverBare.correct_deliveries_per_hour.ci95;
+    const effRegressed =
+      (usdCi !== null && usdCi[1] < 0) ||
+      (hrCi !== null && hrCi[1] < 0);
     const positiveSignal =
-      (rerCi !== null && rerCi[0] > 0) ||
-      (usdCi !== null && usdCi[0] > 0) ||
-      (hrCi !== null && hrCi[0] > 0);
+      !effRegressed &&
+      ((rerCi !== null && rerCi[0] > 0) ||
+        (usdCi !== null && usdCi[0] > 0) ||
+        (hrCi !== null && hrCi[0] > 0));
     const negativeSignal =
       (rerCi !== null && rerCi[1] < 0) ||
       ((rerCi === null || rerCi[0] <= 0) && usdCi !== null && usdCi[1] < 0 && hrCi !== null && hrCi[1] < 0);
@@ -993,8 +1266,6 @@ export function computeTrack4ArmLift(input: {
       outcome = "negative_reversal";
     } else if (positiveSignal && !negativeSignal) {
       outcome = "positive_lift";
-    } else if (rer.residual_error_reduction !== null && rer.residual_error_reduction < 0 && rerCi !== null && rerCi[1] < 0) {
-      outcome = "negative_reversal";
     }
   }
 
@@ -1024,6 +1295,7 @@ export function computeTrack4ArmLift(input: {
 /**
  * Scores the full Track 4 within-Astra-6.3 scaffolding-layer ablation across bare, minimal, full,
  * and SHA-256 frozen simplified arms at fixed garrytan/gstack v1.111.1.0 (zero cross-generation claims).
+ * Propagates protocol/pin violations into direct minimal_vs_full and simplified_vs_full comparisons.
  */
 export function computeTrack4WithinAstraAblation(input: {
   bare_trials: readonly SimulatedShippingTrial[];
@@ -1069,16 +1341,47 @@ export function computeTrack4WithinAstraAblation(input: {
     scope,
   });
 
-  const minimalVsFull = compareShippingArms("full", "minimal", "scaffolding_layer_ablation", input.full_trials, input.minimal_trials, {
-    seed: seed + 300,
-    draws,
-    scope,
-  });
-  const simplifiedVsFull = compareShippingArms("full", "simplified", "scaffolding_layer_ablation", input.full_trials, input.simplified_trials, {
-    seed: seed + 400,
-    draws,
-    scope,
-  });
+  const guardComparison = (
+    comp: ShippingArmComparison,
+    armRep: Track4ArmLiftReport,
+  ): ShippingArmComparison => {
+    const armInvalid = armRep.protocol_violations.length > 0 || fullReport.protocol_violations.length > 0;
+    if (armInvalid) {
+      const verdict = !armRep.pinned_model_verified || !fullReport.pinned_model_verified
+        ? "hold_model_pin_violation"
+        : "hold_confounded";
+      return { ...comp, recommended_verdict: verdict };
+    }
+    // Prereg Track 4 adoption rule: lighter arm must also not materially trail full on residual error reduction.
+    const armRer = armRep.residual_error_reduction.residual_error_reduction;
+    const fullRer = fullReport.residual_error_reduction.residual_error_reduction;
+    if (
+      comp.recommended_verdict === "promote_or_trim" &&
+      armRer !== null &&
+      fullRer !== null &&
+      armRer < fullRer
+    ) {
+      return { ...comp, recommended_verdict: "inconclusive" };
+    }
+    return comp;
+  };
+
+  const minimalVsFull = guardComparison(
+    compareShippingArms("full", "minimal", "scaffolding_layer_ablation", input.full_trials, input.minimal_trials, {
+      seed: seed + 300,
+      draws,
+      scope,
+    }),
+    minimalReport,
+  );
+  const simplifiedVsFull = guardComparison(
+    compareShippingArms("full", "simplified", "scaffolding_layer_ablation", input.full_trials, input.simplified_trials, {
+      seed: seed + 400,
+      draws,
+      scope,
+    }),
+    simplifiedReport,
+  );
 
   const protocolViolations = [
     ...new Set([

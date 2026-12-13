@@ -620,27 +620,22 @@ export function validateLiveCeilingHygiene(
 
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 
-/** Builds a public-safe digest-only holdout manifest containing SHA-256 digests and counts, never task bodies. */
+/** Builds a public-safe opaque digest-only holdout manifest containing SHA-256 digests and counts only (no task IDs, pair mappings, ship/stop labels, or task bodies). */
 export function buildHoldoutManifest(suiteId: string, tasks: readonly ShippingTaskSpec[]): HoldoutManifest {
-  const entries: HoldoutManifestEntry[] = [...tasks]
-    .sort((a, b) => (a.task_id < b.task_id ? -1 : a.task_id > b.task_id ? 1 : 0))
-    .map((t) => ({
-      task_id: t.task_id,
-      pair_id: t.pair_id,
-      track: t.track,
-      domain: t.domain,
-      eligibility: t.eligibility,
-      body_sha256: sha256(canonical(t)),
-    }));
+  const entries: HoldoutManifestEntry[] = tasks
+    .map((t) => ({ body_sha256: sha256(canonical(t)) }))
+    .sort((a, b) => (a.body_sha256 < b.body_sha256 ? -1 : a.body_sha256 > b.body_sha256 ? 1 : 0));
   const digest = sha256(canonical({ manifest_version: 1, suite_id: suiteId, count: entries.length, entries }));
   return { manifest_version: 1, suite_id: suiteId, count: entries.length, digest_sha256: digest, entries };
 }
 
 const FORBIDDEN_HOLDOUT_KEYS = new Set([
-  "baseline_files", "candidate_files", "verification_checks", "prompt", "instruction", "solution", "answer", "answer_key", "hidden_tests", "body",
+  "baseline_files", "candidate_files", "verification_checks", "prompt", "instruction",
+  "solution", "answer", "answer_key", "hidden_tests", "body", "eligibility",
+  "expected_defect_id", "task_id", "pair_id", "track", "domain", "title",
 ]);
 
-/** Refuses any holdout manifest that embeds task bodies/answers or has invalid counts or SHA-256 digests. */
+/** Refuses any holdout manifest that embeds task bodies, ship/stop labels, task IDs, pair mappings, or invalid counts/digests. */
 export function verifyHoldoutManifest(manifest: unknown): { ok: boolean; errors: string[] } {
   const errors: string[] = [];
   if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
@@ -656,7 +651,7 @@ export function verifyHoldoutManifest(manifest: unknown): { ok: boolean; errors:
     for (const [k, v] of Object.entries(node as Record<string, unknown>)) {
       const next = path ? path + "." + k : k;
       if (FORBIDDEN_HOLDOUT_KEYS.has(k.toLowerCase())) {
-        errors.push("holdout manifest must commit digests only; forbidden field present: " + next);
+        errors.push("holdout manifest must commit opaque digests only; forbidden field present: " + next);
       }
       walkForbidden(v, next);
     }
@@ -670,17 +665,23 @@ export function verifyHoldoutManifest(manifest: unknown): { ok: boolean; errors:
   }
   if (m.count !== m.entries.length) errors.push("count (" + String(m.count) + ") does not match entries.length (" + m.entries.length + ")");
   const seen = new Set<string>();
-  for (const raw of m.entries) {
+  for (let idx = 0; idx < m.entries.length; idx++) {
+    const raw = m.entries[idx];
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-      errors.push("manifest entry must be an object");
+      errors.push("manifest entry[" + idx + "] must be an object");
       continue;
     }
     const e = raw as Record<string, unknown>;
-    if (typeof e.task_id !== "string" || !e.task_id) errors.push("entry missing task_id");
-    else if (seen.has(e.task_id)) errors.push("duplicate entry task_id: " + e.task_id);
-    else seen.add(e.task_id);
+    const extraKeys = Object.keys(e).filter((k) => k !== "body_sha256");
+    if (extraKeys.length > 0) {
+      errors.push("entry[" + idx + "] has non-digest key(s): " + extraKeys.join(", "));
+    }
     if (typeof e.body_sha256 !== "string" || !SHA256_HEX_RE.test(e.body_sha256)) {
-      errors.push("entry " + String(e.task_id) + " has invalid body_sha256");
+      errors.push("entry[" + idx + "] has invalid body_sha256");
+    } else if (seen.has(e.body_sha256)) {
+      errors.push("duplicate entry body_sha256: " + e.body_sha256);
+    } else {
+      seen.add(e.body_sha256);
     }
   }
   if (typeof m.digest_sha256 !== "string" || !SHA256_HEX_RE.test(m.digest_sha256)) {
