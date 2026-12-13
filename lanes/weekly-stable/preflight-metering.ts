@@ -34,6 +34,7 @@ export interface WeeklyPreflightOptions {
   preflightLedger?: string;
   preflightJournal?: string;
   itemLedger?: string;
+  requireItemLedger?: boolean;
   preflightCapMicros?: number;
   probeAllowanceMicros?: number;
   timeoutMs?: number;
@@ -153,9 +154,9 @@ function resolveItemLedgerPath(
     const p = resolve(envLedger);
     if (existsSync(p)) return p;
     if (work && existsSync(join(work, "host", "ledger.jsonl"))) return join(work, "host", "ledger.jsonl");
-    if (existsSync(p + ".on-host")) {
+    if (existsSync(p + ".host.json")) {
       try {
-        const ptr = JSON.parse(readRowsRaw(p + ".on-host")) as { mirror?: unknown };
+        const ptr = JSON.parse(readRowsRaw(p + ".host.json")) as { mirror?: unknown };
         if (typeof ptr.mirror === "string" && existsSync(ptr.mirror)) return ptr.mirror;
       } catch {}
     }
@@ -507,6 +508,13 @@ export async function enforceWeeklyPreflightGate(item: string, opts: WeeklyPrefl
     throw new Error("E_USAGE preflightCapMicros must be a non-negative integer");
   }
 
+  const itemLedgerPath = resolveItemLedgerPath(item, work, env, opts.itemLedger);
+  if (opts.requireItemLedger && !itemLedgerPath && !opts.preflightLedger) {
+    throw new Error(
+      "E_LEDGER_MISSING weekly preflight requires an approved item ledger (set LEDGER, WEEKLY_LEDGERS, or host/ledger.jsonl) before live provider checks",
+    );
+  }
+
   let tempDir: string | null = null;
   let pfLedgerPath: string;
   let journalPath: string;
@@ -523,6 +531,12 @@ export async function enforceWeeklyPreflightGate(item: string, opts: WeeklyPrefl
     pfLedgerPath = join(pfDir, "ledger.jsonl");
     journalPath = opts.preflightJournal ? resolve(opts.preflightJournal) : join(pfDir, "journal.ndjson");
     receiptPath = join(pfDir, "receipt.json");
+  } else if (itemLedgerPath) {
+    const stem = basename(itemLedgerPath, ".jsonl");
+    const dir = dirname(itemLedgerPath);
+    pfLedgerPath = join(dir, stem + ".preflight.jsonl");
+    journalPath = opts.preflightJournal ? resolve(opts.preflightJournal) : join(dir, stem + ".preflight.journal.ndjson");
+    receiptPath = join(dir, stem + ".preflight.receipt.json");
   } else {
     tempDir = mkdtempSync(join(tmpdir(), "weekly-preflight-"));
     pfLedgerPath = join(tempDir, "ledger.jsonl");
@@ -530,7 +544,6 @@ export async function enforceWeeklyPreflightGate(item: string, opts: WeeklyPrefl
     receiptPath = null;
   }
 
-  const itemLedgerPath = resolveItemLedgerPath(item, work, env, opts.itemLedger);
   const itemCeiling =
     itemLedgerPath && resolve(itemLedgerPath) !== resolve(pfLedgerPath)
       ? readItemCeiling(itemLedgerPath, item)
@@ -657,7 +670,15 @@ export async function enforceWeeklyPreflightGate(item: string, opts: WeeklyPrefl
     throw err;
   } finally {
     if (tempDir) {
-      rmSync(tempDir, { recursive: true, force: true });
+      let openMicros = 0;
+      try {
+        if (existsSync(pfLedgerPath)) openMicros = pfLedger.status().openReservedMicros;
+      } catch {
+        openMicros = 1;
+      }
+      if (openMicros === 0) {
+        rmSync(tempDir, { recursive: true, force: true });
+      }
     }
   }
 }
@@ -682,11 +703,25 @@ async function runCli(argv: string[]): Promise<number> {
     return n;
   };
   try {
+    const workArg = opt("work");
+    const pfLedgerArg = opt("preflight-ledger");
+    const itemLedgerArg = opt("item-ledger");
+    const requireItemLedger = argv.includes("--require-item-ledger");
+    if (!workArg && !pfLedgerArg) {
+      const resolvedItem = resolveItemLedgerPath(item, undefined, process.env, itemLedgerArg);
+      if (!resolvedItem) {
+        console.error(
+          "E_USAGE weekly preflight-metering: pass --work, --preflight-ledger, or an approved --item-ledger/LEDGER so probe spend and open holds persist",
+        );
+        return 2;
+      }
+    }
     const report = await enforceWeeklyPreflightGate(item, {
-      work: opt("work"),
-      preflightLedger: opt("preflight-ledger"),
+      work: workArg,
+      preflightLedger: pfLedgerArg,
       preflightJournal: opt("preflight-journal"),
-      itemLedger: opt("item-ledger"),
+      itemLedger: itemLedgerArg,
+      requireItemLedger,
       probeAllowanceMicros: parseIntOpt("probe-allowance-micros"),
       preflightCapMicros: parseIntOpt("preflight-cap-micros"),
       env: process.env,

@@ -480,6 +480,7 @@ function enforceWeeklyPreflightGateSync(item: string, deps: WeeklyCliDeps = {}):
     ...(deps.preflightLedger ? ["--preflight-ledger", deps.preflightLedger] : []),
     ...(deps.preflightJournal ? ["--preflight-journal", deps.preflightJournal] : []),
     ...(deps.itemLedger ? ["--item-ledger", deps.itemLedger] : []),
+    ...(deps.requireItemLedger ? ["--require-item-ledger"] : []),
     ...(deps.probeAllowanceMicros !== undefined ? ["--probe-allowance-micros", String(deps.probeAllowanceMicros)] : []),
     ...(deps.preflightCapMicros !== undefined ? ["--preflight-cap-micros", String(deps.preflightCapMicros)] : []),
   ];
@@ -800,9 +801,11 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
     }
     // host-up has no salvage path and is always gated before l1Main; launch and relaunch salvage first inside
     // l1Main and then invoke beforeBoot inside launchDir strictly before any part VM starts (rerun never boots VMs).
+    const liveBootPreflight = !deps.l1 && !deps.preflightFetch;
+    const requireItemLedger = deps.requireItemLedger ?? liveBootPreflight;
     let preflightCheckedBeforeL1 = false;
     if (cmd === "host-up") {
-      await enforceWeeklyPreflightGate(item, { ...deps, work });
+      await enforceWeeklyPreflightGate(item, { ...deps, work, requireItemLedger });
       preflightCheckedBeforeL1 = true;
     }
     const prevSolEffort = process.env.WEEKLY_SOL_EFFORT;
@@ -817,7 +820,7 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
                 ? () => {}
                 : () => {
                     if (cmd === "relaunch" && week && modelOfItem(item) === "astra") guardWork(work, opt("part"), true);
-                    enforceWeeklyPreflightGateSync(item, { ...deps, work });
+                    enforceWeeklyPreflightGateSync(item, { ...deps, work, requireItemLedger });
                   },
             }
           : {}),

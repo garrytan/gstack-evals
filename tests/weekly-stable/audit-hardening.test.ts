@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // Tests for weekly missing-part detection (A5), metered weekly live preflight (A7), and skill-root-scoped Codex read audit.
 import { afterEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,7 +19,7 @@ import {
 } from "../../lanes/weekly-stable/cli.ts";
 import { MODELS, partsOf, type ModelKey, type WeeklyArm } from "../../lanes/weekly-stable/pins.ts";
 import { approve, partItems, taskLists, weekSeed } from "../../lanes/weekly-stable/plan.ts";
-import { preflightLedgerPathForWork } from "../../lanes/weekly-stable/preflight-metering.ts";
+import { preflightLedgerPathForWork, preflightLedgerRows } from "../../lanes/weekly-stable/preflight-metering.ts";
 import { astraContaminated, codexAuditRoots, codexReadAudit, codexWeeklyRow, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
 
 const roots: string[] = [];
@@ -482,6 +483,10 @@ describe("A7: weekly live preflight probes run metered against approved weekly b
     }
     expect(exitRelaunch).toBe(2);
     expect(errsRelaunch.join("\n")).toMatch(/^CAP_STOP /m);
+    const relaunchReceipt = JSON.parse(readFileSync(join(workRelaunch, "preflight", "receipt.json"), "utf8")) as WeeklyPreflightReceipt;
+    expect(relaunchReceipt.cap_stop).toBe(true);
+    expect(relaunchReceipt.succeeded).toBe(0);
+    expect(relaunchReceipt.spent_micros).toBe(0);
   });
 
   test("retry reconciles prior pre-send crashed reserve to $0, preserves prior settled spend, and feeds guardWork", async () => {
@@ -547,9 +552,11 @@ describe("A7: weekly live preflight probes run metered against approved weekly b
     expect(afterTotals.openReservedMicros).toBe(0);
     expect(afterTotals.settledMicros).toBe(firstSpent + secondSpent);
 
-    // Verify weekly guard accounts for preflight/ledger.jsonl settled spend when checking item budget
+    // Verify weekly guard merges preflight/ledger.jsonl (synthetic approval branch and base+pf merge branch)
+    // and refuses when preflight spend pushes an item over its cap
     const guardLogs: string[] = [];
     const origLog = console.log;
+    const origErr = console.error;
     console.log = (...a: unknown[]) => guardLogs.push(a.map(String).join(" "));
     let guardExit: number;
     try {
@@ -559,6 +566,47 @@ describe("A7: weekly live preflight probes run metered against approved weekly b
     }
     expect(guardExit).toBe(0);
     expect(guardLogs.join("\n")).toContain("WEEKLY_LAUNCH PASS weekly-pilot");
+
+    // Seed a large settled preflight spend ($15.00) on synthetic-approval branch (no host ledger): guard sees $15.00 settled and refuses over $20 cap
+    expect(l.reserve("preflight:heavy-1", toMicros(15)).ok).toBe(true);
+    expect(l.settle("preflight:heavy-1", toMicros(15)).ok).toBe(true);
+    const overLogs: string[] = [];
+    const overErrs: string[] = [];
+    console.log = (...a: unknown[]) => overLogs.push(a.map(String).join(" "));
+    console.error = (...a: unknown[]) => overErrs.push(a.map(String).join(" "));
+    let overExit: number;
+    try {
+      overExit = await runWeeklyCli(["guard", work]);
+    } finally {
+      console.log = origLog;
+      console.error = origErr;
+    }
+    expect(overExit).toBe(2);
+    expect(overLogs.join("\n")).toContain("settled $15.00");
+    expect(overErrs.join("\n")).toContain("E_WEEKLY_LAUNCH weekly-pilot:");
+
+    // Base+pf merge branch: host mirror has $4.00 settled + preflight has $15.00 settled => guard sees $19.00 settled
+    mkdirSync(join(work, "host"), { recursive: true });
+    const hostMirror = join(work, "host", "ledger.jsonl");
+    approve(hostMirror, "weekly-pilot", 20, "test-approver");
+    const hm = new Ledger(hostMirror, "weekly-pilot");
+    expect(hm.reserve("host-1", toMicros(4)).ok).toBe(true);
+    expect(hm.settle("host-1", toMicros(4)).ok).toBe(true);
+    const mergedLogs: string[] = [];
+    console.log = (...a: unknown[]) => mergedLogs.push(a.map(String).join(" "));
+    console.error = () => {};
+    let mergedExit: number;
+    try {
+      mergedExit = await runWeeklyCli(["guard", work]);
+    } finally {
+      console.log = origLog;
+      console.error = origErr;
+    }
+    expect(mergedExit).toBe(2);
+    expect(mergedLogs.join("\n")).toContain("settled $19.00");
+
+    // Item-mismatch in preflight/ledger.jsonl throws E_USAGE
+    expect(() => preflightLedgerRows(work, "weekly-pilot-neon")).toThrow(/^E_USAGE preflight ledger/);
 
     // Confirm openai probe settles cleanly on retry too
     const astraWork = scratch("a7-astra-");
@@ -570,6 +618,85 @@ describe("A7: weekly live preflight probes run metered against approved weekly b
     });
     expect(astraGate.ok).toBe(true);
     expect(astraGate.providers!.metering!.spentMicros).toBeGreaterThan(0);
+  });
+
+  test("durable sibling ledger for --item-ledger, .host.json pointer fallback, requireItemLedger fail-closed, and standalone CLI guard", async () => {
+    // 1. Passing itemLedger without work/preflightLedger persists spend and unknown holds in a durable sibling ledger
+    const dir = scratch("a7-sibling-");
+    const itemLedger = join(dir, "weekly-pilot.jsonl");
+    approve(itemLedger, "weekly-pilot", 20, "test-approver");
+    const first = await enforceWeeklyPreflightGate("weekly-pilot", {
+      itemLedger,
+      env: { ANTHROPIC_API_KEY: "stub-ant" },
+      preflightSelftest: mockOkSelftest,
+      preflightFetch: async () => anthropicOk(101, 2),
+    });
+    const siblingLedger = join(dir, "weekly-pilot.preflight.jsonl");
+    expect(existsSync(siblingLedger)).toBe(true);
+    expect(ledgerTotals(readRows(siblingLedger)).settledMicros).toBe(first.providers!.metering!.spentMicros);
+
+    // Second call with ambiguous network drop retains open hold in the durable sibling ledger across retries
+    await expect(
+      enforceWeeklyPreflightGate("weekly-pilot", {
+        itemLedger,
+        env: { ANTHROPIC_API_KEY: "stub-ant" },
+        preflightSelftest: mockOkSelftest,
+        preflightFetch: async () => {
+          throw new Error("socket hang up");
+        },
+      }),
+    ).rejects.toThrow(/E_PROVIDER_PREFLIGHT/);
+    const afterDrop = ledgerTotals(readRows(siblingLedger));
+    expect(afterDrop.settledMicros).toBe(first.providers!.metering!.spentMicros);
+    expect(afterDrop.openReservedMicros).toBeGreaterThan(0);
+
+    // 2. .host.json pointer fallback resolves moved local LEDGER to its mirror and enforces mirror room
+    const ptrDir = scratch("a7-host-ptr-");
+    const movedLedger = join(ptrDir, "weekly-pilot.jsonl");
+    const mirror = join(ptrDir, "mirror-ledger.jsonl");
+    approve(mirror, "weekly-pilot", 20, "test-approver");
+    const ml = new Ledger(mirror, "weekly-pilot");
+    expect(ml.reserve("all", toMicros(20)).ok).toBe(true);
+    expect(ml.settle("all", toMicros(20)).ok).toBe(true);
+    writeFileSync(movedLedger + ".host.json", JSON.stringify({ mirror }) + "\n");
+    let ptrSends = 0;
+    await expect(
+      enforceWeeklyPreflightGate("weekly-pilot", {
+        work: join(ptrDir, "work-other"),
+        env: { LEDGER: movedLedger, ANTHROPIC_API_KEY: "stub-ant" },
+        preflightSelftest: mockOkSelftest,
+        preflightFetch: async () => {
+          ptrSends += 1;
+          return anthropicOk(101, 2);
+        },
+      }),
+    ).rejects.toThrow(/CAP_STOP/);
+    expect(ptrSends).toBe(0);
+
+    // 3. requireItemLedger fails closed with E_LEDGER_MISSING and 0 upstream sends when no approved item ledger exists
+    let unapprovedSends = 0;
+    await expect(
+      enforceWeeklyPreflightGate("weekly-pilot", {
+        work: scratch("a7-no-item-ledger-"),
+        requireItemLedger: true,
+        env: { ANTHROPIC_API_KEY: "stub-ant" },
+        preflightSelftest: mockOkSelftest,
+        preflightFetch: async () => {
+          unapprovedSends += 1;
+          return anthropicOk(101, 2);
+        },
+      }),
+    ).rejects.toThrow(/^E_LEDGER_MISSING /);
+    expect(unapprovedSends).toBe(0);
+
+    // 4. Standalone preflight CLI refuses invocations with no durable ledger path (E_USAGE, 0 probes)
+    const cliRun = spawnSync(
+      process.execPath,
+      ["--no-env-file", join(import.meta.dir, "../../lanes/weekly-stable/preflight-metering.ts"), "--item", "weekly-pilot"],
+      { encoding: "utf8", env: { PATH: process.env.PATH, ANTHROPIC_API_KEY: "stub-ant" } },
+    );
+    expect(cliRun.status).toBe(2);
+    expect(cliRun.stderr).toContain("E_USAGE weekly preflight-metering:");
   });
 });
 
@@ -689,6 +816,13 @@ describe("codexReadAudit: scoped strictly to gstack skill roots and .capy/drive"
       { label: "flag-attached path -C/root/.agents/skills", cmd: "git -C/root/.agents/skills status" },
       { label: "file URI /root/.gstack", cmd: "cat file:///root/.gstack/config.yaml" },
       { label: "relative traversal ../root/.gstack", cmd: "cat ../root/.gstack/config.yaml" },
+      { label: "quoted $HOME fragment", cmd: 'cat "$HOME"/.codex/skills/gstack/SKILL.md' },
+      { label: "single-quoted path fragments", cmd: "cat '/root'/.agents/'skills'/gstack/SKILL.md" },
+      { label: "nested bash -lc quoted $HOME", cmd: `bash -lc 'cat "$HOME"/.codex/skills/gstack/SKILL.md'` },
+      { label: "glob under ~/.codex", cmd: "cat ~/.codex/*/gstack/SKILL.md" },
+      { label: "recursive rg on parent ~/.codex", cmd: "rg -n review ~/.codex" },
+      { label: "find ~ searching for SKILL.md", cmd: "find ~ -name SKILL.md -exec cat {} +" },
+      { label: "/opt/gstack outside workspace", cmd: "cat /opt/gstack/SKILL.md" },
     ];
     for (const tc of positiveCases) {
       const hits = codexReadAudit([rollout([{ cmd: tc.cmd }])], "/root");
