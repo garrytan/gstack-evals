@@ -568,7 +568,8 @@ const copyUsage = (dst: Record<string, unknown>, src: Record<string, unknown>, s
 };
 
 const isTerminalChatChunk = (event: Record<string, unknown>): boolean => {
-  if (!Array.isArray(event.choices) || event.choices.length === 0) return true;
+  if (!Array.isArray(event.choices)) return false;
+  if (event.choices.length === 0) return true;
   return event.choices.every(c => isRecord(c) && typeof c.finish_reason === "string" && c.finish_reason.length > 0);
 };
 
@@ -586,6 +587,7 @@ interface ParsedUsage {
   cacheWrite: number;
   write1h: number;
   reasoning: number;
+  hasNonZeroDetail: boolean;
 }
 
 function parseUsage(price: RequestPrice, usage: unknown): ParsedUsage | null {
@@ -615,9 +617,10 @@ function parseUsage(price: RequestPrice, usage: unknown): ParsedUsage | null {
   const cacheReadMaybe = sameOrSingle(optPresent(u.cache_read_input_tokens), cacheReadOpenAi);
   const cacheWriteMaybe = sameOrSingle(optPresent(u.cache_creation_input_tokens), cacheWriteOpenAi);
   const write1hRaw = subPresent("cache_creation", "ephemeral_1h_input_tokens");
+  const write5mRaw = subPresent("cache_creation", "ephemeral_5m_input_tokens");
   const rReason = sameOrSingle(subPresent("output_tokens_details", "reasoning_tokens"), subPresent("completion_tokens_details", "reasoning_tokens"));
   const rThink = sameOrSingle(subPresent("output_tokens_details", "thinking_tokens"), subPresent("completion_tokens_details", "thinking_tokens"));
-  if (cacheReadMaybe === null || cacheWriteMaybe === null || write1hRaw === null || rReason === null || rThink === null) return null;
+  if (cacheReadMaybe === null || cacheWriteMaybe === null || write1hRaw === null || write5mRaw === null || rReason === null || rThink === null) return null;
   // Anthropic reports cache reads and writes beside input_tokens; OpenAI counts them inside input_tokens or prompt_tokens.
   const cacheRead = cacheReadMaybe ?? 0;
   const cacheWrite = cacheWriteMaybe ?? 0;
@@ -627,13 +630,14 @@ function parseUsage(price: RequestPrice, usage: unknown): ParsedUsage | null {
   const fresh = allInput - cacheRead - cacheWrite;
   if (fresh < 0) return null;
   const reasoning = Math.min(allOutput, (rReason ?? 0) + (rThink ?? 0));
-  return { allInput, allOutput, fresh, cacheRead, cacheWrite, write1h, reasoning };
+  const hasNonZeroDetail = (write1hRaw ?? 0) > 0 || (write5mRaw ?? 0) > 0 || (rReason ?? 0) > 0 || (rThink ?? 0) > 0;
+  return { allInput, allOutput, fresh, cacheRead, cacheWrite, write1h, reasoning, hasNonZeroDetail };
 }
 
-/** True when usage is a complete, well-formed all-zero token payload with no positive provider bill. */
+/** True when usage is a complete, well-formed all-zero token payload with no nonzero detail counts or positive provider bill. */
 export function isZeroUsage(price: RequestPrice, usage: unknown): boolean {
   const parsed = parseUsage(price, usage);
-  if (!parsed || parsed.allInput !== 0 || parsed.allOutput !== 0) return false;
+  if (!parsed || parsed.allInput !== 0 || parsed.allOutput !== 0 || parsed.hasNonZeroDetail) return false;
   return (openRouterBilledMicros(usage) ?? 0) <= 0;
 }
 

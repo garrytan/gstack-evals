@@ -1383,13 +1383,13 @@ export class MeteringProxy {
               const usage = sseUsage(text, wire);
               const cost = usageCost(price, usage);
               const billed = openRouterBilledMicros(usage) ?? (provider === "openrouter" ? sseBilledMicros(text) : null);
-              const explicitStreamBill = !cost && provider === "openrouter" && typeof billed === "number" && billed > maxMicros ? billed : 0;
+              const billedFloor = provider === "openrouter" && typeof billed === "number" && billed > 0 ? billed : 0;
               const outcome: CallOutcome = cost
-                ? { kind: "spent", spent_micros: cost.micros, usage: cost.usage }
-                : explicitStreamBill > 0
-                  ? { kind: "spent", spent_micros: explicitStreamBill, usage: NO_TOKENS }
+                ? { kind: "spent", spent_micros: Math.max(cost.micros, billedFloor), usage: cost.usage }
+                : billedFloor > maxMicros
+                  ? { kind: "spent", spent_micros: billedFloor, usage: NO_TOKENS }
                   : { kind: "unknown" };
-              const reason = cost ? undefined : explicitStreamBill > 0 ? "the stream ended without complete usage; charged at OpenRouter billed cost" : "the stream ended without usage";
+              const reason = cost ? undefined : billedFloor > maxMicros ? "the stream ended without complete usage; charged at OpenRouter billed cost" : "the stream ended without usage";
               return this.settle(ctx, rid, maxMicros, outcome, res.status, reason, undefined, undefined, billed, answered(text, true));
             },
             e => {

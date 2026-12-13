@@ -680,6 +680,56 @@ describe("streaming usage", () => {
     expect(mOrJson.micros).toBe(4200);
     expect(tOrJson.ledger.settles[0]![1]).toEqual({ kind: "spent", spent_micros: 4200, usage: { input: 0, output: 0, reasoning: 0, cache_read: 0, cache_write: 0 } });
     expect(tOrJson.journal().find(l => l.kind === "outcome")).toMatchObject({ billed_micros: 4200 });
+
+    // Split OpenRouter stream (cost on earlier chunk, complete tokens without cost on final chunk) charges max(row, bill).
+    const tOrSplit = setup(() =>
+      sse([
+        { choices: [{ delta: { content: "hi" }, finish_reason: null }], usage: { cost: 0.0042 } },
+        { choices: [], usage: { prompt_tokens: 100, completion_tokens: 5 } },
+      ]),
+    );
+    const aOrSplit = tOrSplit.bind({ models: ["openrouter:" + orModel], allowance_micros: 100_000 });
+    await (await tOrSplit.call(aOrSplit.slot, aOrSplit.token, "/openrouter/v1/chat/completions", { model: orModel, max_tokens: 10, stream: true, messages: [{ role: "user", content: "hi" }] })).text();
+    const mOrSplit = await tOrSplit.proxy.finalize(aOrSplit.meter_id);
+    expect(mOrSplit.micros).toBe(4200);
+    expect(tOrSplit.ledger.settles[0]![1]).toEqual({ kind: "spent", spent_micros: 4200, usage: { input: 100, output: 5, reasoning: 0, cache_read: 0, cache_write: 0 } });
+    expect(tOrSplit.journal().find(l => l.kind === "outcome")).toMatchObject({ billed_micros: 4200 });
+
+    // OpenRouter bill at or below the reservation keeps unknown while journaling billed_micros.
+    const tOrSmall = setup(() => sse([{ choices: [], usage: { prompt_tokens: 100, cost: 0.00001 } }]));
+    const aOrSmall = tOrSmall.bind({ models: ["openrouter:" + orModel], allowance_micros: 100_000 });
+    await (await tOrSmall.call(aOrSmall.slot, aOrSmall.token, "/openrouter/v1/chat/completions", { model: orModel, max_tokens: 1000, stream: true, messages: [{ role: "user", content: "hi" }] })).text();
+    expect((await tOrSmall.proxy.finalize(aOrSmall.meter_id)).unknown).toBe(1);
+    expect(tOrSmall.ledger.settles[0]![1]).toEqual({ kind: "unknown" });
+    expect(tOrSmall.journal().find(l => l.kind === "outcome")).toMatchObject({ billed_micros: 10 });
+
+    // Contradictory zero usage with nonzero detail counts or positive OpenRouter cost stays unknown on 4xx/5xx.
+    const t5xxContradict = setup(
+      () => Response.json({ error: { type: "overloaded" }, usage: { input_tokens: 0, output_tokens: 0, cache_creation: { ephemeral_1h_input_tokens: 5000 } } }, { status: 503 }),
+      { allowanceCode: "DR_ALLOWANCE_STOP", retry: { attempts: 1, elapsed_ms: 3000 } },
+    );
+    const a5xxContradict = t5xxContradict.bind();
+    await t5xxContradict.call(a5xxContradict.slot, a5xxContradict.token, undefined, { model: "claude-opus-5-5", max_tokens: 1000, messages: [] });
+    expect((await t5xxContradict.proxy.finalize(a5xxContradict.meter_id)).unknown).toBe(1);
+    expect(t5xxContradict.ledger.settles[0]![1]).toEqual({ kind: "unknown" });
+
+    const t4xxPosCost = setup(() => Response.json({ error: { message: "bad" }, usage: { prompt_tokens: 0, completion_tokens: 0, cost: 0.00001 } }, { status: 400 }));
+    const a4xxPosCost = t4xxPosCost.bind({ models: ["openrouter:" + orModel], allowance_micros: 100_000 });
+    await t4xxPosCost.call(a4xxPosCost.slot, a4xxPosCost.token, "/openrouter/v1/chat/completions", { model: orModel, max_tokens: 1000, messages: [{ role: "user", content: "hi" }] });
+    expect((await t4xxPosCost.proxy.finalize(a4xxPosCost.meter_id)).unknown).toBe(1);
+    expect(t4xxPosCost.ledger.settles[0]![1]).toEqual({ kind: "unknown" });
+
+    // Chat chunks missing a valid choices array (absent, null, or non-array) never settle as terminal.
+    for (const badChat of [
+      { usage: { prompt_tokens: 100, completion_tokens: 5 } },
+      { choices: null, usage: { prompt_tokens: 100, completion_tokens: 5 } },
+      { choices: {}, usage: { prompt_tokens: 100, completion_tokens: 5 } },
+    ]) {
+      expect(sseUsage(toSse([badChat]), "openai_chat")).toBeNull();
+    }
+
+    // Conflicting base aliases between input_tokens/output_tokens and prompt_tokens/completion_tokens reject.
+    expect(usageCost(openaiPrice, { input_tokens: 1000, output_tokens: 100, prompt_tokens: 900, completion_tokens: 100 })).toBeNull();
   });
 
   test("a journal write that fails while a stream settles is counted, and the call is still metered and settled", async () => {
