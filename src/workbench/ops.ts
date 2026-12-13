@@ -38,8 +38,9 @@ import { usd } from "../runner/ledger/money.ts";
 import { LedgerError, type Quote } from "../runner/ledger/record.ts";
 import { createSpend, type SpendLease } from "../runner/spend.ts";
 import { canonical } from "../trial/cache.ts";
+import { loadSuite, readsSealedRoot } from "../../lanes/review-noloss/suite.ts";
 import { archiveRun } from "./archive.ts";
-import { armKey, exposed, grade, graderKey, graderPinProblem, h2hRunner, l1Runner, opaqueTaskToken, smokeCellProblems, readCachedArm, reviewUnitsRunner, RunnerCapStop, UnsettledRun, writeCachedArm, type ArmRunner, type ArmSession, type Exec } from "./arms.ts";
+import { armKey, exposed, grade, graderKey, graderPinProblem, h2hRunner, l1Runner, opaqueTaskToken, smokeCellProblems, readCachedArm, reviewUnitsRunner, RunnerCapStop, suitePath, UnsettledRun, writeCachedArm, type ArmRunner, type ArmSession, type Exec } from "./arms.ts";
 import {
   assertHoldoutUntouched,
   assertOvernightBudget,
@@ -129,6 +130,42 @@ const fail = (deps: LoopDeps, code: string, message: string, exit: 2 | 10 = 2) =
 
 const hasHillclimbBlock = (config: LoopConfig): boolean =>
   Object.hasOwn(config, "hillclimb") && (config as unknown as Record<string, unknown>).hillclimb !== undefined;
+
+function isSealedRunConfig(c: LoopConfig, root: string): boolean {
+  const sealedRoot = c.runner.kind === "review-units" ? (c.runner.sealed_root ?? null) : null;
+  if (sealedRoot) return true;
+  const checkSuiteFile = (filePath: string): boolean => {
+    if (!existsSync(filePath)) return false;
+    try {
+      const raw = JSON.parse(readFileSync(filePath, "utf8")) as { sealed?: unknown; stub?: unknown };
+      if (raw?.sealed === true || raw?.stub === true) return true;
+    } catch (err) {
+      void err;
+      return false;
+    }
+    try {
+      const loaded = loadSuite(filePath, { sealedRoot });
+      return loaded.suite.sealed || readsSealedRoot(loaded.suite);
+    } catch (err) {
+      void err;
+      return false;
+    }
+  };
+  if (c.runner.kind === "review-units" && checkSuiteFile(suitePath(c.runner.suite, root))) return true;
+  if (c.grader.kind === "command") {
+    for (let i = 0; i < c.grader.argv.length; i++) {
+      const arg = c.grader.argv[i]!;
+      if (arg === "--sealed-root" || arg.startsWith("--sealed-root=")) return true;
+      if (arg === "--suite" && i + 1 < c.grader.argv.length) {
+        if (checkSuiteFile(resolve(root, c.grader.argv[i + 1]!))) return true;
+      } else if (arg.startsWith("--suite=")) {
+        const val = arg.slice("--suite=".length);
+        if (val && checkSuiteFile(resolve(root, val))) return true;
+      }
+    }
+  }
+  return false;
+}
 
 const sha256Hex = (data: string): string => createHash("sha256").update(data).digest("hex");
 
@@ -681,11 +718,18 @@ async function runTryLocked(
     );
   }
   const cached = new Map<string, ArmSession[]>();
+  const cachedOrigins = new Map<string, number>();
   for (const m of c.models) {
     for (const role of roles) {
       if (role === "candidate" || ((s.next.aa || interleaved) && role === "best")) continue;
       const hit = readCachedArm(paths.cache, keyOf(role, m));
-      if (hit) cached.set(role + "|" + m.id, hit.sessions);
+      if (hit) {
+        const key = role + "|" + m.id;
+        cached.set(key, hit.sessions);
+        if (typeof hit.try === "number" && Number.isSafeInteger(hit.try) && hit.try >= 0) {
+          cachedOrigins.set(key, hit.try);
+        }
+      }
     }
   }
   const toRun = (m: LoopConfig["models"][number]) => roles.filter((r) => !cached.has(r + "|" + m.id));
@@ -736,7 +780,10 @@ async function runTryLocked(
         })
       : hosts.map((g) => ({ bucket: g.key, host: g.host, label: "grid-" + g.key, models: g.models, arms: armsOf(g), tasks: c.dev_slice.tasks, trials: c.trials_per_task })).filter((st) => st.arms.length);
   const steps = [...smokeSteps, ...gridSteps];
-  for (const k of hosts.flatMap((g) => g.models.flatMap((m) => armsOf(g).map((r) => r + "|" + m.id)))) cached.delete(k);
+  for (const k of hosts.flatMap((g) => g.models.flatMap((m) => armsOf(g).map((r) => r + "|" + m.id)))) {
+    cached.delete(k);
+    cachedOrigins.delete(k);
+  }
   const missingCached: string[] = [];
   for (const [k, list] of cached) {
     const gone = [...new Set(list.flatMap((x) => [...x.files, ...(x.transcript ? [x.transcript] : [])]).filter((p) => !existsSync(p)))];
@@ -845,7 +892,7 @@ async function runTryLocked(
   }
 
   if (a.override) appendLog(paths.log, paths.archive, "override", { try: s.next.n, quotes: [a.override] }, now());
-  appendLog(paths.log, paths.archive, "plan", { try: s.next.n, aa: s.next.aa, skill_sha: a.skill_sha, best_sha: s.best, plan: { question: plan.question, decision: plan.decision, stop_rule: plan.stop_rule }, plan_sha256: plan.sha256, dev_slice_digest: frozen.dev_slice_digest, worst_micros: worst, cached: [...cached.keys()], dir: tryDir, ...(interleavedSchedule ? { execution_order: "interleaved", interleaved_balance: interleavedSchedule.balance } : {}) }, now());
+  appendLog(paths.log, paths.archive, "plan", { try: s.next.n, aa: s.next.aa, skill_sha: a.skill_sha, best_sha: s.best, plan: { question: plan.question, decision: plan.decision, stop_rule: plan.stop_rule }, plan_sha256: plan.sha256, dev_slice_digest: frozen.dev_slice_digest, worst_micros: worst, cached: [...cached.keys()], cached_origins: Object.fromEntries([...cached.keys()].flatMap((k) => (cachedOrigins.has(k) ? [[k, cachedOrigins.get(k)!]] : []))), dir: tryDir, ...(interleavedSchedule ? { execution_order: "interleaved", interleaved_balance: interleavedSchedule.balance } : {}) }, now());
   mkdirSync(tryDir, { recursive: true });
 
   const started = now();
@@ -1028,7 +1075,12 @@ async function runTryLocked(
     const gaps = [...[...want].filter((k) => scored.get(k) !== 1), ...[...scored.keys()].filter((k) => !want.has(k))];
     if (gaps.length) throw new Stop("E_TRY_INCOMPLETE", 2, "the scored sessions do not match the dev slice one to one (" + gaps.length + " cell(s) missing, repeated or outside it), so a dropped task cannot pass as a result: " + gaps.slice(0, 3).map(formatScoredKey).join("; "));
     stage = "archive";
-    const archived = archiveRun(paths.archive, c.loop_id + "/" + seq, [...files, ...(existsSync(join(tryDir, "grade", "scores.jsonl")) ? [join(tryDir, "grade", "scores.jsonl")] : [])]);
+    const cachePrefix = resolve(paths.cache) + sep;
+    const promotedCacheFiles = [...cached.values()]
+      .flat()
+      .flatMap((x) => x.files)
+      .filter((f) => resolve(f).startsWith(cachePrefix));
+    const archived = archiveRun(paths.archive, c.loop_id + "/" + seq, [...files, ...promotedCacheFiles, ...(existsSync(join(tryDir, "grade", "sessions.jsonl")) ? [join(tryDir, "grade", "sessions.jsonl")] : []), ...(existsSync(join(tryDir, "grade", "scores.jsonl")) ? [join(tryDir, "grade", "scores.jsonl")] : [])]);
     if (archived.missing.length) throw new Stop("E_ARCHIVE_PUT", 2, archived.missing.length + " raw output(s) the runner named are missing, so the try's outputs are not all kept: " + archived.missing.slice(0, 3).join(", "));
     const graded = new Map(all.map((x) => [x.model + "\u0000" + x.arm + "\u0000" + x.task + "\u0000" + x.trial, x]));
     for (const m of c.models) {
@@ -1114,6 +1166,7 @@ async function runTryLocked(
       models, ...(joint && !s.next.aa ? { joint } : {}), ...(noise ? { noise } : {}), outcome, grid_ran: true,
       keeps, dev_looks: s.looks + 1, best_after: outcome === "keep" && !pendingHillclimb ? a.skill_sha : s.best,
       ...(pendingHillclimb ? { hillclimb_pending: true } : {}),
+      ...(isSealedRunConfig(c, deps.root) ? { sealed: true } : {}),
       paid_micros: paid, meter_usd: null, leases, wall_s: Math.round((now().getTime() - started.getTime()) / 1000),
       archive_manifest: archived.digest, grader_key: graderKey(effectiveGrader, c.runner.evals_sha), next_action: a.next_action ?? null,
     }, now());
