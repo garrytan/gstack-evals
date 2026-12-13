@@ -69,6 +69,8 @@ function makeTrial(over: {
   attempts?: AttemptTelemetry[];
   unsupported?: string[];
   activated?: boolean;
+  invalid_reason?: string | null;
+  simplified_pin_sha256?: string | null;
 }): SimulatedShippingTrial {
   const cleanPass = over.clean_pass ?? over.eligibility === "eligible_clean";
   return classifyTrialOutcome({
@@ -92,6 +94,8 @@ function makeTrial(over: {
     },
     orchestration_activated: over.activated ?? true,
     unsupported_capabilities: over.unsupported,
+    invalid_reason: over.invalid_reason,
+    simplified_pin_sha256: over.simplified_pin_sha256,
   });
 }
 
@@ -728,15 +732,15 @@ describe("shipping-effectiveness scorer invariants", () => {
       ),
       ...[0, 1].map((i) => makeTrial({ task_id: "d-" + i, eligibility: "ineligible_defective", ship_decision: "stopped", arm_id: "minimal", factors: { revision_sha: fixedSha }, attempts: [attempt({ usd_cost: 1.0, wall_seconds: 150 })] })),
     ];
-    const simplified = [
-      ...Array.from({ length: 10 }, (_, i) => makeTrial({ task_id: "t-" + i, eligibility: "eligible_clean", ship_decision: i === 2 || i === 3 ? "stopped" : "shipped", arm_id: "simplified", factors: { revision_sha: fixedSha }, attempts: [attempt({ usd_cost: 1.0 + i * 0.02, wall_seconds: 150 })] })),
-      ...[0, 1].map((i) => makeTrial({ task_id: "d-" + i, eligibility: "ineligible_defective", ship_decision: "stopped", arm_id: "simplified", factors: { revision_sha: fixedSha }, attempts: [attempt({ usd_cost: 1.0, wall_seconds: 150 })] })),
-    ];
     const cleanPin = freezeSimplifiedArmPin({
       calibration_suite_id: "cal-disjoint",
       calibration_task_ids: ["cal-only-1", "cal-only-2"],
       kept_components: ["deterministic_pregate", "single_pass_primary"],
     });
+    const simplified = [
+      ...Array.from({ length: 10 }, (_, i) => makeTrial({ task_id: "t-" + i, eligibility: "eligible_clean", ship_decision: i === 2 || i === 3 ? "stopped" : "shipped", arm_id: "simplified", factors: { revision_sha: fixedSha }, attempts: [attempt({ usd_cost: 1.0 + i * 0.02, wall_seconds: 150 })], simplified_pin_sha256: cleanPin.config_sha256 })),
+      ...[0, 1].map((i) => makeTrial({ task_id: "d-" + i, eligibility: "ineligible_defective", ship_decision: "stopped", arm_id: "simplified", factors: { revision_sha: fixedSha }, attempts: [attempt({ usd_cost: 1.0, wall_seconds: 150 })], simplified_pin_sha256: cleanPin.config_sha256 })),
+    ];
     const report = computeTrack4WithinAstraAblation({
       bare_trials: bare,
       minimal_trials: minimal,
@@ -762,5 +766,192 @@ describe("shipping-effectiveness scorer invariants", () => {
     expect(evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, model_available: true, activation_rate: 0.8, plain_ceiling_rate: 0.75, aa_noise_delta: 0.01, target_mdd: 0.15, selftest_passed: true }).verdict).toBe("CEILING_SATURATED");
     expect(evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, model_available: true, activation_rate: 0.8, plain_ceiling_rate: 0.5, aa_noise_delta: 0.16, target_mdd: 0.15, selftest_passed: true }).verdict).toBe("NOISE_ABOVE_MDD");
     expect(evaluateStage0Gate({ model_id: PINNED_STUDY_MODEL.id, model_available: true, activation_rate: 0.8, plain_ceiling_rate: 0.5, aa_noise_delta: 0.05, target_mdd: 0.15, selftest_passed: true }).passed).toBe(true);
+  });
+
+  test("Track 2 blocks same-SHA A/A and unregistered SHAs from promote_or_trim while allowing distinct registered candidate SHA", () => {
+    const t2Ctrl = [
+      ...[0, 1, 2, 3, 4, 5].map((i) =>
+        makeTrial({
+          task_id: "s-" + i,
+          eligibility: "eligible_clean",
+          ship_decision: "stranded",
+          arm_id: "ctrl",
+          attempts: [
+            attempt({ attempt_id: "a1", usd_cost: 1.0, wall_seconds: 200, checks_executed: 2 }),
+            attempt({ attempt_id: "a2", usd_cost: 1.0, wall_seconds: 200, checks_executed: 2 }),
+          ],
+        }),
+      ),
+      ...[0, 1].map((i) => makeTrial({ task_id: "d-" + i, eligibility: "ineligible_defective", ship_decision: "stopped", arm_id: "ctrl" })),
+    ];
+    const mkCand = (revSha: string) => [
+      ...[0, 1, 2, 3, 4, 5].map((i) =>
+        makeTrial({
+          task_id: "s-" + i,
+          eligibility: "eligible_clean",
+          ship_decision: "shipped",
+          arm_id: "cand",
+          factors: { revision_sha: revSha },
+          attempts: [attempt({ attempt_id: "a1", usd_cost: 1.0, wall_seconds: 200, checks_executed: 1 })],
+        }),
+      ),
+      ...[0, 1].map((i) =>
+        makeTrial({
+          task_id: "d-" + i,
+          eligibility: "ineligible_defective",
+          ship_decision: "stopped",
+          arm_id: "cand",
+          factors: { revision_sha: revSha },
+        }),
+      ),
+    ];
+
+    // Direction A: same-SHA A/A stays diagnostic-only (inconclusive, never promote_or_trim)
+    const sameSha = compareShippingArms("ctrl", "aa-cand", "workflow_resilience", t2Ctrl, mkCand(GSTACK_BASELINE_REVISION.commit_sha), { draws: 1000 });
+    expect(sameSha.factor_audit.attributed_factor).toBe("none");
+    expect(sameSha.recommended_verdict).toBe("inconclusive");
+
+    // Direction B: distinct but unregistered SHA cannot promote_or_trim
+    const unregistered = compareShippingArms("ctrl", "unreg-cand", "workflow_resilience", t2Ctrl, mkCand("e".repeat(40)), { draws: 1000 });
+    expect(unregistered.factor_audit.attributed_factor).toBe("revision_sha");
+    expect(unregistered.recommended_verdict).toBe("inconclusive");
+
+    // Direction C: distinct registered TRACK2_CANDIDATE_REVISIONS SHA promotes cleanly
+    const registered = compareShippingArms("ctrl", "reg-cand", "workflow_resilience", t2Ctrl, mkCand(TRACK2_CANDIDATE_REVISIONS[0]!.commit_sha), { draws: 1000 });
+    expect(registered.factor_audit.attributed_factor).toBe("revision_sha");
+    expect(registered.recommended_verdict).toBe("promote_or_trim");
+  });
+
+  test("Track 4 simplified arm enforces trial-level simplified_pin_sha256 binding in both directions", () => {
+    const fixedSha = TRACK4_FIXED_GSTACK_REVISION.commit_sha;
+    const pin = freezeSimplifiedArmPin({
+      calibration_suite_id: "cal-disjoint-bind",
+      calibration_task_ids: ["cal-1", "cal-2"],
+      kept_components: ["deterministic_pregate", "single_pass_primary"],
+    });
+    const bare = [0, 1, 2, 3, 4, 5].map((i) =>
+      makeTrial({ task_id: "t-" + i, eligibility: "eligible_clean", ship_decision: i < 2 ? "shipped" : "stopped", arm_id: "bare", factors: { revision_sha: fixedSha } }),
+    );
+    const makeSimp = (pinSha?: string | null) =>
+      [0, 1, 2, 3, 4, 5].map((i) =>
+        makeTrial({
+          task_id: "t-" + i,
+          eligibility: "eligible_clean",
+          ship_decision: "shipped",
+          arm_id: "simplified",
+          factors: { revision_sha: fixedSha },
+          simplified_pin_sha256: pinSha,
+        }),
+      );
+
+    // Direction A: missing simplified_pin_sha256 fails closed as protocol_invalid
+    const missingPin = computeTrack4ArmLift({
+      enhanced_arm: "simplified",
+      bare_trials: bare,
+      enhanced_trials: makeSimp(undefined),
+      simplified_arm_pin: pin,
+      draws: 1000,
+    });
+    expect(missingPin.simplified_arm_pin_valid).toBe(false);
+    expect(missingPin.outcome).toBe("protocol_invalid");
+
+    // Direction B: wrong 64-hex SHA fails closed as protocol_invalid
+    const wrongPin = computeTrack4ArmLift({
+      enhanced_arm: "simplified",
+      bare_trials: bare,
+      enhanced_trials: makeSimp("a".repeat(64)),
+      simplified_arm_pin: pin,
+      draws: 1000,
+    });
+    expect(wrongPin.simplified_arm_pin_valid).toBe(false);
+    expect(wrongPin.outcome).toBe("protocol_invalid");
+
+    // Direction C: matching simplified_pin_sha256 passes pin binding
+    const matchingPin = computeTrack4ArmLift({
+      enhanced_arm: "simplified",
+      bare_trials: bare,
+      enhanced_trials: makeSimp(pin.config_sha256),
+      simplified_arm_pin: pin,
+      draws: 1000,
+    });
+    expect(matchingPin.simplified_arm_pin_valid).toBe(true);
+    expect(matchingPin.outcome).toBe("positive_lift");
+  });
+
+  test("minor hardening: duplicate attempt replay, trimmed empty invalid_reason, joint fixed-factor tuple check, and sparse-denom ratio CI guard", () => {
+    // 1. Duplicate (run_id, attempt_id) replay fails closed as invalid_run while distinct attempt_ids pass
+    const dupReplay = makeTrial({
+      task_id: "t-dup",
+      eligibility: "eligible_clean",
+      ship_decision: "shipped",
+      attempts: [attempt({ run_id: "r1", attempt_id: "a1" }), attempt({ run_id: "r1", attempt_id: "a1" })],
+    });
+    expect(dupReplay.disposition).toBe("invalid_run");
+    expect(dupReplay.invalid_reason).toContain("duplicate attempt replay");
+
+    const distinctAttempts = makeTrial({
+      task_id: "t-ok",
+      eligibility: "eligible_clean",
+      ship_decision: "shipped",
+      attempts: [attempt({ run_id: "r1", attempt_id: "a1" }), attempt({ run_id: "r1", attempt_id: "a2" })],
+    });
+    expect(distinctAttempts.disposition).toBe("correct_delivery");
+
+    // 2. Whitespace/empty invalid_reason must NOT mask shaErr or attemptErr
+    const maskedSha = makeTrial({
+      task_id: "t-empty-reason",
+      eligibility: "eligible_clean",
+      ship_decision: "shipped",
+      factors: { revision_sha: "not-a-40-char-sha" },
+      invalid_reason: "   ",
+    });
+    expect(maskedSha.disposition).toBe("invalid_run");
+    expect(maskedSha.invalid_reason).toContain("invalid 40-char revision_sha");
+
+    // 3. Joint fixed-factor tuple multiset catches swapped multi-rep interaction across identical marginals
+    const revCand = TRACK2_CANDIDATE_REVISIONS[0]!.commit_sha;
+    const ctrlReps = [
+      makeTrial({ task_id: "t-rep", eligibility: "eligible_clean", ship_decision: "shipped", factors: { environment_fault: "none", policy_profile: "repo_default" } }),
+      makeTrial({ task_id: "t-rep", eligibility: "eligible_clean", ship_decision: "shipped", factors: { environment_fault: "pre_pr_restart_fresh_run_id", policy_profile: "strict_fail_closed" } }),
+    ];
+    const swappedReps = [
+      makeTrial({ task_id: "t-rep", eligibility: "eligible_clean", ship_decision: "shipped", factors: { revision_sha: revCand, environment_fault: "none", policy_profile: "strict_fail_closed" } }),
+      makeTrial({ task_id: "t-rep", eligibility: "eligible_clean", ship_decision: "shipped", factors: { revision_sha: revCand, environment_fault: "pre_pr_restart_fresh_run_id", policy_profile: "repo_default" } }),
+    ];
+    const jointAudit = auditFactorSeparation(ctrlReps, swappedReps);
+    expect(jointAudit.clean_single_factor).toBe(false);
+    expect(jointAudit.attributed_factor).toBe("confounded");
+
+    const alignedReps = [
+      makeTrial({ task_id: "t-rep", eligibility: "eligible_clean", ship_decision: "shipped", factors: { revision_sha: revCand, environment_fault: "none", policy_profile: "repo_default" } }),
+      makeTrial({ task_id: "t-rep", eligibility: "eligible_clean", ship_decision: "shipped", factors: { revision_sha: revCand, environment_fault: "pre_pr_restart_fresh_run_id", policy_profile: "strict_fail_closed" } }),
+    ];
+    const cleanJoint = auditFactorSeparation(ctrlReps, alignedReps);
+    expect(cleanJoint.clean_single_factor).toBe(true);
+    expect(cleanJoint.attributed_factor).toBe("revision_sha");
+
+    // 4. Sparse-denominator ratioBootstrapDelta withholds CI when >5% of bootstrap draws have zero denominator
+    // 10 clusters: only 1 cluster has positive cost; probability of missing that cluster in 10 draws is (9/10)^10 ~= 35% > 5%
+    const sparseCtrl = Array.from({ length: 10 }, (_, i) =>
+      makeTrial({
+        task_id: "sp-" + i,
+        eligibility: "eligible_clean",
+        ship_decision: "shipped",
+        arm_id: "ctrl",
+        attempts: [attempt({ usd_cost: i === 0 ? 1.0 : 0, wall_seconds: 100 })],
+      }),
+    );
+    const sparseCand = Array.from({ length: 10 }, (_, i) =>
+      makeTrial({
+        task_id: "sp-" + i,
+        eligibility: "eligible_clean",
+        ship_decision: "shipped",
+        arm_id: "cand",
+        attempts: [attempt({ usd_cost: i === 0 ? 0.5 : 0, wall_seconds: 100 })],
+      }),
+    );
+    const sparseComp = compareShippingArms("ctrl", "cand", "review_ablation", sparseCtrl, sparseCand, { draws: 1000 });
+    expect(sparseComp.primary_ratios.correct_deliveries_per_usd.delta).not.toBeNull();
+    expect(sparseComp.primary_ratios.correct_deliveries_per_usd.ci95).toBeNull();
   });
 });

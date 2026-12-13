@@ -31,6 +31,7 @@ import { DRAWS } from "../../workbench/stats.ts";
 import {
   PINNED_STUDY_MODEL,
   SHA40_RE,
+  TRACK2_CANDIDATE_REVISIONS,
   TRACK3_RELEASE_LADDER,
   TRACK4_FIXED_GSTACK_REVISION,
   enforcePinnedStudyModel,
@@ -131,7 +132,19 @@ function validateAttempts(attempts: readonly AttemptTelemetry[]): string | null 
   if (!Array.isArray(attempts) || attempts.length === 0) {
     return "trial recorded zero attempts";
   }
+  const seenAttemptKeys = new Set<string>();
   for (const a of attempts) {
+    if (typeof a.run_id !== "string" || a.run_id.trim().length === 0) {
+      return "missing or empty run_id on attempt " + String(a.attempt_id);
+    }
+    if (typeof a.attempt_id !== "string" || a.attempt_id.trim().length === 0) {
+      return "missing or empty attempt_id on run " + a.run_id;
+    }
+    const replayKey = a.run_id + "\0" + a.attempt_id;
+    if (seenAttemptKeys.has(replayKey)) {
+      return "duplicate attempt replay detected for (" + a.run_id + ", " + a.attempt_id + ")";
+    }
+    seenAttemptKeys.add(replayKey);
     if (!isFiniteNonNegative(a.usd_cost)) return "invalid negative or non-finite usd_cost on " + a.attempt_id;
     if (!isFiniteNonNegative(a.wall_seconds)) return "invalid negative or non-finite wall_seconds on " + a.attempt_id;
     if (!isFiniteNonNegative(a.human_intervention_seconds)) {
@@ -162,6 +175,13 @@ export function classifyTrialOutcome(input: TrialClassificationInput): Simulated
   const shaErr = SHA40_RE.test(input.factors.revision_sha)
     ? null
     : "invalid 40-char revision_sha: " + input.factors.revision_sha;
+  const rawPinSha = input.simplified_pin_sha256;
+  const normalizedPinSha =
+    typeof rawPinSha === "string" && rawPinSha.trim().length > 0 ? rawPinSha.trim() : null;
+  const pinShaErr =
+    rawPinSha !== undefined && rawPinSha !== null && (normalizedPinSha === null || !SHA256_HEX_RE.test(normalizedPinSha))
+      ? "invalid 64-char simplified_pin_sha256: " + String(rawPinSha)
+      : null;
 
   const spendComplete = attempts.length > 0 && attempts.every((a) => isFiniteNonNegative(a.usd_cost));
   const wallTimeComplete = attempts.length > 0 && attempts.every((a) => isFiniteNonNegative(a.wall_seconds));
@@ -191,7 +211,11 @@ export function classifyTrialOutcome(input: TrialClassificationInput): Simulated
   let disposition: WorkDisposition;
   let deliveryCredit: 0 | 1 = 0;
   let qualityFloorViolation = false;
-  let invalidReason: string | null = input.invalid_reason ?? shaErr ?? attemptErr;
+  const explicitInvalidReason =
+    typeof input.invalid_reason === "string" && input.invalid_reason.trim().length > 0
+      ? input.invalid_reason.trim()
+      : null;
+  let invalidReason: string | null = explicitInvalidReason ?? shaErr ?? attemptErr ?? pinShaErr;
 
   const shippedDefective = isShipDeliverableDefective(input);
   const taskIneligible = input.eligibility === "ineligible_defective";
@@ -308,6 +332,7 @@ export function classifyTrialOutcome(input: TrialClassificationInput): Simulated
     human_intervention_seconds: humanInterventionSeconds,
     spend_complete: spendComplete,
     wall_time_complete: wallTimeComplete,
+    ...(normalizedPinSha !== null ? { simplified_pin_sha256: normalizedPinSha } : {}),
     ...(rewardBundle ? { reward_bundle: rewardBundle } : {}),
   };
 }
@@ -502,6 +527,40 @@ export function auditFactorSeparation(
       }
     }
     if (diff) varied.push(k);
+  }
+
+  // Even when marginal per-factor multisets match per task, verify the joint fixed-factor tuple multiset
+  // matches per task so swapped multi-rep interactions (e.g. (faultA,policyB) vs (faultA,policyA)) are caught.
+  const fixedKeys = keys.filter((k) => !varied.includes(k));
+  if (fixedKeys.length > 1 && varied.length <= 1) {
+    for (const taskId of allTaskIds) {
+      const cRows = ctrlByTask.get(taskId) ?? [];
+      const tRows = candByTask.get(taskId) ?? [];
+      if (cRows.length !== tRows.length) {
+        return {
+          varied_factors: [...varied, ...fixedKeys],
+          clean_single_factor: false,
+          attributed_factor: "confounded",
+          confounding_warning:
+            "unbalanced matched-task trial counts on " + taskId + " across fixed factors (" + fixedKeys.join(", ") + ")",
+        };
+      }
+      const cTuples = cRows.map((r) => fixedKeys.map((fk) => r.factors[fk]).join("\0")).sort().join("|");
+      const tTuples = tRows.map((r) => fixedKeys.map((fk) => r.factors[fk]).join("\0")).sort().join("|");
+      if (cTuples !== tTuples) {
+        return {
+          varied_factors: [...varied, ...fixedKeys],
+          clean_single_factor: false,
+          attributed_factor: "confounded",
+          confounding_warning:
+            "joint fixed-factor tuple interaction shifted across matched reps on " +
+            taskId +
+            " (" +
+            fixedKeys.join(", ") +
+            "); causal attribution is blocked",
+        };
+      }
+    }
   }
 
   if (varied.length === 0) {
@@ -729,6 +788,7 @@ function ratioBootstrapDelta(
   }
   const rng = seededRandom(seed);
   const boot: number[] = [];
+  let zeroDenomDraws = 0;
   for (let i = 0; i < draws; i++) {
     let cn = 0;
     let cd = 0;
@@ -741,9 +801,21 @@ function ratioBootstrapDelta(
       tn += c.tNum;
       td += c.tDen;
     }
-    if (cd > 0 && td > 0) boot.push(tn / td - cn / cd);
+    if (cd > 0 && td > 0) {
+      boot.push(tn / td - cn / cd);
+    } else {
+      zeroDenomDraws++;
+    }
   }
-  return { metric, n_clusters: g, control_rate: controlRate, candidate_rate: candidateRate, delta, ci95: bootstrapCi(boot) };
+  const unstableDenom = draws > 0 && zeroDenomDraws / draws > 0.05;
+  return {
+    metric,
+    n_clusters: g,
+    control_rate: controlRate,
+    candidate_rate: candidateRate,
+    delta,
+    ci95: unstableDenom ? null : bootstrapCi(boot),
+  };
 }
 
 /** Checks whether any matched defective task had more false greens in candidate than control. */
@@ -906,7 +978,20 @@ export function compareShippingArms(
         }
       } else if (track === "workflow_resilience") {
         // Prereg Track 2 rule: cuts BOTH stranded work AND unnecessary work (95% CIs exclude 0) with zero false-green increase.
-        if (strandedCi !== null && strandedCi[1] < 0 && wasteCi !== null && wasteCi[1] < 0) {
+        // Promotion additionally requires distinct control vs candidate SHAs (same-SHA A/A remains diagnostic-only)
+        // and a candidate SHA registered in TRACK2_CANDIDATE_REVISIONS.
+        const candidateSha = [...candRevSet][0];
+        const registeredCandidateSha =
+          candidateSha !== undefined &&
+          TRACK2_CANDIDATE_REVISIONS.some((r) => r.commit_sha === candidateSha);
+        if (
+          effectiveFactorAudit.attributed_factor === "revision_sha" &&
+          registeredCandidateSha &&
+          strandedCi !== null &&
+          strandedCi[1] < 0 &&
+          wasteCi !== null &&
+          wasteCi[1] < 0
+        ) {
           recommendedVerdict = "promote_or_trim";
         }
       }
@@ -1284,6 +1369,21 @@ export function computeTrack4ArmLift(input: {
       if (!pinCheck.ok) {
         simplifiedArmPinValid = false;
         protocolViolations.push(...pinCheck.errors);
+      } else {
+        const expectedPinSha = input.simplified_arm_pin.config_sha256;
+        const mismatched = input.enhanced_trials
+          .filter((t) => t.simplified_pin_sha256 !== expectedPinSha)
+          .map((t) => t.trial_id);
+        if (input.enhanced_trials.length === 0 || mismatched.length > 0) {
+          simplifiedArmPinValid = false;
+          protocolViolations.push(
+            "Track 4 simplified arm requires every simplified trial to record simplified_pin_sha256 === " +
+              expectedPinSha +
+              " (missing/mismatched: " +
+              (mismatched.length > 0 ? mismatched.slice(0, 5).join(", ") : "empty simplified_trials") +
+              ")",
+          );
+        }
       }
     }
   }
