@@ -30,7 +30,8 @@ import {
 } from "../../src/workbench/arms.ts";
 import { appendLog, readLog } from "../../src/workbench/log.ts";
 import type { LoopConfig } from "../../src/workbench/loop.ts";
-import { loopPaths, openLoop, runTry, type LoopDeps } from "../../src/workbench/ops.ts";
+import { lockHoldoutSplit, parseHillclimbTemplate, type HillclimbMetrics } from "../../src/workbench/hillclimb.ts";
+import { loopPaths, openLoop, runHillclimbTry, runTry, type LoopDeps } from "../../src/workbench/ops.ts";
 import {
   buildStudyIndex,
   ReplayError,
@@ -59,6 +60,7 @@ const BASE_SHA = hex(1, 40);
 const REJECT_SHA = hex(2, 40);
 const KEEP_SHA = hex(3, 40);
 const INCOMPLETE_SHA = hex(4, 40);
+const PROMOTED_SHA = hex(5, 40);
 const EVALS_SHA = hex(0xee, 40);
 const PLAN = "does the edit improve blocker recall|keep as new best|keep if ci_low > 0";
 
@@ -182,7 +184,7 @@ function makeReviewUnitsExec(behavior: FakeBehavior = {}): Exec {
               let hit: boolean;
               if (armName === "none") {
                 hit = ui % 4 === 0;
-              } else if (shaPart === KEEP_SHA) {
+              } else if (shaPart === KEEP_SHA || shaPart === PROMOTED_SHA) {
                 hit = true;
               } else if (shaPart === REJECT_SHA) {
                 hit = false;
@@ -222,6 +224,7 @@ function makeReviewUnitsExec(behavior: FakeBehavior = {}): Exec {
 function setupReviewLoop(opts: {
   loopId?: string;
   sealed?: boolean;
+  baselineSeeding?: "per-arm";
   grader?: LoopConfig["grader"];
   behavior?: FakeBehavior;
   loopsRoot?: string;
@@ -249,6 +252,7 @@ function setupReviewLoop(opts: {
       evals_sha: EVALS_SHA,
       ...(opts.sealed ? { sealed_root: dir } : {}),
     },
+    ...(opts.baselineSeeding ? { baseline_seeding: opts.baselineSeeding } : {}),
     dev_slice: { tasks: taskIds, task_digests: taskIds.map((_, i) => hex(300 + i)) },
     grader,
     ledger: { item: "item-" + loopId },
@@ -1075,6 +1079,298 @@ describe("compare index & compare regrade end-to-end through real runTry", () =>
       expect(existsSync(inRepoOut)).toBe(false);
     } finally {
       sealedCtx.close();
+    }
+  });
+
+  test("concurrent archiveRestore on a new directory fails with E_RESTORE_NOT_EMPTY without deleting the winner's files", () => {
+    const dir = scratch();
+    const srcFile = join(dir, "input", "cells.ndjson");
+    mkdirSync(dirname(srcFile), { recursive: true });
+    writeFileSync(srcFile, '{"concurrent":true}\n');
+    const archiveDir = join(dir, "archive");
+    const { digest, manifest } = archiveRun(archiveDir, "run-race", [srcFile]);
+    const diskSrc = localArchiveSource(archiveDir);
+    const raceDest = join(dir, "raced-new-dest");
+    const winnerFile = join(raceDest, "restored", "winner-output.txt");
+
+    let simulatedWinner = false;
+    const racingSource: ArchiveSource = {
+      get: (d) => {
+        if (!simulatedWinner && d === manifest.files[0]!.sha256) {
+          simulatedWinner = true;
+          mkdirSync(dirname(winnerFile), { recursive: true });
+          writeFileSync(winnerFile, "winner-bytes-must-survive\n");
+        }
+        return diskSrc.get(d);
+      },
+    };
+
+    try {
+      archiveRestore(racingSource, digest, raceDest);
+      expect.unreachable("racing loser must fail with E_RESTORE_NOT_EMPTY");
+    } catch (e) {
+      expect(e).toBeInstanceOf(ArchiveRestoreError);
+      expect((e as ArchiveRestoreError).code).toBe("E_RESTORE_NOT_EMPTY");
+    }
+    expect(existsSync(winnerFile)).toBe(true);
+    expect(readFileSync(winnerFile, "utf8")).toBe("winner-bytes-must-survive\n");
+  });
+
+  test("detectSealedLoop fails closed when the named suite file is missing or unreadable JSON", async () => {
+    const ctx = setupReviewLoop({ loopId: "sealed-failclosed-r1", sealed: false });
+    try {
+      expect(await runTry(ctx.loopDir, { skill_sha: BASE_SHA, plan: PLAN }, ctx.deps)).toBe(0);
+
+      // 1. Delete suite file after the run: in-repo --out must be refused before creating any directory
+      rmSync(ctx.suiteFile);
+      const inRepoMissing = join(REPO_ROOT, ".tmp-missing-suite-refused-" + process.pid);
+      try {
+        await replayTryOffline(ctx.loopDir, { tryN: 0, outDir: inRepoMissing, root: REPO_ROOT });
+        expect.unreachable("missing suite file must refuse in-repo --out");
+      } catch (e) {
+        expect(e).toBeInstanceOf(ReplayError);
+        expect((e as ReplayError).code).toBe("E_USAGE");
+        expect((e as Error).message).toContain("inside the repo");
+      }
+      expect(existsSync(inRepoMissing)).toBe(false);
+
+      // 2. Corrupt suite JSON: in-repo --out must still be refused before creating any directory
+      writeFileSync(ctx.suiteFile, "<<<CORRUPT SUITE JSON>>>");
+      const inRepoCorrupt = join(REPO_ROOT, ".tmp-corrupt-suite-refused-" + process.pid);
+      try {
+        await replayTryOffline(ctx.loopDir, { tryN: 0, outDir: inRepoCorrupt, root: REPO_ROOT });
+        expect.unreachable("corrupt suite file must refuse in-repo --out");
+      } catch (e) {
+        expect(e).toBeInstanceOf(ReplayError);
+        expect((e as ReplayError).code).toBe("E_USAGE");
+        expect((e as Error).message).toContain("inside the repo");
+      }
+      expect(existsSync(inRepoCorrupt)).toBe(false);
+    } finally {
+      ctx.close();
+    }
+  });
+
+  test("legacy rebuilt-mode preserves lease step order for baseline_seeding per-arm (none, best, candidate)", async () => {
+    const ctx = setupReviewLoop({ loopId: "perarm-rebuilt-r1", baselineSeeding: "per-arm" });
+    try {
+      expect(await runTry(ctx.loopDir, { skill_sha: BASE_SHA, plan: PLAN }, ctx.deps)).toBe(0);
+      const paths = loopPaths(ctx.loopDir);
+      const rows = readLog(paths.log, paths.archive);
+      const resRow = rows.find((r) => r.kind === "result" && r.try === 0)!;
+      const origDigest = resRow.archive_manifest as string;
+      const origManifest = JSON.parse(localArchiveSource(paths.archive).get(origDigest)!.toString("utf8")) as Manifest;
+
+      const legacyManifest: Manifest = {
+        schema: 1,
+        run: origManifest.run,
+        files: origManifest.files.filter((f) => !f.path.replace(/\\/g, "/").endsWith("/grade/sessions.jsonl")),
+      };
+      const legacyDigest = archivePut(paths.archive, canonical(legacyManifest));
+      const rebuiltRows = rows.map((r) => (r.seq === resRow.seq ? { ...r, archive_manifest: legacyDigest } : r));
+      rmSync(paths.log);
+      for (const r of rebuiltRows) {
+        const { seq: _seq, at, prev_sha256: _prev, row_sha256: _hash, kind, ...rest } = r;
+        appendLog(paths.log, paths.archive, kind, rest, new Date(at));
+      }
+      rmSync(paths.tries, { recursive: true, force: true });
+      rmSync(paths.cache, { recursive: true, force: true });
+
+      const res = await replayTryOffline(ctx.loopDir, { tryN: 0, outDir: join(ctx.dir, "out-perarm"), root: REPO_ROOT });
+      expect(res.sessions_source).toBe("rebuilt");
+      expect(res.byte_identical).toBe(true);
+    } finally {
+      ctx.close();
+    }
+  });
+
+  test("hill-climb correction rows update compare index status/totals and promoted best arms regrade byte-identically offline", async () => {
+    const dir = scratch();
+    const loopsRoot = join(dir, "loops");
+    const { suiteFile, taskIds } = makeSyntheticSuite(dir, { id: "hc-replay-suite" });
+    const split = lockHoldoutSplit(taskIds, { holdoutFraction: 0.3, seed: "hc-replay-test-seed" });
+    const devTasks = split.devUnitIds;
+    const rawTemplate = JSON.parse(
+      readFileSync(join(REPO_ROOT, "src/workbench/templates/review-false-blocker-hillclimb.loop.json"), "utf8"),
+    ) as { hillclimb: Record<string, unknown> };
+    const hillclimbPolicy = parseHillclimbTemplate({
+      ...rawTemplate,
+      hillclimb: { ...rawTemplate.hillclimb, split_seed: "hc-replay-test-seed" },
+    });
+    const grader: LoopConfig["grader"] = {
+      kind: "command",
+      id: "review-units-grader-v2",
+      argv: ["bun", V2_SCRIPT, "--suite", suiteFile, "--line-window", "25"],
+      sha256: V2_SHA,
+    };
+    const cfg = loopConfig({
+      loop_id: "hc-replay-1",
+      skill: { name: "review", repo: "garrytan/gstack", path: "review/SKILL.md", base_sha: BASE_SHA },
+      models: [{ id: "claude-opus-5-5", host: "claude" }],
+      per_try_cap_usd: 100,
+      session_allowance_usd: 2,
+      smoke_session_usd: 0.5,
+      runner: {
+        kind: "review-units",
+        suite: suiteFile,
+        units: devTasks,
+        sources: ["acme/widget=/src/widget"],
+        base_branches: ["acme/widget=main"],
+        timeout_s: 1800,
+        evals_sha: EVALS_SHA,
+      },
+      dev_slice: { tasks: devTasks, task_digests: split.lock.dev_unit_digests },
+      heldout_slice: { tasks: split.lock.holdout_count, task_digests: split.lock.holdout_unit_digests },
+      grader,
+      ledger: { item: "item-hc-replay-1" },
+    });
+    (cfg as unknown as Record<string, unknown>).hillclimb = hillclimbPolicy;
+
+    const record = join(dir, "record");
+    const ledger = join(dir, "ledger.sqlite");
+    recordApproval(record, {
+      action: "init",
+      item: cfg.ledger.item,
+      cap_micros: 2000 * 1_000_000,
+      quotes: [cfg.approval],
+      admission: "warn",
+    });
+    const cfgPath = join(dir, "loop.json");
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + "\n");
+    const holder: { local: LocalLedger | null } = { local: null };
+    const deps: LoopDeps = {
+      root: REPO_ROOT,
+      record,
+      ledger,
+      local: () => (holder.local ??= LocalLedger.open(ledger)),
+      runner: (c) =>
+        reviewUnitsRunner(c as never, {
+          root: REPO_ROOT,
+          exec: makeReviewUnitsExec({}),
+          checkout: () => ({ head: EVALS_SHA, dirty: false }),
+        }),
+      env: STUB_PREFLIGHT_ENV,
+      out: () => {},
+      err: () => {},
+      preflightFetch: mockOkPreflightFetch,
+      preflightSelftest: mockOkPreflightSelftest,
+    };
+    try {
+      expect(openLoop(cfgPath, loopsRoot, deps)).toBe(0);
+      const loopDir = join(loopsRoot, cfg.skill.name, cfg.loop_id);
+      const baselineMetrics: HillclimbMetrics = {
+        primaryScore: 0.31,
+        recall: 0.35,
+        falseBlockersPerPr: 0.63,
+        meanCostPerPrUsd: 2.9,
+        p95LatencyMs: 60_000,
+      };
+      const goodMetrics: HillclimbMetrics = {
+        primaryScore: 0.55,
+        recall: 0.45,
+        falseBlockersPerPr: 0.2,
+        meanCostPerPrUsd: 2.8,
+        p95LatencyMs: 58_000,
+      };
+      const badMetrics: HillclimbMetrics = {
+        primaryScore: 0.55,
+        recall: 0.2,
+        falseBlockersPerPr: 0.8,
+        meanCostPerPrUsd: 2.9,
+        p95LatencyMs: 60_000,
+      };
+      const diffSummary = { files: [{ path: "review/checklist.md", added: 3, deleted: 1 }], knobs: 1 };
+
+      // Try 0: A/A noise floor
+      const t0 = await runHillclimbTry(
+        loopDir,
+        { tryArgs: { skill_sha: BASE_SHA, plan: "noise|sets floor|keep if delta > noise" }, holdoutLock: split.lock },
+        deps,
+      );
+      expect(t0.exit).toBe(0);
+
+      // Try 1: candidate wins compare, but hillclimb guard REVERTS (correction hillclimb_action="revert")
+      const t1 = await runHillclimbTry(
+        loopDir,
+        {
+          stepId: "hc-step-1",
+          tryArgs: { skill_sha: KEEP_SHA, plan: PLAN },
+          holdoutLock: split.lock,
+          diffSummary,
+          best: baselineMetrics,
+          extractMetrics: () => badMetrics,
+        },
+        deps,
+      );
+      expect(t1.exit).toBe(0);
+      expect(t1.guarded?.decision.action).toBe("revert");
+
+      // Try 2: candidate wins compare AND hillclimb guard KEEPS -> promotes candidate to best in cache
+      const t2 = await runHillclimbTry(
+        loopDir,
+        {
+          stepId: "hc-step-2",
+          tryArgs: { skill_sha: PROMOTED_SHA, plan: PLAN },
+          holdoutLock: split.lock,
+          diffSummary,
+          best: baselineMetrics,
+          extractMetrics: () => goodMetrics,
+        },
+        deps,
+      );
+      expect(t2.exit).toBe(0);
+      expect(t2.guarded?.decision.action).toBe("keep");
+
+      // Try 3: runs a new candidate while REUSING promoted best from try 2 and none from try 0
+      const t3 = await runHillclimbTry(
+        loopDir,
+        {
+          stepId: "hc-step-3",
+          tryArgs: { skill_sha: REJECT_SHA, plan: PLAN },
+          holdoutLock: split.lock,
+          diffSummary,
+          best: goodMetrics,
+          extractMetrics: () => badMetrics,
+        },
+        deps,
+      );
+      expect(t3.exit).toBe(0);
+
+      // Verify compare index honors correction rows
+      const idx = buildStudyIndex(loopsRoot);
+      const try1Row = idx.tries.find((r) => r.try === 1)!;
+      const try2Row = idx.tries.find((r) => r.try === 2)!;
+      expect(try1Row.outcome).toBe("keep");
+      expect(try1Row.status).toBe("revert");
+      expect(try1Row.hillclimb_action).toBe("revert");
+      expect(try1Row.best_after).toBe(BASE_SHA);
+
+      expect(try2Row.outcome).toBe("keep");
+      expect(try2Row.status).toBe("keep");
+      expect(try2Row.hillclimb_action).toBe("keep");
+      expect(try2Row.best_after).toBe(PROMOTED_SHA);
+
+      expect(idx.totals.by_status.keep).toBe(1);
+      expect(idx.totals.by_skill_sha[KEEP_SHA]!.by_status.keep).toBe(0);
+      expect(idx.totals.by_skill_sha[KEEP_SHA]!.by_status.revert).toBe(1);
+      expect(idx.totals.by_skill_sha[PROMOTED_SHA]!.by_status.keep).toBe(1);
+
+      // Delete live tries/ and cache/ so offline regrade MUST restore try 3 + origin try 2 (promoted best) + origin try 0 (none)
+      const paths = loopPaths(loopDir);
+      rmSync(paths.tries, { recursive: true, force: true });
+      rmSync(paths.cache, { recursive: true, force: true });
+
+      const regradeTry3 = await replayTryOffline(loopDir, {
+        tryN: 3,
+        outDir: join(dir, "out-hc-try3"),
+        anchor: try2Row.log_head_sha256,
+        root: REPO_ROOT,
+      });
+      expect(regradeTry3.byte_identical).toBe(true);
+      expect(regradeTry3.sessions_source).toBe("archived");
+      expect(Object.keys(regradeTry3.origin_manifests).map(Number).sort((a, b) => a - b)).toEqual([0, 2]);
+    } finally {
+      holder.local?.close();
     }
   });
 });

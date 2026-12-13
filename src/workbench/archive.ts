@@ -3,7 +3,7 @@
 // replaces it with the encrypted S3 archive; the manifest's digest is what the attempt log records either way.
 import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { insideRepo } from "../../lanes/review-noloss/suite.ts";
 import { REPO_ROOT } from "../cli.ts";
 import type { ReasonCode } from "../errors/codes.ts";
@@ -91,14 +91,19 @@ export function archiveVerify(archive: string, digest: string): string[] {
 /** Why restoring a sealed suite's archive into destDir would write held-out material inside the repo, or null (mirrors sealedSinkProblem). */
 export function sealedRestoreOutProblem(
   destDir: string,
-  opts: { sealed: boolean; sealedCatalogs?: boolean; suiteId?: string; repoRoot?: string },
+  opts: { sealed: boolean; sealedCatalogs?: boolean; unverifiedReason?: string; suiteId?: string; repoRoot?: string },
 ): string | null {
-  if (!(opts.sealed || opts.sealedCatalogs)) return null;
+  if (!(opts.sealed || opts.sealedCatalogs || opts.unverifiedReason)) return null;
   if (!insideRepo(destDir, opts.repoRoot ?? REPO_ROOT)) return null;
   const label = opts.suiteId ? "suite " + opts.suiteId : "this loop";
+  const reason = opts.unverifiedReason
+    ? " could not be verified as unsealed (" + opts.unverifiedReason + ")"
+    : opts.sealed
+      ? " is sealed"
+      : " reads catalogs under the sealed root";
   return (
     label +
-    (opts.sealed ? " is sealed" : " reads catalogs under the sealed root") +
+    reason +
     ", and restore --out " +
     resolve(destDir) +
     " is inside the repo; restore sealed outputs outside it"
@@ -108,6 +113,7 @@ export function sealedRestoreOutProblem(
 export interface ArchiveRestoreOptions {
   sealed?: boolean;
   sealedCatalogs?: boolean;
+  unverifiedReason?: string;
   suiteId?: string;
   repoRoot?: string;
 }
@@ -330,6 +336,7 @@ export function archiveRestoreMany(
   const sealedProblem = sealedRestoreOutProblem(destDir, {
     sealed: opts.sealed === true,
     sealedCatalogs: opts.sealedCatalogs === true,
+    unverifiedReason: opts.unverifiedReason,
     suiteId: opts.suiteId,
     repoRoot: opts.repoRoot,
   });
@@ -352,22 +359,41 @@ export function archiveRestoreMany(
     return { item, labelKey, ...readVerifiedManifest(src, item.digest) };
   });
 
-  if (!existed) {
-    mkdirSync(absDest, { recursive: true, mode: 0o700 });
-    const postStat = lstatSync(absDest);
-    if (postStat.isSymbolicLink() || !postStat.isDirectory()) {
-      throw new ArchiveRestoreError("E_ARCHIVE_TAMPER", "restore destination " + absDest + " is not a real directory");
-    }
-    if (readdirSync(absDest).length > 0) {
-      throw new ArchiveRestoreError("E_RESTORE_NOT_EMPTY", "restore destination " + absDest + " is not empty");
-    }
-  }
-
+  let createdDest = false;
   const restoredRoot = join(absDest, "restored");
   let createdRestored = false;
   try {
-    mkdirSync(restoredRoot, { mode: 0o700 });
-    createdRestored = true;
+    if (!existed) {
+      const parentDir = dirname(absDest);
+      if (parentDir && parentDir !== absDest && !existsSync(parentDir)) {
+        mkdirSync(parentDir, { recursive: true });
+      }
+      try {
+        mkdirSync(absDest, { mode: 0o700 });
+        createdDest = true;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === "EEXIST") {
+          throw new ArchiveRestoreError("E_RESTORE_NOT_EMPTY", "restore destination " + absDest + " was created concurrently; pass an empty or new directory");
+        }
+        throw e;
+      }
+      const postStat = lstatSync(absDest);
+      if (postStat.isSymbolicLink() || !postStat.isDirectory()) {
+        throw new ArchiveRestoreError("E_ARCHIVE_TAMPER", "restore destination " + absDest + " is not a real directory");
+      }
+      if (readdirSync(absDest).length > 0) {
+        throw new ArchiveRestoreError("E_RESTORE_NOT_EMPTY", "restore destination " + absDest + " is not empty");
+      }
+    }
+    try {
+      mkdirSync(restoredRoot, { mode: 0o700 });
+      createdRestored = true;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "EEXIST") {
+        throw new ArchiveRestoreError("E_RESTORE_NOT_EMPTY", "restore destination " + absDest + " is already in use (" + restoredRoot + " already exists)");
+      }
+      throw e;
+    }
     const results = new Map<string, ArchiveRestoreResult>();
 
     for (const v of verified) {
@@ -402,14 +428,18 @@ export function archiveRestoreMany(
     }
     return { root: restoredRoot, results };
   } catch (e) {
-    if (!existed) {
+    if (createdDest) {
       try {
         rmSync(absDest, { recursive: true, force: true });
-      } catch {}
+      } catch (cleanupErr) {
+        void cleanupErr;
+      }
     } else if (createdRestored) {
       try {
         rmSync(restoredRoot, { recursive: true, force: true });
-      } catch {}
+      } catch (cleanupErr) {
+        void cleanupErr;
+      }
     }
     throw e;
   }

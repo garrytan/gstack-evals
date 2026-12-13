@@ -64,6 +64,8 @@ export class ReplayError extends Error {
   }
 }
 
+export type HillclimbActionStatus = "keep" | "revert" | "error" | "pending";
+
 export interface StudyTryRow {
   loop_id: string;
   loop_rel: string;
@@ -74,9 +76,11 @@ export interface StudyTryRow {
   aa: boolean;
   skill_sha: string;
   best_sha: string | null;
+  best_after: string | null;
   row_kind: "result" | "incomplete" | "plan";
   outcome: ResultOutcome | null;
   status: TryStatus;
+  hillclimb_action: HillclimbActionStatus | null;
   stage: string | null;
   code: string | null;
   grid_ran: boolean;
@@ -232,17 +236,21 @@ export function buildStudyIndex(loopsRoot: string): StudyIndex {
     bucket.loops.add(row.loop_id);
   };
 
+  const hasHillclimb = (config: LoopConfig): boolean =>
+    Object.hasOwn(config, "hillclimb") && (config as unknown as Record<string, unknown>).hillclimb !== undefined;
+
   for (const { dir, rel } of loopDirs) {
     const loop = loadVerifiedLoop(dir);
+    const hillclimbLoop = hasHillclimb(loop.config);
     const loopStatus = emptyStatusCounts();
     let loopPaid = 0;
-    let loopTryCount = 0;
+    const loopTryRows: StudyTryRow[] = [];
     const pendingPlans = new Map<number, LogRow>();
 
     const emitUnclosedPlan = (planRow: LogRow) => {
       const tryN = planRow.try as number;
       const skillSha = typeof planRow.skill_sha === "string" ? planRow.skill_sha : "";
-      const row: StudyTryRow = {
+      loopTryRows.push({
         loop_id: loop.config.loop_id,
         loop_rel: rel,
         skill_name: loop.config.skill.name,
@@ -252,9 +260,11 @@ export function buildStudyIndex(loopsRoot: string): StudyIndex {
         aa: planRow.aa === true,
         skill_sha: skillSha,
         best_sha: typeof planRow.best_sha === "string" ? planRow.best_sha : null,
+        best_after: null,
         row_kind: "plan",
         outcome: null,
         status: "incomplete",
+        hillclimb_action: null,
         stage: null,
         code: null,
         grid_ran: false,
@@ -265,9 +275,7 @@ export function buildStudyIndex(loopsRoot: string): StudyIndex {
         cached_origins: parseCachedOrigins(planRow.cached_origins),
         row_sha256: planRow.row_sha256,
         log_head_sha256: loop.logHeadSha256,
-      };
-      loopTryCount++;
-      recordTryRow(row, loopStatus);
+      });
     };
 
     for (const r of loop.rows) {
@@ -286,7 +294,8 @@ export function buildStudyIndex(loopsRoot: string): StudyIndex {
           throw new ReplayError("E_LOG_CHAIN", "loop " + loop.config.loop_id + " result row " + r.seq + " has invalid outcome " + JSON.stringify(outcome));
         }
         const paid = validPaidMicros(r.paid_micros);
-        const row: StudyTryRow = {
+        const pendingHillclimb = outcome === "keep" && (r.hillclimb_pending === true || (hillclimbLoop && r.aa !== true));
+        loopTryRows.push({
           loop_id: loop.config.loop_id,
           loop_rel: rel,
           skill_name: loop.config.skill.name,
@@ -296,10 +305,12 @@ export function buildStudyIndex(loopsRoot: string): StudyIndex {
           aa: r.aa === true,
           skill_sha: typeof r.skill_sha === "string" ? r.skill_sha : "",
           best_sha: typeof r.best_sha === "string" ? r.best_sha : typeof planRow?.best_sha === "string" ? planRow.best_sha : null,
+          best_after: typeof r.best_after === "string" ? r.best_after : null,
           row_kind: "result",
           outcome: outcome as ResultOutcome,
-          status: outcome as ResultOutcome,
-          stage: null,
+          status: pendingHillclimb ? "incomplete" : (outcome as ResultOutcome),
+          hillclimb_action: pendingHillclimb ? "pending" : null,
+          stage: pendingHillclimb ? "hillclimb_pending" : null,
           code: null,
           grid_ran: r.grid_ran === true,
           paid_micros: paid,
@@ -309,10 +320,33 @@ export function buildStudyIndex(loopsRoot: string): StudyIndex {
           cached_origins: parseCachedOrigins(planRow?.cached_origins),
           row_sha256: r.row_sha256,
           log_head_sha256: loop.logHeadSha256,
-        };
+        });
         loopPaid += paid;
-        loopTryCount++;
-        recordTryRow(row, loopStatus);
+        continue;
+      }
+      if (r.kind === "correction") {
+        const action = r.hillclimb_action;
+        if (action !== "keep" && action !== "revert" && action !== "error") continue;
+        let target: StudyTryRow | undefined;
+        if (typeof r.supersedes_seq === "number") {
+          target = loopTryRows.find((row) => row.row_kind === "result" && row.seq === r.supersedes_seq);
+        }
+        if (!target && typeof r.try === "number") {
+          target = [...loopTryRows].reverse().find((row) => row.row_kind === "result" && row.try === r.try);
+        }
+        if (!target) continue;
+        target.hillclimb_action = action;
+        if (typeof r.best_after === "string") target.best_after = r.best_after;
+        if (action === "keep") {
+          target.status = "keep";
+          target.stage = null;
+        } else if (action === "revert") {
+          target.status = "revert";
+          target.stage = null;
+        } else {
+          target.status = "incomplete";
+          target.stage = "hillclimb";
+        }
         continue;
       }
       if (r.kind === "incomplete") {
@@ -320,7 +354,7 @@ export function buildStudyIndex(loopsRoot: string): StudyIndex {
         const planRow = pendingPlans.get(tryN);
         pendingPlans.delete(tryN);
         const paid = validPaidMicros(r.paid_micros);
-        const row: StudyTryRow = {
+        loopTryRows.push({
           loop_id: loop.config.loop_id,
           loop_rel: rel,
           skill_name: loop.config.skill.name,
@@ -330,9 +364,11 @@ export function buildStudyIndex(loopsRoot: string): StudyIndex {
           aa: r.aa === true,
           skill_sha: typeof r.skill_sha === "string" ? r.skill_sha : "",
           best_sha: typeof planRow?.best_sha === "string" ? planRow.best_sha : null,
+          best_after: null,
           row_kind: "incomplete",
           outcome: null,
           status: "incomplete",
+          hillclimb_action: null,
           stage: typeof r.stage === "string" ? r.stage : null,
           code: typeof r.code === "string" ? r.code : null,
           grid_ran: r.grid_ran === true,
@@ -343,15 +379,16 @@ export function buildStudyIndex(loopsRoot: string): StudyIndex {
           cached_origins: parseCachedOrigins(planRow?.cached_origins),
           row_sha256: r.row_sha256,
           log_head_sha256: loop.logHeadSha256,
-        };
+        });
         loopPaid += paid;
-        loopTryCount++;
-        recordTryRow(row, loopStatus);
       }
     }
 
     const dangling = [...pendingPlans.values()].sort((a, b) => a.seq - b.seq);
     for (const planRow of dangling) emitUnclosedPlan(planRow);
+
+    for (const row of loopTryRows) recordTryRow(row, loopStatus);
+    const loopTryCount = loopTryRows.length;
 
     loops.push({
       loop_id: loop.config.loop_id,
@@ -432,26 +469,46 @@ export function indexLoopsCli(
   }
 }
 
-function detectSealedLoop(config: LoopConfig, root: string): { sealed: boolean; sealedCatalogs: boolean; suiteId?: string } {
-  let sealed = false;
+function detectSealedLoop(
+  config: LoopConfig,
+  root: string,
+  resultRow?: LogRow | null,
+): { sealed: boolean; sealedCatalogs: boolean; unverifiedReason?: string; suiteId?: string } {
+  let sealed = resultRow?.sealed === true;
   let sealedCatalogs = false;
+  let unverifiedReason: string | undefined;
   let suiteId: string | undefined;
   const sealedRoot = config.runner.kind === "review-units" ? (config.runner.sealed_root ?? null) : null;
 
   const inspectSuiteFile = (filePath: string, fallbackId?: string) => {
-    if (!existsSync(filePath)) return;
+    if (fallbackId) suiteId ??= fallbackId;
+    if (!existsSync(filePath)) {
+      sealed = true;
+      unverifiedReason ??= "suite file " + filePath + " is missing";
+      return;
+    }
+    let raw: { id?: unknown; sealed?: unknown; stub?: unknown };
     try {
-      const raw = JSON.parse(readFileSync(filePath, "utf8")) as { id?: unknown; sealed?: unknown; stub?: unknown };
-      if (typeof raw?.id === "string") suiteId ??= raw.id;
-      if (raw?.sealed === true || raw?.stub === true) sealed = true;
-    } catch {}
+      raw = JSON.parse(readFileSync(filePath, "utf8")) as { id?: unknown; sealed?: unknown; stub?: unknown };
+    } catch (err) {
+      sealed = true;
+      unverifiedReason ??= "suite file " + filePath + " is unreadable JSON (" + ((err as Error).message || "parse error") + ")";
+      return;
+    }
+    if (typeof raw?.id === "string") suiteId = raw.id;
+    if (raw?.sealed === true || raw?.stub === true) {
+      sealed = true;
+      return;
+    }
     try {
       const loaded = loadSuite(filePath, { sealedRoot });
-      suiteId ??= loaded.suite.id;
+      suiteId = loaded.suite.id;
       if (loaded.suite.sealed) sealed = true;
       if (readsSealedRoot(loaded.suite)) sealedCatalogs = true;
-    } catch {}
-    if (fallbackId) suiteId ??= fallbackId;
+    } catch (err) {
+      sealed = true;
+      unverifiedReason ??= "suite file " + filePath + " could not be loaded (" + ((err as Error).message || "loadSuite error") + ")";
+    }
   };
 
   if (config.runner.kind === "review-units") {
@@ -460,14 +517,20 @@ function detectSealedLoop(config: LoopConfig, root: string): { sealed: boolean; 
     inspectSuiteFile(suitePath(config.runner.suite, root), config.runner.suite);
   }
   if (config.grader.kind === "command") {
-    for (let i = 0; i < config.grader.argv.length - 1; i++) {
-      if (config.grader.argv[i] === "--suite") {
+    for (let i = 0; i < config.grader.argv.length; i++) {
+      const arg = config.grader.argv[i]!;
+      if (arg === "--sealed-root" || arg.startsWith("--sealed-root=")) {
+        sealed = true;
+      } else if (arg === "--suite" && i + 1 < config.grader.argv.length) {
         const graderSuite = config.grader.argv[i + 1];
+        if (graderSuite) inspectSuiteFile(resolve(root, graderSuite), graderSuite);
+      } else if (arg.startsWith("--suite=")) {
+        const graderSuite = arg.slice("--suite=".length);
         if (graderSuite) inspectSuiteFile(resolve(root, graderSuite), graderSuite);
       }
     }
   }
-  return { sealed, sealedCatalogs, suiteId };
+  return { sealed, sealedCatalogs, ...(unverifiedReason ? { unverifiedReason } : {}), suiteId };
 }
 
 function isGradeArtifact(origPath: string, filename: string): boolean {
@@ -539,13 +602,71 @@ function readRestoredUnitsMap(unitsPath: string): Map<string, string> {
   return map;
 }
 
+function isPromotedCacheJournalPath(origPath: string): boolean {
+  const parts = origPath.replace(/\\/g, "/").split("/");
+  return parts.some((p) => p.endsWith("-journals"));
+}
+
+function leaseStepOrder(row: LogRow | null | undefined): Map<string, number> {
+  const order = new Map<string, number>();
+  if (!row || !Array.isArray(row.leases)) return order;
+  let idx = 0;
+  for (const item of row.leases) {
+    if (isPlainObject(item) && typeof item.label === "string" && !order.has(item.label)) {
+      order.set(item.label, idx++);
+    }
+  }
+  return order;
+}
+
+function naturalPathCmp(a: string, b: string): number {
+  const ta = a.split(/(\d+)/);
+  const tb = b.split(/(\d+)/);
+  const n = Math.min(ta.length, tb.length);
+  for (let i = 0; i < n; i++) {
+    const sa = ta[i]!;
+    const sb = tb[i]!;
+    if (sa === sb) continue;
+    if (/^\d+$/.test(sa) && /^\d+$/.test(sb)) {
+      const diff = Number(sa) - Number(sb);
+      if (diff !== 0) return diff;
+    }
+    return asciiCmp(sa, sb);
+  }
+  return ta.length - tb.length;
+}
+
+function stepOrderOf(origPath: string, stepOrder: ReadonlyMap<string, number>): number | undefined {
+  const parts = origPath.replace(/\\/g, "/").split("/");
+  for (let i = parts.length - 2; i >= 0; i--) {
+    const idx = stepOrder.get(parts[i]!);
+    if (idx !== undefined) return idx;
+  }
+  return undefined;
+}
+
 function rebuildReviewSessions(
   restored: ArchiveRestoreResult,
   filter: (arm: ArmRole, model: string) => boolean,
+  stepOrder?: ReadonlyMap<string, number>,
 ): ArmSession[] {
-  const allCells = restored.entries.filter((e) => basename(e.originalPath.replace(/\\/g, "/")) === "cells.ndjson" && !isSmokePath(e.originalPath));
+  const allCells = restored.entries.filter(
+    (e) =>
+      basename(e.originalPath.replace(/\\/g, "/")) === "cells.ndjson" &&
+      !isSmokePath(e.originalPath) &&
+      !isPromotedCacheJournalPath(e.originalPath),
+  );
   const gridCells = allCells.filter((e) => isGridPath(e.originalPath));
-  const chosen: RestoredFileEntry[] = (gridCells.length > 0 ? gridCells : allCells).sort((a, b) => asciiCmp(a.originalPath, b.originalPath));
+  const chosen: RestoredFileEntry[] = (gridCells.length > 0 ? gridCells : allCells).sort((a, b) => {
+    if (stepOrder && stepOrder.size > 0) {
+      const oa = stepOrderOf(a.originalPath, stepOrder);
+      const ob = stepOrderOf(b.originalPath, stepOrder);
+      if (oa !== undefined && ob !== undefined && oa !== ob) return oa - ob;
+      if (oa !== undefined && ob === undefined) return -1;
+      if (oa === undefined && ob !== undefined) return 1;
+    }
+    return naturalPathCmp(a.originalPath, b.originalPath);
+  });
   const out: ArmSession[] = [];
   for (const cellEntry of chosen) {
     const restoredDir = dirname(cellEntry.restoredPath);
@@ -645,7 +766,8 @@ export async function replayTryOffline(loopDir: string, opts: RegradeOptions): P
   const loop = loadVerifiedLoop(absLoop);
   const { config, rows, logHeadSha256 } = loop;
 
-  const sealedInfo = detectSealedLoop(config, root);
+  const resultRows = rows.filter((r) => r.kind === "result" && r.try === opts.tryN);
+  const sealedInfo = detectSealedLoop(config, root, resultRows.length === 1 ? resultRows[0] : null);
   const sealedProblem = sealedRestoreOutProblem(absOut, { ...sealedInfo, repoRoot: root });
   if (sealedProblem) throw new ReplayError("E_USAGE", sealedProblem);
 
@@ -654,8 +776,6 @@ export async function replayTryOffline(loopDir: string, opts: RegradeOptions): P
   if (opts.anchor !== undefined && opts.anchor !== logHeadSha256) {
     throw new ReplayError("E_ANCHOR_MISMATCH", "attempt log head " + logHeadSha256 + " does not match --anchor " + opts.anchor);
   }
-
-  const resultRows = rows.filter((r) => r.kind === "result" && r.try === opts.tryN);
   if (resultRows.length === 0) {
     const incomplete = rows.find((r) => r.kind === "incomplete" && r.try === opts.tryN);
     if (incomplete) {
@@ -711,6 +831,19 @@ export async function replayTryOffline(loopDir: string, opts: RegradeOptions): P
 
   const cachedOriginByKey = new Map<string, number>();
   const originManifests = new Map<number, string>();
+  const originResultRows = new Map<number, LogRow>();
+  const promotedOriginKeys = new Set<string>();
+  const wasPromotedKeep = (originTry: number, originRes: LogRow): boolean => {
+    if (originRes.outcome !== "keep") return false;
+    let accepted = false;
+    for (const r of rows) {
+      if (r.kind !== "correction") continue;
+      if (typeof r.supersedes_seq === "number" ? r.supersedes_seq !== originRes.seq : r.try !== originTry) continue;
+      if (r.hillclimb_action === "keep") accepted = true;
+      else if (r.hillclimb_action === "revert" || r.hillclimb_action === "error") accepted = false;
+    }
+    return accepted;
+  };
   if (cachedKeys.size > 0) {
     const rawOrigins = planRow?.cached_origins;
     if (!isPlainObject(rawOrigins)) {
@@ -734,22 +867,27 @@ export async function replayTryOffline(loopDir: string, opts: RegradeOptions): P
           "try " + opts.tryN + " cached arm " + k + " names origin try " + originTry + ", which has no unique archived result row",
         );
       }
-      const originManifest = originResults[0]!.archive_manifest;
+      const originRes = originResults[0]!;
+      const originManifest = originRes.archive_manifest;
       if (typeof originManifest !== "string" || !HEX64.test(originManifest)) {
         throw new ReplayError(
           "E_REGRADE_CACHED_ARM",
           "try " + opts.tryN + " cached arm " + k + " names origin try " + originTry + ", which has no valid archive_manifest",
         );
       }
-      const originPlan = [...rows].reverse().find((r) => r.kind === "plan" && r.try === originTry && r.seq < originResults[0]!.seq) ?? null;
-      if (Array.isArray(originPlan?.cached) && originPlan.cached.includes(k)) {
+      const [role] = k.split("|");
+      const originPlan = [...rows].reverse().find((r) => r.kind === "plan" && r.try === originTry && r.seq < originRes.seq) ?? null;
+      const promoted = role === "best" && wasPromotedKeep(originTry, originRes);
+      if (Array.isArray(originPlan?.cached) && originPlan.cached.includes(k) && !promoted) {
         throw new ReplayError(
           "E_REGRADE_CACHED_ARM",
           "try " + opts.tryN + " cached arm " + k + " points to origin try " + originTry + ", which itself reused " + k + " rather than running it",
         );
       }
+      if (promoted) promotedOriginKeys.add(k);
       cachedOriginByKey.set(k, originTry);
       originManifests.set(originTry, originManifest);
+      originResultRows.set(originTry, originRes);
     }
   }
 
@@ -785,13 +923,21 @@ export async function replayTryOffline(loopDir: string, opts: RegradeOptions): P
     rewrittenSessions = parsedSessions.map((s) => {
       const k = s.arm + "|" + s.model;
       const originTry = cachedOriginByKey.get(k);
-      const map = originTry !== undefined
-        ? restored.results.get("origin-try-" + originTry)!.byOriginalPath
-        : primaryRestored.byOriginalPath;
+      const isPromoted = promotedOriginKeys.has(k);
+      const originMap = originTry !== undefined ? restored.results.get("origin-try-" + originTry)!.byOriginalPath : null;
+      const resolvePath = (orig: string): string | undefined => {
+        if (originMap) {
+          const hit = originMap.get(orig);
+          if (hit) return hit;
+          if (isPromoted) return primaryRestored.byOriginalPath.get(orig);
+          return undefined;
+        }
+        return primaryRestored.byOriginalPath.get(orig);
+      };
       const missingCode: ReasonCode = originTry !== undefined ? "E_REGRADE_CACHED_ARM" : "E_ARCHIVE_TAMPER";
       const missingSource = originTry !== undefined ? "origin try " + originTry : "try " + opts.tryN;
       const rewrittenFiles = s.files.map((f) => {
-        const mapped = map.get(f);
+        const mapped = resolvePath(f);
         if (!mapped) {
           throw new ReplayError(missingCode, "session " + opaqueCellLabel(s) + " references file " + JSON.stringify(f) + " which is missing from " + missingSource + "'s archive manifest");
         }
@@ -799,7 +945,7 @@ export async function replayTryOffline(loopDir: string, opts: RegradeOptions): P
       });
       let rewrittenTranscript: string | null = null;
       if (typeof s.transcript === "string") {
-        const mapped = map.get(s.transcript);
+        const mapped = resolvePath(s.transcript);
         if (!mapped) {
           throw new ReplayError(missingCode, "session " + opaqueCellLabel(s) + " references transcript " + JSON.stringify(s.transcript) + " which is missing from " + missingSource + "'s archive manifest");
         }
@@ -816,7 +962,11 @@ export async function replayTryOffline(loopDir: string, opts: RegradeOptions): P
     if (config.runner.kind !== "review-units") {
       throw new ReplayError("E_ARCHIVE_TAMPER", "try " + opts.tryN + "'s archive manifest has no grade/sessions.jsonl and runner kind " + config.runner.kind + " cannot rebuild sessions from cells.ndjson");
     }
-    const freshSessions = rebuildReviewSessions(primaryRestored, (arm, model) => !cachedOriginByKey.has(arm + "|" + model));
+    const freshSessions = rebuildReviewSessions(
+      primaryRestored,
+      (arm, model) => !cachedOriginByKey.has(arm + "|" + model),
+      leaseStepOrder(resultRow),
+    );
     const cachedSessions: ArmSession[] = [];
     for (const m of config.models) {
       for (const role of config.arms as ArmRole[]) {
@@ -824,7 +974,11 @@ export async function replayTryOffline(loopDir: string, opts: RegradeOptions): P
         const originTry = cachedOriginByKey.get(k);
         if (originTry === undefined) continue;
         const originRestored = restored.results.get("origin-try-" + originTry)!;
-        const built = rebuildReviewSessions(originRestored, (arm, model) => arm === role && model === m.id);
+        const built = rebuildReviewSessions(
+          originRestored,
+          (arm, model) => arm === role && model === m.id,
+          leaseStepOrder(originResultRows.get(originTry)),
+        );
         if (built.length === 0) {
           throw new ReplayError("E_REGRADE_CACHED_ARM", "origin try " + originTry + "'s restored archive contains no review-units journal sessions for cached arm " + k);
         }
