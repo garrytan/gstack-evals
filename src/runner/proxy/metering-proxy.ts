@@ -340,6 +340,10 @@ export interface Meter {
   /** Outcomes the journal failed to record or the ledger did not acknowledge; reconcileJournal settles them. */
   unsettled: number;
   by_model: Record<string, { micros: number; requests: number }>;
+  /** Settled upstream calls whose returned response model differed from the requested model. Absent when 0. */
+  model_mismatches?: number;
+  /** Settled successful 2xx upstream calls that returned valid usage without any observable response model field. Absent when 0. */
+  missing_response_models?: number;
   upstream: { statuses: Record<string, number>; failed: number };
   /** Calls still in flight when finalize timed out. */
   undrained: number;
@@ -588,6 +592,78 @@ function answerId(text: string, stream: boolean): string | null {
     if (id) return id;
   }
   return null;
+}
+
+const RESPONSE_MODEL_DATE_SUFFIX = /^(?:\d{4}-\d{2}-\d{2}|\d{8})$/;
+
+/** Extracts the provider-returned model id from a JSON body or SSE stream (null when absent or unparseable). */
+export function extractResponseModel(text: string, stream: boolean, wire?: SseWireFormat): string | null {
+  const pick = (v: unknown): string | null => {
+    if (typeof v !== "string") return null;
+    const trimmed = v.trim();
+    return trimmed.length > 0 && trimmed.length <= 256 ? trimmed : null;
+  };
+  if (!stream) {
+    try {
+      const parsed = JSON.parse(text) as { model?: unknown; response?: { model?: unknown }; message?: { model?: unknown } } | null;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      return pick(parsed.model) ?? pick(parsed.response?.model) ?? pick(parsed.message?.model);
+    } catch {
+      return null;
+    }
+  }
+  let terminalResponsesModel: string | null = null;
+  let fallbackResponsesModel: string | null = null;
+  let anthropicModel: string | null = null;
+  let chatModel: string | null = null;
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.startsWith("data:")) continue;
+    const data = line.slice(5).trim();
+    if (!data || data === "[DONE]") continue;
+    let event: Record<string, any>;
+    try {
+      const parsed = JSON.parse(data);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      event = parsed;
+    } catch {
+      continue;
+    }
+    const type = typeof event.type === "string" ? event.type : undefined;
+    if ((wire === undefined || wire === "anthropic_messages") && type === "message_start") {
+      const m = pick(event.message?.model);
+      if (m) anthropicModel = m;
+    }
+    if (wire === undefined || wire === "openai_responses") {
+      const m = pick(event.response?.model);
+      if (m) {
+        if (type === "response.completed" || type === "response.incomplete" || type === "response.failed") {
+          terminalResponsesModel = m;
+        } else if (!fallbackResponsesModel) {
+          fallbackResponsesModel = m;
+        }
+      }
+    }
+    if ((wire === undefined || wire === "openai_chat") && type === undefined) {
+      const m = pick(event.model);
+      if (m) chatModel = m;
+    }
+  }
+  if (wire === "anthropic_messages") return anthropicModel;
+  if (wire === "openai_responses") return terminalResponsesModel ?? fallbackResponsesModel;
+  if (wire === "openai_chat") return chatModel;
+  return terminalResponsesModel ?? fallbackResponsesModel ?? anthropicModel ?? chatModel;
+}
+
+/** True when an upstream returned model matches the requested model (exact match or dated snapshot of the exact requested model). */
+export function responseModelMatchesRequested(provider: MeteredProvider, requested: string, returned: string): boolean {
+  const req = requested.trim();
+  const ret = returned.trim();
+  if (!req || !ret) return false;
+  if (ret === req) return true;
+  const reqBase = provider === "openrouter" ? req.split(":")[0]! : req;
+  if (ret === reqBase) return true;
+  if (ret.startsWith(reqBase + "-") && RESPONSE_MODEL_DATE_SUFFIX.test(ret.slice(reqBase.length + 1))) return true;
+  return false;
 }
 
 const TRIAL_NETWORKS = new BlockList();
@@ -1390,7 +1466,8 @@ export class MeteringProxy {
                   ? { kind: "spent", spent_micros: billedFloor, usage: NO_TOKENS }
                   : { kind: "unknown" };
               const reason = cost ? undefined : billedFloor > maxMicros ? "the stream ended without complete usage; charged at OpenRouter billed cost" : "the stream ended without usage";
-              return this.settle(ctx, rid, maxMicros, outcome, res.status, reason, undefined, undefined, billed, answered(text, true));
+              const responseModel = extractResponseModel(text, true, wire);
+              return this.settle(ctx, rid, maxMicros, outcome, res.status, reason, undefined, undefined, billed, answered(text, true), responseModel);
             },
             e => {
               meter.lost_answers = (meter.lost_answers ?? 0) + 1;
@@ -1457,7 +1534,8 @@ export class MeteringProxy {
               ? "a 5xx without usage is charged at its reservation"
               : undefined;
       if (res.status === 429) this.pausedUntil[provider] = Math.max(this.pausedUntil[provider], Date.now() + delay);
-      await this.settle(ctx, rid, maxMicros, outcome, res.status, reason, res.ok ? undefined : upstreamBody(text, body, ctx.secrets), freeFiveXx ? { no_usage_5xx: true, shadow_micros: maxMicros } : undefined, billed, answered(text, false));
+      const responseModel = extractResponseModel(text, false);
+      await this.settle(ctx, rid, maxMicros, outcome, res.status, reason, res.ok ? undefined : upstreamBody(text, body, ctx.secrets), freeFiveXx ? { no_usage_5xx: true, shadow_micros: maxMicros } : undefined, billed, answered(text, false), responseModel);
       if (res.status === 401 || res.status === 403) return problem("E_KEY_REJECTED", 502, `${provider} answered ${res.status} to the proxy's key`);
       if (!retryable) return new Response(text, { status: res.status, headers: strip(res) });
       if (attempt >= o.retry.attempts || Date.now() - started + delay > o.retry.elapsed_ms) {
@@ -1519,12 +1597,17 @@ export class MeteringProxy {
    * Journal the outcome first, so a lost ledger acknowledgement is repaired by reconcileJournal, then settle and meter.
    * A journal write that fails is reported on stderr and counted as unsettled; the call is still metered and settled.
    */
-  private async settle(ctx: CallContext, rid: string, maxMicros: number, outcome: CallOutcome, status: number | null, reason?: string, upstream?: string, mark?: { no_usage_5xx: true; shadow_micros: number }, billed: number | null = null, answer?: { answer_id: string | null; generation_id: string | null }): Promise<void> {
+  private async settle(ctx: CallContext, rid: string, maxMicros: number, outcome: CallOutcome, status: number | null, reason?: string, upstream?: string, mark?: { no_usage_5xx: true; shadow_micros: number }, billed: number | null = null, answer?: { answer_id: string | null; generation_id: string | null }, responseModel: string | null = null): Promise<void> {
     const meter = this.meter(ctx.slot);
     const micros = outcome.kind === "spent" ? outcome.spent_micros : maxMicros;
+    const normalizedResponseModel = typeof responseModel === "string" && responseModel.trim().length > 0 ? responseModel.trim() : null;
+    const modelMismatch = normalizedResponseModel !== null && !responseModelMatchesRequested(ctx.provider, ctx.model, normalizedResponseModel);
+    const missingResponseModel = outcome.kind === "spent" && status !== null && status >= 200 && status < 300 && normalizedResponseModel === null;
+    if (modelMismatch) meter.model_mismatches = (meter.model_mismatches ?? 0) + 1;
+    if (missingResponseModel) meter.missing_response_models = (meter.missing_response_models ?? 0) + 1;
     let journaled = true;
     try {
-      this.journal({ kind: "outcome", reservation_id: rid, meter_id: ctx.slot.cell.meter_id, ...(ctx.slot.callKind ? { call_kind: ctx.slot.callKind } : {}), status, outcome, ...(ctx.provider === "openrouter" ? { billed_micros: billed } : {}), latency_ms: ctx.sentAt === undefined ? null : Date.now() - ctx.sentAt, ...(reason ? { reason } : {}), ...(upstream !== undefined ? { upstream_body: upstream } : {}), ...mark, ...answer });
+      this.journal({ kind: "outcome", reservation_id: rid, meter_id: ctx.slot.cell.meter_id, ...(ctx.slot.callKind ? { call_kind: ctx.slot.callKind } : {}), status, outcome, ...(normalizedResponseModel !== null ? { response_model: normalizedResponseModel } : {}), ...(modelMismatch ? { model_mismatch: true, requested_model: ctx.model } : {}), ...(ctx.provider === "openrouter" ? { billed_micros: billed } : {}), latency_ms: ctx.sentAt === undefined ? null : Date.now() - ctx.sentAt, ...(reason ? { reason } : {}), ...(upstream !== undefined ? { upstream_body: upstream } : {}), ...mark, ...answer });
     } catch (e) {
       journaled = false;
       console.error(`E_INTERNAL: metering proxy: the outcome of reservation ${rid} was not journaled: ${scrubbedCause(e, ctx.secrets)}`);
@@ -1549,7 +1632,7 @@ export class MeteringProxy {
       ctx.slot.outputTokens += outcome.usage.output + outcome.usage.reasoning;
       if (meter.output_caps) meter.output_caps.output_tokens = ctx.slot.outputTokens;
     }
-    const id = `${ctx.provider}:${ctx.model}`;
+    const id = `${ctx.provider}:${normalizedResponseModel ?? ctx.model}`;
     meter.by_model[id] ??= { micros: 0, requests: 0 };
     meter.by_model[id].micros += micros;
     meter.by_model[id].requests++;

@@ -7,4 +7,5 @@ export * from "./scorer.ts";
 export * from "./simulator.ts";
 export * from "./selftest.ts";
 export * from "./stage0-tasks.ts";
+export * from "./harder-tasks.ts";
 export * from "./live-runner.ts";

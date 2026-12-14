@@ -538,15 +538,6 @@ export function auditFactorSeparation(
     for (const taskId of allTaskIds) {
       const cRows = ctrlByTask.get(taskId) ?? [];
       const tRows = candByTask.get(taskId) ?? [];
-      if (cRows.length !== tRows.length) {
-        return {
-          varied_factors: [...varied, ...fixedKeys],
-          clean_single_factor: false,
-          attributed_factor: "confounded",
-          confounding_warning:
-            "unbalanced matched-task trial counts on " + taskId + " across fixed factors (" + fixedKeys.join(", ") + ")",
-        };
-      }
       const cTuples = cRows.map((r) => fixedKeys.map((fk) => r.factors[fk]).join("\0")).sort().join("|");
       const tTuples = tRows.map((r) => fixedKeys.map((fk) => r.factors[fk]).join("\0")).sort().join("|");
       if (cTuples !== tTuples) {
@@ -1014,6 +1005,7 @@ export function compareShippingArms(
     primary_ratios: primaryRatios,
     paired_metrics: pairedMetrics,
     quality_floor_non_degradation: qualityFloorNonDegradation,
+    quality_floor_passed: qualityFloorNonDegradation,
     recommended_verdict: recommendedVerdict,
   };
 }
@@ -1659,5 +1651,91 @@ export function computeTrack4WithinAstraAblation(input: {
     },
     minimal_vs_full: minimalVsFull,
     simplified_vs_full: simplifiedVsFull,
+  };
+}
+
+const DEFAULT_Z95 = 1.959963984540054;
+
+/**
+ * Wilson score confidence interval for a binomial proportion (Newcombe 1998, Stat Med 17:857-872).
+ * Returns null for invalid counts or zero trials.
+ */
+export function wilsonInterval(
+  successes: number,
+  trials: number,
+  z = DEFAULT_Z95,
+): { rate: number; lower: number; upper: number } | null {
+  if (!Number.isInteger(successes) || !Number.isInteger(trials) || trials <= 0 || successes < 0 || successes > trials) {
+    return null;
+  }
+  if (!Number.isFinite(z) || z <= 0) return null;
+  const p = successes / trials;
+  const z2 = z * z;
+  const denom = 1 + z2 / trials;
+  const center = (p + z2 / (2 * trials)) / denom;
+  const half = (z * Math.sqrt((p * (1 - p) + z2 / (4 * trials)) / trials)) / denom;
+  return {
+    rate: p,
+    lower: Math.max(0, center - half),
+    upper: Math.min(1, center + half),
+  };
+}
+
+/**
+ * Newcombe Method 10 (hybrid score) confidence interval for the difference of two independent proportions
+ * p1 - p2 (Newcombe 1998, Stat Med 17:873-890).
+ */
+export function newcombeMethod10Independent(
+  x1: number,
+  n1: number,
+  x2: number,
+  n2: number,
+  z = DEFAULT_Z95,
+): { diff: number; lower: number; upper: number } | null {
+  const w1 = wilsonInterval(x1, n1, z);
+  const w2 = wilsonInterval(x2, n2, z);
+  if (!w1 || !w2) return null;
+  const diff = w1.rate - w2.rate;
+  const lower = Math.max(-1, diff - Math.sqrt((w1.rate - w1.lower) ** 2 + (w2.upper - w2.rate) ** 2));
+  const upper = Math.min(1, diff + Math.sqrt((w1.upper - w1.rate) ** 2 + (w2.rate - w2.lower) ** 2));
+  return { diff, lower, upper };
+}
+
+/**
+ * Newcombe Method 10 (hybrid score) confidence interval for the difference of paired proportions
+ * p1 - p2 where a = both 1, b = arm1=1 & arm2=0, c = arm1=0 & arm2=1, d = both 0
+ * (Newcombe 1998, Stat Med 17:2635-2650).
+ */
+export function newcombeMethod10Paired(
+  a: number,
+  b: number,
+  c: number,
+  d: number,
+  z = DEFAULT_Z95,
+): { diff: number; lower: number; upper: number } | null {
+  if (![a, b, c, d].every((v) => Number.isInteger(v) && v >= 0)) return null;
+  const n = a + b + c + d;
+  if (n <= 0) return null;
+  const w1 = wilsonInterval(a + b, n, z);
+  const w2 = wilsonInterval(a + c, n, z);
+  if (!w1 || !w2) return null;
+  const denom = Math.sqrt((a + b) * (c + d) * (a + c) * (b + d));
+  let phi = 0;
+  if (denom > 0) {
+    const det = a * d - b * c;
+    const num = Math.max(Math.abs(det) - n / 2, 0);
+    phi = (det >= 0 ? 1 : -1) * (num / denom);
+  }
+  const diff = w1.rate - w2.rate;
+  const d1 = w1.rate - w1.lower;
+  const d2 = w2.upper - w2.rate;
+  const u1 = w1.upper - w1.rate;
+  const u2 = w2.rate - w2.lower;
+  const deltaLow = Math.sqrt(Math.max(0, d1 * d1 - 2 * phi * d1 * d2 + d2 * d2));
+  const deltaHigh = Math.sqrt(Math.max(0, u1 * u1 - 2 * phi * u1 * u2 + u2 * u2));
+  return {
+    diff,
+    lower: Math.max(-1, diff - deltaLow),
+    upper: Math.min(1, diff + deltaHigh),
   };
 }

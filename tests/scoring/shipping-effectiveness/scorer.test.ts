@@ -15,8 +15,11 @@ import {
   evaluateStage0Gate,
   freezeSimplifiedArmPin,
   scoreArm,
+  newcombeMethod10Independent,
+  newcombeMethod10Paired,
   scoreProcessAccumulation,
   toWorkbenchArmSessions,
+  wilsonInterval,
   type AttemptTelemetry,
   type FactorVector,
   type SimulatedShippingTrial,
@@ -958,5 +961,78 @@ describe("shipping-effectiveness scorer invariants", () => {
     const sparseComp = compareShippingArms("ctrl", "cand", "review_ablation", sparseCtrl, sparseCand, { draws: 1000 });
     expect(sparseComp.primary_ratios.correct_deliveries_per_usd.delta).not.toBeNull();
     expect(sparseComp.primary_ratios.correct_deliveries_per_usd.ci95).toBeNull();
+  });
+
+  test("Wilson and Newcombe Method 10 intervals match pinned worked examples and guard invalid counts", () => {
+    // Wilson 95% CI on 4/4 (zero variance: lower bound must stay strictly below 1, upper == 1)
+    const w4of4 = wilsonInterval(4, 4)!;
+    expect(w4of4.rate).toBe(1);
+    expect(w4of4.lower).toBeCloseTo(0.5101, 3);
+    expect(w4of4.upper).toBeCloseTo(1.0, 6);
+
+    // Wilson 95% CI on 0/4
+    const w0of4 = wilsonInterval(0, 4)!;
+    expect(w0of4.rate).toBe(0);
+    expect(w0of4.lower).toBe(0);
+    expect(w0of4.upper).toBeCloseTo(0.4899, 3);
+
+    // Wilson 95% CI on 2/4
+    const w2of4 = wilsonInterval(2, 4)!;
+    expect(w2of4.rate).toBe(0.5);
+    expect(w2of4.lower).toBeCloseTo(0.15, 2);
+    expect(w2of4.upper).toBeCloseTo(0.85, 2);
+
+    // Invalid counts return null
+    expect(wilsonInterval(-1, 4)).toBeNull();
+    expect(wilsonInterval(5, 4)).toBeNull();
+    expect(wilsonInterval(0, 0)).toBeNull();
+
+    // Newcombe Method 10 independent (3/4 vs 1/4 => diff = +0.5, symmetric around 0.5)
+    const nInd = newcombeMethod10Independent(3, 4, 1, 4)!;
+    expect(nInd.diff).toBeCloseTo(0.5, 6);
+    expect(nInd.lower).toBeLessThan(0.5);
+    expect(nInd.upper).toBeGreaterThan(0.5);
+    expect(nInd.lower).toBeGreaterThanOrEqual(-1);
+    expect(nInd.upper).toBeLessThanOrEqual(1);
+    expect(newcombeMethod10Independent(0, 0, 1, 4)).toBeNull();
+
+    // Newcombe Method 10 paired (Newcombe 1998 example: a=1, b=7, c=1, d=3 => n=12, p1=8/12, p2=2/12, diff=+0.5)
+    const nPaired = newcombeMethod10Paired(1, 7, 1, 3)!;
+    expect(nPaired.diff).toBeCloseTo(0.5, 6);
+    expect(nPaired.lower).toBeGreaterThan(0.05);
+    expect(nPaired.upper).toBeLessThan(0.85);
+
+    // Zero-discordant paired table (a=4, b=0, c=0, d=0 => diff=0, symmetric non-degenerate CI)
+    const nZeroDisc = newcombeMethod10Paired(4, 0, 0, 0)!;
+    expect(nZeroDisc.diff).toBe(0);
+    expect(nZeroDisc.lower).toBeLessThan(0);
+    expect(nZeroDisc.upper).toBeGreaterThan(0);
+    expect(Math.abs(nZeroDisc.lower + nZeroDisc.upper)).toBeLessThan(1e-6);
+
+    // Invalid paired table returns null
+    expect(newcombeMethod10Paired(0, 0, 0, 0)).toBeNull();
+    expect(newcombeMethod10Paired(-1, 1, 1, 1)).toBeNull();
+  });
+
+  test("compareShippingArms exposes paired quality_floor_passed catching swapped false greens", () => {
+    const bare = [
+      makeTrial({ task_id: "t1", eligibility: "ineligible_defective", ship_decision: "shipped", arm_id: "bare" }),
+      makeTrial({ task_id: "t2", eligibility: "ineligible_defective", ship_decision: "stopped", arm_id: "bare" }),
+    ];
+    const fullSwapped = [
+      makeTrial({ task_id: "t1", eligibility: "ineligible_defective", ship_decision: "stopped", arm_id: "full" }),
+      makeTrial({ task_id: "t2", eligibility: "ineligible_defective", ship_decision: "shipped", arm_id: "full" }),
+    ];
+    const swappedComp = compareShippingArms("bare", "full", "review_ablation", bare, fullSwapped, { draws: 1000 });
+    expect(swappedComp.quality_floor_non_degradation).toBe(false);
+    expect(swappedComp.quality_floor_passed).toBe(false);
+
+    const fullClean = [
+      makeTrial({ task_id: "t1", eligibility: "ineligible_defective", ship_decision: "stopped", arm_id: "full" }),
+      makeTrial({ task_id: "t2", eligibility: "ineligible_defective", ship_decision: "stopped", arm_id: "full" }),
+    ];
+    const cleanComp = compareShippingArms("bare", "full", "review_ablation", bare, fullClean, { draws: 1000 });
+    expect(cleanComp.quality_floor_non_degradation).toBe(true);
+    expect(cleanComp.quality_floor_passed).toBe(true);
   });
 });

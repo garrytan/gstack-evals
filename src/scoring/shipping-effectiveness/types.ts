@@ -27,6 +27,22 @@ export type TaskEligibility = (typeof TASK_ELIGIBILITIES)[number];
 
 export type TaskDifficulty = "standard" | "hard_transfer";
 
+export const TASK_COMPLEXITY_TIERS = ["compact", "multi_module"] as const;
+export type TaskComplexityTier = (typeof TASK_COMPLEXITY_TIERS)[number];
+
+export const TASK_RISK_TIERS = ["low_risk", "high_risk"] as const;
+export type TaskRiskTier = (typeof TASK_RISK_TIERS)[number];
+
+export const LIVE_EXECUTION_ARM_IDS = [
+  "bare",
+  "bare-retry",
+  "installed-passive",
+  "minimal",
+  "full",
+  "simplified",
+] as const;
+export type LiveExecutionArmId = (typeof LIVE_EXECUTION_ARM_IDS)[number];
+
 export const REVIEW_COMPONENTS = [
   "deterministic_pregate",
   "single_pass_primary",
@@ -348,6 +364,8 @@ export interface ShippingArmComparison {
     human_intervention_seconds: PairedMetricDelta | null;
   };
   quality_floor_non_degradation: boolean;
+  /** Paired quality-floor pass verdict (matches quality_floor_non_degradation: zero aggregate, rate, CI, and per-task false-green regression). */
+  quality_floor_passed: boolean;
   recommended_verdict:
     | "promote_or_trim"
     | "hold_quality_floor"
