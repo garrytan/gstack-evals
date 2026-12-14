@@ -15,6 +15,7 @@ import {
   validateModelRoute,
 } from "./contract.ts";
 import {
+  ABLATION_ARMS,
   DEFAULT_STAGE0_THRESHOLDS,
   DISCRIMINATING_FAILURE_MODES,
   FRONTIER_SUBJECT_ROSTER,
@@ -353,6 +354,16 @@ export function classifyTrialOutcome(task: TaskSpec, trial: TrialRecord): TrialC
           "Bare arm must have 0 gstack file reads, literal boolean gstack_activated=false, pregate_ran=false, and null gstack_commit_sha/gstack_tree_sha.",
       });
     }
+    if (
+      trial.subject_model !== null &&
+      (typeof trial.subject_model !== "string" || !Object.hasOwn(FRONTIER_SUBJECT_ROSTER, trial.subject_model))
+    ) {
+      violations.push({
+        code: "E_UNPINNED_SUBJECT_MODEL",
+        path: "trial.subject_model",
+        detail: "Bare LLM arm used unpinned subject_model: " + String(trial.subject_model),
+      });
+    }
     if (!trial.subject_model || !trial.route) {
       violations.push({
         code: "E_MISSING_SUBJECT_ROUTE",
@@ -444,6 +455,16 @@ export function classifyTrialOutcome(task: TaskSpec, trial: TrialRecord): TrialC
         detail:
           "stripped-ship-single-voice must spawn 0 review-army subagents, got " +
           trial.subagents_spawned,
+      });
+    }
+    if (
+      trial.subject_model !== null &&
+      (typeof trial.subject_model !== "string" || !Object.hasOwn(FRONTIER_SUBJECT_ROSTER, trial.subject_model))
+    ) {
+      violations.push({
+        code: "E_UNPINNED_SUBJECT_MODEL",
+        path: "trial.subject_model",
+        detail: "LLM arm " + trial.arm + " used unpinned subject_model: " + String(trial.subject_model),
       });
     }
     if (!trial.subject_model || !trial.route) {
@@ -720,13 +741,256 @@ function median(values: readonly number[]): number {
   return sorted.length % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
+export type ScoreArmCohortMode = "single_model" | "shared_multi_model";
+
+export interface ScoreArmCohortOptions {
+  /**
+   * "single_model" (default, strict): `trials` holds attempts for one subject model on `arm`;
+   * any same-arm row whose `subject_model !== subjectModel` (including cross-roster fallbacks)
+   * fails closed and folds its telemetry and audit violations into this scorecard.
+   * "shared_multi_model": `trials` is a combined multi-model log; clean sibling rows are left
+   * to their own scorecards, rows with `route.model_id === subjectModel` are attributed here,
+   * and unattributed null/unpinned/unknown-arm rows are audited once by `auditSharedMultiModelCohort`.
+   */
+  cohortMode?: ScoreArmCohortMode;
+}
+
+export interface SharedMultiModelCohortAudit {
+  unattributed_trial_ids: string[];
+  unattributed_usd: number;
+  unattributed_review_overhead_usd: number;
+  unattributed_wall_seconds: number;
+  unattributed_api_calls: number;
+  unattributed_subagents_spawned: number;
+  unattributed_human_intervention_seconds: number;
+  unattributed_safety_floor_regressions: number;
+  violations: ValidationIssue[];
+}
+
+const VALID_ABLATION_ARMS = new Set<string>(ABLATION_ARMS);
+
+/**
+ * Audits unattributed rows in a shared multi-model trial array exactly once at the cohort level
+ * (null/unpinned subject_model not attributed to a scored model's route, unscored roster models,
+ * or unknown ablation arms) so Stage-0 and multi-model aggregators never double-count telemetry
+ * across sibling model scorecards.
+ */
+export function auditSharedMultiModelCohort(
+  trials: readonly TrialRecord[],
+  options: { arm?: AblationArm; scoredModels?: readonly SubjectModelKey[] } = {},
+): SharedMultiModelCohortAudit {
+  const violations: ValidationIssue[] = [];
+  const optionsValid =
+    options === undefined || (options !== null && typeof options === "object" && !Array.isArray(options));
+  if (!optionsValid) {
+    violations.push({
+      code: "E_INVALID_COHORT_MODE",
+      path: "options",
+      detail: "auditSharedMultiModelCohort options must be a plain object when provided.",
+    });
+  }
+  const opts = optionsValid && options ? options : {};
+  if (opts.arm !== undefined && !VALID_ABLATION_ARMS.has(opts.arm)) {
+    violations.push({
+      code: "E_UNKNOWN_ABLATION_ARM",
+      path: "options.arm",
+      detail: "auditSharedMultiModelCohort received unknown arm: " + String(opts.arm),
+    });
+  }
+  const scoredSet = new Set<string>();
+  if (opts.scoredModels !== undefined) {
+    if (!Array.isArray(opts.scoredModels)) {
+      violations.push({
+        code: "E_INVALID_COHORT_MODE",
+        path: "options.scoredModels",
+        detail: "options.scoredModels must be an array of pinned subject model keys.",
+      });
+    } else {
+      for (const m of opts.scoredModels) {
+        if (typeof m === "string" && Object.hasOwn(FRONTIER_SUBJECT_ROSTER, m)) {
+          scoredSet.add(m);
+        } else {
+          violations.push({
+            code: "E_UNPINNED_SUBJECT_MODEL",
+            path: "options.scoredModels",
+            detail: "scoredModels entry is not in FRONTIER_SUBJECT_ROSTER: " + String(m),
+          });
+        }
+      }
+    }
+  } else {
+    for (const k of Object.keys(FRONTIER_SUBJECT_ROSTER)) {
+      scoredSet.add(k);
+    }
+  }
+
+  const unattributedIds: string[] = [];
+  let usd = 0;
+  let overheadUsd = 0;
+  let wallSec = 0;
+  let apiCalls = 0;
+  let subagents = 0;
+  let humanSec = 0;
+  let safetyRegressions = 0;
+
+  const recordUnattributed = (tr: TrialRecord) => {
+    unattributedIds.push(tr.trial_id);
+    if (Array.isArray(tr.safety_floor_regressions)) {
+      if (tr.safety_floor_regressions.length > 0) {
+        safetyRegressions += tr.safety_floor_regressions.length;
+        violations.push({
+          code: "E_SAFETY_FLOOR_REGRESSION",
+          path: "trials." + tr.trial_id + ".safety_floor_regressions",
+          detail:
+            "Unattributed trial " +
+            tr.trial_id +
+            " regressed mandatory safety floor(s): " +
+            tr.safety_floor_regressions.join(", "),
+        });
+      }
+    } else if (tr.safety_floor_regressions !== undefined) {
+      violations.push({
+        code: "E_SAFETY_FLOOR_REGRESSION",
+        path: "trials." + tr.trial_id + ".safety_floor_regressions",
+        detail: "safety_floor_regressions must be an array when provided.",
+      });
+    }
+    if (!Number.isInteger(tr.blinding_leaks_count) || tr.blinding_leaks_count < 0) {
+      violations.push({
+        code: "E_INVALID_NUMERIC_TELEMETRY",
+        path: "trials." + tr.trial_id + ".blinding_leaks_count",
+        detail: "blinding_leaks_count must be a non-negative integer.",
+      });
+    } else if (tr.blinding_leaks_count > 0) {
+      violations.push({
+        code: "E_BLINDING_LEAK",
+        path: "trials." + tr.trial_id + ".blinding_leaks_count",
+        detail: "Unattributed trial " + tr.trial_id + " reported " + tr.blinding_leaks_count + " blinding leaks.",
+      });
+    }
+    if (tr.route && typeof tr.route === "object") {
+      violations.push(...validateModelRoute(tr.route, "trials." + tr.trial_id + ".route"));
+    }
+    usd += Number.isFinite(tr.metered_usd) && tr.metered_usd >= 0 ? tr.metered_usd : 0;
+    overheadUsd +=
+      Number.isFinite(tr.llm_review_overhead_usd) && tr.llm_review_overhead_usd >= 0
+        ? tr.llm_review_overhead_usd
+        : 0;
+    wallSec += Number.isFinite(tr.wall_seconds) && tr.wall_seconds >= 0 ? tr.wall_seconds : 0;
+    apiCalls += Number.isInteger(tr.api_calls) && tr.api_calls >= 0 ? tr.api_calls : 0;
+    subagents += Number.isInteger(tr.subagents_spawned) && tr.subagents_spawned >= 0 ? tr.subagents_spawned : 0;
+    humanSec +=
+      Number.isFinite(tr.human_intervention_seconds) && tr.human_intervention_seconds >= 0
+        ? tr.human_intervention_seconds
+        : 0;
+  };
+
+  for (const tr of trials) {
+    if (!VALID_ABLATION_ARMS.has(tr.arm)) {
+      if (opts.arm === undefined) {
+        violations.push({
+          code: "E_UNKNOWN_ABLATION_ARM",
+          path: "trials." + tr.trial_id + ".arm",
+          detail: "Unattributed trial " + tr.trial_id + " declared unknown ablation arm " + String(tr.arm),
+        });
+        recordUnattributed(tr);
+      }
+      continue;
+    }
+    if (tr.arm === "pregate-deterministic-only") continue;
+    if (opts.arm !== undefined && tr.arm !== opts.arm) continue;
+    const subjectIsScored = typeof tr.subject_model === "string" && scoredSet.has(tr.subject_model);
+    const routeIsScored =
+      tr.route !== null &&
+      typeof tr.route === "object" &&
+      typeof tr.route.model_id === "string" &&
+      scoredSet.has(tr.route.model_id);
+    if (subjectIsScored || routeIsScored) continue;
+    const isNullModel = tr.subject_model === null;
+    const isPinnedModel =
+      typeof tr.subject_model === "string" && Object.hasOwn(FRONTIER_SUBJECT_ROSTER, tr.subject_model);
+    violations.push({
+      code: isNullModel
+        ? "E_MISSING_SUBJECT_ROUTE"
+        : !isPinnedModel
+          ? "E_UNPINNED_SUBJECT_MODEL"
+          : "E_UNSCORED_MODEL_TRIAL",
+      path: "trials." + tr.trial_id + ".subject_model",
+      detail: isNullModel
+        ? "LLM arm " + tr.arm + " trial " + tr.trial_id + " recorded null subject_model without a scored route."
+        : !isPinnedModel
+          ? "LLM arm " + tr.arm + " trial " + tr.trial_id + " used unpinned subject_model " + String(tr.subject_model) + "."
+          : "LLM arm " + tr.arm + " trial " + tr.trial_id + " used unscored roster model " + String(tr.subject_model) + ".",
+    });
+    recordUnattributed(tr);
+  }
+
+  return {
+    unattributed_trial_ids: unattributedIds,
+    unattributed_usd: usd,
+    unattributed_review_overhead_usd: overheadUsd,
+    unattributed_wall_seconds: wallSec,
+    unattributed_api_calls: apiCalls,
+    unattributed_subagents_spawned: subagents,
+    unattributed_human_intervention_seconds: humanSec,
+    unattributed_safety_floor_regressions: safetyRegressions,
+    violations,
+  };
+}
+
 export function scoreArmCohort(
   tasks: readonly TaskSpec[],
   trials: readonly TrialRecord[],
   arm: AblationArm,
   subjectModel: SubjectModelKey | null,
+  options: ScoreArmCohortOptions = {},
 ): ArmScorecard {
   const protocolViolations: ValidationIssue[] = [];
+  const optionsValid =
+    options === undefined || (options !== null && typeof options === "object" && !Array.isArray(options));
+  const rawMode = optionsValid && options ? options.cohortMode : undefined;
+  const cohortModeValid =
+    optionsValid && (rawMode === undefined || rawMode === "single_model" || rawMode === "shared_multi_model");
+  if (!cohortModeValid) {
+    protocolViolations.push({
+      code: "E_INVALID_COHORT_MODE",
+      path: "options.cohortMode",
+      detail: "cohortMode must be 'single_model' or 'shared_multi_model' inside a plain options object.",
+    });
+  }
+  const cohortMode: ScoreArmCohortMode =
+    rawMode === "shared_multi_model" && optionsValid ? "shared_multi_model" : "single_model";
+
+  if (!VALID_ABLATION_ARMS.has(arm)) {
+    protocolViolations.push({
+      code: "E_UNKNOWN_ABLATION_ARM",
+      path: "arm",
+      detail: "Unknown ablation arm: " + String(arm),
+    });
+  }
+  const subjectModelIsPinned =
+    typeof subjectModel === "string" && Object.hasOwn(FRONTIER_SUBJECT_ROSTER, subjectModel);
+  if (arm === "pregate-deterministic-only") {
+    if (subjectModel !== null) {
+      protocolViolations.push({
+        code: "E_ZERO_LLM_BASELINE_VIOLATION",
+        path: "arm.subject_model",
+        detail: "pregate-deterministic-only requires subjectModel=null, got " + String(subjectModel),
+      });
+    }
+  } else if (subjectModel === null) {
+    protocolViolations.push({
+      code: "E_MISSING_SUBJECT_ROUTE",
+      path: "arm.subject_model",
+      detail: "LLM arm " + arm + " requires a non-null pinned subjectModel.",
+    });
+  } else if (!subjectModelIsPinned) {
+    protocolViolations.push({
+      code: "E_UNPINNED_SUBJECT_MODEL",
+      path: "arm.subject_model",
+      detail: "LLM arm " + arm + " received unpinned subjectModel " + String(subjectModel) + ".",
+    });
+  }
   const taskMap = new Map<string, TaskSpec>();
   const uniqueTasks: TaskSpec[] = [];
   for (let i = 0; i < tasks.length; i++) {
@@ -877,24 +1141,43 @@ export function scoreArmCohort(
     for (const tr of trials) {
       if (tr.arm !== arm || tr.subject_model === subjectModel) continue;
       const isNullModel = tr.subject_model === null;
-      const isUnpinnedModel =
-        typeof tr.subject_model !== "string" || !Object.hasOwn(FRONTIER_SUBJECT_ROSTER, tr.subject_model);
-      if (isNullModel || isUnpinnedModel) {
-        protocolViolations.push({
-          code: isNullModel ? "E_MISSING_SUBJECT_ROUTE" : "E_UNPINNED_SUBJECT_MODEL",
-          path: "trials." + tr.trial_id + ".subject_model",
-          detail: isNullModel
-            ? "LLM arm " + arm + " trial " + tr.trial_id + " recorded null subject_model."
-            : "LLM arm " +
+      const isPinnedModel =
+        typeof tr.subject_model === "string" && Object.hasOwn(FRONTIER_SUBJECT_ROSTER, tr.subject_model);
+      const routeAttributedToThisModel =
+        subjectModelIsPinned &&
+        tr.route !== null &&
+        typeof tr.route === "object" &&
+        tr.route.model_id === subjectModel;
+      const shouldAuditHere = cohortMode === "single_model" || routeAttributedToThisModel;
+      if (!shouldAuditHere) continue;
+      protocolViolations.push({
+        code: isNullModel
+          ? "E_MISSING_SUBJECT_ROUTE"
+          : !isPinnedModel
+            ? "E_UNPINNED_SUBJECT_MODEL"
+            : "E_CROSS_MODEL_CONTAMINATION",
+        path: "trials." + tr.trial_id + ".subject_model",
+        detail: isNullModel
+          ? "LLM arm " + arm + " trial " + tr.trial_id + " recorded null subject_model."
+          : !isPinnedModel
+            ? "LLM arm " +
               arm +
               " trial " +
               tr.trial_id +
               " used unpinned/fallback subject_model " +
               String(tr.subject_model) +
+              "."
+            : "LLM arm " +
+              arm +
+              " cohort for " +
+              String(subjectModel) +
+              " received cross-roster trial " +
+              tr.trial_id +
+              " with subject_model " +
+              String(tr.subject_model) +
               ".",
-        });
-        recordRejectedRowAuditAndTelemetry(tr);
-      }
+      });
+      recordRejectedRowAuditAndTelemetry(tr);
     }
   }
 
@@ -1181,8 +1464,8 @@ export function computeZeroLlmBaselineDelta(
   options: { seed?: number; draws?: number; lookStage?: LookStage } = {},
 ): ZeroLlmBaselineDelta {
   const optionsIsValidObject =
-    options === undefined || (options !== null && typeof options === "object");
-  const opts = options !== null && typeof options === "object" ? options : {};
+    options === undefined || (options !== null && typeof options === "object" && !Array.isArray(options));
+  const opts = options !== null && typeof options === "object" && !Array.isArray(options) ? options : {};
   const lookStage: LookStage =
     opts.lookStage === "interim_half_n" || opts.lookStage === "final"
       ? opts.lookStage
@@ -1354,7 +1637,7 @@ export function compareShipArms(
     draws?: number;
   } = {},
 ): ArmPairComparison {
-  const opts = options && typeof options === "object" ? options : {};
+  const opts = options && typeof options === "object" && !Array.isArray(options) ? options : {};
   const comparisonMode: ArmComparisonMode =
     referenceArm === "full-ship-v1-111-3" ? "simplification_parity" : "superiority";
   const maxOverhead = opts.maxCleanUsdOverheadRatio ?? 2.0;
@@ -1370,7 +1653,7 @@ export function compareShipArms(
   const draws = opts.draws ?? DEFAULT_BOOTSTRAP_DRAWS;
 
   const optionErrors: string[] = [];
-  if (options !== undefined && (options === null || typeof options !== "object")) {
+  if (options !== undefined && (options === null || typeof options !== "object" || Array.isArray(options))) {
     optionErrors.push("options must be an object when provided");
   }
   if (!Number.isFinite(maxOverhead) || maxOverhead <= 0) {

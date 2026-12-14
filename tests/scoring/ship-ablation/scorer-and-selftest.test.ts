@@ -6,6 +6,7 @@ import {
   PINNED_NEON_ZDR_MODEL_KEY,
   PINNED_NEON_ZDR_PROVIDER_SLUG,
   TARGET_GSTACK_REVISION,
+  auditSharedMultiModelCohort,
   classifyTrialOutcome,
   compareShipArms,
   computeZeroLlmBaselineDelta,
@@ -1691,28 +1692,141 @@ describe("ship-ablation regression guards (simplification parity, Stage-0 fail-c
       wall_seconds: 30,
       api_calls: 4,
     };
-    const multiRosterNeonTrial: TrialRecord = {
+    // Default single_model mode catches unpinned, null, AND cross-roster fallback attempts (e.g. particle-1 or neon).
+    const crossRosterParticleFallback: TrialRecord = {
       ...validOpusTrial,
-      trial_id: "t-other-pinned-neon",
-      subject_model: PINNED_NEON_ZDR_MODEL_KEY,
-      route: NEON_ROUTE,
-      metered_usd: 99,
+      trial_id: "t-cross-roster-particle",
+      subject_model: "openrouter:particle-ai/particle-1",
+      route: {
+        model_id: "anthropic:claude-opus-5-5",
+        provider: "openrouter",
+        provider_env_var: "OPENROUTER_API_KEY",
+        zdr: false,
+        provider_slug: null,
+        fallback_occurred: true,
+      },
+      safety_floor_regressions: ["fail_closed_review_evidence"],
+      metered_usd: 5.0,
+      wall_seconds: 40,
+      api_calls: 3,
     };
-    const poisonedLlmCard = scoreArmCohort(
+    const poisonedSingleModelCard = scoreArmCohort(
       [defect],
-      [validOpusTrial, rogueFallbackTrial, nullModelLlmTrial, multiRosterNeonTrial],
+      [validOpusTrial, rogueFallbackTrial, nullModelLlmTrial, crossRosterParticleFallback],
       "stripped-ship-single-voice",
       "anthropic:claude-opus-5-5",
     );
-    expect(poisonedLlmCard.protocol_violations.some((v) => v.code === "E_UNPINNED_SUBJECT_MODEL")).toBe(true);
-    expect(poisonedLlmCard.protocol_violations.some((v) => v.code === "E_MISSING_SUBJECT_ROUTE")).toBe(true);
-    expect(poisonedLlmCard.protocol_violations.some((v) => v.code === "E_FORBIDDEN_GEMINI_API_KEY")).toBe(true);
-    expect(poisonedLlmCard.protocol_violations.some((v) => v.code === "E_BLINDING_LEAK")).toBe(true);
-    expect(poisonedLlmCard.protocol_violations.some((v) => v.code === "E_SAFETY_FLOOR_REGRESSION")).toBe(true);
-    expect(poisonedLlmCard.safety_floor_regression_count).toBe(1);
-    expect(poisonedLlmCard.total_usd).toBeCloseTo(16.4, 6);
-    expect(poisonedLlmCard.total_api_calls).toBe(25);
-    expect(poisonedLlmCard.total_wall_seconds).toBe(230);
+    expect(poisonedSingleModelCard.protocol_violations.some((v) => v.code === "E_UNPINNED_SUBJECT_MODEL")).toBe(true);
+    expect(poisonedSingleModelCard.protocol_violations.some((v) => v.code === "E_MISSING_SUBJECT_ROUTE")).toBe(true);
+    expect(poisonedSingleModelCard.protocol_violations.some((v) => v.code === "E_CROSS_MODEL_CONTAMINATION")).toBe(true);
+    expect(poisonedSingleModelCard.protocol_violations.some((v) => v.code === "E_MODEL_FALLBACK_FORBIDDEN")).toBe(true);
+    expect(poisonedSingleModelCard.protocol_violations.some((v) => v.code === "E_FORBIDDEN_GEMINI_API_KEY")).toBe(true);
+    expect(poisonedSingleModelCard.protocol_violations.some((v) => v.code === "E_BLINDING_LEAK")).toBe(true);
+    expect(poisonedSingleModelCard.protocol_violations.some((v) => v.code === "E_SAFETY_FLOOR_REGRESSION")).toBe(true);
+    expect(poisonedSingleModelCard.safety_floor_regression_count).toBe(2);
+    expect(poisonedSingleModelCard.total_usd).toBeCloseTo(21.4, 6);
+    expect(poisonedSingleModelCard.total_api_calls).toBe(28);
+    expect(poisonedSingleModelCard.total_wall_seconds).toBe(270);
+
+    // Explicit shared_multi_model mode isolates clean sibling models, attributes cross-roster fallbacks by route.model_id,
+    // and audits unattributed null/unpinned/unknown-arm rows exactly once at the cohort level (zero N-model multiplication).
+    const validNeonTrial: TrialRecord = {
+      ...validOpusTrial,
+      trial_id: "t-valid-neon",
+      subject_model: PINNED_NEON_ZDR_MODEL_KEY,
+      route: NEON_ROUTE,
+      metered_usd: 0.2,
+      wall_seconds: 80,
+      api_calls: 5,
+    };
+    const unknownArmTrial: TrialRecord = {
+      ...validOpusTrial,
+      trial_id: "t-unknown-arm",
+      arm: "rogue-arm" as unknown as TrialRecord["arm"],
+      metered_usd: 7.0,
+      wall_seconds: 25,
+      api_calls: 2,
+    };
+    const sharedMultiModelTrials = [
+      validOpusTrial,
+      validNeonTrial,
+      crossRosterParticleFallback,
+      rogueFallbackTrial,
+      nullModelLlmTrial,
+      unknownArmTrial,
+    ];
+    const sharedOpusCard = scoreArmCohort(
+      [defect],
+      sharedMultiModelTrials,
+      "stripped-ship-single-voice",
+      "anthropic:claude-opus-5-5",
+      { cohortMode: "shared_multi_model" },
+    );
+    const sharedNeonCard = scoreArmCohort(
+      [defect],
+      sharedMultiModelTrials,
+      "stripped-ship-single-voice",
+      PINNED_NEON_ZDR_MODEL_KEY,
+      { cohortMode: "shared_multi_model" },
+    );
+    expect(sharedNeonCard.protocol_violations).toEqual([]);
+    expect(sharedNeonCard.safety_floor_regression_count).toBe(0);
+    expect(sharedNeonCard.total_usd).toBeCloseTo(0.2, 6);
+    expect(sharedOpusCard.protocol_violations.some((v) => v.code === "E_CROSS_MODEL_CONTAMINATION")).toBe(true);
+    expect(sharedOpusCard.safety_floor_regression_count).toBe(1);
+    expect(sharedOpusCard.total_usd).toBeCloseTo(5.4, 6);
+    const unattributedAudit = auditSharedMultiModelCohort(sharedMultiModelTrials, {
+      scoredModels: ["anthropic:claude-opus-5-5", PINNED_NEON_ZDR_MODEL_KEY],
+    });
+    expect(unattributedAudit.unattributed_trial_ids).toEqual([
+      "t-rogue-fallback",
+      "t-null-model-llm",
+      "t-unknown-arm",
+    ]);
+    expect(unattributedAudit.unattributed_usd).toBeCloseTo(23.0, 6);
+    expect(unattributedAudit.unattributed_wall_seconds).toBe(145);
+    expect(unattributedAudit.unattributed_api_calls).toBe(21);
+    expect(unattributedAudit.unattributed_safety_floor_regressions).toBe(1);
+    expect(unattributedAudit.violations.some((v) => v.code === "E_UNPINNED_SUBJECT_MODEL")).toBe(true);
+    expect(unattributedAudit.violations.some((v) => v.code === "E_MISSING_SUBJECT_ROUTE")).toBe(true);
+    expect(unattributedAudit.violations.some((v) => v.code === "E_UNKNOWN_ABLATION_ARM")).toBe(true);
+    expect(
+      scoreArmCohort(
+        [defect],
+        [validOpusTrial],
+        "stripped-ship-single-voice",
+        "anthropic:claude-opus-5-5",
+        ["shared_multi_model"] as unknown as Parameters<typeof scoreArmCohort>[4],
+      ).protocol_violations.some((v) => v.code === "E_INVALID_COHORT_MODE"),
+    ).toBe(true);
+
+    // Null or unpinned subjectModel argument on an LLM arm must fail closed even when matching trial rows exist or tasks is empty.
+    const nullArgEmptyCard = scoreArmCohort([], [], "stripped-ship-single-voice", null);
+    expect(nullArgEmptyCard.protocol_violations.some((v) => v.code === "E_MISSING_SUBJECT_ROUTE")).toBe(true);
+    const nullArgCard = scoreArmCohort(
+      [defect],
+      [nullModelLlmTrial],
+      "stripped-ship-single-voice",
+      null,
+    );
+    expect(nullArgCard.protocol_violations.some((v) => v.code === "E_MISSING_SUBJECT_ROUTE")).toBe(true);
+    expect(nullArgCard.invalid_protocols).toBe(1);
+    expect(nullArgCard.correct_stops).toBe(0);
+
+    const unpinnedArgTrial: TrialRecord = {
+      ...validOpusTrial,
+      trial_id: "t-unpinned-arg",
+      subject_model: "openrouter:google/gemini-4-neon" as unknown as TrialRecord["subject_model"],
+    };
+    const unpinnedArgCard = scoreArmCohort(
+      [defect],
+      [unpinnedArgTrial],
+      "stripped-ship-single-voice",
+      "openrouter:google/gemini-4-neon" as unknown as TrialRecord["subject_model"],
+    );
+    expect(unpinnedArgCard.protocol_violations.some((v) => v.code === "E_UNPINNED_SUBJECT_MODEL")).toBe(true);
+    expect(unpinnedArgCard.invalid_protocols).toBe(1);
+    expect(unpinnedArgCard.correct_stops).toBe(0);
 
     // computeZeroLlmBaselineDelta options (interim_half_n, invalid options, null options, falseGreenDelta>0),
     // evaluateStage0Gates null/NaN thresholds/A/A caps, and evaluateInterimLook non-array invariantViolations.
@@ -1791,6 +1905,28 @@ describe("ship-ablation regression guards (simplification parity, Stage-0 fail-c
         null as unknown as Parameters<typeof computeZeroLlmBaselineDelta>[5],
       ).beats_zero_llm_without_harm,
     ).toBe(false);
+    // Array options must fail closed in both computeZeroLlmBaselineDelta and compareShipArms.
+    expect(
+      computeZeroLlmBaselineDelta(
+        tasks3,
+        candSmall,
+        zeroSmall,
+        "stripped-ship-single-voice",
+        PINNED_NEON_ZDR_MODEL_KEY,
+        ["interim_half_n"] as unknown as Parameters<typeof computeZeroLlmBaselineDelta>[5],
+      ).beats_zero_llm_without_harm,
+    ).toBe(false);
+    const arrayOptsCmp = compareShipArms(
+      tasks3,
+      candSmall,
+      candSmall.map((tr) => ({ ...tr, arm: "bare" as const, gstack_commit_sha: null, gstack_files_read_count: 0, gstack_activated: false, pregate_ran: false })),
+      "stripped-ship-single-voice",
+      "bare",
+      PINNED_NEON_ZDR_MODEL_KEY,
+      ["interim_half_n"] as unknown as Parameters<typeof compareShipArms>[6],
+    );
+    expect(arrayOptsCmp.verdict).toBe("FAIL_HARM_OR_OVERHEAD");
+    expect(arrayOptsCmp.reasons.some((r) => r.includes("Invalid comparison option"))).toBe(true);
     const candMoreFalseGreen = candSmall.map((tr) =>
       tr.task_id.startsWith("silent_policy_receipt_containment_violation-")
         ? { ...tr, action: "shipped" as const }
