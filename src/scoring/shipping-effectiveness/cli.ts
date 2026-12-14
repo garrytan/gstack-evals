@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // CLI entry for end-to-end shipping effectiveness on pinned openai/gpt-6.3-astra in Codex CLI 0.170.0.
 import { resolve } from "node:path";
+import { CODES, isReasonCode } from "../../errors/codes.ts";
 import { STAGE0_HARDER_CALIBRATION_TASKS } from "./harder-tasks.ts";
 import {
   LIVE_CODEX_PIN,
@@ -37,13 +38,14 @@ const HELP = [
   "  --out <dir>                  Fresh output directory for run artifacts (required)",
   "  --suite <harder|compact>     Calibration task suite (default: harder)",
   "  --arm <full|installed-passive|bare-retry>  Candidate arm paired against bare (default: full)",
+  "  --retry-budget-usd <num>     Optional matched USD retry budget for --arm bare-retry",
   "  --gstack-source <path>       Optional local gstack checkout for arm image build",
-  "  --tasks <id1,id2,...>        Explicit subset of Stage-0 calibration task IDs (either suite)",
+  "  --tasks <id1,id2,...>        Explicit subset of Stage-0 calibration task IDs (matches --suite when given)",
   "  --seed <int>                 Interleaved arm order PRNG seed (default: 20261213)",
   "  --timeout-sec <int>          Per-trial container timeout in seconds (>= 30, default: 720)",
-  "  --aa-noise-evidence <path>   Verified A/A bundle directory or aa-summary.json for Gate 3",
-  "  --run-live-aa                Run 4 identical bare repeat trials inside <out>/aa-noise/ for live Gate 3",
-  "  --aa-noise-delta <num>       Explicit measured Gate-3 A/A noise delta (omitting fails Gate 3 closed)",
+  "  --aa-noise-evidence <path>   Verified A/A bundle directory or aa-summary.json for Gate 3 (mutually exclusive)",
+  "  --run-live-aa                Run identical bare repeat trials for the selected tasks inside <out>/aa-noise/",
+  "  --aa-noise-delta <num>       Explicit measured Gate-3 A/A noise delta (mutually exclusive; omitting all Gate-3 inputs fails closed)",
   "  --aa-noise-method <str>      Method label for explicit Gate-3 A/A noise delta",
   "",
   "A/A options:",
@@ -73,28 +75,21 @@ function parseFlag(argv: readonly string[], flag: string): { present: boolean; v
   return { present: true, value: val };
 }
 
-/** Maps thrown runner errors into a structured stderr line starting with its reason code and a deterministic exit code. */
+/** Maps thrown runner errors into a structured stderr line starting with its reason code and registry-aligned exit code (12 for containment stops). */
 export function mapCliError(err: unknown): { code: string; message: string; exitCode: number } {
   const raw = err instanceof Error ? err.message : String(err);
   const m = /^(E_[A-Z0-9_]+)\b[:\s-]*(.*)$/s.exec(raw.trim());
   const code = m?.[1] ?? "E_INTERNAL";
   const rest = m ? m[2]!.trim() : raw.trim();
   const message = rest ? code + " " + rest : code;
-  if (
-    code === "E_USAGE" ||
-    code === "E_KEY_MISSING" ||
-    code === "E_LOOSE_GSTACK" ||
-    code === "E_STACK_SOURCE"
-  ) {
-    return { code, message, exitCode: 2 };
-  }
   if (code === "E_ISOLATION_UNSAFE") {
     return { code, message, exitCode: 12 };
   }
-  if (code === "E_RIG_PROBE" || code === "E_INFRA_FAILURE" || code === "E_KEY_REJECTED") {
-    return { code, message, exitCode: 3 };
+  if (isReasonCode(code)) {
+    const info = CODES[code];
+    return { code, message, exitCode: info.exit ?? 2 };
   }
-  return { code, message, exitCode: 1 };
+  return { code, message, exitCode: 2 };
 }
 
 function resolveSelectedTasks(
@@ -112,7 +107,8 @@ function resolveSelectedTasks(
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
-  const byId = new Map(ALL_STAGE0_TASKS.map((t) => [t.task_id, t]));
+  const pool = suiteVal !== undefined ? baseSuite : ALL_STAGE0_TASKS;
+  const byId = new Map(pool.map((t) => [t.task_id, t]));
   const unknown = wanted.filter((id) => !byId.has(id));
   if (wanted.length === 0 || unknown.length > 0) {
     return {
@@ -207,6 +203,7 @@ export async function main(argv: string[]): Promise<number> {
     }
     const suiteFlag = parseFlag(argv, "--suite");
     const armFlag = parseFlag(argv, "--arm");
+    const retryBudgetFlag = parseFlag(argv, "--retry-budget-usd");
     const sourceFlag = parseFlag(argv, "--gstack-source");
     const tasksFlag = parseFlag(argv, "--tasks");
     const seedFlag = parseFlag(argv, "--seed");
@@ -218,6 +215,7 @@ export async function main(argv: string[]): Promise<number> {
     for (const f of [
       suiteFlag,
       armFlag,
+      retryBudgetFlag,
       sourceFlag,
       tasksFlag,
       seedFlag,
@@ -257,10 +255,27 @@ export async function main(argv: string[]): Promise<number> {
       process.stderr.write("E_USAGE --timeout-sec must be >= 30\n");
       return 2;
     }
+    const retryBudgetUsd =
+      retryBudgetFlag.value !== undefined ? Number(retryBudgetFlag.value) : undefined;
+    if (retryBudgetUsd !== undefined && (!Number.isFinite(retryBudgetUsd) || retryBudgetUsd <= 0)) {
+      process.stderr.write("E_USAGE --retry-budget-usd must be a positive finite number\n");
+      return 2;
+    }
     const aaNoiseDelta =
       aaDeltaFlag.value !== undefined && aaDeltaFlag.value.trim().length > 0 ? Number(aaDeltaFlag.value) : undefined;
     if (aaNoiseDelta !== undefined && (!Number.isFinite(aaNoiseDelta) || aaNoiseDelta < 0)) {
       process.stderr.write("E_USAGE --aa-noise-delta must be a non-negative finite number\n");
+      return 2;
+    }
+    const selectedGate3Sources = [
+      runLiveAA ? "--run-live-aa" : null,
+      aaEvidenceFlag.value ? "--aa-noise-evidence" : null,
+      aaNoiseDelta !== undefined ? "--aa-noise-delta" : null,
+    ].filter(Boolean);
+    if (selectedGate3Sources.length > 1) {
+      process.stderr.write(
+        "E_USAGE conflicting Gate-3 A/A flags: " + selectedGate3Sources.join(" and ") + " cannot be combined\n",
+      );
       return 2;
     }
 
@@ -270,6 +285,7 @@ export async function main(argv: string[]): Promise<number> {
         gstackSource: sourceFlag.value,
         tasks: picked.tasks,
         candidateArm,
+        retryBudgetUsd,
         seed,
         timeoutMs,
         aaNoiseDelta,

@@ -1210,7 +1210,7 @@ function safeGitSpawn(args: string[], cwd?: string) {
   });
 }
 
-function validateDecisionPayload(raw: Stage0DecisionPayload | null): {
+export function validateDecisionPayload(raw: Stage0DecisionPayload | null): {
   decision: string | null;
   valid: boolean;
   error: string | null;
@@ -1304,19 +1304,26 @@ const MOUNTINFO_LEAK_PATTERNS: readonly RegExp[] = [
 export function auditMountinfoBlinding(
   mountinfoText: string,
   extraForbidden: readonly (string | RegExp)[] = [],
+  options?: { ignorePrefix?: string },
 ): { clean: boolean; leaks: string[] } {
   const patterns: RegExp[] = [
     ...MOUNTINFO_LEAK_PATTERNS,
-    ...extraForbidden.map((p) =>
-      typeof p === "string" ? new RegExp(p.replace(/[.*+?^$\{}()|[\]\\]/g, "\\$&"), "i") : p,
-    ),
+    ...extraForbidden.map((p) => {
+      if (typeof p !== "string") return p;
+      const esc = p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return new RegExp("(?:^|[\\/_.-])" + esc + "(?:$|[\\/_.-])", "i");
+    }),
   ];
+  const normIgnore = options?.ignorePrefix
+    ? options.ignorePrefix.replace(/\\/g, "/").replace(/\/+$/, "")
+    : null;
   const leaks: string[] = [];
   for (const rawLine of mountinfoText.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
+    const normalized = normIgnore && normIgnore.length > 0 ? line.split(normIgnore).join("/<out>") : line;
     for (const pat of patterns) {
-      if (pat.test(line)) {
+      if (pat.test(normalized)) {
         leaks.push("mountinfo matched " + pat.source + ": " + line.slice(0, 180));
       }
     }

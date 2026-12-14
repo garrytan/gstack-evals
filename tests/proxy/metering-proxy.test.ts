@@ -3172,6 +3172,7 @@ describe("upstream response model verification and by_model keying", () => {
     await streamRes.text();
     const meter = await t.proxy.finalize(a.meter_id);
     expect(meter.model_mismatches).toBeUndefined();
+    expect(meter.missing_response_models).toBeUndefined();
     expect(meter.by_model["openai:gpt-6.3-astra"]?.requests).toBe(1);
     expect(meter.by_model["openai:gpt-6.3-astra-2026-12-01"]?.requests).toBe(1);
     const outcomes = t.journal().filter(e => e.kind === "outcome");
@@ -3204,6 +3205,18 @@ describe("upstream response model verification and by_model keying", () => {
       { response_model: "gpt-4o-mini", model_mismatch: true, requested_model: "gpt-6.3-astra" },
       { response_model: "gpt-5-mini", model_mismatch: true, requested_model: "gpt-6.3-astra" },
     ]);
+  });
+
+  test("a 200 response with valid usage but missing model field increments missing_response_models without fabricating response_model", async () => {
+    const t = setup(() => Response.json({ id: "resp_nomodel", usage: { input_tokens: 80, output_tokens: 15 } }));
+    const a = t.bind({ models: ["openai:gpt-6.3-astra"] });
+    expect((await t.call(a.slot, a.token, "/openai/v1/responses", { model: "gpt-6.3-astra", input: "hi" })).status).toBe(200);
+    const meter = await t.proxy.finalize(a.meter_id);
+    expect(meter.missing_response_models).toBe(1);
+    expect(meter.model_mismatches).toBeUndefined();
+    const outcomes = t.journal().filter(e => e.kind === "outcome");
+    expect(outcomes).toHaveLength(1);
+    expect(outcomes[0]?.response_model).toBeUndefined();
   });
 });
 

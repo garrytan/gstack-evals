@@ -342,6 +342,8 @@ export interface Meter {
   by_model: Record<string, { micros: number; requests: number }>;
   /** Settled upstream calls whose returned response model differed from the requested model. Absent when 0. */
   model_mismatches?: number;
+  /** Settled successful 2xx upstream calls that returned valid usage without any observable response model field. Absent when 0. */
+  missing_response_models?: number;
   upstream: { statuses: Record<string, number>; failed: number };
   /** Calls still in flight when finalize timed out. */
   undrained: number;
@@ -1600,7 +1602,9 @@ export class MeteringProxy {
     const micros = outcome.kind === "spent" ? outcome.spent_micros : maxMicros;
     const normalizedResponseModel = typeof responseModel === "string" && responseModel.trim().length > 0 ? responseModel.trim() : null;
     const modelMismatch = normalizedResponseModel !== null && !responseModelMatchesRequested(ctx.provider, ctx.model, normalizedResponseModel);
+    const missingResponseModel = outcome.kind === "spent" && status !== null && status >= 200 && status < 300 && normalizedResponseModel === null;
     if (modelMismatch) meter.model_mismatches = (meter.model_mismatches ?? 0) + 1;
+    if (missingResponseModel) meter.missing_response_models = (meter.missing_response_models ?? 0) + 1;
     let journaled = true;
     try {
       this.journal({ kind: "outcome", reservation_id: rid, meter_id: ctx.slot.cell.meter_id, ...(ctx.slot.callKind ? { call_kind: ctx.slot.callKind } : {}), status, outcome, ...(normalizedResponseModel !== null ? { response_model: normalizedResponseModel } : {}), ...(modelMismatch ? { model_mismatch: true, requested_model: ctx.model } : {}), ...(ctx.provider === "openrouter" ? { billed_micros: billed } : {}), latency_ms: ctx.sentAt === undefined ? null : Date.now() - ctx.sentAt, ...(reason ? { reason } : {}), ...(upstream !== undefined ? { upstream_body: upstream } : {}), ...mark, ...answer });

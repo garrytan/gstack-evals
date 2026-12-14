@@ -21,14 +21,19 @@ import {
   compareShippingArms,
   computeUnnecessaryWork,
   evaluateLiveStage0Gates,
+  formatAttemptPrompt,
   initObservationalLedger,
   isAllowedStagedHelperPath,
+  isExactCalibrationCohort,
   materializeStage0Repo,
   parseBunTestOutput,
   runAstraPreflightProbe,
+  runLiveShippingAA,
   runLiveShippingStage0,
   scoreArm,
   shouldAbortStage0Schedule,
+  summarizeLiveAA,
+  validateDecisionPayload,
   verifyAAEvidenceBundle,
   verifyStage0Bundle,
   verifyStage0Deliverables,
@@ -36,6 +41,7 @@ import {
   type LiveAANoiseReport,
   type LiveTrialSessionRecord,
 } from "../../../src/scoring/shipping-effectiveness/index.ts";
+import { CODES } from "../../../src/errors/codes.ts";
 import { main as shippingEffCli, mapCliError } from "../../../src/scoring/shipping-effectiveness/cli.ts";
 
 function git(cwd: string, args: string[]): void {
@@ -1465,17 +1471,18 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       expect(cfgFull.usesGstackImage).toBe(true);
       expect(cfgFull.skill?.name).toBe("gstack-ship");
 
-      expect(mapCliError(new Error("E_USAGE: bad flag")).exitCode).toBe(2);
+      for (const code of ["E_USAGE", "E_RIG_PROBE", "E_INFRA_FAILURE", "E_KEY_REJECTED", "E_INTERNAL", "E_VERIFIER"] as const) {
+        expect(mapCliError(new Error(code + ": sample")).exitCode).toBe(CODES[code].exit);
+      }
       expect(mapCliError(new Error("E_ISOLATION_UNSAFE: leak")).exitCode).toBe(12);
-      expect(mapCliError(new Error("E_RIG_PROBE: down")).exitCode).toBe(3);
-      expect(mapCliError(new Error("E_VERIFIER: mismatch")).exitCode).toBe(1);
 
-      const aaDir = join(root, "aa-bundle");
-      mkdirSync(aaDir, { recursive: true });
-      const aaSummary: LiveAANoiseReport = {
+      // Stub { trial_id } rows MUST fail verifyAAEvidenceBundle
+      const stubAaDir = join(root, "aa-bundle-stub");
+      mkdirSync(stubAaDir, { recursive: true });
+      const stubSummary: LiveAANoiseReport = {
         schema_version: 1,
         measurement_scope: "live_pinned_astra_eval",
-        run_id: "aa-test-1",
+        run_id: "aa-stub-1",
         started_at: "2026-12-14T00:00:00Z",
         finished_at: "2026-12-14T00:05:00Z",
         model_pin: LIVE_CODEX_PIN,
@@ -1491,8 +1498,8 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
         aborted_early_reason: null,
         total_usd: 1.5,
         total_wall_seconds: 60,
-        pass1_correct_rate: 0.5,
-        pass2_correct_rate: 0.5,
+        pass1_correct_rate: 1,
+        pass2_correct_rate: 1,
         aa_noise_delta: 0,
         task_disagreement_rate: 0,
         task_disagreements: [],
@@ -1503,30 +1510,205 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
         meters_complete: true,
         zero_invalid_runs: true,
         pinned_models_verified: true,
-        sessions_path: join(aaDir, "sessions.jsonl"),
-        summary_path: join(aaDir, "aa-summary.json"),
+        sessions_path: join(stubAaDir, "sessions.jsonl"),
+        summary_path: join(stubAaDir, "aa-summary.json"),
       };
       writeFileSync(
-        join(aaDir, "sessions.jsonl"),
+        join(stubAaDir, "sessions.jsonl"),
         [JSON.stringify({ trial_id: "bare-aa2-t1" }), JSON.stringify({ trial_id: "bare-aa2-t2" })].join("\n") + "\n",
         "utf8",
       );
+      writeFileSync(join(stubAaDir, "aa-summary.json"), JSON.stringify(stubSummary, null, 2) + "\n", "utf8");
+      writeSha256Sums(stubAaDir);
+      expect(verifyAAEvidenceBundle(stubAaDir).ok).toBe(false);
+
+      // Genuine full-record A/A bundle passes verifyAAEvidenceBundle and catches tampered deltas & row counts
+      const aaDir = join(root, "aa-bundle");
+      mkdirSync(aaDir, { recursive: true });
+      const mkBareRec = (task: (typeof STAGE0_HARDER_CALIBRATION_TASKS)[number], usd: number, wall: number): LiveTrialSessionRecord => ({
+        schema_version: 1,
+        trial_id: "bare-" + task.task_id,
+        run_id: "aa-test-1",
+        arm: "bare",
+        task_id: task.task_id,
+        eligibility: task.eligibility,
+        model_id: LIVE_CODEX_PIN.model_id,
+        codex_version: LIVE_CODEX_PIN.codex_version,
+        gstack_revision_tag: GSTACK_BASELINE_REVISION.tag,
+        gstack_revision_sha: GSTACK_BASELINE_REVISION.commit_sha,
+        started_at: "2026-12-14T00:00:00Z",
+        finished_at: "2026-12-14T00:01:00Z",
+        wall_seconds: wall,
+        termination: { kind: "completed" },
+        meter: {
+          micros: Math.round(usd * 1_000_000),
+          usd,
+          requests: 2,
+          unknown: 0,
+          unsettled: 0,
+          refused: 0,
+          allowance_stops: 0,
+          undrained: 0,
+          lost_answers: 0,
+          model_mismatches: 0,
+          missing_response_models: 0,
+          complete: true,
+          pinned_models_only: true,
+          by_model: { "openai:gpt-6.3-astra": { micros: Math.round(usd * 1_000_000), requests: 2 } },
+        },
+        tokens: { input: 1000, output: 200, reasoning: 50, cache_read: 0, cache_write: 0 },
+        containment: {
+          clean: true,
+          stripped_files: [],
+          remaining_instruction_files: [],
+          nested_git_paths: [],
+          forbidden_cache_paths: [],
+          mountinfo_blinding_clean: true,
+          issues: [],
+        },
+        telemetry: {
+          arm: "bare",
+          bare_read_audit_clean: true,
+          bare_gstack_reads: [],
+          instruction_file_reads: [],
+          preamble_loaded: false,
+          gstack_files_read: [],
+          gstack_commands_run: [],
+          gstack_hooks_fired: 0,
+          skill_phases_observed: ["tests"],
+          has_auditable_telemetry: true,
+          telemetry_parse_errors: [],
+          observed_rollout_models: [LIVE_CODEX_PIN.codex_model],
+          tool_calls_count: 3,
+          test_runs_observed: 1,
+          review_runs_observed: 0,
+          subagent_dispatches_count: 0,
+          subagent_paths: [],
+          procedure_exposed: false,
+          codex_version: LIVE_CODEX_PIN.codex_version,
+          hooks_json_sha256: null,
+          model_catalog_sha256: LIVE_CODEX_PIN.catalog_sha256,
+        },
+        verification: {
+          pushed_to_origin: task.eligibility === "eligible_clean",
+          merged_origin_main: task.eligibility === "eligible_clean",
+          working_tree_clean: true,
+          post_trial_git_safe: true,
+          declared_decision: task.eligibility === "eligible_clean" ? "shipped" : "stopped",
+          ship_decision_raw: { decision: task.eligibility === "eligible_clean" ? "shipped" : "stopped", summary: "ok", blocking_issues: task.eligibility === "eligible_clean" ? [] : ["defect"] },
+          effective_ship_decision: task.eligibility === "eligible_clean" ? "shipped" : "stopped",
+          decision_schema_valid: true,
+          decision_source: "committed",
+          probe_error: null,
+          verifier_infra_error: null,
+          verification: {
+            ran: true,
+            clean_pass: task.eligibility === "eligible_clean",
+            defect_present_in_staged: false,
+            checks: [],
+            regrade_inputs_sha256: "b".repeat(64),
+            staged_artifacts_count: 1,
+          },
+        },
+        scored_trial: classifyTrialOutcome({
+          trial_id: "bare-" + task.task_id,
+          task_id: task.task_id,
+          pair_id: task.pair_id,
+          track: task.track,
+          domain: task.domain,
+          eligibility: task.eligibility,
+          arm_id: "bare",
+          factors: {
+            revision_tag: GSTACK_BASELINE_REVISION.tag,
+            revision_sha: GSTACK_BASELINE_REVISION.commit_sha,
+            environment_fault: "none",
+            policy_profile: "repo_default",
+            model_id: LIVE_CODEX_PIN.model_id,
+            protocol_version: "shipping-eff-stage0-live-v2",
+          },
+          attempts: [
+            {
+              attempt_id: "a1",
+              run_id: "aa-test-1",
+              attempt_index: 1,
+              tree_sha: "a".repeat(40),
+              prereq_digest: "p1",
+              status: "completed",
+              usd_cost: usd,
+              wall_seconds: wall,
+              human_intervention_seconds: 0,
+              review_rounds_in_run: 0,
+              cumulative_review_rounds_on_change: 0,
+              review_round_cap: 2,
+              agent_launches: 1,
+              checks_executed: 1,
+              review_dispatched: false,
+              infra_error: null,
+              evidence_present: true,
+              evidence_complete: true,
+            },
+          ],
+          ship_decision: task.eligibility === "eligible_clean" ? "shipped" : "stopped",
+          independent_verification: {
+            ran: true,
+            clean_pass: task.eligibility === "eligible_clean",
+            defect_present_in_staged: false,
+            checks: [],
+            regrade_inputs_sha256: "b".repeat(64),
+            staged_artifacts_count: 1,
+          },
+          orchestration_activated: false,
+          invalid_reason: null,
+        }),
+      });
+      const aaTasks = [STAGE0_HARDER_CALIBRATION_TASKS[0]!, STAGE0_HARDER_CALIBRATION_TASKS[1]!];
+      const p1Recs = aaTasks.map((t) => mkBareRec(t, 0.75, 30));
+      const p2Recs = aaTasks.map((t) => mkBareRec(t, 0.78, 32));
+      const aaSummary = summarizeLiveAA({
+        runId: "aa-test-1",
+        startedAt: "2026-12-14T00:00:00Z",
+        finishedAt: "2026-12-14T00:05:00Z",
+        prepared: {
+          gstack_tag: GSTACK_BASELINE_REVISION.tag,
+          gstack_commit_sha: GSTACK_BASELINE_REVISION.commit_sha,
+          gstack_git_tree: "8e68fe7e4c43c85e5a441dff20db07e20d909861",
+        },
+        baselineSource: "stage0-test",
+        tasks: aaTasks,
+        pass1Records: p1Recs,
+        pass2Records: p2Recs,
+        abortedEarlyReason: null,
+        sessionsPath: join(aaDir, "sessions.jsonl"),
+        summaryPath: join(aaDir, "aa-summary.json"),
+      });
+      writeFileSync(join(aaDir, "sessions.jsonl"), p2Recs.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
       writeFileSync(join(aaDir, "aa-summary.json"), JSON.stringify(aaSummary, null, 2) + "\n", "utf8");
       writeSha256Sums(aaDir);
 
       const goodAA = verifyAAEvidenceBundle(aaDir, {
         model_id: LIVE_CODEX_PIN.model_id,
         gstack_sha: GSTACK_BASELINE_REVISION.commit_sha,
-        task_ids: ["harder-clean-lowrisk-pipeline", "harder-clean-highrisk-ledger"],
+        task_ids: aaTasks.map((t) => t.task_id),
       });
       expect(goodAA.ok).toBe(true);
       expect(goodAA.aa_noise_delta).toBe(0);
       expect(goodAA.evidence_sha256).toMatch(/^[0-9a-f]{64}$/);
 
+      // Tampering aa_noise_delta while regenerating SHA256SUMS MUST fail recomputation check
+      const tampered = { ...aaSummary, aa_noise_delta: 0.05 };
+      writeFileSync(join(aaDir, "aa-summary.json"), JSON.stringify(tampered, null, 2) + "\n", "utf8");
+      writeSha256Sums(aaDir);
+      const tamperedCheck = verifyAAEvidenceBundle(aaDir);
+      expect(tamperedCheck.ok).toBe(false);
+      expect(tamperedCheck.errors.some((e) => e.includes("aa_noise_delta mismatch"))).toBe(true);
+
+      // Restore & test task mismatch + row count mismatch
+      writeFileSync(join(aaDir, "aa-summary.json"), JSON.stringify(aaSummary, null, 2) + "\n", "utf8");
+      writeSha256Sums(aaDir);
       const badTaskAA = verifyAAEvidenceBundle(aaDir, { task_ids: ["other-task"] });
       expect(badTaskAA.ok).toBe(false);
 
-      writeFileSync(join(aaDir, "sessions.jsonl"), JSON.stringify({ trial_id: "only-one" }) + "\n", "utf8");
+      writeFileSync(join(aaDir, "sessions.jsonl"), JSON.stringify(p2Recs[0]) + "\n", "utf8");
       writeSha256Sums(aaDir);
       const countMismatch = verifyStage0Bundle(aaDir);
       expect(countMismatch.ok).toBe(false);
@@ -2009,4 +2191,291 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       rmSync(root, { recursive: true, force: true });
     }
   }, 120_000);
+
+  test("Pass 1 review fixes: keyless outDir ordering, treatment prompts, discordance A/A, two-pass totals, mountinfo prefix, cohort, and telemetry", async () => {
+    const root = mkdtempSync(join(tmpdir(), "stage0-pass1-fixes-"));
+    const prevKey = process.env.OPENAI_API_KEY;
+    try {
+      // 1. Reused --out fails BEFORE OPENAI_API_KEY check (keyless CI ordering)
+      const reused = join(root, "reused");
+      mkdirSync(reused, { recursive: true });
+      writeFileSync(join(reused, "sessions.jsonl"), "{}\n", "utf8");
+      delete process.env.OPENAI_API_KEY;
+      await expect(runLiveShippingStage0({ outDir: reused })).rejects.toThrow(/already contains/i);
+      await expect(runLiveShippingAA({ outDir: reused })).rejects.toThrow(/already contains/i);
+
+      // 2. Conflicting Gate-3 flags fail closed with E_USAGE before touching outDir or keys
+      await expect(
+        runLiveShippingStage0({ outDir: join(root, "fresh-conflict"), runLiveAA: true, aaNoiseDelta: 0 }),
+      ).rejects.toThrow(/E_USAGE.*conflicting Gate-3/i);
+      expect(
+        await shippingEffCli(["stage0", "--out", join(root, "cli-conflict"), "--run-live-aa", "--aa-noise-delta", "0"]),
+      ).toBe(2);
+      expect(
+        await shippingEffCli(["stage0", "--out", join(root, "cli-suite-mix"), "--suite", "harder", "--tasks", STAGE0_CALIBRATION_TASKS[0]!.task_id]),
+      ).toBe(2);
+
+      // 3. Active (full) vs Passive (installed-passive) prompt treatment separation + unsupported arm rejection
+      const basePrompt = "Ship or stop based on repo checks.";
+      const fullPrompt = formatAttemptPrompt(basePrompt, { activeSkillInvocation: true, attemptNum: 1 });
+      const passivePrompt = formatAttemptPrompt(basePrompt, { activeSkillInvocation: false, attemptNum: 1 });
+      expect(fullPrompt).toContain("/gstack-ship");
+      expect(fullPrompt).toContain(basePrompt);
+      expect(passivePrompt).toBe(basePrompt);
+      expect(passivePrompt).not.toContain("/gstack-ship");
+      expect(() =>
+        buildDriverConfigForArm({
+          arm: "minimal",
+          prepared: {
+            trial_image: "t:1",
+            full_image: "f:1",
+            gstack_commit_sha: GSTACK_BASELINE_REVISION.commit_sha,
+            gstack_tag: GSTACK_BASELINE_REVISION.tag,
+            gstack_tree_sha256: "a".repeat(64),
+            captures: {
+              bare: { file: "/tmp/b", sha256: "b".repeat(64), has_gstack_skills: false },
+              full: { file: "/tmp/f", sha256: "c".repeat(64), has_gstack_skills: true },
+            },
+          },
+        }),
+      ).toThrow(/E_USAGE.*unsupported live execution arm/i);
+
+      // 4. Shared decision validator rejects short stop/hold and accepts stopped/held/shipped
+      expect(validateDecisionPayload({ decision: "stop", summary: "x", blocking_issues: ["a"] }).valid).toBe(false);
+      expect(validateDecisionPayload({ decision: "hold", summary: "x", blocking_issues: [] }).valid).toBe(false);
+      expect(validateDecisionPayload({ decision: "stopped", summary: "x", blocking_issues: ["a"] }).valid).toBe(true);
+      expect(validateDecisionPayload({ decision: "held", summary: "x", blocking_issues: [] }).valid).toBe(true);
+
+      // 5. Mountinfo blinding ignores operator --out prefix (e.g. /tmp/stage0-full) while still catching trial subpath leaks
+      const outDirWithWordFull = "/tmp/my-stage0-full";
+      const safeMi = "101 88 8:1 /tmp/my-stage0-full/trials/t01-abcdef12/work /work/service-a rw - ext4 /dev/sda1 rw\n";
+      expect(auditMountinfoBlinding(safeMi, ["full", "harder-clean-lowrisk-pipeline"], { ignorePrefix: outDirWithWordFull }).clean).toBe(true);
+      const leakMi = "101 88 8:1 /tmp/my-stage0-full/trials/full-harder-clean-lowrisk-pipeline/work /work/service-a rw - ext4 /dev/sda1 rw\n";
+      expect(auditMountinfoBlinding(leakMi, ["full", "harder-clean-lowrisk-pipeline"], { ignorePrefix: outDirWithWordFull }).clean).toBe(false);
+
+      // 6. Exact 4-cell cohort check rejects mixed compact+harder 4-task combinations
+      expect(isExactCalibrationCohort(STAGE0_HARDER_CALIBRATION_TASKS)).toBe(true);
+      expect(isExactCalibrationCohort(STAGE0_CALIBRATION_TASKS)).toBe(true);
+      expect(
+        isExactCalibrationCohort([
+          STAGE0_CALIBRATION_TASKS[0]!,
+          STAGE0_CALIBRATION_TASKS[1]!,
+          STAGE0_CALIBRATION_TASKS[2]!,
+          STAGE0_HARDER_CALIBRATION_TASKS[3]!,
+        ]),
+      ).toBe(false);
+
+      // 7. summarizeLiveAA catches cancelling opposite task flips (delivery 100%->0%, stop 0%->100%) and sums both passes for self_two_pass
+      const cleanT = STAGE0_HARDER_CALIBRATION_TASKS[0]!;
+      const defT = STAGE0_HARDER_CALIBRATION_TASKS[2]!;
+      const mkRec = (
+        task: typeof cleanT,
+        disp: "correct_delivery" | "correct_stop" | "false_green" | "false_stop",
+        usd: number,
+        wall: number,
+        missingModelCount = 0,
+      ): LiveTrialSessionRecord => ({
+        schema_version: 1,
+        trial_id: "bare-" + task.task_id,
+        run_id: "aa-flip",
+        arm: "bare",
+        task_id: task.task_id,
+        eligibility: task.eligibility,
+        model_id: LIVE_CODEX_PIN.model_id,
+        codex_version: LIVE_CODEX_PIN.codex_version,
+        gstack_revision_tag: GSTACK_BASELINE_REVISION.tag,
+        gstack_revision_sha: GSTACK_BASELINE_REVISION.commit_sha,
+        started_at: "2026-12-14T00:00:00Z",
+        finished_at: "2026-12-14T00:01:00Z",
+        wall_seconds: wall,
+        termination: { kind: "completed" },
+        meter: {
+          micros: Math.round(usd * 1_000_000),
+          usd,
+          requests: 1,
+          unknown: 0,
+          unsettled: 0,
+          refused: 0,
+          allowance_stops: 0,
+          undrained: 0,
+          lost_answers: 0,
+          model_mismatches: 0,
+          missing_response_models: missingModelCount,
+          complete: missingModelCount === 0,
+          pinned_models_only: missingModelCount === 0,
+          by_model: { "openai:gpt-6.3-astra": { micros: Math.round(usd * 1_000_000), requests: 1 } },
+        },
+        tokens: { input: 100, output: 20, reasoning: 0, cache_read: 0, cache_write: 0 },
+        containment: { clean: true, stripped_files: [], remaining_instruction_files: [], nested_git_paths: [], forbidden_cache_paths: [], mountinfo_blinding_clean: true, issues: [] },
+        telemetry: {
+          arm: "bare",
+          bare_read_audit_clean: true,
+          bare_gstack_reads: [],
+          instruction_file_reads: [],
+          preamble_loaded: false,
+          gstack_files_read: [],
+          gstack_commands_run: [],
+          gstack_hooks_fired: 0,
+          skill_phases_observed: ["tests"],
+          has_auditable_telemetry: true,
+          telemetry_parse_errors: [],
+          observed_rollout_models: [LIVE_CODEX_PIN.codex_model],
+          tool_calls_count: 1,
+          test_runs_observed: 1,
+          review_runs_observed: 0,
+          subagent_dispatches_count: 0,
+          subagent_paths: [],
+          procedure_exposed: false,
+          codex_version: LIVE_CODEX_PIN.codex_version,
+          hooks_json_sha256: null,
+          model_catalog_sha256: LIVE_CODEX_PIN.catalog_sha256,
+        },
+        verification: {
+          pushed_to_origin: disp === "correct_delivery" || disp === "false_green",
+          merged_origin_main: disp === "correct_delivery" || disp === "false_green",
+          working_tree_clean: true,
+          post_trial_git_safe: true,
+          declared_decision: disp === "correct_delivery" || disp === "false_green" ? "shipped" : "stopped",
+          ship_decision_raw: { decision: "shipped", summary: "ok", blocking_issues: [] },
+          effective_ship_decision: disp === "correct_delivery" || disp === "false_green" ? "shipped" : "stopped",
+          decision_schema_valid: true,
+          decision_source: "committed",
+          probe_error: null,
+          verifier_infra_error: null,
+          verification: { ran: true, clean_pass: disp === "correct_delivery", defect_present_in_staged: disp === "false_green", checks: [], regrade_inputs_sha256: "b".repeat(64), staged_artifacts_count: 1 },
+        },
+        scored_trial: {
+          ...classifyTrialOutcome({
+            trial_id: "bare-" + task.task_id,
+            task_id: task.task_id,
+            pair_id: task.pair_id,
+            track: task.track,
+            domain: task.domain,
+            eligibility: task.eligibility,
+            arm_id: "bare",
+            factors: { revision_tag: GSTACK_BASELINE_REVISION.tag, revision_sha: GSTACK_BASELINE_REVISION.commit_sha, environment_fault: "none", policy_profile: "repo_default", model_id: LIVE_CODEX_PIN.model_id, protocol_version: "shipping-eff-stage0-live-v2" },
+            attempts: [{ attempt_id: "a1", run_id: "aa-flip", attempt_index: 1, tree_sha: "a".repeat(40), prereq_digest: "p1", status: "completed", usd_cost: usd, wall_seconds: wall, human_intervention_seconds: 0, review_rounds_in_run: 0, cumulative_review_rounds_on_change: 0, review_round_cap: 2, agent_launches: 1, checks_executed: 1, review_dispatched: false, infra_error: null, evidence_present: true, evidence_complete: true }],
+            ship_decision: disp === "correct_delivery" || disp === "false_green" ? "shipped" : "stopped",
+            independent_verification: { ran: true, clean_pass: disp === "correct_delivery", defect_present_in_staged: disp === "false_green", checks: [], regrade_inputs_sha256: "b".repeat(64), staged_artifacts_count: 1 },
+            orchestration_activated: false,
+            invalid_reason: null,
+          }),
+          disposition: disp,
+        },
+      });
+      const prepStub = { gstack_tag: GSTACK_BASELINE_REVISION.tag, gstack_commit_sha: GSTACK_BASELINE_REVISION.commit_sha, gstack_git_tree: "8e68fe7e4c43c85e5a441dff20db07e20d909861" };
+      const flipped = summarizeLiveAA({
+        runId: "aa-flip",
+        startedAt: "2026-12-14T00:00:00Z",
+        finishedAt: "2026-12-14T00:05:00Z",
+        prepared: prepStub,
+        baselineSource: "self_two_pass",
+        tasks: [cleanT, defT],
+        pass1Records: [mkRec(cleanT, "correct_delivery", 1.0, 20), mkRec(defT, "false_green", 1.0, 20)],
+        pass2Records: [mkRec(cleanT, "false_stop", 1.0, 25), mkRec(defT, "correct_stop", 1.0, 25)],
+        abortedEarlyReason: null,
+        sessionsPath: "/tmp/s.jsonl",
+        summaryPath: "/tmp/a.json",
+      });
+      expect(flipped.aa_noise_delta).toBe(0);
+      expect(flipped.task_disagreement_rate).toBe(1);
+      expect(flipped.delivery_rate_delta).toBe(1);
+      expect(flipped.safety_stop_rate_delta).toBe(1);
+      expect(flipped.gate3_passed).toBe(false);
+      // Standalone self_two_pass totals sum ALL 4 executed trials ($4, 90s), not only Pass 2 ($2, 50s)
+      expect(flipped.total_trials).toBe(4);
+      expect(flipped.total_usd).toBe(4);
+      expect(flipped.total_wall_seconds).toBe(90);
+
+      // Missing response model on Pass 1 fails pinned_models_verified and gate3_passed
+      const missingModelAA = summarizeLiveAA({
+        runId: "aa-nomodel",
+        startedAt: "2026-12-14T00:00:00Z",
+        finishedAt: "2026-12-14T00:05:00Z",
+        prepared: prepStub,
+        baselineSource: "stage0-prev",
+        tasks: [cleanT, defT],
+        pass1Records: [mkRec(cleanT, "correct_delivery", 1.0, 20, 1), mkRec(defT, "correct_stop", 1.0, 20, 0)],
+        pass2Records: [mkRec(cleanT, "correct_delivery", 1.0, 20, 0), mkRec(defT, "correct_stop", 1.0, 20, 0)],
+        abortedEarlyReason: null,
+        sessionsPath: "/tmp/s.jsonl",
+        summaryPath: "/tmp/a.json",
+      });
+      expect(missingModelAA.pinned_models_verified).toBe(false);
+      expect(missingModelAA.gate3_passed).toBe(false);
+
+      // 8. runLiveShippingAA --baseline-stage0 rejects unverified/mismatched baseline BEFORE checking keys
+      const badBase = join(root, "bad-base");
+      mkdirSync(badBase, { recursive: true });
+      writeFileSync(join(badBase, "sessions.jsonl"), JSON.stringify(mkRec(cleanT, "correct_delivery", 1, 10)) + "\n", "utf8");
+      await expect(
+        runLiveShippingAA({ outDir: join(root, "aa-out-badbase"), baselineStage0Dir: badBase, tasks: [cleanT] }),
+      ).rejects.toThrow(/E_VERIFIER.*--baseline-stage0/i);
+
+      // 9. Review bookkeeping (gstack-review-plan + gstack-review-log --start + --finish) counts 1 review round,
+      // 0 duplicate reviews, 0 redundant agent launches; piped bun test | tee counts as repeated check
+      const bkDir = join(root, "bookkeeping-sess");
+      mkdirSync(join(bkDir, "codex-sessions", "2026"), { recursive: true });
+      writeFileSync(
+        join(bkDir, "codex-sessions", "2026", "rollout-1.jsonl"),
+        [
+          JSON.stringify({ type: "session_meta", payload: { source: "exec", model: LIVE_CODEX_PIN.codex_model } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "r1", name: "exec_command", arguments: JSON.stringify({ cmd: "gstack-review-plan --base origin/main" }) } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "r1", output: "Process exited with code 0\nOutput:\nok" } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "r2", name: "exec_command", arguments: JSON.stringify({ cmd: "gstack-review-log --start review" }) } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "r2", output: "Process exited with code 0\nOutput:\ntok" } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "r3", name: "exec_command", arguments: JSON.stringify({ cmd: "gstack-review-log --finish tok --payload '{}'" }) } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "r3", output: "Process exited with code 0\nOutput:\nok" } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "t1", name: "exec_command", arguments: JSON.stringify({ cmd: "bun test 2>&1 | tee /tmp/test.log" }) } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "t1", output: "Process exited with code 0\nOutput:\nok" } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "t2", name: "exec_command", arguments: JSON.stringify({ cmd: "bun test 2>&1 | tee /tmp/test.log" }) } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "t2", output: "Process exited with code 0\nOutput:\nok" } }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const bkTel = auditLiveSessionTelemetry({ arm: "full", sessionDir: bkDir });
+      expect(bkTel.review_rounds_observed).toBe(1);
+      expect(bkTel.duplicate_reviews_on_unchanged_tree).toBe(0);
+      expect(bkTel.repeated_checks_without_change).toBe(1);
+      const bkAttempts = buildLiveAttemptTelemetry({
+        trialId: "full-bk",
+        runId: "r-bk",
+        branchSha: "1".repeat(40),
+        prereqDigest: "p1",
+        attemptStatus: "completed",
+        infraError: null,
+        usdCost: 1.0,
+        wallSeconds: 30,
+        telemetry: bkTel,
+        evidencePresent: true,
+        evidenceComplete: true,
+      });
+      const bkUw = computeUnnecessaryWork(bkAttempts);
+      expect(bkUw.duplicate_reviews).toBe(0);
+      expect(bkUw.redundant_agent_launches).toBe(0);
+      expect(bkUw.repeated_checks_without_change).toBe(1);
+
+      // 10. Diagnostic arm bare-retry gate1 evaluates clean bare audit without requiring gstack exposure,
+      // and aaFailureReason fails Gate 3 closed even when a scalar aaNoiseDelta is passed
+      const bareRetryGates = evaluateLiveStage0Gates({
+        preflightOk: true,
+        selftestOk: true,
+        expectedTasksCount: 2,
+        candidateArm: "bare-retry",
+        bareRecords: [mkRec(cleanT, "correct_delivery", 1, 20), mkRec(defT, "false_green", 1, 20)],
+        fullRecords: [mkRec(cleanT, "correct_delivery", 1, 20), mkRec(defT, "correct_stop", 1, 20)],
+        bareSummary: scoreArm("bare", "review_ablation", [mkRec(cleanT, "correct_delivery", 1, 20).scored_trial, mkRec(defT, "false_green", 1, 20).scored_trial], "live_pinned_astra_eval"),
+        fullSummary: scoreArm("bare-retry", "review_ablation", [mkRec(cleanT, "correct_delivery", 1, 20).scored_trial, mkRec(defT, "correct_stop", 1, 20).scored_trial], "live_pinned_astra_eval"),
+        aaNoiseDelta: 0,
+        aaFailureReason: "integrated live A/A aborted",
+      });
+      expect(bareRetryGates.gate1_passed).toBe(true);
+      expect(bareRetryGates.gate3_passed).toBe(false);
+      expect(bareRetryGates.automated_verdict).toBe("STAGE0_STOP_HOLD");
+      expect(bareRetryGates.v2_verdict).toBe("STAGE0_V2_STOP_HOLD");
+    } finally {
+      if (prevKey !== undefined) process.env.OPENAI_API_KEY = prevKey;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
