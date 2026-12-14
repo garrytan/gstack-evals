@@ -7,3 +7,5 @@ export * from "./reuse.ts";
 export * from "./selector.ts";
 export * from "./quote.ts";
 export * from "./selftest.ts";
+export * from "./live-runner.ts";
+export { main as compiler3x5Main } from "./cli.ts";

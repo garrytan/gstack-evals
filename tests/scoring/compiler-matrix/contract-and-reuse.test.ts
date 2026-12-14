@@ -827,4 +827,40 @@ describe("compatible evidence reuse and zero sample-size inflation", () => {
       ).reasons.some((r) => r.code === "E_REUSE_ROUTE_MISMATCH"),
     ).toBe(true);
   });
+
+  test("validateCompilerCohort accepts valid path_lines anchors and rejects malformed or inverted line ranges", () => {
+    const baseCohort = buildCohort("calibration", 1);
+    const withValidAnchors = baseCohort.units.map((u) =>
+      u.stratum === "serious_defect"
+        ? {
+            ...u,
+            defects: u.defects.map((d) => ({
+              ...d,
+              path_lines: { "src/auth/guard.ts": [{ start: 10, end: 25 }, 42] },
+            })),
+          }
+        : u,
+    );
+    const validCohort = { ...baseCohort, units: withValidAnchors, cohort_sha256: computeCohortSha256(withValidAnchors) };
+    expect(validateCompilerCohort(validCohort).ok).toBe(true);
+
+    const badAnchorsCases: unknown[] = [
+      { "": [1] },
+      { "src/auth/guard.ts": [0] },
+      { "src/auth/guard.ts": [{ start: 20, end: 10 }] },
+      { "src/auth/guard.ts": [] },
+      [{ start: 1, end: 2 }],
+    ];
+    for (const badPathLines of badAnchorsCases) {
+      const badUnits = baseCohort.units.map((u) =>
+        u.stratum === "serious_defect"
+          ? { ...u, defects: u.defects.map((d) => ({ ...d, path_lines: badPathLines as Record<string, number[]> })) }
+          : u,
+      );
+      const badCohort = { ...baseCohort, units: badUnits, cohort_sha256: computeCohortSha256(badUnits) };
+      const res = validateCompilerCohort(badCohort);
+      expect(res.ok).toBe(false);
+      expect(res.issues.some((i) => i.code === "E_COHORT_SCHEMA")).toBe(true);
+    }
+  });
 });
