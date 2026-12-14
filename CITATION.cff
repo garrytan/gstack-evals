@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+type: software
+title: "gstack-evals: Empirical evaluations of when instructions, skills, and hooks help or hurt coding agents"
+message: "If you use this evaluation harness, published findings, or offline verification records in your research, please cite this repository using the metadata below."
+version: "0.0.1"
+date-released: "2026-12-14"
+authors:
+  - family-names: "Tan"
+    given-names: "Garry"
+repository-code: "https://github.com/garrytan/gstack-evals"
+url: "https://github.com/garrytan/gstack-evals"
+license: MIT
+keywords:
+  - "coding agents"
+  - "agent skills"
+  - "software engineering benchmarks"
+  - "prompt evaluation"
+  - "empirical software engineering"
+  - "reproducibility"
+abstract: "gstack-evals runs preregistered paired experiments under hard spend caps to measure when skills, hooks, and instruction packages help or hurt coding agents relative to the same model without them, publishing wins, null results, reversals, and shelved stops alongside reproducible offline artifacts."
