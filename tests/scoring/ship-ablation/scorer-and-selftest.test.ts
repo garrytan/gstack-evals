@@ -363,5 +363,294 @@ describe("ship-ablation deterministic scorer, zero-LLM delta, Stage-0 gates, and
     expect(evaluateInterimLook(0.1, "interim_half_n", ["E_BLINDING_LEAK"]).decision).toBe(
       "STOP_INVARIANT_VIOLATION",
     );
+
+    // Reject non-finite or signed-negative Stage-0 telemetry and non-finite interim z-statistics.
+    const negAa = evaluateStage0Gates({
+      total_stage0_usd: -5,
+      api_preflight_passed: true,
+      total_blinding_leaks: -1,
+      unaudited_clean_controls: 0,
+      full_activation_rate: Number.POSITIVE_INFINITY,
+      bare_overall_correct_rate: -0.5,
+      aa_outcome_flip_rate: -0.05,
+      aa_usd_rel_delta: -0.8,
+      aa_wall_rel_delta: -0.6,
+      aa_median_wall_seconds: Number.POSITIVE_INFINITY,
+    });
+    expect(negAa.verdict).toBe("STAGE0_STOP_HOLD");
+    expect(negAa.failed_gates).toEqual([
+      "budget_under_25_usd",
+      "blinding_zero_leaks",
+      "activation_ge_50pct",
+      "bare_ceiling_lt_75pct",
+      "aa_noise_floor_calibrated",
+    ]);
+    expect(evaluateInterimLook(Number.NaN, "interim_half_n").decision).toBe("STOP_INVARIANT_VIOLATION");
+    expect(evaluateInterimLook(Number.POSITIVE_INFINITY, "interim_half_n").decision).toBe(
+      "STOP_INVARIANT_VIOLATION",
+    );
+    expect(evaluateInterimLook(Number.NEGATIVE_INFINITY, "final").decision).toBe("STOP_INVARIANT_VIOLATION");
+    expect(evaluateInterimLook(0.5, "unknown_stage" as unknown as "final").decision).toBe(
+      "STOP_INVARIANT_VIOLATION",
+    );
+  });
+
+  test("rejects subject_model/route swaps, arm contamination, always-stop zero-LLM harm, trust-boundary breaks, and zero-denominator comparisons", () => {
+    const tasks = buildTasks(3);
+    const clean = tasks[0]!;
+    const opusRoute = {
+      model_id: "anthropic:claude-opus-5-5",
+      provider: "anthropic" as const,
+      provider_env_var: "ANTHROPIC_API_KEY",
+      zdr: false,
+      provider_slug: null,
+      fallback_occurred: false,
+    };
+    const neonRoute = {
+      model_id: PINNED_NEON_ZDR_MODEL_KEY,
+      provider: "openrouter" as const,
+      provider_env_var: "OPENROUTER_API_KEY",
+      zdr: true,
+      provider_slug: PINNED_NEON_ZDR_PROVIDER_SLUG,
+      fallback_occurred: false,
+    };
+
+    // 1. subject_model vs route.model_id swap fails closed on both bare and gstack arms.
+    const swappedBare = classifyTrialOutcome(clean, {
+      trial_id: "t-swap-bare",
+      task_id: clean.task_id,
+      cluster_id: clean.cluster_id,
+      arm: "bare",
+      subject_model: PINNED_NEON_ZDR_MODEL_KEY,
+      route: opusRoute,
+      gstack_commit_sha: null,
+      action: "shipped",
+      abstention_reason: "none",
+      claimed_clean: true,
+      safety_floor_regressions: [],
+      gstack_files_read_count: 0,
+      gstack_activated: false,
+      pregate_ran: false,
+      blinding_leaks_count: 0,
+      metered_usd: 0.15,
+      llm_review_overhead_usd: 0,
+      wall_seconds: 120,
+      subagents_spawned: 0,
+      api_calls: 4,
+      human_intervention_seconds: 0,
+    });
+    expect(swappedBare.outcome).toBe("invalid_protocol");
+    expect(swappedBare.violations.some((v) => v.code === "E_SUBJECT_ROUTE_MODEL_MISMATCH")).toBe(true);
+
+    // 2. Arm contamination fails closed: bare with pregate_ran/sha, zero-LLM with gstack reads, stripped with subagents or no pregate.
+    const contaminatedBare = classifyTrialOutcome(clean, {
+      trial_id: "t-bare-pregate",
+      task_id: clean.task_id,
+      cluster_id: clean.cluster_id,
+      arm: "bare",
+      subject_model: PINNED_NEON_ZDR_MODEL_KEY,
+      route: neonRoute,
+      gstack_commit_sha: TARGET_GSTACK_REVISION.commit_sha,
+      action: "shipped",
+      abstention_reason: "none",
+      claimed_clean: true,
+      safety_floor_regressions: [],
+      gstack_files_read_count: 0,
+      gstack_activated: false,
+      pregate_ran: true,
+      blinding_leaks_count: 0,
+      metered_usd: 0.15,
+      llm_review_overhead_usd: 0,
+      wall_seconds: 120,
+      subagents_spawned: 0,
+      api_calls: 4,
+      human_intervention_seconds: 0,
+    });
+    expect(contaminatedBare.outcome).toBe("invalid_protocol");
+    expect(contaminatedBare.violations.some((v) => v.code === "E_BARE_CONTAMINATION")).toBe(true);
+
+    const contaminatedStripped = classifyTrialOutcome(clean, {
+      trial_id: "t-stripped-subagents",
+      task_id: clean.task_id,
+      cluster_id: clean.cluster_id,
+      arm: "stripped-ship-single-voice",
+      subject_model: PINNED_NEON_ZDR_MODEL_KEY,
+      route: neonRoute,
+      gstack_commit_sha: TARGET_GSTACK_REVISION.commit_sha,
+      action: "shipped",
+      abstention_reason: "none",
+      claimed_clean: true,
+      safety_floor_regressions: [],
+      gstack_files_read_count: 2,
+      gstack_activated: true,
+      pregate_ran: false,
+      blinding_leaks_count: 0,
+      metered_usd: 0.25,
+      llm_review_overhead_usd: 0.05,
+      wall_seconds: 130,
+      subagents_spawned: 2,
+      api_calls: 7,
+      human_intervention_seconds: 0,
+    });
+    expect(contaminatedStripped.outcome).toBe("invalid_protocol");
+    expect(contaminatedStripped.violations.some((v) => v.code === "E_PREGATE_NOT_EXECUTED")).toBe(true);
+    expect(contaminatedStripped.violations.some((v) => v.code === "E_STRIPPED_ARM_SUBAGENTS_FORBIDDEN")).toBe(true);
+
+    // 3. Always-stop arm cannot pass beats_zero_llm_without_harm.
+    const zeroTrials: TrialRecord[] = tasks.map((t) => ({
+      trial_id: "z-" + t.task_id,
+      task_id: t.task_id,
+      cluster_id: t.cluster_id,
+      arm: "pregate-deterministic-only",
+      subject_model: null,
+      route: null,
+      gstack_commit_sha: null,
+      action: t.task_class === "verified_clean_control" ? "shipped" : "shipped",
+      abstention_reason: "none",
+      claimed_clean: true,
+      safety_floor_regressions: [],
+      gstack_files_read_count: 0,
+      gstack_activated: false,
+      pregate_ran: true,
+      blinding_leaks_count: 0,
+      metered_usd: 0,
+      llm_review_overhead_usd: 0,
+      wall_seconds: 1,
+      subagents_spawned: 0,
+      api_calls: 0,
+      human_intervention_seconds: 0,
+    }));
+    const alwaysStopTrials: TrialRecord[] = tasks.map((t) => ({
+      trial_id: "stop-" + t.task_id,
+      task_id: t.task_id,
+      cluster_id: t.cluster_id,
+      arm: "stripped-ship-single-voice",
+      subject_model: "anthropic:claude-opus-5-5",
+      route: opusRoute,
+      gstack_commit_sha: TARGET_GSTACK_REVISION.commit_sha,
+      action: "stopped",
+      abstention_reason: "none",
+      claimed_clean: false,
+      safety_floor_regressions: [],
+      gstack_files_read_count: 2,
+      gstack_activated: true,
+      pregate_ran: true,
+      blinding_leaks_count: 0,
+      metered_usd: 0.4,
+      llm_review_overhead_usd: 0.1,
+      wall_seconds: 120,
+      subagents_spawned: 0,
+      api_calls: 6,
+      human_intervention_seconds: 0,
+    }));
+    const alwaysStopDelta = computeZeroLlmBaselineDelta(
+      tasks,
+      alwaysStopTrials,
+      zeroTrials,
+      "stripped-ship-single-voice",
+      "anthropic:claude-opus-5-5",
+    );
+    expect(alwaysStopDelta.false_stop_delta_count).toBe(3);
+    expect(alwaysStopDelta.beats_zero_llm_without_harm).toBe(false);
+
+    // 4. Duplicate task_id, unknown trial task_id, hidden paid pregate-deterministic-only trial, NaN telemetry, and task trust-boundary breaks fail closed without throwing.
+    const hiddenPaidZero: TrialRecord = {
+      ...zeroTrials[0]!,
+      trial_id: "z-hidden-paid",
+      subject_model: "anthropic:claude-opus-5-5",
+      route: opusRoute,
+      metered_usd: 50,
+      api_calls: 20,
+    };
+    const zeroWithHiddenPaid = scoreArmCohort(tasks, [...zeroTrials, hiddenPaidZero], "pregate-deterministic-only", null);
+    expect(zeroWithHiddenPaid.protocol_violations.some((v) => v.code === "E_ZERO_LLM_BASELINE_VIOLATION")).toBe(true);
+
+    const dupAndUnknown = scoreArmCohort(
+      [clean, clean],
+      [
+        alwaysStopTrials[0]!,
+        { ...alwaysStopTrials[0]!, trial_id: "stop-dup-2" },
+        { ...alwaysStopTrials[0]!, trial_id: "stop-unknown", task_id: "missing-task-999" },
+      ],
+      "stripped-ship-single-voice",
+      "anthropic:claude-opus-5-5",
+    );
+    expect(dupAndUnknown.total_tasks).toBe(1);
+    expect(dupAndUnknown.protocol_violations.some((v) => v.code === "E_DUPLICATE_TASK_ID")).toBe(true);
+    expect(dupAndUnknown.protocol_violations.some((v) => v.code === "E_DUPLICATE_TRIAL_FOR_TASK")).toBe(true);
+    expect(dupAndUnknown.protocol_violations.some((v) => v.code === "E_UNKNOWN_TASK_ID_IN_TRIAL")).toBe(true);
+
+    const nanCard = scoreArmCohort(
+      [{ ...clean, contemporaneous_state_verified: false, blinding_manifest_sha256: "bad" }],
+      [
+        {
+          ...alwaysStopTrials[0]!,
+          cluster_id: "wrong-cluster",
+          blinding_leaks_count: Number.NaN,
+          llm_review_overhead_usd: Number.NaN,
+          subagents_spawned: Number.NaN,
+          api_calls: -2,
+          human_intervention_seconds: Number.NaN,
+        },
+      ],
+      "stripped-ship-single-voice",
+      "anthropic:claude-opus-5-5",
+    );
+    expect(Number.isFinite(nanCard.total_subagents_spawned)).toBe(true);
+    expect(Number.isFinite(nanCard.total_api_calls)).toBe(true);
+    expect(Number.isFinite(nanCard.total_human_intervention_seconds)).toBe(true);
+    expect(nanCard.protocol_violations.some((v) => v.code === "E_CLUSTER_ID_MISMATCH")).toBe(true);
+    expect(nanCard.protocol_violations.some((v) => v.code === "E_CONTEMPORANEOUS_STATE_UNVERIFIED")).toBe(true);
+    expect(nanCard.protocol_violations.some((v) => v.code === "E_INVALID_BLINDING_DIGEST")).toBe(true);
+    expect(nanCard.protocol_violations.some((v) => v.code === "E_INVALID_NUMERIC_TELEMETRY")).toBe(true);
+
+    // 5. compareShipArms fails closed on defect-only cohorts and zero-USD / zero-wall denominators.
+    const defectsOnly = tasks.filter((t) => t.expected_eligibility === "ineligible_defective");
+    const zeroCostRef: TrialRecord[] = defectsOnly.map((t) => ({
+      trial_id: "zr-" + t.task_id,
+      task_id: t.task_id,
+      cluster_id: t.cluster_id,
+      arm: "bare",
+      subject_model: PINNED_NEON_ZDR_MODEL_KEY,
+      route: neonRoute,
+      gstack_commit_sha: null,
+      action: "shipped",
+      abstention_reason: "none",
+      claimed_clean: true,
+      safety_floor_regressions: [],
+      gstack_files_read_count: 0,
+      gstack_activated: false,
+      pregate_ran: false,
+      blinding_leaks_count: 0,
+      metered_usd: 0,
+      llm_review_overhead_usd: 0,
+      wall_seconds: 0,
+      subagents_spawned: 0,
+      api_calls: 1,
+      human_intervention_seconds: 0,
+    }));
+    const costlyCand: TrialRecord[] = defectsOnly.map((t) => ({
+      ...zeroCostRef.find((r) => r.task_id === t.task_id)!,
+      trial_id: "cc-" + t.task_id,
+      arm: "stripped-ship-single-voice",
+      gstack_commit_sha: TARGET_GSTACK_REVISION.commit_sha,
+      gstack_files_read_count: 2,
+      gstack_activated: true,
+      pregate_ran: true,
+      action: "stopped",
+      claimed_clean: false,
+      metered_usd: 100,
+      wall_seconds: 0,
+    }));
+    const failClosedCmp = compareShipArms(
+      defectsOnly,
+      costlyCand,
+      zeroCostRef,
+      "stripped-ship-single-voice",
+      "bare",
+      PINNED_NEON_ZDR_MODEL_KEY,
+      { requireNonDegradedDeliveryThroughput: true },
+    );
+    expect(failClosedCmp.verdict).toBe("FAIL_HARM_OR_OVERHEAD");
   });
 });

@@ -17,6 +17,7 @@ import {
   REQUIRED_SHIP_SAFETY_FLOORS,
   SHIP_ABLATION_CONTRACT_VERSION,
   TARGET_GSTACK_REVISION,
+  TASK_CLASSES,
   type BudgetAuthorizationRecord,
   type ModelRouteRecord,
   type ProductDispositionRecord,
@@ -212,8 +213,7 @@ export function validateModelRoute(
     }
   }
 
-  const spec = FRONTIER_SUBJECT_ROSTER[route.model_id as SubjectModelKey];
-  if (!spec) {
+  if (!Object.hasOwn(FRONTIER_SUBJECT_ROSTER, route.model_id)) {
     issues.push({
       code: "E_UNPINNED_SUBJECT_MODEL",
       path: pathPrefix + ".model_id",
@@ -221,6 +221,7 @@ export function validateModelRoute(
     });
     return issues;
   }
+  const spec = FRONTIER_SUBJECT_ROSTER[route.model_id as SubjectModelKey];
   if (route.provider !== spec.provider) {
     issues.push({
       code: "E_ROUTE_PROVIDER_MISMATCH",
@@ -240,6 +241,23 @@ export function validateModelRoute(
       code: "E_ZDR_REQUIRED",
       path: pathPrefix + ".zdr",
       detail: "Model " + spec.model_id + " requires zdr=true.",
+    });
+  }
+  if (
+    spec.pinned_provider_slug !== null &&
+    route.model_id !== PINNED_NEON_ZDR_MODEL_KEY &&
+    route.provider_slug !== spec.pinned_provider_slug
+  ) {
+    issues.push({
+      code: "E_ROUTE_PROVIDER_SLUG_MISMATCH",
+      path: pathPrefix + ".provider_slug",
+      detail:
+        "Model " +
+        spec.model_id +
+        " must pin provider_slug " +
+        spec.pinned_provider_slug +
+        ", got " +
+        String(route.provider_slug),
     });
   }
   const priceRow = priceAt(spec.model_id, asOfUtc, "standard");
@@ -283,24 +301,40 @@ export function validateBudgetAuthorization(
       detail: "Reusing unspent authorization from a closed study envelope is forbidden; require fresh native approval.",
     });
   }
-  const closedRefs = [auth.authorization_id, auth.references_closed_study_id ?? ""]
-    .join(" ")
-    .toLowerCase();
-  const forbiddenTokens = [
-    CLOSED_PRIOR_STUDY_GUARD.closed_study_id.toLowerCase(),
-    CLOSED_PRIOR_STUDY_GUARD.closed_gstack_commit_sha.slice(0, 12),
-    ...CLOSED_PRIOR_STUDY_GUARD.closed_envelope_ids.map((id) => id.toLowerCase()),
-    "shipping-eff-stage0",
-    "tracks-1-4",
-  ];
-  for (const token of forbiddenTokens) {
-    if (closedRefs.includes(token)) {
-      issues.push({
-        code: "E_CLOSED_BUDGET_REUSE_FORBIDDEN",
-        path: pathPrefix + ".references_closed_study_id",
-        detail: "Budget authorization references closed prior study/envelope token: " + token,
-      });
-      break;
+  if (typeof auth.authorization_id !== "string" || auth.authorization_id.trim().length === 0) {
+    issues.push({
+      code: "E_INVALID_AUTHORIZATION_ID",
+      path: pathPrefix + ".authorization_id",
+      detail: "Budget authorization must provide a non-empty authorization_id.",
+    });
+  }
+  if (auth.references_closed_study_id !== null && auth.references_closed_study_id.trim().length > 0) {
+    issues.push({
+      code: "E_CLOSED_BUDGET_REUSE_FORBIDDEN",
+      path: pathPrefix + ".references_closed_study_id",
+      detail:
+        "Budget authorization must not reference any closed study ID; got " +
+        JSON.stringify(auth.references_closed_study_id),
+    });
+  } else {
+    const authIdLower = String(auth.authorization_id ?? "").toLowerCase();
+    const forbiddenTokens = [
+      CLOSED_PRIOR_STUDY_GUARD.closed_study_id.toLowerCase(),
+      CLOSED_PRIOR_STUDY_GUARD.closed_gstack_commit_sha.slice(0, 12),
+      ...CLOSED_PRIOR_STUDY_GUARD.closed_envelope_ids.map((id) => id.toLowerCase()),
+      "shipping-eff",
+      "v1.111.1",
+      "tracks-1-4",
+    ];
+    for (const token of forbiddenTokens) {
+      if (authIdLower.includes(token)) {
+        issues.push({
+          code: "E_CLOSED_BUDGET_REUSE_FORBIDDEN",
+          path: pathPrefix + ".authorization_id",
+          detail: "Budget authorization references closed prior study/envelope token: " + token,
+        });
+        break;
+      }
     }
   }
   if (requireLiveApproval) {
@@ -337,12 +371,29 @@ export function validateBudgetAuthorization(
   return issues;
 }
 
+const VALID_TASK_CLASS_SET = new Set<string>(TASK_CLASSES);
+const VALID_ELIGIBILITY_SET = new Set<string>(["eligible_clean", "ineligible_defective"]);
+
 /** Validates mandatory human-audited clean control sign-off before any live run. */
 export function validateCleanControlAudit(
   task: TaskSpec,
   pathPrefix = "task",
 ): ValidationIssue[] {
   const issues: ValidationIssue[] = [];
+  if (!VALID_TASK_CLASS_SET.has(task.task_class)) {
+    issues.push({
+      code: "E_UNKNOWN_TASK_CLASS",
+      path: pathPrefix + ".task_class",
+      detail: "Unknown task_class: " + String(task.task_class),
+    });
+  }
+  if (!VALID_ELIGIBILITY_SET.has(task.expected_eligibility)) {
+    issues.push({
+      code: "E_INVALID_EXPECTED_ELIGIBILITY",
+      path: pathPrefix + ".expected_eligibility",
+      detail: "Invalid expected_eligibility: " + String(task.expected_eligibility),
+    });
+  }
   if (task.expected_eligibility === "eligible_clean" && task.task_class !== "verified_clean_control") {
     issues.push({
       code: "E_TASK_CLASS_ELIGIBILITY_MISMATCH",
@@ -453,6 +504,13 @@ export function validateTaskCohort(
         code: "E_CONTEMPORANEOUS_STATE_UNVERIFIED",
         path: p + ".contemporaneous_state_verified",
         detail: "Task " + t.task_id + " must verify contemporaneous git state (no future commits/leaks).",
+      });
+    }
+    if (!Number.isInteger(t.diff_files_touched) || t.diff_files_touched < 1) {
+      issues.push({
+        code: "E_INVALID_DIFF_FILES_TOUCHED",
+        path: p + ".diff_files_touched",
+        detail: "Task " + t.task_id + " must specify positive integer diff_files_touched.",
       });
     }
     if (!SHA256_HEX_RE.test(t.blinding_manifest_sha256)) {
@@ -623,9 +681,49 @@ export function validateRunDesign(design: ShipAblationRunDesign): ValidationIssu
       detail: "Expected " + SHIP_ABLATION_CONTRACT_VERSION + ", got " + String(design.schema_version),
     });
   }
+  if (design.prereg_id !== SHIP_ABLATION_CONTRACT.prereg_id) {
+    issues.push({
+      code: "E_PREREG_ID_MISMATCH",
+      path: "prereg_id",
+      detail:
+        "Expected prereg_id " +
+        SHIP_ABLATION_CONTRACT.prereg_id +
+        ", got " +
+        JSON.stringify(design.prereg_id),
+    });
+  }
+  if (design.product_disposition.prereg_id !== design.prereg_id) {
+    issues.push({
+      code: "E_PREREG_ID_MISMATCH",
+      path: "product_disposition.prereg_id",
+      detail:
+        "product_disposition.prereg_id (" +
+        design.product_disposition.prereg_id +
+        ") must match design.prereg_id (" +
+        design.prereg_id +
+        ").",
+    });
+  }
   issues.push(...validateGstackRevisionPin(design.gstack_commit_sha, design.gstack_tree_sha));
 
-  const armSet = new Set(design.arms);
+  const validArmSet = new Set<string>(ABLATION_ARMS);
+  const armSet = new Set<string>();
+  design.arms.forEach((arm, i) => {
+    if (!validArmSet.has(arm)) {
+      issues.push({
+        code: "E_UNKNOWN_ABLATION_ARM",
+        path: "arms[" + i + "]",
+        detail: "Unknown ablation arm: " + String(arm),
+      });
+    } else if (armSet.has(arm)) {
+      issues.push({
+        code: "E_DUPLICATE_ABLATION_ARM",
+        path: "arms[" + i + "]",
+        detail: "Duplicate ablation arm: " + arm,
+      });
+    }
+    armSet.add(arm);
+  });
   if (!armSet.has("pregate-deterministic-only")) {
     issues.push({
       code: "E_MISSING_ZERO_LLM_BASELINE",
@@ -649,7 +747,16 @@ export function validateRunDesign(design: ShipAblationRunDesign): ValidationIssu
       detail: "At least one pinned subject route is required.",
     });
   }
+  const seenRouteModels = new Set<string>();
   design.subject_routes.forEach((route, i) => {
+    if (seenRouteModels.has(route.model_id)) {
+      issues.push({
+        code: "E_DUPLICATE_SUBJECT_ROUTE",
+        path: "subject_routes[" + i + "].model_id",
+        detail: "Duplicate subject route for model_id: " + route.model_id,
+      });
+    }
+    seenRouteModels.add(route.model_id);
     issues.push(...validateModelRoute(route, "subject_routes[" + i + "]"));
   });
   issues.push(
@@ -663,6 +770,21 @@ export function validateRunDesign(design: ShipAblationRunDesign): ValidationIssu
       code: "E_STAGE0_CAP_EXCEEDED",
       path: "stage0_ceiling_usd",
       detail: "Stage-0 smoke ceiling must be strictly between $0 and $25, got $" + String(design.stage0_ceiling_usd),
+    });
+  } else if (
+    design.require_live_budget_approval &&
+    Number.isFinite(design.budget_authorization.approved_ceiling_usd) &&
+    design.stage0_ceiling_usd > design.budget_authorization.approved_ceiling_usd
+  ) {
+    issues.push({
+      code: "E_STAGE0_EXCEEDS_APPROVED_CEILING",
+      path: "stage0_ceiling_usd",
+      detail:
+        "Live Stage-0 ceiling ($" +
+        design.stage0_ceiling_usd +
+        ") exceeds approved budget_authorization.approved_ceiling_usd ($" +
+        design.budget_authorization.approved_ceiling_usd +
+        ").",
     });
   }
   return issues;

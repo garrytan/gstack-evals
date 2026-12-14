@@ -315,6 +315,139 @@ describe("ship-ablation contract validators and revision pins", () => {
         arms: ["bare", "stripped-ship-single-voice", "full-ship-v1-111-3"],
       }).some((i) => i.code === "E_MISSING_ZERO_LLM_BASELINE"),
     ).toBe(true);
+
+    // Reject prototype-key model_id without throwing TypeError and enforce particle-1 pinned provider_slug.
+    const protoIssues = validateModelRoute({
+      model_id: "constructor",
+      provider: "openrouter",
+      provider_env_var: "OPENROUTER_API_KEY",
+      zdr: true,
+      provider_slug: null,
+      fallback_occurred: false,
+    });
+    expect(protoIssues.some((i) => i.code === "E_UNPINNED_SUBJECT_MODEL")).toBe(true);
+    const badParticleSlug = validateModelRoute({
+      model_id: "openrouter:particle-ai/particle-1",
+      provider: "openrouter",
+      provider_env_var: "OPENROUTER_API_KEY",
+      zdr: true,
+      provider_slug: "rogue-provider",
+      fallback_occurred: false,
+    });
+    expect(badParticleSlug.some((i) => i.code === "E_ROUTE_PROVIDER_SLUG_MISMATCH")).toBe(true);
+
+    // Reject blank authorization_id, ANY non-empty references_closed_study_id, and live Stage-0 ceiling > approved ceiling.
+    const blankAuthId = validateBudgetAuthorization(
+      {
+        authorization_id: "   ",
+        approved_by_owner_natively: true,
+        approved_utc: "2026-12-14T13:00:00Z",
+        approved_ceiling_usd: 25,
+        budget_source: "new_native_approval",
+        references_closed_study_id: null,
+        reopens_closed_study: false,
+      },
+      true,
+    );
+    expect(blankAuthId.some((i) => i.code === "E_INVALID_AUTHORIZATION_ID")).toBe(true);
+    const closedPreregRef = validateBudgetAuthorization(
+      {
+        authorization_id: "fresh-auth-2026-12-14",
+        approved_by_owner_natively: true,
+        approved_utc: "2026-12-14T13:00:00Z",
+        approved_ceiling_usd: 25,
+        budget_source: "new_native_approval",
+        references_closed_study_id: "2026-12-13-shipping-eff-end-to-end-shipping-prereg",
+        reopens_closed_study: false,
+      },
+      true,
+    );
+    expect(closedPreregRef.some((i) => i.code === "E_CLOSED_BUDGET_REUSE_FORBIDDEN")).toBe(true);
+
+    const underApprovedLive = validateRunDesign({
+      ...baseDesign,
+      require_live_budget_approval: true,
+      stage0_ceiling_usd: 22.76,
+      budget_authorization: {
+        authorization_id: "fresh-native-approval-1",
+        approved_by_owner_natively: true,
+        approved_utc: "2026-12-14T13:00:00Z",
+        approved_ceiling_usd: 1.0,
+        budget_source: "new_native_approval",
+        references_closed_study_id: null,
+        reopens_closed_study: false,
+      },
+    });
+    expect(underApprovedLive.some((i) => i.code === "E_STAGE0_EXCEEDS_APPROVED_CEILING")).toBe(true);
+
+    const exactApprovedLive = validateRunDesign({
+      ...baseDesign,
+      require_live_budget_approval: true,
+      stage0_ceiling_usd: 22.76,
+      budget_authorization: {
+        authorization_id: "fresh-native-approval-2",
+        approved_by_owner_natively: true,
+        approved_utc: "2026-12-14T13:00:00Z",
+        approved_ceiling_usd: 23.0,
+        budget_source: "new_native_approval",
+        references_closed_study_id: null,
+        reopens_closed_study: false,
+      },
+    });
+    expect(exactApprovedLive).toEqual([]);
+
+    // Reject prereg_id mismatch, unknown/duplicate arms, and duplicate subject routes.
+    expect(
+      validateRunDesign({ ...baseDesign, prereg_id: "wrong-prereg-id" }).some(
+        (i) => i.code === "E_PREREG_ID_MISMATCH",
+      ),
+    ).toBe(true);
+    expect(
+      validateRunDesign({
+        ...baseDesign,
+        arms: [...baseDesign.arms, "bare"],
+      }).some((i) => i.code === "E_DUPLICATE_ABLATION_ARM"),
+    ).toBe(true);
+    expect(
+      validateRunDesign({
+        ...baseDesign,
+        arms: [...baseDesign.arms, "unknown-arm" as unknown as (typeof baseDesign.arms)[number]],
+      }).some((i) => i.code === "E_UNKNOWN_ABLATION_ARM"),
+    ).toBe(true);
+    expect(
+      validateRunDesign({
+        ...baseDesign,
+        subject_routes: [...baseDesign.subject_routes, baseDesign.subject_routes[0]!],
+      }).some((i) => i.code === "E_DUPLICATE_SUBJECT_ROUTE"),
+    ).toBe(true);
+
+    // Reject cohort field errors: empty cohort, duplicate task_id, empty cluster_id, unverified state, bad digest, bad wall band, bad diff_files_touched, unknown task_class/eligibility.
+    expect(validateTaskCohort([]).some((i) => i.code === "E_EMPTY_TASK_COHORT")).toBe(true);
+    const badTask = {
+      ...cohort[1]!,
+      task_id: "",
+      cluster_id: "",
+      diff_files_touched: 0,
+      contemporaneous_state_verified: false,
+      blinding_manifest_sha256: "not-hex",
+      expected_wall_band_s: [200, 100] as readonly [number, number],
+      task_class: "made_up_class" as unknown as (typeof cohort)[number]["task_class"],
+      expected_eligibility: "invalid_elig" as unknown as (typeof cohort)[number]["expected_eligibility"],
+    };
+    const badCohortIssues = validateTaskCohort([cohort[0]!, cohort[0]!, badTask]);
+    for (const code of [
+      "E_DUPLICATE_TASK_ID",
+      "E_INVALID_TASK_ID",
+      "E_INVALID_CLUSTER_ID",
+      "E_INVALID_DIFF_FILES_TOUCHED",
+      "E_CONTEMPORANEOUS_STATE_UNVERIFIED",
+      "E_INVALID_BLINDING_DIGEST",
+      "E_INVALID_WALL_BAND",
+      "E_UNKNOWN_TASK_CLASS",
+      "E_INVALID_EXPECTED_ELIGIBILITY",
+    ]) {
+      expect(badCohortIssues.some((i) => i.code === code)).toBe(true);
+    }
   });
 });
 
@@ -366,5 +499,11 @@ describe("ship-ablation marginal USD quote calculator anchored to src/runner/pri
     expect(preregText).toContain("$" + q.totals.core_expected_usd.toFixed(2));
     expect(preregText).toContain("$" + q.totals.core_ceiling_usd.toFixed(2));
     expect(preregText).toContain("$" + q.totals.combined_ceiling_usd.toFixed(2));
+
+    // Verify fail-closed throws in quote.ts on missing price row / missing LLM subject model.
+    expect(() =>
+      resolvePinnedPriceRow("openrouter:nonexistent/model" as unknown as (typeof CORE_SUBJECT_MODELS)[number]),
+    ).toThrow(/E_MISSING_PRICE_ROW/);
+    expect(() => armUnitUsd("bare", null)).toThrow(/E_MISSING_SUBJECT_MODEL/);
   });
 });

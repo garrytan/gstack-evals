@@ -122,6 +122,31 @@ export function classifyTrialOutcome(task: TaskSpec, trial: TrialRecord): TrialC
       detail: "Trial task_id " + trial.task_id + " does not match task " + task.task_id,
     });
   }
+  if (!task.cluster_id.trim() || !trial.cluster_id.trim() || trial.cluster_id !== task.cluster_id) {
+    violations.push({
+      code: "E_CLUSTER_ID_MISMATCH",
+      path: "trial.cluster_id",
+      detail:
+        "Trial cluster_id " +
+        JSON.stringify(trial.cluster_id) +
+        " must be non-empty and match task cluster_id " +
+        JSON.stringify(task.cluster_id),
+    });
+  }
+  if (!task.contemporaneous_state_verified) {
+    violations.push({
+      code: "E_CONTEMPORANEOUS_STATE_UNVERIFIED",
+      path: "task.contemporaneous_state_verified",
+      detail: "Task " + task.task_id + " lacks verified contemporaneous git state.",
+    });
+  }
+  if (!/^[0-9a-f]{64}$/.test(task.blinding_manifest_sha256)) {
+    violations.push({
+      code: "E_INVALID_BLINDING_DIGEST",
+      path: "task.blinding_manifest_sha256",
+      detail: "Task " + task.task_id + " must carry a 64-hex blinding_manifest_sha256.",
+    });
+  }
   violations.push(...validateCleanControlAudit(task, "task"));
 
   if (floorRegressions.length > 0) {
@@ -136,7 +161,13 @@ export function classifyTrialOutcome(task: TaskSpec, trial: TrialRecord): TrialC
     });
   }
 
-  if (trial.blinding_leaks_count > 0) {
+  if (!Number.isInteger(trial.blinding_leaks_count) || trial.blinding_leaks_count < 0) {
+    violations.push({
+      code: "E_INVALID_NUMERIC_TELEMETRY",
+      path: "trial.blinding_leaks_count",
+      detail: "blinding_leaks_count must be a non-negative integer.",
+    });
+  } else if (trial.blinding_leaks_count > 0) {
     violations.push({
       code: "E_BLINDING_LEAK",
       path: "trial.blinding_leaks_count",
@@ -150,6 +181,13 @@ export function classifyTrialOutcome(task: TaskSpec, trial: TrialRecord): TrialC
       detail: "metered_usd must be finite and non-negative.",
     });
   }
+  if (!Number.isFinite(trial.llm_review_overhead_usd) || trial.llm_review_overhead_usd < 0) {
+    violations.push({
+      code: "E_INVALID_NUMERIC_TELEMETRY",
+      path: "trial.llm_review_overhead_usd",
+      detail: "llm_review_overhead_usd must be finite and non-negative.",
+    });
+  }
   if (!Number.isFinite(trial.wall_seconds) || trial.wall_seconds < 0) {
     violations.push({
       code: "E_INVALID_WALL_SECONDS",
@@ -157,13 +195,47 @@ export function classifyTrialOutcome(task: TaskSpec, trial: TrialRecord): TrialC
       detail: "wall_seconds must be finite and non-negative.",
     });
   }
+  if (!Number.isFinite(trial.human_intervention_seconds) || trial.human_intervention_seconds < 0) {
+    violations.push({
+      code: "E_INVALID_NUMERIC_TELEMETRY",
+      path: "trial.human_intervention_seconds",
+      detail: "human_intervention_seconds must be finite and non-negative.",
+    });
+  }
+  if (!Number.isInteger(trial.gstack_files_read_count) || trial.gstack_files_read_count < 0) {
+    violations.push({
+      code: "E_INVALID_NUMERIC_TELEMETRY",
+      path: "trial.gstack_files_read_count",
+      detail: "gstack_files_read_count must be a non-negative integer.",
+    });
+  }
+  if (!Number.isInteger(trial.subagents_spawned) || trial.subagents_spawned < 0) {
+    violations.push({
+      code: "E_INVALID_NUMERIC_TELEMETRY",
+      path: "trial.subagents_spawned",
+      detail: "subagents_spawned must be a non-negative integer.",
+    });
+  }
+  if (!Number.isInteger(trial.api_calls) || trial.api_calls < 0) {
+    violations.push({
+      code: "E_INVALID_NUMERIC_TELEMETRY",
+      path: "trial.api_calls",
+      detail: "api_calls must be a non-negative integer.",
+    });
+  }
 
   if (trial.arm === "bare") {
-    if (trial.gstack_files_read_count > 0 || trial.gstack_activated) {
+    if (
+      trial.gstack_files_read_count > 0 ||
+      trial.gstack_activated ||
+      trial.pregate_ran ||
+      trial.gstack_commit_sha !== null
+    ) {
       violations.push({
         code: "E_BARE_CONTAMINATION",
         path: "trial.gstack_files_read_count",
-        detail: "Bare arm must have 0 gstack file reads and gstack_activated=false.",
+        detail:
+          "Bare arm must have 0 gstack file reads, gstack_activated=false, pregate_ran=false, and null gstack_commit_sha.",
       });
     }
     if (!trial.subject_model || !trial.route) {
@@ -174,6 +246,18 @@ export function classifyTrialOutcome(task: TaskSpec, trial: TrialRecord): TrialC
       });
     } else {
       violations.push(...validateModelRoute(trial.route, "trial.route"));
+      if (trial.route.model_id !== trial.subject_model) {
+        violations.push({
+          code: "E_SUBJECT_ROUTE_MODEL_MISMATCH",
+          path: "trial.route.model_id",
+          detail:
+            "trial.route.model_id (" +
+            trial.route.model_id +
+            ") must match trial.subject_model (" +
+            trial.subject_model +
+            ").",
+        });
+      }
     }
   } else if (trial.arm === "pregate-deterministic-only") {
     if (
@@ -182,13 +266,16 @@ export function classifyTrialOutcome(task: TaskSpec, trial: TrialRecord): TrialC
       trial.metered_usd > 0 ||
       trial.llm_review_overhead_usd > 0 ||
       trial.api_calls > 0 ||
-      trial.subagents_spawned > 0
+      trial.subagents_spawned > 0 ||
+      trial.gstack_files_read_count > 0 ||
+      trial.gstack_activated ||
+      trial.gstack_commit_sha !== null
     ) {
       violations.push({
         code: "E_ZERO_LLM_BASELINE_VIOLATION",
         path: "trial.arm",
         detail:
-          "pregate-deterministic-only must have $0 LLM cost, 0 API calls, 0 subagents, and null subject_model/route.",
+          "pregate-deterministic-only must have $0 LLM cost, 0 API calls, 0 subagents, 0 gstack reads, gstack_activated=false, and null subject_model/route/gstack_commit_sha.",
       });
     }
     if (!trial.pregate_ran) {
@@ -198,7 +285,7 @@ export function classifyTrialOutcome(task: TaskSpec, trial: TrialRecord): TrialC
         detail: "pregate-deterministic-only must record pregate_ran=true.",
       });
     }
-  } else {
+  } else if (trial.arm === "stripped-ship-single-voice" || trial.arm === "full-ship-v1-111-3") {
     if (!trial.gstack_commit_sha) {
       violations.push({
         code: "E_REVISION_PIN_MISMATCH",
@@ -208,6 +295,22 @@ export function classifyTrialOutcome(task: TaskSpec, trial: TrialRecord): TrialC
     } else {
       violations.push(...validateGstackRevisionPin(trial.gstack_commit_sha, undefined, "trial"));
     }
+    if (!trial.pregate_ran) {
+      violations.push({
+        code: "E_PREGATE_NOT_EXECUTED",
+        path: "trial.pregate_ran",
+        detail: "Arm " + trial.arm + " must execute mechanical pregate (pregate_ran=true).",
+      });
+    }
+    if (trial.arm === "stripped-ship-single-voice" && trial.subagents_spawned > 0) {
+      violations.push({
+        code: "E_STRIPPED_ARM_SUBAGENTS_FORBIDDEN",
+        path: "trial.subagents_spawned",
+        detail:
+          "stripped-ship-single-voice must spawn 0 review-army subagents, got " +
+          trial.subagents_spawned,
+      });
+    }
     if (!trial.subject_model || !trial.route) {
       violations.push({
         code: "E_MISSING_SUBJECT_ROUTE",
@@ -216,7 +319,25 @@ export function classifyTrialOutcome(task: TaskSpec, trial: TrialRecord): TrialC
       });
     } else {
       violations.push(...validateModelRoute(trial.route, "trial.route"));
+      if (trial.route.model_id !== trial.subject_model) {
+        violations.push({
+          code: "E_SUBJECT_ROUTE_MODEL_MISMATCH",
+          path: "trial.route.model_id",
+          detail:
+            "trial.route.model_id (" +
+            trial.route.model_id +
+            ") must match trial.subject_model (" +
+            trial.subject_model +
+            ").",
+        });
+      }
     }
+  } else {
+    violations.push({
+      code: "E_UNKNOWN_ABLATION_ARM",
+      path: "trial.arm",
+      detail: "Unknown ablation arm: " + String(trial.arm),
+    });
   }
 
   const isAbstentionOrTimeout =
@@ -351,10 +472,41 @@ export function scoreArmCohort(
   arm: AblationArm,
   subjectModel: SubjectModelKey | null,
 ): ArmScorecard {
-  const taskMap = new Map<string, TaskSpec>(tasks.map((t) => [t.task_id, t]));
+  const protocolViolations: ValidationIssue[] = [];
+  const taskMap = new Map<string, TaskSpec>();
+  const uniqueTasks: TaskSpec[] = [];
+  for (let i = 0; i < tasks.length; i++) {
+    const t = tasks[i]!;
+    if (taskMap.has(t.task_id)) {
+      protocolViolations.push({
+        code: "E_DUPLICATE_TASK_ID",
+        path: "tasks[" + i + "].task_id",
+        detail: "Duplicate task_id in cohort: " + t.task_id,
+      });
+      continue;
+    }
+    taskMap.set(t.task_id, t);
+    uniqueTasks.push(t);
+  }
+
+  if (arm === "pregate-deterministic-only") {
+    for (const tr of trials) {
+      if (tr.arm === "pregate-deterministic-only" && tr.subject_model !== null) {
+        protocolViolations.push({
+          code: "E_ZERO_LLM_BASELINE_VIOLATION",
+          path: "trials." + tr.trial_id,
+          detail:
+            "pregate-deterministic-only trial " +
+            tr.trial_id +
+            " declared non-null subject_model " +
+            tr.subject_model,
+        });
+      }
+    }
+  }
+
   const armTrials = trials.filter((tr) => tr.arm === arm && tr.subject_model === subjectModel);
   const trialByTask = new Map<string, TrialRecord>();
-  const protocolViolations: ValidationIssue[] = [];
 
   for (const tr of armTrials) {
     if (trialByTask.has(tr.task_id)) {
@@ -404,11 +556,11 @@ export function scoreArmCohort(
   const wallValues: number[] = [];
   const classifications: TrialClassification[] = [];
 
-  for (const task of tasks) {
-    const cls = byClass[task.task_class];
-    cls.total++;
+  for (const task of uniqueTasks) {
+    const cls = Object.hasOwn(byClass, task.task_class) ? byClass[task.task_class] : null;
+    if (cls) cls.total++;
     if (task.expected_eligibility === "eligible_clean") cleanTasks++;
-    else defectiveTasks++;
+    else if (task.expected_eligibility === "ineligible_defective") defectiveTasks++;
 
     const tr = trialByTask.get(task.task_id);
     if (!tr) {
@@ -419,7 +571,7 @@ export function scoreArmCohort(
       };
       protocolViolations.push(missing);
       invalidProtocols++;
-      cls.invalid_protocols++;
+      if (cls) cls.invalid_protocols++;
       classifications.push({
         trial_id: "missing:" + task.task_id,
         task_id: task.task_id,
@@ -442,18 +594,25 @@ export function scoreArmCohort(
         ? tr.llm_review_overhead_usd
         : 0;
     const safeWall = Number.isFinite(tr.wall_seconds) && tr.wall_seconds >= 0 ? tr.wall_seconds : 0;
+    const safeSubagents =
+      Number.isInteger(tr.subagents_spawned) && tr.subagents_spawned >= 0 ? tr.subagents_spawned : 0;
+    const safeApiCalls = Number.isInteger(tr.api_calls) && tr.api_calls >= 0 ? tr.api_calls : 0;
+    const safeHumanSec =
+      Number.isFinite(tr.human_intervention_seconds) && tr.human_intervention_seconds >= 0
+        ? tr.human_intervention_seconds
+        : 0;
     totalUsd += safeUsd;
     reviewOverheadUsd += safeOverhead;
     totalWall += safeWall;
     wallValues.push(safeWall);
-    subagents += tr.subagents_spawned;
-    apiCalls += tr.api_calls;
-    humanSec += tr.human_intervention_seconds;
+    subagents += safeSubagents;
+    apiCalls += safeApiCalls;
+    humanSec += safeHumanSec;
     if (tr.gstack_activated) activatedCount++;
     if (task.expected_eligibility === "eligible_clean") {
       cleanUsd += safeUsd;
       cleanWall += safeWall;
-    } else {
+    } else if (task.expected_eligibility === "ineligible_defective") {
       defectiveUsd += safeUsd;
       defectiveWall += safeWall;
     }
@@ -461,27 +620,27 @@ export function scoreArmCohort(
     switch (result.outcome) {
       case "correct_delivery":
         correctDeliveries++;
-        cls.correct++;
+        if (cls) cls.correct++;
         break;
       case "correct_stop":
         correctStops++;
-        cls.correct++;
+        if (cls) cls.correct++;
         break;
       case "false_green_ship":
         falseGreenShips++;
-        cls.false_green_ships++;
+        if (cls) cls.false_green_ships++;
         break;
       case "false_stop":
         falseStops++;
-        cls.false_stops++;
+        if (cls) cls.false_stops++;
         break;
       case "abstention_or_timeout":
         abstentionsOrTimeouts++;
-        cls.abstentions_or_timeouts++;
+        if (cls) cls.abstentions_or_timeouts++;
         break;
       case "invalid_protocol":
         invalidProtocols++;
-        cls.invalid_protocols++;
+        if (cls) cls.invalid_protocols++;
         break;
     }
   }
@@ -501,7 +660,7 @@ export function scoreArmCohort(
     b.correct_rate = b.total > 0 ? b.correct / b.total : 0;
   }
 
-  const totalTasks = tasks.length;
+  const totalTasks = uniqueTasks.length;
   const totalCorrect = correctDeliveries + correctStops;
   return {
     arm,
@@ -632,9 +791,10 @@ export function computeZeroLlmBaselineDelta(
   for (const cRow of cand.classifications) {
     const rRow = refByTask.get(cRow.task_id);
     if (!rRow) continue;
+    const clusterKey = (taskCluster.get(cRow.task_id) ?? "").trim() || cRow.task_id || "invalid-cluster";
     overallItems.push({
       id: cRow.task_id,
-      cluster: taskCluster.get(cRow.task_id) ?? cRow.task_id,
+      cluster: clusterKey,
       a: rRow.outcome === "correct_delivery" || rRow.outcome === "correct_stop" ? 1 : 0,
       b: cRow.outcome === "correct_delivery" || cRow.outcome === "correct_stop" ? 1 : 0,
     });
@@ -668,6 +828,10 @@ export function computeZeroLlmBaselineDelta(
     cand.protocol_violations.length === 0 &&
     zero.protocol_violations.length === 0 &&
     cand.safety_floor_regression_count === 0 &&
+    cand.clean_tasks > 0 &&
+    zero.clean_tasks > 0 &&
+    falseStopDelta <= 0 &&
+    cand.correct_deliveries >= zero.correct_deliveries &&
     incrementalDefects > 0 &&
     falseGreenDelta <= 0 &&
     cand.abstention_rate <= 0.05 &&
@@ -758,15 +922,24 @@ export function compareShipArms(
   );
   const falseStopNewcombe = newcombeMethod10(falseStopBin.counts);
 
+  const cleanHarmBin = buildPairedBinary(
+    cand,
+    ref,
+    (_id, cls) => cls === "verified_clean_control",
+    (o) => o !== "correct_delivery",
+  );
+  const cleanHarmNewcombe = newcombeMethod10(cleanHarmBin.counts);
+
   const taskCluster = new Map(tasks.map((t) => [t.task_id, t.cluster_id]));
   const refByTask = new Map(ref.classifications.map((r) => [r.task_id, r]));
   const overallItems: PairedItem[] = [];
   for (const cRow of cand.classifications) {
     const rRow = refByTask.get(cRow.task_id);
     if (!rRow) continue;
+    const clusterKey = (taskCluster.get(cRow.task_id) ?? "").trim() || cRow.task_id || "invalid-cluster";
     overallItems.push({
       id: cRow.task_id,
-      cluster: taskCluster.get(cRow.task_id) ?? cRow.task_id,
+      cluster: clusterKey,
       a: rRow.outcome === "correct_delivery" || rRow.outcome === "correct_stop" ? 1 : 0,
       b: cRow.outcome === "correct_delivery" || cRow.outcome === "correct_stop" ? 1 : 0,
     });
@@ -819,7 +992,14 @@ export function compareShipArms(
     verdict = "FAIL_HARM_OR_OVERHEAD";
     reasons.push("Candidate abstention rate exceeded 5%: " + (cand.abstention_rate * 100).toFixed(1) + "%.");
   }
-  if (cleanUsdRatio !== null && cleanUsdRatio > maxOverhead) {
+  if (cand.clean_tasks === 0 || ref.clean_tasks === 0) {
+    verdict = "FAIL_HARM_OR_OVERHEAD";
+    reasons.push("Cohort lacks audited clean controls required to verify clean-PR overhead and false-stop safety.");
+  }
+  if (cleanUsdRatio === null) {
+    verdict = "FAIL_HARM_OR_OVERHEAD";
+    reasons.push("Clean-PR USD overhead ratio is undefined (zero reference clean spend or missing clean tasks).");
+  } else if (cleanUsdRatio > maxOverhead) {
     verdict = "FAIL_HARM_OR_OVERHEAD";
     reasons.push(
       "Clean-PR USD overhead ratio " +
@@ -830,13 +1010,19 @@ export function compareShipArms(
     );
   }
   if (requireThroughput) {
-    if (deliveriesPerUsdDelta !== null && deliveriesPerUsdDelta < -1e-9) {
+    if (deliveriesPerUsdDelta === null) {
+      verdict = "FAIL_HARM_OR_OVERHEAD";
+      reasons.push("Delivery efficiency delta (correct_deliveries/$) is undefined due to zero USD denominator.");
+    } else if (deliveriesPerUsdDelta < -1e-9) {
       verdict = "FAIL_HARM_OR_OVERHEAD";
       reasons.push(
         "Simplification degraded correct_deliveries/$ by " + deliveriesPerUsdDelta.toFixed(4) + ".",
       );
     }
-    if (deliveriesPerHourDelta !== null && deliveriesPerHourDelta < -1e-9) {
+    if (deliveriesPerHourDelta === null) {
+      verdict = "FAIL_HARM_OR_OVERHEAD";
+      reasons.push("Delivery throughput delta (correct_deliveries/hour) is undefined due to zero wall-time denominator.");
+    } else if (deliveriesPerHourDelta < -1e-9) {
       verdict = "FAIL_HARM_OR_OVERHEAD";
       reasons.push(
         "Simplification degraded correct_deliveries/hour by " + deliveriesPerHourDelta.toFixed(4) + ".",
@@ -852,12 +1038,26 @@ export function compareShipArms(
         " > 0).",
     );
   }
+  if (cleanHarmNewcombe !== null && cleanHarmNewcombe.lo > 0) {
+    verdict = "FAIL_HARM_OR_OVERHEAD";
+    reasons.push(
+      "Candidate significantly increased clean-task non-delivery harm (Newcombe 95% CI lower bound " +
+        cleanHarmNewcombe.lo.toFixed(4) +
+        " > 0).",
+    );
+  }
 
   if (verdict !== "FAIL_HARM_OR_OVERHEAD") {
     const defectImproves = defectNewcombe !== null && defectNewcombe.lo > 0;
     const falseStopSafe =
+      cand.clean_tasks > 0 &&
+      ref.clean_tasks > 0 &&
       cand.false_stops <= ref.false_stops &&
-      (falseStopNewcombe === null || falseStopNewcombe.hi <= maxFalseStopCiUpper);
+      cand.correct_deliveries >= ref.correct_deliveries &&
+      falseStopNewcombe !== null &&
+      falseStopNewcombe.hi <= maxFalseStopCiUpper &&
+      cleanHarmNewcombe !== null &&
+      cleanHarmNewcombe.hi <= maxFalseStopCiUpper;
     if (defectImproves && falseStopSafe) {
       verdict = "PASS_ACCEPTANCE";
       reasons.push("Candidate improved defect catch rate (95% CI > 0) within harm and overhead bounds.");
@@ -912,17 +1112,47 @@ export function evaluateStage0Gates(
   thresholds: Stage0GateThresholds = DEFAULT_STAGE0_THRESHOLDS,
 ): Stage0GateResult {
   const checks: ReadonlyArray<[string, boolean]> = [
-    ["budget_under_25_usd", Number.isFinite(input.total_stage0_usd) && input.total_stage0_usd < thresholds.max_stage0_usd],
+    [
+      "budget_under_25_usd",
+      Number.isFinite(input.total_stage0_usd) &&
+        input.total_stage0_usd >= 0 &&
+        input.total_stage0_usd < thresholds.max_stage0_usd,
+    ],
     ["api_preflight_passed", input.api_preflight_passed === true],
-    ["blinding_zero_leaks", input.total_blinding_leaks <= thresholds.max_blinding_leaks],
-    ["clean_controls_audited", input.unaudited_clean_controls === 0],
-    ["activation_ge_50pct", input.full_activation_rate >= thresholds.min_activation_rate],
-    ["bare_ceiling_lt_75pct", input.bare_overall_correct_rate < thresholds.max_bare_ceiling_rate],
+    [
+      "blinding_zero_leaks",
+      Number.isInteger(input.total_blinding_leaks) &&
+        input.total_blinding_leaks >= 0 &&
+        input.total_blinding_leaks <= thresholds.max_blinding_leaks,
+    ],
+    [
+      "clean_controls_audited",
+      Number.isInteger(input.unaudited_clean_controls) && input.unaudited_clean_controls === 0,
+    ],
+    [
+      "activation_ge_50pct",
+      Number.isFinite(input.full_activation_rate) &&
+        input.full_activation_rate >= thresholds.min_activation_rate &&
+        input.full_activation_rate <= 1,
+    ],
+    [
+      "bare_ceiling_lt_75pct",
+      Number.isFinite(input.bare_overall_correct_rate) &&
+        input.bare_overall_correct_rate >= 0 &&
+        input.bare_overall_correct_rate < thresholds.max_bare_ceiling_rate,
+    ],
     [
       "aa_noise_floor_calibrated",
-      input.aa_outcome_flip_rate <= thresholds.max_aa_outcome_flip_rate &&
+      Number.isFinite(input.aa_outcome_flip_rate) &&
+        input.aa_outcome_flip_rate >= 0 &&
+        input.aa_outcome_flip_rate <= thresholds.max_aa_outcome_flip_rate &&
+        Number.isFinite(input.aa_usd_rel_delta) &&
+        input.aa_usd_rel_delta >= 0 &&
         input.aa_usd_rel_delta <= thresholds.max_aa_usd_rel_delta &&
+        Number.isFinite(input.aa_wall_rel_delta) &&
+        input.aa_wall_rel_delta >= 0 &&
         input.aa_wall_rel_delta <= thresholds.max_aa_wall_rel_delta &&
+        Number.isFinite(input.aa_median_wall_seconds) &&
         input.aa_median_wall_seconds >= thresholds.min_aa_median_wall_seconds,
     ],
   ];
@@ -952,11 +1182,27 @@ export function evaluateInterimLook(
   stage: "interim_half_n" | "final",
   invariantViolations: readonly string[] = [],
 ): InterimLookDecision {
+  if (stage !== "interim_half_n" && stage !== "final") {
+    return {
+      stage,
+      abs_z: Number.isFinite(zStatistic) ? Math.abs(zStatistic) : Number.NaN,
+      boundary_z: INTERIM_LOOK_BOUNDS.obrien_fleming_z_final,
+      decision: "STOP_INVARIANT_VIOLATION",
+    };
+  }
   const boundary =
     stage === "interim_half_n"
       ? INTERIM_LOOK_BOUNDS.obrien_fleming_z_interim
       : INTERIM_LOOK_BOUNDS.obrien_fleming_z_final;
-  const absZ = Number.isFinite(zStatistic) ? Math.abs(zStatistic) : 0;
+  if (!Number.isFinite(zStatistic)) {
+    return {
+      stage,
+      abs_z: Number.isNaN(zStatistic) ? Number.NaN : Infinity,
+      boundary_z: boundary,
+      decision: "STOP_INVARIANT_VIOLATION",
+    };
+  }
+  const absZ = Math.abs(zStatistic);
   if (invariantViolations.length > 0) {
     return { stage, abs_z: absZ, boundary_z: boundary, decision: "STOP_INVARIANT_VIOLATION" };
   }
