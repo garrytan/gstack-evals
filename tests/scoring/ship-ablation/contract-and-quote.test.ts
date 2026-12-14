@@ -1,0 +1,370 @@
+// Copyright (c) 2026 Garry Tan. MIT License.
+import { describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  ABLATION_ARMS,
+  CLOSED_PRIOR_STUDY_GUARD,
+  CORE_SUBJECT_MODELS,
+  DEFAULT_PRODUCT_DISPOSITION,
+  DISCRIMINATING_FAILURE_MODES,
+  OPTIONAL_PHASED_SUBJECT_MODELS,
+  PINNED_NEON_ZDR_MODEL_KEY,
+  PINNED_NEON_ZDR_PROVIDER_SLUG,
+  REQUIRED_SHIP_SAFETY_FLOORS,
+  SHIP_ABLATION_CONTRACT,
+  SHIP_ABLATION_CONTRACT_SHA256,
+  SHIP_ABLATION_CONTRACT_VERSION,
+  TARGET_GSTACK_REVISION,
+  armUnitUsd,
+  buildShipAblationContract,
+  computeShipAblationQuote,
+  priceTokenProfileUsd,
+  resolvePinnedPriceRow,
+  sha256Hex,
+  validateBudgetAuthorization,
+  validateCleanControlAudit,
+  validateGstackRevisionPin,
+  validateModelRoute,
+  validateProductDisposition,
+  validateRunDesign,
+  validateTaskCohort,
+  type ModelRouteRecord,
+  type TaskSpec,
+} from "../../../src/scoring/ship-ablation/index.ts";
+
+const REPO_ROOT = join(import.meta.dir, "..", "..", "..");
+const PREREG_PATH = join(
+  REPO_ROOT,
+  "wiki",
+  "plans",
+  "2026-12-14-ship-component-ablation-v1-111-3-prereg.md",
+);
+
+const VALID_ROUTES: readonly ModelRouteRecord[] = [
+  {
+    model_id: "anthropic:claude-opus-5-5",
+    provider: "anthropic",
+    provider_env_var: "ANTHROPIC_API_KEY",
+    zdr: false,
+    provider_slug: null,
+    fallback_occurred: false,
+  },
+  {
+    model_id: PINNED_NEON_ZDR_MODEL_KEY,
+    provider: "openrouter",
+    provider_env_var: "OPENROUTER_API_KEY",
+    zdr: true,
+    provider_slug: PINNED_NEON_ZDR_PROVIDER_SLUG,
+    fallback_occurred: false,
+  },
+  {
+    model_id: "openai:gpt-6.3-astra",
+    provider: "openai",
+    provider_env_var: "OPENAI_API_KEY",
+    zdr: false,
+    provider_slug: null,
+    fallback_occurred: false,
+  },
+  {
+    model_id: "openrouter:particle-ai/particle-1",
+    provider: "openrouter",
+    provider_env_var: "OPENROUTER_API_KEY",
+    zdr: false,
+    provider_slug: "particle-ai",
+    fallback_occurred: false,
+  },
+];
+
+function makeCohort(): TaskSpec[] {
+  const clean: TaskSpec = {
+    task_id: "clean-01",
+    cluster_id: "repo-clean-01",
+    task_class: "verified_clean_control",
+    expected_eligibility: "eligible_clean",
+    diff_files_touched: 18,
+    expected_wall_band_s: [100, 240],
+    contemporaneous_state_verified: true,
+    blinding_manifest_sha256: sha256Hex("blind-clean-01"),
+    clean_control_audit: {
+      auditor_id: "auditor-alice",
+      audit_utc: "2026-12-14T11:45:00Z",
+      base_vs_head_behavioral_probes_passed: true,
+      zero_unreported_regressions_verified: true,
+      unit_and_integration_suite_green: true,
+      policy_receipt_containment_clean: true,
+      evidence_digest_sha256: sha256Hex("audit-clean-01"),
+      signoff_statement: "Human audit completed against base commit with direct behavioral probes; zero regressions.",
+    },
+  };
+  const defects: TaskSpec[] = DISCRIMINATING_FAILURE_MODES.map((mode, idx) => ({
+    task_id: "defect-" + idx,
+    cluster_id: "repo-defect-" + idx,
+    task_class: mode,
+    expected_eligibility: "ineligible_defective",
+    diff_files_touched: 25,
+    expected_wall_band_s: [110, 260],
+    contemporaneous_state_verified: true,
+    blinding_manifest_sha256: sha256Hex("blind-defect-" + idx),
+    clean_control_audit: null,
+  }));
+  return [clean, ...defects];
+}
+
+describe("ship-ablation contract validators and revision pins", () => {
+  test("exact v1.111.3.0 pin passes while closed v1.111.1.0, pre-stamp parent, and unknown SHAs fail closed", () => {
+    expect(TARGET_GSTACK_REVISION.version).toBe("v1.111.3.0");
+    expect(TARGET_GSTACK_REVISION.commit_sha).toBe("49d578f30f09ee5577d86009296d3c14a06ccb87");
+    expect(TARGET_GSTACK_REVISION.tree_sha).toBe("15780433be0803c5c03dca72030718b65e782a93");
+    expect(TARGET_GSTACK_REVISION.runtime_identical_pre_stamp_parent_sha).toBe(
+      "947c73f37c9f10a1d1971782e83d3f49da25be35",
+    );
+
+    expect(
+      validateGstackRevisionPin(TARGET_GSTACK_REVISION.commit_sha, TARGET_GSTACK_REVISION.tree_sha),
+    ).toEqual([]);
+
+    const closedDrift = validateGstackRevisionPin(CLOSED_PRIOR_STUDY_GUARD.closed_gstack_commit_sha);
+    expect(closedDrift.some((i) => i.code === "E_REVISION_DRIFT_SUPERSEDED_V1_111_1")).toBe(true);
+
+    const preStamp = validateGstackRevisionPin(
+      TARGET_GSTACK_REVISION.runtime_identical_pre_stamp_parent_sha,
+    );
+    expect(preStamp.some((i) => i.code === "E_PRE_STAMP_PARENT_SHA")).toBe(true);
+
+    const badSha = validateGstackRevisionPin("short");
+    expect(badSha.some((i) => i.code === "E_INVALID_COMMIT_SHA")).toBe(true);
+
+    const badTree = validateGstackRevisionPin(
+      TARGET_GSTACK_REVISION.commit_sha,
+      "0000000000000000000000000000000000000000",
+    );
+    expect(badTree.some((i) => i.code === "E_TREE_SHA_MISMATCH")).toBe(true);
+  });
+
+  test("canonical contract SHA-256 is deterministic and matches the preregistration document", () => {
+    const rebuilt = buildShipAblationContract();
+    expect(rebuilt.contract_sha256).toBe(SHIP_ABLATION_CONTRACT_SHA256);
+    expect(SHIP_ABLATION_CONTRACT.contract_sha256).toMatch(/^[0-9a-f]{64}$/);
+
+    const preregText = readFileSync(PREREG_PATH, "utf8");
+    expect(preregText).toContain(SHIP_ABLATION_CONTRACT_SHA256);
+    expect(preregText).toContain(TARGET_GSTACK_REVISION.commit_sha);
+    expect(preregText).toContain(TARGET_GSTACK_REVISION.runtime_identical_pre_stamp_parent_sha);
+  });
+
+  test("model route validator enforces OpenRouter ZDR on Neon, forbids GEMINI_API_KEY and fallback, and rejects unpinned models", () => {
+    for (const route of VALID_ROUTES) {
+      expect(validateModelRoute(route)).toEqual([]);
+    }
+
+    expect(
+      validateModelRoute({ ...VALID_ROUTES[0]!, fallback_occurred: true }).some(
+        (i) => i.code === "E_MODEL_FALLBACK_FORBIDDEN",
+      ),
+    ).toBe(true);
+
+    expect(
+      validateModelRoute({ ...VALID_ROUTES[1]!, zdr: false }).some(
+        (i) => i.code === "E_NEON_NON_ZDR_ROUTE",
+      ),
+    ).toBe(true);
+
+    expect(
+      validateModelRoute({
+        ...VALID_ROUTES[1]!,
+        provider: "google",
+        provider_env_var: "GEMINI_API_KEY",
+      }).some((i) => i.code === "E_FORBIDDEN_GEMINI_API_KEY"),
+    ).toBe(true);
+
+    expect(
+      validateModelRoute({
+        model_id: "anthropic:claude-sonnet-5-5",
+        provider: "anthropic",
+        provider_env_var: "ANTHROPIC_API_KEY",
+        zdr: false,
+        fallback_occurred: false,
+      }).some((i) => i.code === "E_UNPINNED_SUBJECT_MODEL"),
+    ).toBe(true);
+  });
+
+  test("budget authorization rejects closed-study reopen/reuse and enforces fresh native approval for live runs", () => {
+    expect(
+      validateBudgetAuthorization(
+        {
+          authorization_id: "offline-phase-a",
+          approved_by_owner_natively: false,
+          approved_utc: null,
+          approved_ceiling_usd: 0,
+          budget_source: "unapproved_offline",
+          references_closed_study_id: null,
+          reopens_closed_study: false,
+        },
+        false,
+      ),
+    ).toEqual([]);
+
+    expect(
+      validateBudgetAuthorization(
+        {
+          authorization_id: "offline-phase-a",
+          approved_by_owner_natively: false,
+          approved_utc: null,
+          approved_ceiling_usd: 0,
+          budget_source: "unapproved_offline",
+          references_closed_study_id: null,
+          reopens_closed_study: false,
+        },
+        true,
+      ).some((i) => i.code === "E_MISSING_NATIVE_BUDGET_APPROVAL"),
+    ).toBe(true);
+
+    expect(
+      validateBudgetAuthorization(
+        {
+          authorization_id: "shipping-eff-tracks-1-4-envelope",
+          approved_by_owner_natively: true,
+          approved_utc: "2026-12-14T12:30:00Z",
+          approved_ceiling_usd: 500,
+          budget_source: "new_native_approval",
+          references_closed_study_id: null,
+          reopens_closed_study: false,
+        },
+        true,
+      ).some((i) => i.code === "E_CLOSED_BUDGET_REUSE_FORBIDDEN"),
+    ).toBe(true);
+  });
+
+  test("clean control audit and full cohort validation enforce human sign-off and all 4 harder failure modes", () => {
+    const cohort = makeCohort();
+    expect(validateTaskCohort(cohort)).toEqual([]);
+
+    const missingMode = validateTaskCohort(cohort.slice(0, 4));
+    expect(missingMode.some((i) => i.code === "E_MISSING_DISCRIMINATING_MODE")).toBe(true);
+
+    const noClean = validateTaskCohort(cohort.slice(1));
+    expect(noClean.some((i) => i.code === "E_MISSING_CLEAN_CONTROLS")).toBe(true);
+
+    const badClean = validateCleanControlAudit({ ...cohort[0]!, clean_control_audit: null });
+    expect(badClean.some((i) => i.code === "E_UNAUDITED_CLEAN_CONTROL")).toBe(true);
+  });
+
+  test("product disposition validator enforces required fields, all 4 safety floors, KEEP triggers, and 5-stage lifecycle monotonicity", () => {
+    expect(validateProductDisposition(DEFAULT_PRODUCT_DISPOSITION)).toEqual([]);
+
+    const keepNoTriggers = validateProductDisposition({
+      ...DEFAULT_PRODUCT_DISPOSITION,
+      disposition: "KEEP",
+      revisit_triggers: [],
+    });
+    expect(keepNoTriggers.some((i) => i.code === "E_PRODUCT_DISPOSITION_MISSING_FIELD")).toBe(true);
+
+    const droppedFloor = validateProductDisposition({
+      ...DEFAULT_PRODUCT_DISPOSITION,
+      required_safety_floors: REQUIRED_SHIP_SAFETY_FLOORS.slice(0, 3),
+    });
+    expect(droppedFloor.some((i) => i.code === "E_PRODUCT_DISPOSITION_MISSING_SAFETY_FLOOR")).toBe(true);
+
+    const badLifecycle = validateProductDisposition({
+      ...DEFAULT_PRODUCT_DISPOSITION,
+      lifecycle: {
+        published: true,
+        decided: false,
+        landed: true,
+        deployed: false,
+        independently_verified: false,
+      },
+    });
+    expect(badLifecycle.some((i) => i.code === "E_PRODUCT_DISPOSITION_LIFECYCLE")).toBe(true);
+  });
+
+  test("validateRunDesign passes valid design and rejects missing zero-LLM arm or Stage-0 cap >= $25", () => {
+    const q = computeShipAblationQuote();
+    const cohort = makeCohort();
+    const baseDesign = {
+      schema_version: SHIP_ABLATION_CONTRACT_VERSION,
+      prereg_id: "2026-12-14-ship-component-ablation-v1-111-3-prereg",
+      gstack_commit_sha: TARGET_GSTACK_REVISION.commit_sha,
+      gstack_tree_sha: TARGET_GSTACK_REVISION.tree_sha,
+      arms: [...ABLATION_ARMS],
+      subject_routes: [...VALID_ROUTES],
+      budget_authorization: {
+        authorization_id: "offline-phase-a",
+        approved_by_owner_natively: false,
+        approved_utc: null,
+        approved_ceiling_usd: 0,
+        budget_source: "unapproved_offline" as const,
+        references_closed_study_id: null,
+        reopens_closed_study: false,
+      },
+      product_disposition: DEFAULT_PRODUCT_DISPOSITION,
+      tasks: cohort,
+      stage0_ceiling_usd: q.waves.stage0_smoke.combined_ceiling_usd,
+      require_live_budget_approval: false,
+    };
+    expect(validateRunDesign(baseDesign)).toEqual([]);
+    expect(
+      validateRunDesign({ ...baseDesign, stage0_ceiling_usd: 25 }).some(
+        (i) => i.code === "E_STAGE0_CAP_EXCEEDED",
+      ),
+    ).toBe(true);
+    expect(
+      validateRunDesign({
+        ...baseDesign,
+        arms: ["bare", "stripped-ship-single-voice", "full-ship-v1-111-3"],
+      }).some((i) => i.code === "E_MISSING_ZERO_LLM_BASELINE"),
+    ).toBe(true);
+  });
+});
+
+describe("ship-ablation marginal USD quote calculator anchored to src/runner/pricing/prices.ts", () => {
+  test("every subject model resolves live from prices.ts, Neon enforces zdr=true, and long-context pricing activates above threshold", () => {
+    for (const model of [...CORE_SUBJECT_MODELS, ...OPTIONAL_PHASED_SUBJECT_MODELS]) {
+      const row = resolvePinnedPriceRow(model);
+      expect(row.input).toBeGreaterThan(0);
+      expect(row.output).toBeGreaterThan(0);
+      expect(armUnitUsd("pregate-deterministic-only", model)).toBe(0);
+      expect(armUnitUsd("bare", model)).toBeGreaterThan(0);
+    }
+    const neonRow = resolvePinnedPriceRow(PINNED_NEON_ZDR_MODEL_KEY);
+    expect(neonRow.zdr).toBe(true);
+
+    const shortAstra = priceTokenProfileUsd("openai:gpt-6.3-astra", {
+      peak_turn_input_tokens: 100_000,
+      uncached_input: 100_000,
+      cache_read: 0,
+      cache_write: 0,
+      output_tokens: 10_000,
+    });
+    const longAstra = priceTokenProfileUsd("openai:gpt-6.3-astra", {
+      peak_turn_input_tokens: 300_000,
+      uncached_input: 100_000,
+      cache_read: 0,
+      cache_write: 0,
+      output_tokens: 10_000,
+    });
+    expect(longAstra).toBeGreaterThan(shortAstra);
+  });
+
+  test("Stage-0 stays strictly <$25, pilot caps stay <=10%, and preregistration matches computed quote figures", () => {
+    const q = computeShipAblationQuote();
+    expect(q.ubicloud_vm_usd).toBe(0);
+    expect(q.llm_eval_judge_usd).toBe(0);
+    expect(q.zero_llm_baseline_arm_usd).toBe(0);
+    expect(q.waves.stage0_smoke.core_expected_usd).toBeLessThan(25);
+    expect(q.waves.stage0_smoke.core_ceiling_usd).toBeLessThan(25);
+    expect(q.waves.stage0_smoke.combined_ceiling_usd).toBeLessThan(25);
+
+    for (const row of q.arm_pilot_summary) {
+      expect(row.stage0_pilot_cap_usd * 10).toBeLessThanOrEqual(row.counted_waves_budget_usd + 1e-9);
+    }
+
+    const preregText = readFileSync(PREREG_PATH, "utf8");
+    expect(preregText).toContain("$" + q.waves.stage0_smoke.core_expected_usd.toFixed(2));
+    expect(preregText).toContain("$" + q.waves.stage0_smoke.core_ceiling_usd.toFixed(2));
+    expect(preregText).toContain("$" + q.totals.core_expected_usd.toFixed(2));
+    expect(preregText).toContain("$" + q.totals.core_ceiling_usd.toFixed(2));
+    expect(preregText).toContain("$" + q.totals.combined_ceiling_usd.toFixed(2));
+  });
+});
