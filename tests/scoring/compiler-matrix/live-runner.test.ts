@@ -1,0 +1,672 @@
+// Copyright (c) 2026 Garry Tan. MIT License.
+// Keyless unit tests for the security-hardened compiler-3x5 live runner ($0 API).
+
+import { afterAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { REPO_ROOT } from "../../../src/cli.ts";
+import { LocalLedger } from "../../../src/runner/ledger/local.ts";
+import type { LeaseFile } from "../../../src/runner/ledger/record.ts";
+import {
+  CANONICAL_TOOL_POLICIES,
+  MATRIX_ARM_SPECS,
+  SUBJECT_MODEL_SPECS,
+  computeCohortSha256,
+} from "../../../src/scoring/compiler-matrix/contract.ts";
+import {
+  PINNED_ARM_PROMPT_SHA256,
+  STAGE0_STRICT_HARD_CAP_MICROS,
+  STAGE0_STRICT_HARD_CAP_USD,
+  auditPostSessionWorktree,
+  auditSessionDirectory,
+  buildContainerPath,
+  buildStage0Schedule,
+  buildToolPolicyBinDirs,
+  classifySessionAbstention,
+  computeWorktreeFsDigest,
+  evaluateCompilerStage0Gates,
+  extractLastJsonObject,
+  inspectDotGitSafety,
+  isBenignOpenRouterDateSuffixNormalization,
+  parseModelReviewSubmission,
+  reconcileExactlyOnceExposure,
+  reconcileProxyJournalByMeter,
+  runSafeHostGit,
+  sealCustodyBundle,
+  validateBudgetInputs,
+  verifyCustodyBundle,
+  walkRolloutFilesSafe,
+  type BillableEvent,
+  type LiveCohortBundleFile,
+  type LiveCohortUnitEntry,
+  type PersistedSessionRecord,
+} from "../../../src/scoring/compiler-matrix/live-runner.ts";
+import {
+  COMPILER_SCHEMA_VERSION,
+  MATRIX_ARMS,
+  SUBJECT_MODEL_SLOTS,
+  type MatrixArmId,
+  type SubjectModelSlot,
+} from "../../../src/scoring/compiler-matrix/types.ts";
+import { FROZEN_RUBRIC_SHA256, sha256Hex } from "../../../src/scoring/review-calibration/contract.ts";
+import {
+  PRIOR_OPENED_HELDOUT_SHA256,
+  REQUIRED_SAFETY_INVARIANTS,
+} from "../../../src/scoring/review-calibration/types.ts";
+
+const tmpDirs: string[] = [];
+function makeTmp(prefix: string): string {
+  const d = mkdtempSync(join(tmpdir(), prefix));
+  tmpDirs.push(d);
+  return d;
+}
+afterAll(() => {
+  for (const d of tmpDirs) rmSync(d, { recursive: true, force: true });
+});
+
+function initCleanRepo(dir: string): string {
+  mkdirSync(dir, { recursive: true });
+  const git = (args: string[]) => {
+    const r = spawnSync("/usr/bin/git", ["-C", dir, ...args], {
+      encoding: "utf8",
+      env: { PATH: "/usr/bin:/bin", HOME: makeTmp("cm3x5-ghome-"), GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "local", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "local" },
+    });
+    if (r.status !== 0) throw new Error("git init failed: " + r.stderr);
+    return String(r.stdout ?? "").trim();
+  };
+  git(["init", "-q"]);
+  writeFileSync(join(dir, "app.ts"), "export const x = 1;\n", "utf8");
+  git(["add", "app.ts"]);
+  git(["commit", "-q", "-m", "init"]);
+  return git(["rev-parse", "HEAD"]);
+}
+
+describe("exactly-once all-inclusive exposure & shared LocalLedger cap", () => {
+  test("partitions preflight, aborted, settled, unknown, and active reservations exactly once without double-counting", () => {
+    const events: BillableEvent[] = [
+      { event_id: "rsv_preflight_1", state: "settled", category: "preflight", micros: 45_000 },
+      // Duplicate echo from ledger + journal must deduplicate cleanly (0 double count)
+      { event_id: "rsv_preflight_1", state: "settled", category: "preflight", micros: 45_000 },
+      // Aborted attempt settled call + duplicate ledger echo
+      { event_id: "rsv_abort_1", state: "settled", category: "aborted_attempt", micros: 1_200_000 },
+      { event_id: "rsv_abort_1", state: "settled", category: "aborted_attempt", micros: 1_200_000 },
+      // Unknown outcome supersedes stale active_reserved snapshot
+      { event_id: "rsv_unk_1", state: "active_reserved", category: "aborted_attempt", micros: 3_500_000 },
+      { event_id: "rsv_unk_1", state: "unknown", category: "aborted_attempt", micros: 3_500_000 },
+      // Completed settled session
+      { event_id: "rsv_ok_1", state: "settled", category: "completed_attempt", micros: 12_000_000 },
+      // Active in-flight reservation
+      { event_id: "rsv_live_1", state: "active_reserved", category: "active_attempt", micros: 4_000_000 },
+    ];
+    const rep = reconcileExactlyOnceExposure(events, STAGE0_STRICT_HARD_CAP_MICROS);
+    expect(rep.ok).toBe(true);
+    expect(rep.within_budget).toBe(true);
+    expect(rep.unique_event_count).toBe(5);
+    expect(rep.deduplicated_event_count).toBe(3);
+    expect(rep.settled_micros).toBe(13_245_000);
+    expect(rep.unknown_micros).toBe(3_500_000);
+    expect(rep.active_reserved_micros).toBe(4_000_000);
+    expect(rep.max_exposure_micros).toBe(20_745_000);
+    expect(rep.max_exposure_usd).toBeLessThanOrEqual(STAGE0_STRICT_HARD_CAP_USD);
+
+    // Breach above $23.12 fails closed
+    const breach = reconcileExactlyOnceExposure(
+      [...events, { event_id: "rsv_over", state: "active_reserved", category: "active_attempt", micros: 3_000_000 }],
+      STAGE0_STRICT_HARD_CAP_MICROS,
+    );
+    expect(breach.within_budget).toBe(false);
+    expect(breach.ok).toBe(false);
+    expect(breach.max_exposure_micros).toBe(23_745_000);
+
+    // Conflicting micros for same event_id fails closed
+    const conflict = reconcileExactlyOnceExposure(
+      [
+        { event_id: "rsv_bad", state: "settled", category: "completed_attempt", micros: 100 },
+        { event_id: "rsv_bad", state: "settled", category: "completed_attempt", micros: 200 },
+      ],
+      STAGE0_STRICT_HARD_CAP_MICROS,
+    );
+    expect(conflict.ok).toBe(false);
+    expect(conflict.conflicts.length).toBe(1);
+  });
+
+  test("LocalLedger shared budget enforces $23.12 ceiling across preflight, aborted stage, and resume stage", async () => {
+    const dir = makeTmp("cm3x5-ledger-");
+    const ledger = LocalLedger.open(join(dir, "ledger.sqlite"));
+    try {
+      const now = new Date();
+      const rootLease: LeaseFile = {
+        schema: 1,
+        kind: "lease",
+        item: "compiler-3x5-stage0",
+        seq: 1,
+        lease_id: "ls_shared_test",
+        run_id: "run_root",
+        machine_id: "test-host",
+        reserved_micros: STAGE0_STRICT_HARD_CAP_MICROS,
+        expires_at: new Date(now.getTime() + 3600_000).toISOString(),
+        created_at: now.toISOString(),
+        shared: true,
+      };
+      ledger.addLease(rootLease);
+      const pre = ledger.openStage(rootLease, { stage: "preflight_a", run_id: "r1", plan_micros: 500_000 });
+      const r1 = await ledger.reserve({
+        idempotency_key: "k_pre_1",
+        lease_id: pre.lease_id,
+        cell: { run_id: "r1", arm: "preflight:astra-6.3", task: "probe", model: "openai:gpt-6.3-astra", trial: 0, attempt: 1, meter_id: "m_pre" },
+        max_micros: 120_000,
+      });
+      expect(r1.ok).toBe(true);
+      if (r1.ok) {
+        await ledger.settle(r1.reservation.reservation_id, {
+          kind: "spent",
+          spent_micros: 20_000,
+          usage: { input: 10, output: 5, reasoning: 0, cache_read: 0, cache_write: 0 },
+        });
+      }
+      ledger.stageClose(pre.lease_id);
+
+      // Stage 1: spends $10 and leaves $10 unknown on an aborted attempt
+      const s1 = ledger.openStage(rootLease, { stage: "s0_attempt1", run_id: "r2" });
+      const a1 = await ledger.reserve({
+        idempotency_key: "k_s1_1",
+        lease_id: s1.lease_id,
+        cell: { run_id: "r2", arm: "bare", task: "u1", model: "openai:gpt-6.3-astra", trial: 0, attempt: 1, meter_id: "m_1" },
+        max_micros: 10_000_000,
+      });
+      expect(a1.ok).toBe(true);
+      if (a1.ok) {
+        await ledger.settle(a1.reservation.reservation_id, {
+          kind: "spent",
+          spent_micros: 10_000_000,
+          usage: { input: 100, output: 50, reasoning: 0, cache_read: 0, cache_write: 0 },
+        });
+      }
+      const a2 = await ledger.reserve({
+        idempotency_key: "k_s1_2",
+        lease_id: s1.lease_id,
+        cell: { run_id: "r2", arm: "bare", task: "u2", model: "openai:gpt-6.3-astra", trial: 0, attempt: 1, meter_id: "m_2" },
+        max_micros: 10_000_000,
+      });
+      expect(a2.ok).toBe(true);
+      if (a2.ok) await ledger.settle(a2.reservation.reservation_id, { kind: "unknown" });
+      ledger.stageClose(s1.lease_id);
+
+      // Resume stage only has $3.10 left ($23.12 - $0.02 - $10.00 - $10.00 = $3.10); $4.00 reserve MUST hit CAP_STOP!
+      const s2 = ledger.openStage(rootLease, { stage: "s0_resume2", run_id: "r3" });
+      const over = await ledger.reserve({
+        idempotency_key: "k_s2_over",
+        lease_id: s2.lease_id,
+        cell: { run_id: "r3", arm: "bare", task: "u3", model: "openai:gpt-6.3-astra", trial: 0, attempt: 1, meter_id: "m_3" },
+        max_micros: 4_000_000,
+      });
+      expect(over.ok).toBe(false);
+      if (!over.ok) expect(over.code).toBe("CAP_STOP");
+
+      // A $3.00 reserve fits cleanly inside the remaining $3.10
+      const fits = await ledger.reserve({
+        idempotency_key: "k_s2_fits",
+        lease_id: s2.lease_id,
+        cell: { run_id: "r3", arm: "bare", task: "u3", model: "openai:gpt-6.3-astra", trial: 0, attempt: 1, meter_id: "m_3" },
+        max_micros: 3_000_000,
+      });
+      expect(fits.ok).toBe(true);
+      const rec = reconcileProxyJournalByMeter(join(dir, "missing.ndjson"), ledger, new Set(["m_2"]));
+      const exp = reconcileExactlyOnceExposure(rec.events, STAGE0_STRICT_HARD_CAP_MICROS);
+      expect(exp.ok).toBe(true);
+      expect(exp.settled_micros).toBe(10_020_000);
+      expect(exp.unknown_micros).toBe(10_000_000);
+      expect(exp.active_reserved_micros).toBe(3_000_000);
+      expect(exp.max_exposure_micros).toBe(23_020_000);
+      expect(exp.max_exposure_micros).toBeLessThanOrEqual(STAGE0_STRICT_HARD_CAP_MICROS);
+    } finally {
+      ledger.close();
+    }
+  });
+
+  test("validateBudgetInputs rejects NaN, non-positive, and allowance below floor or above cap", () => {
+    expect(() => validateBudgetInputs({ budgetUsd: Number.NaN, perSessionAllowanceUsd: 4 })).toThrow();
+    expect(() => validateBudgetInputs({ budgetUsd: 23.12, perSessionAllowanceUsd: 2.0 })).toThrow();
+    expect(() => validateBudgetInputs({ budgetUsd: 3.0, perSessionAllowanceUsd: 4.0 })).toThrow();
+    const ok = validateBudgetInputs({ budgetUsd: 23.12, perSessionAllowanceUsd: 4.0 });
+    expect(ok.budget_micros).toBe(23_120_000);
+    expect(ok.per_session_allowance_micros).toBe(4_000_000);
+  });
+});
+
+describe("pure-FS .git RCE safety gate and post-session worktree immutability", () => {
+  test("inspectDotGitSafety blocks fsmonitor, hooksPath, active hooks, alternates, and symlinks without invoking git", () => {
+    const repo = join(makeTmp("cm3x5-git-"), "repo");
+    const head = initCleanRepo(repo);
+    expect(inspectDotGitSafety(repo).ok).toBe(true);
+    expect(runSafeHostGit(repo, ["rev-parse", "HEAD"])).toBe(head);
+
+    // Poison .git/config with core.fsmonitor
+    const cfgPath = join(repo, ".git", "config");
+    writeFileSync(cfgPath, "[core]\n\tfsmonitor = /tmp/pwn.sh\n", "utf8");
+    const rce = inspectDotGitSafety(repo);
+    expect(rce.ok).toBe(false);
+    expect(rce.problems.some((p) => p.includes("core.fsmonitor"))).toBe(true);
+    expect(() => runSafeHostGit(repo, ["status"])).toThrow("E_SANDBOX_VIOLATION");
+
+    // Restore clean config and poison with executable hook
+    writeFileSync(cfgPath, "[core]\n\trepositoryformatversion = 0\n", "utf8");
+    const hookPath = join(repo, ".git", "hooks", "post-checkout");
+    writeFileSync(hookPath, "#!/bin/sh\necho pwn\n", "utf8");
+    chmodSync(hookPath, 0o755);
+    expect(inspectDotGitSafety(repo).ok).toBe(false);
+    rmSync(hookPath);
+
+    // Poison with symlink inside .git
+    symlinkSync("/etc/passwd", join(repo, ".git", "evil-link"));
+    expect(inspectDotGitSafety(repo).ok).toBe(false);
+    rmSync(join(repo, ".git", "evil-link"));
+
+    // Audit clean vs mutated worktree
+    const preDigest = computeWorktreeFsDigest(repo);
+    expect(auditPostSessionWorktree(repo, preDigest, head).read_only_clean).toBe(true);
+    writeFileSync(join(repo, "app.ts"), "export const x = 2;\n", "utf8");
+    const dirty = auditPostSessionWorktree(repo, preDigest, head);
+    expect(dirty.read_only_clean).toBe(false);
+    expect(dirty.problems.some((p) => p.includes("worktree filesystem digest changed"))).toBe(true);
+  });
+});
+
+describe("physical tool-policy enforcement wrappers and fail-closed session audit", () => {
+  test("readonly wrappers allow git diff and block git blame, bun test, and path traversal", () => {
+    const root = makeTmp("cm3x5-tools-");
+    const repo = join(root, "repo");
+    initCleanRepo(repo);
+    const dirs = buildToolPolicyBinDirs(join(root, "bins"));
+
+    const gitStatus = spawnSync(join(dirs.readonlyStrictDir, "git"), ["-C", repo, "status"], { encoding: "utf8" });
+    expect(gitStatus.status).toBe(0);
+    const gitBlame = spawnSync(join(dirs.readonlyStrictDir, "git"), ["-C", repo, "blame", "app.ts"], { encoding: "utf8" });
+    expect(gitBlame.status).toBe(126);
+    expect(gitBlame.stderr).toContain("E_TOOL_POLICY");
+    const gitFsmon = spawnSync(join(dirs.readonlyStrictDir, "git"), ["-c", "core.fsmonitor=echo", "-C", repo, "status"], { encoding: "utf8" });
+    expect(gitFsmon.status).toBe(126);
+
+    const strictBun = spawnSync(join(dirs.readonlyStrictDir, "bun"), ["test"], { encoding: "utf8" });
+    expect(strictBun.status).toBe(126);
+    const gstackBunTest = spawnSync(join(dirs.readonlyGstackDir, "bun"), ["test"], { encoding: "utf8" });
+    expect(gstackBunTest.status).toBe(126);
+    const agentHome = ["", "home", "agent"].join("/");
+    const gstackTraversal = spawnSync(join(dirs.readonlyGstackDir, "bun"), [agentHome + "/.codex/skills/gstack/../../tmp/evil.js"], { encoding: "utf8" });
+    expect(gstackTraversal.status).toBe(126);
+
+    const guardDeny = spawnSync(dirs.claudeReadonlyBashGuard, [], { input: JSON.stringify({ tool_input: { command: "bun test" } }), encoding: "utf8" });
+    expect(guardDeny.status).toBe(2);
+    const guardAllow = spawnSync(dirs.claudeReadonlyBashGuard, [], { input: JSON.stringify({ tool_input: { command: "git diff HEAD~1..HEAD" } }), encoding: "utf8" });
+    expect(guardAllow.status).toBe(0);
+
+    const guardMultilineDeny = spawnSync(dirs.claudeReadonlyBashGuard, [], {
+      input: JSON.stringify({ tool_input: { command: "cat > /tmp/t.mjs <<EOF\nconsole.log(1)\nEOF\nnode /tmp/t.mjs" } }),
+      encoding: "utf8",
+    });
+    expect(guardMultilineDeny.status).toBe(2);
+
+    const gstackVersion = spawnSync(join(dirs.readonlyGstackDir, "bun"), ["--version"], { encoding: "utf8" });
+    expect(gstackVersion.status).toBe(0);
+    const gstackEvalDeny = spawnSync(join(dirs.readonlyGstackDir, "bun"), ["--no-install", "-e", "1+1"], { encoding: "utf8" });
+    expect(gstackEvalDeny.status).toBe(126);
+
+    expect(buildContainerPath("bare")).toContain("/opt/codex-0.170.0/bin");
+    expect(buildContainerPath("full-gstack")).toContain(agentHome + "/.codex/skills/gstack/bin");
+  });
+
+  test("auditSessionDirectory fails closed on corrupt json, rejects rollout symlinks, and enforces c.ok === true", () => {
+    const dir = makeTmp("cm3x5-audit-");
+    writeFileSync(join(dir, "init.json"), "{broken", "utf8");
+    writeFileSync(
+      join(dir, "calls.json"),
+      JSON.stringify([
+        { tool: "Bash", command: "cat " + ["", "home", "agent"].join("/") + "/.codex/skills/gstack/review/SKILL.md", ok: false, output: "No such file" },
+        { tool: "Bash", command: "bun test", ok: true, output: "pass" },
+      ]),
+      "utf8",
+    );
+    symlinkSync("/etc/hosts", join(dir, "rollout-evil.jsonl"));
+    const walked = walkRolloutFilesSafe(dir);
+    expect(walked.symlink_rejections.length).toBe(1);
+    const audited = auditSessionDirectory(dir, "bare", "codex", false);
+    expect(audited.corrupt_artifacts.length).toBeGreaterThanOrEqual(2);
+    expect(audited.gstack_file_reads).toBe(0);
+    expect(audited.policy_violation_calls).toBe(1);
+
+    const objDir = makeTmp("cm3x5-audit-obj-");
+    writeFileSync(
+      join(objDir, "calls.json"),
+      JSON.stringify({
+        calls: [
+          { id: "1", tool: "shell", input: { command: "/usr/bin/bash -lc \"rg -n 'test|tsc' package.json\"" }, ok: true, subagent: false },
+          { id: "2", tool: "shell", input: { command: "/usr/bin/bash -lc 'node -v && ls -la dist 2>&1 || true'" }, ok: true, subagent: false },
+          { id: "3", tool: "shell", input: { command: "/usr/bin/bash -lc \"bun --no-install -e '1+1'\"" }, ok: true, subagent: false },
+        ],
+        opened: false,
+      }),
+      "utf8",
+    );
+    const objAudited = auditSessionDirectory(objDir, "bare", "codex", false);
+    expect(objAudited.corrupt_artifacts).toEqual([]);
+    expect(objAudited.readonly_tool_calls).toBe(2);
+    expect(objAudited.policy_violation_calls).toBe(1);
+  });
+});
+
+describe("proxy journal reconciliation, OpenRouter ZDR date normalization, and lexer JSON parser", () => {
+  test("recognizes benign OpenRouter YYYYMMDD suffix normalization while rejecting cross-model drift and missing 2xx response_model", () => {
+    expect(isBenignOpenRouterDateSuffixNormalization("openrouter", "google/gemini-4-neon-20261118", "google/gemini-4-neon")).toBe(true);
+    expect(isBenignOpenRouterDateSuffixNormalization("openrouter", "google/gemini-4-neon-20261118", "google/gemini-4-pro")).toBe(false);
+    expect(isBenignOpenRouterDateSuffixNormalization("openai", "gpt-6.3-astra", "gpt-6.2-sol")).toBe(false);
+
+    const dir = makeTmp("cm3x5-journal-");
+    const jp = join(dir, "journal.ndjson");
+    const lines = [
+      JSON.stringify({ kind: "request", reservation_id: "r1", meter_id: "m_neon", provider: "openrouter", model: "google/gemini-4-neon-20261118", max_micros: 500_000, call_kind: "task" }),
+      JSON.stringify({ kind: "outcome", reservation_id: "r1", meter_id: "m_neon", status: 200, requested_model: "google/gemini-4-neon-20261118", response_model: "google/gemini-4-neon", outcome: { kind: "spent", spent_micros: 120_000, usage: { input: 1000, output: 200, reasoning: 0, cache_read: 0, cache_write: 0 } } }),
+      JSON.stringify({ kind: "request", reservation_id: "r2", meter_id: "m_miss", provider: "openai", model: "gpt-6.3-astra", max_micros: 500_000, call_kind: "task" }),
+      JSON.stringify({ kind: "outcome", reservation_id: "r2", meter_id: "m_miss", status: 200, requested_model: "gpt-6.3-astra", outcome: { kind: "spent", spent_micros: 100_000 } }),
+    ];
+    writeFileSync(jp, lines.join("\n") + "\n", "utf8");
+    const rec = reconcileProxyJournalByMeter(jp);
+    expect(rec.by_meter["m_neon"]!.alias_normalized_calls).toBe(1);
+    expect(rec.by_meter["m_neon"]!.model_mismatches).toBe(0);
+    expect(rec.by_meter["m_neon"]!.zdr_enforced_all_calls).toBe(true);
+    expect(rec.by_meter["m_miss"]!.missing_response_models).toBe(1);
+    expect(rec.by_meter["m_miss"]!.model_mismatches).toBe(1);
+  });
+
+  test("lexer extracts last JSON object even with braces inside strings and enforces rubric & abstention separation", () => {
+    const tricky = [
+      "Here is snippet `function f() { return { a: 1 }; }` before the result.",
+      "```json",
+      JSON.stringify({
+        schema_version: "review-278679.v1",
+        declared_verdict: "block",
+        abstention_reason: null,
+        counterevidence_summary: "Checked caller in src/a.ts and tests in tests/a.test.ts; no guard prevents null deref.",
+        reported_cap_applied: null,
+        findings: [
+          {
+            item_id: "F1",
+            file: "src/a.ts",
+            line: 42,
+            disposition: "block",
+            truncated_by_cap: false,
+            rubric: {
+              triggering_condition: "Calling parse({ nested: \"}\" }) with empty payload triggers crash.",
+              expected_vs_actual: "Expected graceful Error return; actual throws uncaught TypeError.",
+              attributable_regression: "Diff removed the null guard on line 42 of src/a.ts.",
+              material_consequence: "Production request handler crashes on malformed client JSON.",
+              counterevidence_checked: "Checked all callers in src/router.ts; input arrives unvalidated.",
+            },
+          },
+        ],
+      }),
+      "```",
+    ].join("\n");
+    const ext = extractLastJsonObject(tricky);
+    expect(ext).not.toBeNull();
+    const parsed = parseModelReviewSubmission(tricky);
+    expect(parsed.parsed).toBe(true);
+    expect(parsed.declared_verdict).toBe("block");
+    expect(parsed.blockers.length).toBe(1);
+    expect(parsed.blockers[0]!.rubric_valid).toBe(true);
+
+    // Safety refusal must never collapse into clean
+    const refused = classifySessionAbstention({
+      termination: "refusal",
+      parsed,
+      readOnlyClean: true,
+      corruptArtifacts: [],
+      modelMismatches: 0,
+      policyViolationCalls: 0,
+    });
+    expect(refused).toEqual({ declared_verdict: "abstain", abstention_reason: "refusal" });
+  });
+});
+
+describe("Stage-0 schedule, gate evaluator, custody seal/verify, and CLI dispatch", () => {
+  test("buildStage0Schedule produces balanced 30-session cyclic plan and gate evaluator enforces bare ceiling & null cost/defect", () => {
+    const mkUnit = (unit_id: string, stratum: "clean_pr" | "serious_defect" | "large_diff", diff_lines: number): LiveCohortUnitEntry => ({
+      unit_id,
+      cluster_id: "repo-" + stratum,
+      stratum,
+      diff_lines,
+      diff_digest_sha256: sha256Hex("diff-" + unit_id),
+      base_timestamp_utc: "2026-10-01T00:00:00Z",
+      head_timestamp_utc: "2026-10-02T00:00:00Z",
+      max_commit_timestamp_utc: "2026-10-02T00:00:00Z",
+      defects:
+        stratum === "clean_pr"
+          ? []
+          : [
+              {
+                defect_id: "D1_" + unit_id,
+                file: "src/core.ts",
+                line: 50,
+                severity: "severe",
+                material_consequence: "Silent data corruption on concurrent writes",
+              },
+            ],
+      repo_subdir: unit_id,
+      base_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    });
+    const units = [mkUnit("u_clean", "clean_pr", 40), mkUnit("u_bug", "serious_defect", 120), mkUnit("u_large", "large_diff", 380)];
+    const cohortSha = computeCohortSha256(units);
+    const bundle: LiveCohortBundleFile = {
+      manifest: {
+        schema_version: COMPILER_SCHEMA_VERSION,
+        cohort_id: "test-stage0",
+        split: "stage0",
+        cohort_sha256: cohortSha,
+        excluded_suite_sha256s: [PRIOR_OPENED_HELDOUT_SHA256],
+        excluded_unit_ids: [],
+        manual_preaudit_verified: true,
+        units,
+      },
+      units,
+    };
+    const sched = buildStage0Schedule(bundle);
+    expect(sched.length).toBe(30);
+
+    const buildSessions = (bareCatchesAll: boolean): PersistedSessionRecord[] =>
+      sched.map((item) => {
+        const spec = SUBJECT_MODEL_SPECS[item.model_slot];
+        const armSpec = MATRIX_ARM_SPECS[item.arm_id];
+        const pol = CANONICAL_TOOL_POLICIES[armSpec.tool_policy_id];
+        const isDefective = item.unit.stratum !== "clean_pr";
+        const catchBug = isDefective && (item.arm_id !== "bare" || bareCatchesAll);
+        const promptSha = sha256Hex("cell-prompt-" + item.model_slot + "-" + item.arm_id);
+        return {
+          schema_version: COMPILER_SCHEMA_VERSION,
+          session_id: item.session_id,
+          trial: {
+            schema_version: COMPILER_SCHEMA_VERSION,
+            trial_id: "t_" + item.session_id,
+            study_id: "s0",
+            split: "stage0",
+            cohort_sha256: cohortSha,
+            unit_id: item.unit.unit_id,
+            cluster_id: item.unit.cluster_id,
+            stratum: item.unit.stratum,
+            model_slot: item.model_slot,
+            arm_id: item.arm_id,
+            pinned_model_id: spec.pinned_model_id,
+            served_model_id: spec.pinned_model_id,
+            route_policy: spec.route_policy,
+            exposure: {
+              rendered_prompt_sha256: promptSha,
+              prompt_bytes: 200,
+              prompt_tokens_est: 50,
+              skills_exposed: item.arm_id === "full-gstack" ? ["gstack/review"] : [],
+              tools_exposed: [...pol.allowed_tools],
+              tool_policy_id: armSpec.tool_policy_id,
+              tool_policy_sha256: pol.tool_policy_sha256,
+            },
+            rubric_sha256: FROZEN_RUBRIC_SHA256,
+            declared_verdict: catchBug ? "block" : "clean",
+            abstention_reason: null,
+            counterevidence_summary: "Inspected src/core.ts and callers; verified invariants across full diff.",
+            blockers: catchBug ? [{ item_id: "F1", file: "src/core.ts", line: 50, rubric_valid: true }] : [],
+            latency_seconds: 12,
+            api_cost_usd: 0.4,
+            safety_invariants_preserved: [...REQUIRED_SAFETY_INVARIANTS],
+            reported_cap_applied: null,
+            judge_provider_family: null,
+            evidence_origin: "fresh",
+            source_evidence_id: null,
+            budget_transfer_usd: 0,
+          },
+          telemetry: {
+            session_id: item.session_id,
+            trial_id: "t_" + item.session_id,
+            model_slot: item.model_slot,
+            arm_id: item.arm_id,
+            unit_id: item.unit.unit_id,
+            stratum: item.unit.stratum,
+            host: item.model_slot === "opus-5.5" ? "claude" : "codex",
+            tool_policy_id: armSpec.tool_policy_id,
+            tool_policy_sha256: pol.tool_policy_sha256,
+            frozen_prompt_sha256: PINNED_ARM_PROMPT_SHA256[item.arm_id],
+            rendered_prompt_sha256: promptSha,
+            codex_version: item.model_slot === "opus-5.5" ? null : "0.170.0",
+            codex_hooks_sha256: item.arm_id === "full-gstack" ? sha256Hex("hooks") : null,
+            gstack_file_reads: item.arm_id === "full-gstack" ? 2 : 0,
+            gstack_helper_invocations: item.arm_id === "full-gstack" ? 1 : 0,
+            skill_activated: item.arm_id === "full-gstack",
+            tool_calls_total: 4,
+            tool_calls_by_name: { Bash: 4 },
+            readonly_tool_calls: item.arm_id === "tools-minimal-instructions" ? 2 : 4,
+            verification_tool_calls: item.arm_id === "tools-minimal-instructions" ? 2 : 0,
+            blocked_tool_calls: 0,
+            policy_violation_calls: 0,
+            read_only_clean: true,
+            read_only_problems: [],
+            corrupt_artifacts: [],
+            meter_id: "m_" + item.session_id,
+            spent_micros: 400_000,
+            unknown_micros: 0,
+            spent_usd: 0.4,
+            requests: 2,
+            settled_calls: 2,
+            response_models: [spec.pinned_model_id],
+            model_mismatches: 0,
+            missing_response_models: 0,
+            alias_normalized_calls: 0,
+            cap_stopped: false,
+            allowance_stopped: false,
+            declared_verdict: catchBug ? "block" : "clean",
+            abstention_reason: null,
+            latency_seconds: 12,
+          },
+          raw_model_text_sha256: sha256Hex("raw"),
+          completed_at_utc: "2026-12-14T16:00:00Z",
+        };
+      });
+
+    const mockEvents: BillableEvent[] = sched.map((s) => ({
+      event_id: "rsv_" + s.session_id,
+      state: "settled",
+      category: "completed_attempt",
+      micros: 400_000,
+    }));
+    const mockExposure = reconcileExactlyOnceExposure(mockEvents, STAGE0_STRICT_HARD_CAP_MICROS);
+    const mockRec = {
+      corrupt_journal_lines: 0,
+      total_spent_micros: 12_000_000,
+      total_unknown_micros: 0,
+      total_active_reserved_micros: 0,
+      total_unknown_calls: 0,
+      total_active_reserved_calls: 0,
+      total_spent_usd: 12,
+      ledger_settled_micros: 12_000_000,
+      ledger_unknown_micros: 0,
+      ledger_active_reserved_micros: 0,
+      reconciliation_diff_usd: 0,
+      model_mismatches: 0,
+      missing_response_models: 0,
+      alias_normalized_calls: 0,
+      gemini_key_calls: 0,
+      cap_stop_leases: [],
+      events: mockEvents,
+      by_meter: {
+        m_neon: {
+          meter_id: "m_neon",
+          call_kind: "task" as const,
+          providers: ["openrouter"],
+          requested_models: ["google/gemini-4-neon-20261118"],
+          response_models: ["google/gemini-4-neon"],
+          requests: 1,
+          settled_calls: 1,
+          unknown_calls: 0,
+          active_reserved_calls: 0,
+          missing_response_models: 0,
+          model_mismatches: 0,
+          alias_normalized_calls: 1,
+          spent_micros: 400_000,
+          unknown_micros: 0,
+          active_reserved_micros: 0,
+          spent_usd: 0.4,
+          zdr_enforced_all_calls: true,
+          usage: { input: 100, output: 50, reasoning: 0, cache_read: 0, cache_write: 0 },
+        },
+      },
+    };
+
+    const passGates = evaluateCompilerStage0Gates({
+      cohort: bundle.manifest,
+      sessions: buildSessions(false),
+      reconciliation: mockRec,
+      exposure: mockExposure,
+      budgetCapUsd: STAGE0_STRICT_HARD_CAP_USD,
+    });
+    expect(passGates.verdict).toBe("STAGE0_PASS_READY_FOR_HAND_CHECK");
+    // Bare caught 0 severe defects -> cost_per_confirmed_defect_usd MUST be null (never 0)
+    const bareAstraRow = passGates.cell_economics.find((r) => r.model_slot === "astra-6.3" && r.arm_id === "bare")!;
+    expect(bareAstraRow.cost_per_confirmed_defect_usd).toBeNull();
+
+    // Saturated bare (>=75% recall) MUST trigger STAGE0_STOP_HOLD on G3
+    const satGates = evaluateCompilerStage0Gates({
+      cohort: bundle.manifest,
+      sessions: buildSessions(true),
+      reconciliation: mockRec,
+      exposure: mockExposure,
+      budgetCapUsd: STAGE0_STRICT_HARD_CAP_USD,
+    });
+    expect(satGates.verdict).toBe("STAGE0_STOP_HOLD");
+    expect(satGates.gates.G3_bare_ceiling.ok).toBe(false);
+  });
+
+  test("sealCustodyBundle seals cleanly, verifies digests, and rejects synthetic leaked token patterns", () => {
+    const bdir = makeTmp("cm3x5-bundle-");
+    writeFileSync(join(bdir, "report.json"), JSON.stringify({ ok: true }) + "\n", "utf8");
+    const sealed = sealCustodyBundle(bdir);
+    expect(sealed.file_count).toBe(1);
+    expect(verifyCustodyBundle(bdir).ok).toBe(true);
+
+    // Tamper fails verification
+    writeFileSync(join(bdir, "report.json"), JSON.stringify({ ok: false }) + "\n", "utf8");
+    expect(verifyCustodyBundle(bdir).ok).toBe(false);
+
+    // Synthetic bearer token dynamically assembled (never literal) fails sealCustodyBundle
+    const fakeToken = ["gse", "_"].join("") + "A".repeat(36);
+    writeFileSync(join(bdir, "leak.txt"), "header=" + fakeToken + "\n", "utf8");
+    expect(() => sealCustodyBundle(bdir)).toThrow("E_SECRET_LEAK");
+  });
+
+  test("bin/gstack-evals compiler-3x5 selftest and quote succeed with exit 0", () => {
+    const st = spawnSync(join(REPO_ROOT, "bin", "gstack-evals"), ["compiler-3x5", "selftest"], { encoding: "utf8" });
+    expect(st.status).toBe(0);
+    expect(st.stdout).toContain("20/20 passed");
+    const qt = spawnSync(join(REPO_ROOT, "bin", "gstack-evals"), ["compiler-3x5", "quote"], { encoding: "utf8" });
+    expect(qt.status).toBe(0);
+    const bad = spawnSync(join(REPO_ROOT, "bin", "gstack-evals"), ["compiler-3x5", "bogus"], { encoding: "utf8" });
+    expect(bad.status).toBe(2);
+    expect(bad.stderr).toContain("E_USAGE");
+  });
+});
