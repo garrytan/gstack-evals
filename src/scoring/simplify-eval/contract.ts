@@ -583,6 +583,43 @@ export function validateCandidateManifest(
       message: "budget_transfer_usd must be strictly 0 (zero budget borrowing from other studies)",
     });
   }
+  const hasRecomputableFields =
+    typeof m.candidate_id === "string" &&
+    typeof m.bound_contract_sha256 === "string" &&
+    isPlainRecord(m.prompt_sha256s) &&
+    Object.values(m.prompt_sha256s).every((v) => typeof v === "string") &&
+    Array.isArray(m.roles) &&
+    m.roles.every((r) => typeof r === "string") &&
+    Array.isArray(m.supported_languages) &&
+    m.supported_languages.every((l) => typeof l === "string");
+  if (hasRecomputableFields && typeof m.revision_sha256 === "string" && SHA256_HEX_RE.test(m.revision_sha256)) {
+    const recomputedRevision = computeCandidateRevisionSha256({
+      candidate_id: m.candidate_id as string,
+      bound_contract_sha256: m.bound_contract_sha256 as string,
+      prompt_sha256s: m.prompt_sha256s as Record<string, string>,
+      roles: m.roles as string[],
+      supported_languages: m.supported_languages as string[],
+    });
+    if (m.revision_sha256 !== recomputedRevision) {
+      issues.push({
+        code: "REVISION_SHA_CONTENT_MISMATCH",
+        field: "revision_sha256",
+        message:
+          "revision_sha256 does not match canonical SHA-256 recomputed from candidate_id, bound_contract_sha256, prompt_sha256s, roles, and supported_languages",
+      });
+    }
+    if (
+      expectedRevisionSha256 !== undefined &&
+      m.revision_sha256 === expectedRevisionSha256 &&
+      recomputedRevision !== expectedRevisionSha256
+    ) {
+      issues.push({
+        code: "REVISION_SHA_TAMPERED",
+        field: "revision_sha256",
+        message: "recomputed candidate revision_sha256 does not match pinned candidate revision digest",
+      });
+    }
+  }
   return { ok: issues.length === 0, issues };
 }
 

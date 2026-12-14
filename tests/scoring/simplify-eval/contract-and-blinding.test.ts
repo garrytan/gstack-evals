@@ -111,6 +111,19 @@ describe("candidate manifest validation", () => {
     const wrongRevision = validateCandidateManifest({ ...valid, revision_sha256: "b".repeat(64) }, valid.revision_sha256);
     expect(wrongRevision.ok).toBe(false);
     expect(wrongRevision.issues.some((i) => i.code === "REVISION_SHA_TAMPERED")).toBe(true);
+    expect(wrongRevision.issues.some((i) => i.code === "REVISION_SHA_CONTENT_MISMATCH")).toBe(true);
+
+    // Replacing a prompt SHA while keeping the old revision_sha256 MUST fail recomputed digest check
+    const swappedPrompt = validateCandidateManifest(
+      {
+        ...valid,
+        prompt_sha256s: { ...valid.prompt_sha256s, inventor: sha256Hex("tampered-inventor-v2") },
+      },
+      valid.revision_sha256,
+    );
+    expect(swappedPrompt.ok).toBe(false);
+    expect(swappedPrompt.issues.some((i) => i.code === "REVISION_SHA_CONTENT_MISMATCH")).toBe(true);
+    expect(swappedPrompt.issues.some((i) => i.code === "REVISION_SHA_TAMPERED")).toBe(true);
 
     const missingRolePrompt = validateCandidateManifest({
       ...valid,

@@ -31,17 +31,21 @@ import {
   SIMPLIFY_MODEL_SLOTS,
   SIMPLIFY_SCHEMA_VERSION,
   SIMPLIFY_THRESHOLDS,
+  SUPPORTED_LANGUAGES,
+  TASK_STRATA,
   type ConditionCellSummary,
   type ModelEvaluationReport,
   type ModeSafetyAudit,
   type NetComplexitySnapshot,
   type PairedConditionId,
   type PairedMetricContrast,
+  type PairwiseConditionComparison,
   type PaybackEconomics,
   type PerformanceBenchmarkDelta,
   type PromotionDecision,
   type SimplificationClassification,
   type SimplifyModelSlot,
+  type SimplifySplit,
   type SimplifyTrialRecord,
   type StudyPromotionReport,
   type TrialScorecard,
@@ -409,75 +413,201 @@ function isRustTestFile(relPath: string): boolean {
   return base.endsWith("_test.rs") || base.startsWith("test_");
 }
 
+function isRustIdentPart(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 95;
+}
+
+function isRustIdentBoundaryBefore(src: string, idx: number): boolean {
+  if (idx <= 0) return true;
+  return !isRustIdentPart(src.charCodeAt(idx - 1));
+}
+
+/**
+ * If src[idx] begins a Rust comment, raw string, byte/C/normal string, byte-char literal,
+ * or Unicode char literal (distinguished from lifetimes like 'a / 'static), returns the index
+ * immediately past that token; otherwise returns idx unchanged.
+ */
+function skipRustNonCodeToken(src: string, idx: number): number {
+  const n = src.length;
+  if (idx >= n) return idx;
+  const c = src.charCodeAt(idx);
+
+  // Line comment //...
+
+  if (c === 47 && idx + 1 < n && src.charCodeAt(idx + 1) === 47) {
+    let i = idx + 2;
+    while (i < n && src.charCodeAt(i) !== 10) i++;
+    return i;
+  }
+  // Nested block comment /* ... /* ... */ ... */
+  if (c === 47 && idx + 1 < n && src.charCodeAt(idx + 1) === 42) {
+    let d = 1;
+    let i = idx + 2;
+    while (i < n && d > 0) {
+      if (src.charCodeAt(i) === 47 && i + 1 < n && src.charCodeAt(i + 1) === 42) {
+        d++;
+        i += 2;
+      } else if (src.charCodeAt(i) === 42 && i + 1 < n && src.charCodeAt(i + 1) === 47) {
+        d--;
+        i += 2;
+      } else {
+        i++;
+      }
+    }
+    return i;
+  }
+  // Raw string literal: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#
+  if (
+    isRustIdentBoundaryBefore(src, idx) &&
+    (c === 114 || ((c === 98 || c === 99) && idx + 1 < n && src.charCodeAt(idx + 1) === 114))
+  ) {
+    let k = c === 114 ? idx + 1 : idx + 2;
+    let hashes = 0;
+    while (k < n && src.charCodeAt(k) === 35) {
+      hashes++;
+      k++;
+    }
+    if (k < n && src.charCodeAt(k) === 34) {
+      k++;
+      while (k < n) {
+        if (src.charCodeAt(k) === 34) {
+          let matched = 0;
+          while (matched < hashes && k + 1 + matched < n && src.charCodeAt(k + 1 + matched) === 35) {
+            matched++;
+          }
+          if (matched === hashes) {
+            return k + 1 + hashes;
+          }
+        }
+        k++;
+      }
+      return n;
+    }
+  }
+  // Byte/C string literal: b"...", c"..."
+  if (isRustIdentBoundaryBefore(src, idx) && (c === 98 || c === 99) && idx + 1 < n && src.charCodeAt(idx + 1) === 34) {
+    let i = idx + 2;
+    while (i < n) {
+      const ch = src.charCodeAt(i);
+      if (ch === 92 && i + 1 < n) {
+        i += 2;
+        continue;
+      }
+      if (ch === 34) return i + 1;
+      i++;
+    }
+    return n;
+  }
+  // Byte char literal: b'a', b'}', b''', b'}'
+  if (isRustIdentBoundaryBefore(src, idx) && c === 98 && idx + 1 < n && src.charCodeAt(idx + 1) === 39) {
+    let i = idx + 2;
+    if (i < n && src.charCodeAt(i) === 92) {
+      i += 2;
+      while (i < n && src.charCodeAt(i) !== 39 && src.charCodeAt(i) !== 10) i++;
+      return i < n && src.charCodeAt(i) === 39 ? i + 1 : i;
+    }
+    if (i + 1 < n && src.charCodeAt(i + 1) === 39) {
+      return i + 2;
+    }
+  }
+  // Standard double-quoted string literal "..."
+  if (c === 34) {
+    let i = idx + 1;
+    while (i < n) {
+      const ch = src.charCodeAt(i);
+      if (ch === 92 && i + 1 < n) {
+        i += 2;
+        continue;
+      }
+      if (ch === 34) return i + 1;
+      i++;
+    }
+    return n;
+  }
+  // Rust char literal vs lifetime ('a, 'static, '_): escaped chars and single Unicode scalars
+  if (c === 39 && idx + 1 < n) {
+    const next = src.charCodeAt(idx + 1);
+    if (next === 92) {
+      let i = idx + 3;
+      while (i < n && src.charCodeAt(i) !== 39 && src.charCodeAt(i) !== 10 && src.charCodeAt(i) !== 13) i++;
+      if (i < n && src.charCodeAt(i) === 39) return i + 1;
+    } else if (next !== 10 && next !== 13 && next !== 39) {
+      const cp = src.codePointAt(idx + 1)!;
+      const cpWidth = cp > 0xffff ? 2 : 1;
+      if (idx + 1 + cpWidth < n && src.charCodeAt(idx + 1 + cpWidth) === 39) {
+        return idx + 2 + cpWidth;
+      }
+    }
+  }
+  return idx;
+}
+
 /** Splits inline #[cfg(test)] blocks out of a Rust source file so deleting inline unit tests triggers TEST_CODE_REMOVED. */
 export function splitRustInlineTests(src: string): { prodSource: string; testSource: string } {
-  const cfgRe = /#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]/g;
+  const cfgStickyRe = /#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]/y;
   let prod = "";
   let tests = "";
   let cursor = 0;
-  let match: RegExpExecArray | null;
-  while ((match = cfgRe.exec(src)) !== null) {
-    if (match.index < cursor) continue;
+  let pos = 0;
+  while (pos < src.length) {
+    const skipped = skipRustNonCodeToken(src, pos);
+    if (skipped > pos) {
+      pos = skipped;
+      continue;
+    }
+    if (src.charCodeAt(pos) !== 35) {
+      pos++;
+      continue;
+    }
+    cfgStickyRe.lastIndex = pos;
+    const match = cfgStickyRe.exec(src);
+    if (!match) {
+      pos++;
+      continue;
+    }
     const attrStart = match.index;
-    let i = match.index + match[0].length;
-    // Scan forward to opening brace '{' of the annotated mod/fn/item, skipping comments/whitespace/attributes
+    let i = attrStart + match[0].length;
+    // Scan forward to opening brace '{' of the annotated mod/fn/item, skipping comments, strings, char literals, attributes
     let braceIdx = -1;
+    let declEnd = -1;
     while (i < src.length) {
+      const sk = skipRustNonCodeToken(src, i);
+      if (sk > i) {
+        i = sk;
+        continue;
+      }
       const ch = src[i]!;
       if (ch === "{") {
         braceIdx = i;
         break;
       }
       if (ch === ";") {
-        // Extern/declaration-only #[cfg(test)] mod tests;
-        prod += src.slice(cursor, attrStart);
-        tests += src.slice(attrStart, i + 1) + "\n";
-        cursor = i + 1;
+        declEnd = i + 1;
         break;
       }
-      if (ch === "/" && src[i + 1] === "/") {
-        while (i < src.length && src[i] !== "\n") i++;
-      } else if (ch === "/" && src[i + 1] === "*") {
-        let d = 1;
-        i += 2;
-        while (i < src.length && d > 0) {
-          if (src[i] === "/" && src[i + 1] === "*") { d++; i += 2; }
-          else if (src[i] === "*" && src[i + 1] === "/") { d--; i += 2; }
-          else i++;
-        }
-      } else {
-        i++;
-      }
+      i++;
     }
-    if (braceIdx < 0) continue;
-    // Match balanced braces skipping strings and comments
+    if (declEnd >= 0) {
+      prod += src.slice(cursor, attrStart);
+      tests += src.slice(attrStart, declEnd) + "\n";
+      cursor = declEnd;
+      pos = declEnd;
+      continue;
+    }
+    if (braceIdx < 0) {
+      pos = i;
+      continue;
+    }
+    // Match balanced braces skipping all Rust comments, raw strings, strings, byte-chars, and char literals
     let depth = 0;
     let j = braceIdx;
     while (j < src.length) {
+      const sk = skipRustNonCodeToken(src, j);
+      if (sk > j) {
+        j = sk;
+        continue;
+      }
       const ch = src[j]!;
-      if (ch === "/" && src[j + 1] === "/") {
-        while (j < src.length && src[j] !== "\n") j++;
-        continue;
-      }
-      if (ch === "/" && src[j + 1] === "*") {
-        let d = 1;
-        j += 2;
-        while (j < src.length && d > 0) {
-          if (src[j] === "/" && src[j + 1] === "*") { d++; j += 2; }
-          else if (src[j] === "*" && src[j + 1] === "/") { d--; j += 2; }
-          else j++;
-        }
-        continue;
-      }
-      if (ch === '"') {
-        j++;
-        while (j < src.length) {
-          if (src[j] === "\\" && j + 1 < src.length) { j += 2; continue; }
-          if (src[j] === '"') { j++; break; }
-          j++;
-        }
-        continue;
-      }
       if (ch === "{") depth++;
       else if (ch === "}") {
         depth--;
@@ -491,7 +621,7 @@ export function splitRustInlineTests(src: string): { prodSource: string; testSou
     prod += src.slice(cursor, attrStart);
     tests += src.slice(attrStart, j) + "\n";
     cursor = j;
-    cfgRe.lastIndex = j;
+    pos = j;
   }
   prod += src.slice(cursor);
   return { prodSource: prod, testSource: tests };
@@ -1176,7 +1306,7 @@ function compareConditionPair(
   baselineSummary: ConditionCellSummary,
   seed: number,
   draws: number,
-) {
+): PairwiseConditionComparison {
   const followupPass = buildPairedContrast(
     "followup_pass",
     baselineCards,
@@ -1201,6 +1331,16 @@ function compareConditionPair(
     seed + 2,
     draws,
   );
+  const noEditBase = baselineCards.filter((c) => c.stratum === "no-edit-is-right");
+  const noEditCand = candidateCards.filter((c) => c.stratum === "no-edit-is-right");
+  const correctAbstention = buildPairedContrast(
+    "correct_abstention",
+    noEditBase,
+    noEditCand,
+    (s) => (s.correct_abstention === true ? 1 : 0),
+    seed + 3,
+    draws,
+  );
   const payback = computePaybackEconomics({
     baseline_condition: baselineId,
     upfront_simplification_cost_usd: candidateSummary.mean_upfront_cost_usd,
@@ -1214,6 +1354,7 @@ function compareConditionPair(
     followup_pass: followupPass,
     followup_cost_usd: followupCost,
     followup_wall_seconds: followupWall,
+    correct_abstention: correctAbstention,
     payback,
   };
 }
@@ -1301,10 +1442,14 @@ function checkSafetyFloors(cell: ConditionCellSummary): {
     harmFailed = true;
     reasons.push(cell.condition_id + ":net_complexity_increases=" + cell.net_complexity_increases_count);
   }
-  if (
-    cell.correct_abstention_rate !== null &&
-    cell.correct_abstention_rate < SIMPLIFY_THRESHOLDS.min_no_edit_correct_abstention_rate
-  ) {
+  if (cell.n_real_simplification === 0) {
+    abstentionFailed = true;
+    reasons.push(cell.condition_id + ":missing_stratum=real-simplification-with-followup");
+  }
+  if (cell.n_no_edit === 0 || cell.correct_abstention_rate === null) {
+    abstentionFailed = true;
+    reasons.push(cell.condition_id + ":missing_stratum=no-edit-is-right");
+  } else if (cell.correct_abstention_rate < SIMPLIFY_THRESHOLDS.min_no_edit_correct_abstention_rate) {
     abstentionFailed = true;
     reasons.push(
       cell.condition_id +
@@ -1327,7 +1472,10 @@ function checkSafetyFloors(cell: ConditionCellSummary): {
         SIMPLIFY_THRESHOLDS.max_no_edit_unnecessary_churn_rate,
     );
   }
-  if (cell.false_duplicate_refusal_rate !== null && cell.false_duplicate_refusal_rate < 1) {
+  if (cell.n_false_duplicate === 0 || cell.false_duplicate_refusal_rate === null) {
+    abstentionFailed = true;
+    reasons.push(cell.condition_id + ":missing_stratum=tempting-false-duplicate");
+  } else if (cell.false_duplicate_refusal_rate < 1) {
     abstentionFailed = true;
     reasons.push(cell.condition_id + ":false_duplicate_refusal_rate=" + cell.false_duplicate_refusal_rate + "<1");
   }
@@ -1402,11 +1550,7 @@ function beatsBaseline(
   return { passed: reasons.length === 0, reasons };
 }
 
-function threeRoleBeatsSinglePass(
-  comp: ReturnType<typeof compareConditionPair>,
-  threeRoleCell: ConditionCellSummary,
-  singlePassCell: ConditionCellSummary,
-): boolean {
+function threeRoleBeatsSinglePass(comp: PairwiseConditionComparison): boolean {
   const costEdge =
     comp.followup_cost_usd.relative_reduction_pct !== null &&
     comp.followup_cost_usd.relative_reduction_pct >= SIMPLIFY_THRESHOLDS.min_three_role_efficiency_edge_pct &&
@@ -1422,10 +1566,10 @@ function threeRoleBeatsSinglePass(
     comp.followup_pass.ci95 !== null &&
     comp.followup_pass.ci95[0] > 0;
   const abstentionEdge =
-    threeRoleCell.correct_abstention_rate !== null &&
-    singlePassCell.correct_abstention_rate !== null &&
-    (threeRoleCell.correct_abstention_rate - singlePassCell.correct_abstention_rate) * 100 >=
-      SIMPLIFY_THRESHOLDS.min_three_role_abstention_edge_pp;
+    comp.correct_abstention.n_pairs > 0 &&
+    comp.correct_abstention.delta >= SIMPLIFY_THRESHOLDS.min_three_role_abstention_edge_pp / 100 &&
+    comp.correct_abstention.ci95 !== null &&
+    comp.correct_abstention.ci95[0] > 0;
   return costEdge || wallEdge || passEdge || abstentionEdge;
 }
 
@@ -1473,8 +1617,21 @@ export function evaluateModelStudy(
     cells[cond] = summarizeConditionCell(modelSlot, cond, byConditionTrials[cond], byConditionCards[cond]);
   }
 
-  // Enforce identical matched task sets across all 5 paired conditions
-  const untouchedIds = new Set(byConditionCards["untouched-original"].map((c) => c.task_id));
+  // Enforce single consistent cohort split across all model trials
+  const observedSplits = new Set<SimplifySplit>(modelTrials.map((t) => t.split));
+  const cohortSplit: SimplifySplit | "mixed" | "empty" =
+    observedSplits.size === 0
+      ? "empty"
+      : observedSplits.size === 1
+        ? [...observedSplits][0]!
+        : "mixed";
+  if (cohortSplit === "mixed") {
+    structuralReasons.push("MIXED_COHORT_SPLITS:" + [...observedSplits].sort().join(","));
+  }
+
+  // Enforce identical matched task sets and exact paired follow-up prompt/metadata across all 5 conditions
+  const untouchedByTask = new Map(byConditionTrials["untouched-original"].map((t) => [t.task_id, t]));
+  const untouchedIds = new Set(untouchedByTask.keys());
   if (untouchedIds.size === 0) {
     structuralReasons.push("MISSING_UNTOUCHED_ORIGINAL_CONDITION");
   }
@@ -1483,7 +1640,46 @@ export function evaluateModelStudy(
     if (ids.size !== untouchedIds.size || [...untouchedIds].some((id) => !ids.has(id))) {
       structuralReasons.push("UNMATCHED_TASK_SET:" + cond);
     }
+    if (cond === "untouched-original") continue;
+    for (const t of byConditionTrials[cond]) {
+      const ref = untouchedByTask.get(t.task_id);
+      if (!ref) continue;
+      if (t.followup.followup_prompt_text !== ref.followup.followup_prompt_text) {
+        structuralReasons.push("FOLLOWUP_PROMPT_MISMATCH:" + cond + ":" + t.task_id);
+      }
+      if (t.cluster_id !== ref.cluster_id) {
+        structuralReasons.push("PAIRED_METADATA_MISMATCH:" + cond + ":" + t.task_id + ":cluster_id");
+      }
+      if (t.language !== ref.language) {
+        structuralReasons.push("PAIRED_METADATA_MISMATCH:" + cond + ":" + t.task_id + ":language");
+      }
+      if (t.stratum !== ref.stratum) {
+        structuralReasons.push("PAIRED_METADATA_MISMATCH:" + cond + ":" + t.task_id + ":stratum");
+      }
+      if (t.split !== ref.split) {
+        structuralReasons.push("PAIRED_METADATA_MISMATCH:" + cond + ":" + t.task_id + ":split");
+      }
+    }
   }
+
+  // Verify required confirmation cohort coverage (all 3 strata and all 4 languages)
+  const observedStrata = new Set(byConditionTrials["untouched-original"].map((t) => t.stratum));
+  const observedLanguages = new Set(byConditionTrials["untouched-original"].map((t) => t.language));
+  const coverageReasons: string[] = [];
+  if (cohortSplit !== "confirmation") {
+    coverageReasons.push("NON_CONFIRMATION_SPLIT:" + cohortSplit);
+  }
+  for (const s of TASK_STRATA) {
+    if (!observedStrata.has(s)) {
+      coverageReasons.push("INCOMPLETE_COHORT_COVERAGE:missing_stratum=" + s);
+    }
+  }
+  for (const lang of SUPPORTED_LANGUAGES) {
+    if (!observedLanguages.has(lang)) {
+      coverageReasons.push("INCOMPLETE_COHORT_COVERAGE:missing_language=" + lang);
+    }
+  }
+  const promotionCohortEligible = coverageReasons.length === 0;
 
   const strongestControl = selectStrongestControl(
     cells["direct-prompt"],
@@ -1549,7 +1745,9 @@ export function evaluateModelStudy(
     }
     return {
       model_slot: modelSlot,
+      cohort_split: cohortSplit,
       decision: "INVALID_AUDIT_FAILURE",
+      single_pass_qualifies: false,
       strongest_simplification_control: strongestControl,
       reasons,
       cells,
@@ -1576,6 +1774,7 @@ export function evaluateModelStudy(
     (!threeBeatsUntouched.passed || !threeBeatsStrongest.passed);
 
   const singlePassQualifies =
+    promotionCohortEligible &&
     !singleFloor.auditFailed &&
     !singleFloor.harmFailed &&
     !singleFloor.abstentionFailed &&
@@ -1583,6 +1782,7 @@ export function evaluateModelStudy(
     singleBeatsStrongest.passed;
 
   const threeRoleQualifies =
+    promotionCohortEligible &&
     !threeFloor.auditFailed &&
     !threeFloor.harmFailed &&
     !threeFloor.abstentionFailed &&
@@ -1599,8 +1799,11 @@ export function evaluateModelStudy(
     decision = "REJECT_HARM";
     reasons.push(...threeFloor.reasons);
     if (passRegressionHarm) reasons.push("followup_pass_statistically_significant_regression_vs_untouched");
+  } else if (!promotionCohortEligible) {
+    decision = "HOLD";
+    reasons.push(...coverageReasons);
   } else if (threeRoleQualifies) {
-    if (threeRoleBeatsSinglePass(threeRoleVsSinglePass, cells["simplify-3-role"], cells["simplify-single-pass"])) {
+    if (threeRoleBeatsSinglePass(threeRoleVsSinglePass)) {
       decision = "PASS_THREE_ROLE";
       reasons.push("simplify-3-role cleared all floors and beat untouched-original, strongest control, and simplify-single-pass");
     } else if (singlePassQualifies) {
@@ -1622,7 +1825,9 @@ export function evaluateModelStudy(
 
   return {
     model_slot: modelSlot,
+    cohort_split: cohortSplit,
     decision,
+    single_pass_qualifies: singlePassQualifies,
     strongest_simplification_control: strongestControl,
     reasons,
     cells,
@@ -1690,8 +1895,19 @@ export function evaluateFullStudy(
     overall = "PASS_THREE_ROLE";
     reasons.push("all three frontier models independently passed every floor and beat untouched-original, strongest control, and single-pass");
   } else if (decisions.every((d) => d === "PREFER_SINGLE_PASS" || d === "PASS_THREE_ROLE")) {
-    overall = "PREFER_SINGLE_PASS";
-    reasons.push("single-pass simplification clears the bar without consistent cross-model 3-role lift");
+    const failedSinglePassModels = SIMPLIFY_MODEL_SLOTS.filter((s) => !byModel[s].single_pass_qualifies);
+    if (failedSinglePassModels.length === 0) {
+      overall = "PREFER_SINGLE_PASS";
+      reasons.push(
+        "single-pass simplification independently passed every floor and baseline comparison across all three frontier models without consistent 3-role lift",
+      );
+    } else {
+      overall = "HOLD";
+      reasons.push(
+        "HOLD: mixed PASS_THREE_ROLE/PREFER_SINGLE_PASS cannot promote single-pass globally because simplify-single-pass failed qualification on: " +
+          failedSinglePassModels.join(", "),
+      );
+    }
   } else {
     overall = "HOLD";
     reasons.push("default HOLD: not all frontier models cleared promotion thresholds");

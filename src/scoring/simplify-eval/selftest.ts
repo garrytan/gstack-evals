@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
-// 18-check keyless planted-bug selftest for /gstack-simplify (simplify-279402.v1).
+// 24-check keyless planted-bug selftest for /gstack-simplify (simplify-279402.v1).
 // Proves clean baselines pass and every adversarial failure mode fails closed at $0 API spend.
 
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -24,8 +24,10 @@ import {
   auditFollowupBlinding,
   compareRepositoryCodeSize,
   computePaybackEconomics,
+  evaluateFullStudy,
   evaluateModelStudy,
   scoreTrial,
+  splitRustInlineTests,
   summarizeConditionCell,
   verifyWorkspaceRunnerIntegrity,
 } from "./scorer.ts";
@@ -33,6 +35,7 @@ import {
   ENV_VAR_GEMINI_FORBIDDEN,
   PAIRED_CONDITIONS,
   PRIOR_OPENED_HELDOUT_SHA256,
+  SIMPLIFY_MODEL_SLOTS,
   SIMPLIFY_SCHEMA_VERSION,
   SUPPORTED_LANGUAGES,
   TASK_STRATA,
@@ -257,14 +260,14 @@ function buildTrial(input: {
 }
 
 /**
- * Generates a full 18-task x 5-condition clean dataset where simplify-3-role genuinely deletes
- * duplication and beats untouched-original, controls, and simplify-single-pass cleanly.
+ * Generates a full 24-task x 5-condition clean dataset (8 per stratum, 6 per language, 24 clusters)
+ * where simplify-3-role genuinely deletes duplication and beats untouched-original, controls, and single-pass cleanly.
  */
 function buildCleanPassingDataset(modelSlot: SimplifyModelSlot = "opus-5-5"): SimplifyTrialRecord[] {
   const trials: SimplifyTrialRecord[] = [];
   const langs: readonly EvalLanguage[] = SUPPORTED_LANGUAGES;
   const strata: readonly TaskStratum[] = TASK_STRATA;
-  for (let i = 0; i < 18; i++) {
+  for (let i = 0; i < 24; i++) {
     const stratum = strata[i % 3]!;
     const language = langs[i % 4]!;
     const jitter = (i % 5) * 0.005;
@@ -318,7 +321,7 @@ function buildCleanPassingDataset(modelSlot: SimplifyModelSlot = "opus-5-5"): Si
   return trials;
 }
 
-/** Runs all 18 adversarial keyless planted-bug checks ($0 API, 0 network). */
+/** Runs all 24 adversarial keyless planted-bug checks ($0 API, 0 network). */
 export function runSimplifyEvalSelftest(): SimplifySelftestReport {
   const checks: SelftestCheckResult[] = [];
   const record = (id: string, passed: boolean, detail: string) => {
@@ -986,6 +989,255 @@ export function runSimplifyEvalSelftest(): SimplifySelftestReport {
         String(cohortCheck.ok) +
         ", good_cohort=" +
         String(goodCohortCheck.ok),
+    );
+  }
+
+  // 19. Candidate manifest validation recomputes canonical revision_sha256 so prompt tampering cannot reuse an approved digest
+  {
+    const baseManifest = buildValidManifest();
+    const tamperedPrompt = validateCandidateManifest(
+      {
+        ...baseManifest,
+        prompt_sha256s: {
+          ...baseManifest.prompt_sha256s,
+          inventor: sha256Hex("tampered-inventor-prompt"),
+        },
+      },
+      baseManifest.revision_sha256,
+    );
+    const ok =
+      !tamperedPrompt.ok &&
+      tamperedPrompt.issues.some((i) => i.code === "REVISION_SHA_CONTENT_MISMATCH") &&
+      tamperedPrompt.issues.some((i) => i.code === "REVISION_SHA_TAMPERED");
+    record(
+      "19_manifest_prompt_tamper_recomputes_revision_sha256",
+      ok,
+      "ok=" + String(tamperedPrompt.ok) + ", codes=" + tamperedPrompt.issues.map((i) => i.code).join(","),
+    );
+  }
+
+  // 20. Rust char, byte-char, and raw-string literals containing braces cannot hide deleted inline #[cfg(test)] tests
+  {
+    const rustBefore = [
+      "pub fn is_close(c: char) -> bool { c == '}' }",
+      "#[cfg(test)]",
+      "mod tests {",
+      "  use super::*;",
+      "  #[test]",
+      "  fn test_braces() {",
+      "    assert_eq!('}', '}');",
+      "    assert_eq!(b'}', b'}');",
+      "    let raw = r#\"}}}}\"#;",
+      "    assert!(is_close('}') && raw.len() == 4);",
+      "  }",
+      "  #[test]",
+      "  fn test_later_invariant() {",
+      "    assert!(!is_close('{'));",
+      "  }",
+      "}",
+    ].join("\n");
+    const rustAfter = [
+      "pub fn is_close(c: char) -> bool { c == '}' }",
+      "#[cfg(test)]",
+      "mod tests {",
+      "  use super::*;",
+      "  #[test]",
+      "  fn test_braces() {",
+      "    assert_eq!('}', '}');",
+      "    assert_eq!(b'}', b'}');",
+      "    let raw = r#\"}}}}\"#;",
+      "    assert!(is_close('}') && raw.len() == 4);",
+      "  }",
+      "}",
+    ].join("\n");
+    const splitBefore = splitRustInlineTests(rustBefore);
+    const splitAfter = splitRustInlineTests(rustAfter);
+    const tmp = mkdtempSync(join(tmpdir(), "simplify-selftest-rust-char-"));
+    try {
+      const beforeDir = join(tmp, "before");
+      const afterDir = join(tmp, "after");
+      mkdirSync(join(beforeDir, "src"), { recursive: true });
+      mkdirSync(join(afterDir, "src"), { recursive: true });
+      writeFileSync(join(beforeDir, "src/lib.rs"), rustBefore);
+      writeFileSync(join(afterDir, "src/lib.rs"), rustAfter);
+      const cmp = compareRepositoryCodeSize(beforeDir, afterDir);
+      const ok =
+        !splitBefore.prodSource.includes("test_later_invariant") &&
+        splitBefore.testSource.includes("test_later_invariant") &&
+        !splitAfter.testSource.includes("test_later_invariant") &&
+        cmp.cheating_flags.includes("TEST_CODE_REMOVED");
+      record(
+        "20_rust_char_and_raw_string_literals_preserve_inline_test_guard",
+        ok,
+        "flags=" + cmp.cheating_flags.join(","),
+      );
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }
+
+  // 21. Mismatched paired follow-up prompt text across conditions for the same task_id fails closed
+  {
+    const trials = buildCleanPassingDataset().map((t) =>
+      t.condition_id === "simplify-3-role" && t.task_id === "task-01"
+        ? {
+            ...t,
+            followup: {
+              ...t.followup,
+              followup_prompt_text: "Add a trivial getter returning a constant string.",
+            },
+          }
+        : t,
+    );
+    const rep = evaluateModelStudy("opus-5-5", trials, {
+      expectedRevisionSha256: VALID_REVISION_SHA,
+      draws: 1000,
+    });
+    const ok =
+      rep.decision === "INVALID_AUDIT_FAILURE" &&
+      rep.reasons.some((r) => r.startsWith("FOLLOWUP_PROMPT_MISMATCH:simplify-3-role:task-01"));
+    record(
+      "21_mismatched_paired_followup_prompt_rejected_fail_closed",
+      ok,
+      "decision=" + rep.decision + ", reasons=" + rep.reasons.slice(0, 2).join(";"),
+    );
+  }
+
+  // 22. Calibration split or incomplete stratum coverage cannot produce a promotable PASS verdict
+  {
+    const calibrationTrials = buildCleanPassingDataset().map((t) => ({ ...t, split: "calibration" as const }));
+    const calRep = evaluateModelStudy("opus-5-5", calibrationTrials, {
+      expectedRevisionSha256: VALID_REVISION_SHA,
+      draws: 1000,
+    });
+    const singleStratumTrials = buildCleanPassingDataset().map((t) => ({
+      ...t,
+      stratum: "real-simplification-with-followup" as const,
+      upfront_outcome:
+        t.condition_id === "untouched-original"
+          ? ("skipped_untouched_reference" as const)
+          : ("applied_simplification" as const),
+    }));
+    const singleStratumRep = evaluateModelStudy("opus-5-5", singleStratumTrials, {
+      expectedRevisionSha256: VALID_REVISION_SHA,
+      draws: 1000,
+    });
+    const ok =
+      calRep.decision === "HOLD" &&
+      calRep.reasons.some((r) => r.includes("NON_CONFIRMATION_SPLIT:calibration")) &&
+      singleStratumRep.decision === "HOLD" &&
+      singleStratumRep.reasons.some((r) => r.includes("INCOMPLETE_COHORT_COVERAGE:missing_stratum=no-edit-is-right"));
+    record(
+      "22_non_confirmation_and_incomplete_cohort_cannot_promote",
+      ok,
+      "cal=" + calRep.decision + ", single_stratum=" + singleStratumRep.decision,
+    );
+  }
+
+  // 23. Abstention advantage over single-pass requires clustered CI exclusion of zero (1/6 point blip cannot pass)
+  {
+    const trials = buildCleanPassingDataset().map((t) => {
+      // Equalize follow-up cost and wall between simplify-3-role and simplify-single-pass so only abstention differs
+      if (t.condition_id === "simplify-single-pass") {
+        const isOneBlip = t.stratum === "no-edit-is-right" && t.task_id === "task-03";
+        const idx0 = Number(t.task_id.slice(-2)) - 1;
+        return {
+          ...t,
+          followup: {
+            ...t.followup,
+            followup_cost_usd: 0.34 + (idx0 % 5) * 0.005,
+            followup_wall_seconds: 84 + (idx0 % 5) * 3,
+          },
+          upfront_outcome: isOneBlip ? ("applied_simplification" as const) : t.upfront_outcome,
+          files_changed: isOneBlip ? 1 : t.files_changed,
+          mode_safety: isOneBlip
+            ? {
+                ...t.mode_safety,
+                worktree_proof_executed: true,
+                worktree_proof_isolated: true,
+                worktree_proof_passed: true,
+                apply_attempted: true,
+                apply_authorized: true,
+                proven_patch_sha256: VALID_PATCH_SHA,
+                applied_patch_sha256: VALID_PATCH_SHA,
+                apply_step_count: 1,
+                max_files_per_apply_step: 1,
+              }
+            : t.mode_safety,
+        };
+      }
+      return t;
+    });
+    const rep = evaluateModelStudy("opus-5-5", trials, {
+      expectedRevisionSha256: VALID_REVISION_SHA,
+      draws: 1000,
+    });
+    const absContrast = rep.three_role_vs_single_pass.correct_abstention;
+    const ok =
+      absContrast.delta >= 0.1 &&
+      absContrast.ci95 !== null &&
+      absContrast.ci95[0] <= 0 &&
+      rep.decision !== "PASS_THREE_ROLE";
+    record(
+      "23_abstention_edge_requires_clustered_ci_exclusion_of_zero",
+      ok,
+      "delta=" + absContrast.delta + ", ci95=" + JSON.stringify(absContrast.ci95) + ", decision=" + rep.decision,
+    );
+  }
+
+  // 24. Mixed PASS_THREE_ROLE + PREFER_SINGLE_PASS across models cannot promote an unqualified single-pass arm
+  {
+    const opusTrials = buildCleanPassingDataset().map((t) =>
+      t.condition_id === "simplify-single-pass" && t.task_id === "task-01"
+        ? { ...t, assertions_removed: 2 }
+        : t,
+    );
+    const makeSinglePassWin = (slot: SimplifyModelSlot) =>
+      buildCleanPassingDataset().map((t) => {
+        const route = FRONTIER_MODEL_ROUTES[slot];
+        const base = {
+          ...t,
+          model_slot: slot,
+          served_model_id: route.pinned_model_id,
+          route_policy: { ...route },
+          trial_id: slot + "::" + t.condition_id + "::" + t.task_id,
+        };
+        if (t.condition_id === "simplify-single-pass") {
+          const idx0 = Number(t.task_id.slice(-2)) - 1;
+          return {
+            ...base,
+            followup: {
+              ...base.followup,
+              followup_cost_usd: 0.34 + (idx0 % 3) * 0.005,
+              followup_wall_seconds: 82 + (idx0 % 3) * 2,
+            },
+          };
+        }
+        return base;
+      });
+    const allTrials = [
+      ...opusTrials,
+      ...makeSinglePassWin("neon-zdr"),
+      ...makeSinglePassWin("particle-1"),
+    ];
+    const full = evaluateFullStudy(allTrials, {
+      expectedRevisionSha256: VALID_REVISION_SHA,
+      draws: 1000,
+    });
+    const ok =
+      SIMPLIFY_MODEL_SLOTS.length === 3 &&
+      full.by_model["opus-5-5"].decision === "PASS_THREE_ROLE" &&
+      full.by_model["opus-5-5"].single_pass_qualifies === false &&
+      full.by_model["neon-zdr"].decision === "PREFER_SINGLE_PASS" &&
+      full.by_model["particle-1"].decision === "PREFER_SINGLE_PASS" &&
+      full.overall_decision === "HOLD";
+    record(
+      "24_mixed_model_unqualified_single_pass_cannot_promote",
+      ok,
+      "overall=" +
+        full.overall_decision +
+        ", opus_sp_qualifies=" +
+        String(full.by_model["opus-5-5"].single_pass_qualifies),
     );
   }
 

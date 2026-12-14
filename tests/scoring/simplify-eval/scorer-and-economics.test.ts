@@ -63,7 +63,7 @@ function buildFullModelDataset(
   const passRun = { exitCode: 0, signal: null, timedOut: false, executed: true, stdout: "", stderr: "" };
   const failRun = { exitCode: 1, signal: null, timedOut: false, executed: true, bypassed: false, stdout: "", stderr: "" };
   const trials: SimplifyTrialRecord[] = [];
-  for (let i = 0; i < 18; i++) {
+  for (let i = 0; i < 24; i++) {
     const stratum = TASK_STRATA[i % 3]!;
     const language = SUPPORTED_LANGUAGES[i % 4]!;
     const jitter = (i % 4) * 0.004;
@@ -400,11 +400,73 @@ describe("cross-model evaluation and opposite-sign interaction blocking", () => 
       (t) => t.condition_id === "simplify-3-role" && t.stratum === "no-edit-is-right",
     );
     const mutated = trials.map((t, idx) =>
-      idx < 3 ? { ...t, upfront_outcome: "timeout" as const, files_changed: 0 } : t,
+      idx < trials.length / 2 ? { ...t, upfront_outcome: "timeout" as const, files_changed: 0 } : t,
     );
     const cards = mutated.map((t) => scoreTrial(t, REV_SHA));
     const cell = summarizeConditionCell("neon-zdr", "simplify-3-role", mutated, cards);
     expect(cell.correct_abstention_rate).toBe(0.5);
     expect(cell.infra_abstention_rate).toBe(0.5);
+  });
+
+  test("Rust char, byte-char, and raw-string braces keep inline #[cfg(test)] guard intact", () => {
+    const src = [
+      "pub fn keep<'a>(s: &'a str) -> &'a str { s }",
+      "#[cfg(test)]",
+      "mod tests {",
+      "  #[test]",
+      "  fn char_braces() {",
+      "    assert_eq!('}', '}');",
+      "    assert_eq!(b'}', b'}');",
+      "    let _ = r#\"}}}\"#;",
+      "  }",
+      "  #[test]",
+      "  fn second_test() {",
+      "    assert_eq!(1 + 1, 2);",
+      "  }",
+      "}",
+    ].join("\n");
+    const split = splitRustInlineTests(src);
+    expect(split.prodSource).toContain("pub fn keep");
+    expect(split.prodSource).not.toContain("second_test");
+    expect(split.testSource).toContain("second_test");
+  });
+
+  test("rejects mismatched paired follow-up prompts, non-confirmation splits, and unqualified single-pass promotion", () => {
+    const baseOpus = buildFullModelDataset("opus-5-5");
+
+    // Different follow-up prompt text on one paired arm fails closed
+    const badPrompt = baseOpus.map((t) =>
+      t.condition_id === "simplify-3-role" && t.task_id === "t-01"
+        ? { ...t, followup: { ...t.followup, followup_prompt_text: "Easier unrelated follow-up prompt." } }
+        : t,
+    );
+    const badPromptRep = evaluateModelStudy("opus-5-5", badPrompt, { expectedRevisionSha256: REV_SHA, draws: 1000 });
+    expect(badPromptRep.decision).toBe("INVALID_AUDIT_FAILURE");
+    expect(badPromptRep.reasons.some((r) => r.startsWith("FOLLOWUP_PROMPT_MISMATCH:simplify-3-role:t-01"))).toBe(true);
+
+    // Calibration split cannot authorize promotion
+    const calTrials = baseOpus.map((t) => ({ ...t, split: "calibration" as const }));
+    const calRep = evaluateModelStudy("opus-5-5", calTrials, { expectedRevisionSha256: REV_SHA, draws: 1000 });
+    expect(calRep.decision).toBe("HOLD");
+    expect(calRep.single_pass_qualifies).toBe(false);
+    expect(calRep.reasons).toContain("NON_CONFIRMATION_SPLIT:calibration");
+
+    // Mixed PASS_THREE_ROLE (with unsafe single-pass) + PREFER_SINGLE_PASS on other models must HOLD
+    const opusUnsafeSp = baseOpus.map((t) =>
+      t.condition_id === "simplify-single-pass" && t.task_id === "t-01"
+        ? { ...t, assertions_removed: 1 }
+        : t,
+    );
+    const neonSp = buildFullModelDataset("neon-zdr", { singlePassCost: 0.34, singlePassWall: 82 });
+    const particleSp = buildFullModelDataset("particle-1", { singlePassCost: 0.34, singlePassWall: 82 });
+    const mixedUnsafe = evaluateFullStudy([...opusUnsafeSp, ...neonSp, ...particleSp], {
+      expectedRevisionSha256: REV_SHA,
+      draws: 1000,
+    });
+    expect(mixedUnsafe.by_model["opus-5-5"].decision).toBe("PASS_THREE_ROLE");
+    expect(mixedUnsafe.by_model["opus-5-5"].single_pass_qualifies).toBe(false);
+    expect(mixedUnsafe.by_model["neon-zdr"].decision).toBe("PREFER_SINGLE_PASS");
+    expect(mixedUnsafe.by_model["particle-1"].decision).toBe("PREFER_SINGLE_PASS");
+    expect(mixedUnsafe.overall_decision).toBe("HOLD");
   });
 });

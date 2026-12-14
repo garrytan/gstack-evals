@@ -1,5 +1,5 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
-// Unit tests for standalone all-in USD quote, 18-check planted-bug selftest,
+// Unit tests for standalone all-in USD quote, 24-check planted-bug selftest,
 // module isolation, and public-repo hygiene.
 
 import { describe, expect, test } from "bun:test";
@@ -60,13 +60,13 @@ describe("standalone all-in USD quote (priced strictly from src/runner/pricing/p
   });
 });
 
-describe("18-check keyless planted-bug selftest", () => {
-  test("passes all 18 adversarial checks cleanly offline ($0 API)", () => {
+describe("24-check keyless planted-bug selftest", () => {
+  test("passes all 24 adversarial checks cleanly offline ($0 API)", () => {
     const report = runSimplifyEvalSelftest();
     expect(report.total).toBeGreaterThanOrEqual(16);
-    expect(report.total).toBe(18);
+    expect(report.total).toBe(24);
     expect(report.failed).toBe(0);
-    expect(report.passed).toBe(18);
+    expect(report.passed).toBe(24);
     expect(report.ok).toBe(true);
   });
 });

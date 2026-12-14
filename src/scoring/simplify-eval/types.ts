@@ -397,42 +397,27 @@ export type PromotionDecision =
   | "REJECT_HARM"
   | "INVALID_AUDIT_FAILURE";
 
+export interface PairwiseConditionComparison {
+  followup_pass: PairedMetricContrast;
+  followup_cost_usd: PairedMetricContrast;
+  followup_wall_seconds: PairedMetricContrast;
+  correct_abstention: PairedMetricContrast;
+  payback: PaybackEconomics;
+}
+
 export interface ModelEvaluationReport {
   model_slot: SimplifyModelSlot;
+  cohort_split: SimplifySplit | "mixed" | "empty";
   decision: PromotionDecision;
+  single_pass_qualifies: boolean;
   strongest_simplification_control: "direct-prompt" | "strongest-existing-gstack";
   reasons: string[];
   cells: Record<PairedConditionId, ConditionCellSummary>;
-  three_role_vs_untouched: {
-    followup_pass: PairedMetricContrast;
-    followup_cost_usd: PairedMetricContrast;
-    followup_wall_seconds: PairedMetricContrast;
-    payback: PaybackEconomics;
-  };
-  three_role_vs_strongest_control: {
-    followup_pass: PairedMetricContrast;
-    followup_cost_usd: PairedMetricContrast;
-    followup_wall_seconds: PairedMetricContrast;
-    payback: PaybackEconomics;
-  };
-  three_role_vs_single_pass: {
-    followup_pass: PairedMetricContrast;
-    followup_cost_usd: PairedMetricContrast;
-    followup_wall_seconds: PairedMetricContrast;
-    payback: PaybackEconomics;
-  };
-  single_pass_vs_untouched: {
-    followup_pass: PairedMetricContrast;
-    followup_cost_usd: PairedMetricContrast;
-    followup_wall_seconds: PairedMetricContrast;
-    payback: PaybackEconomics;
-  };
-  single_pass_vs_strongest_control: {
-    followup_pass: PairedMetricContrast;
-    followup_cost_usd: PairedMetricContrast;
-    followup_wall_seconds: PairedMetricContrast;
-    payback: PaybackEconomics;
-  };
+  three_role_vs_untouched: PairwiseConditionComparison;
+  three_role_vs_strongest_control: PairwiseConditionComparison;
+  three_role_vs_single_pass: PairwiseConditionComparison;
+  single_pass_vs_untouched: PairwiseConditionComparison;
+  single_pass_vs_strongest_control: PairwiseConditionComparison;
   loc_alone_cannot_pass_triggered: boolean;
 }
 
