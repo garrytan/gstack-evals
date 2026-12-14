@@ -10,7 +10,9 @@ import {
   cellPerPrUsd,
   computeCompilerMatrixQuote,
   priceMatrixTokensUsd,
+  resolveCompilerModelPricing,
   runCompilerMatrixSelftest,
+  type CompilerPricingModelKey,
 } from "../../../src/scoring/compiler-matrix/index.ts";
 
 const REPO_ROOT = join(import.meta.dir, "../../..");
@@ -112,6 +114,11 @@ describe("standalone vs incremental marginal USD quote", () => {
     // All 5 arms stay <= 10% pilot cap rule
     expect(quote.arm_pilot_compliance.length).toBe(5);
     expect(quote.arm_pilot_compliance.every((r) => r.within_10pct_rule)).toBe(true);
+
+    // Unknown pricing model fails closed with E_MISSING_PRICE
+    expect(() =>
+      resolveCompilerModelPricing("unknown:missing-model" as unknown as CompilerPricingModelKey),
+    ).toThrow("E_MISSING_PRICE");
   });
 });
 

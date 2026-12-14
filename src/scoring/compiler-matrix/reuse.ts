@@ -9,11 +9,16 @@ import {
 import { PRIOR_OPENED_HELDOUT_SHA256 } from "../review-calibration/types.ts";
 import {
   COMPILER_MATRIX_CONTRACT,
+  MATRIX_ARM_SPECS,
+  SUBJECT_MODEL_SPECS,
   computeEvidenceId,
   validateSubjectRoutePolicy,
 } from "./contract.ts";
 import {
   COMPILER_SCHEMA_VERSION,
+  MATRIX_ARMS,
+  MATRIX_SPLITS,
+  SUBJECT_MODEL_SLOTS,
   type EvidenceManifestEntry,
   type EvidenceSampleSizeAudit,
   type MatrixArmId,
@@ -56,25 +61,35 @@ export function validateEvidenceReuse(
   const reasons: Array<{ code: ReuseRejectionCode; message: string }> = [];
   const fail = (code: ReuseRejectionCode, message: string) => reasons.push({ code, message });
 
-  if (!source || typeof source !== "object") {
-    fail("E_REUSE_SCHEMA_MISMATCH", "source evidence entry must be an object");
+  if (!target || typeof target !== "object" || !source || typeof source !== "object") {
+    fail("E_REUSE_SCHEMA_MISMATCH", "target and source evidence entries must be objects");
     return { compatible: false, evidence_id: null, reasons };
   }
   if (source.schema_version !== COMPILER_SCHEMA_VERSION) {
     fail("E_REUSE_SCHEMA_MISMATCH", "source schema_version must be " + COMPILER_SCHEMA_VERSION);
   }
-  if (source.arm_id !== target.arm_id) {
-    fail("E_REUSE_SCHEMA_MISMATCH", "source arm_id (" + source.arm_id + ") != target (" + target.arm_id + ")");
+  if (!(MATRIX_SPLITS as readonly string[]).includes(target.split) || !(MATRIX_SPLITS as readonly string[]).includes(source.split)) {
+    fail("E_REUSE_SCHEMA_MISMATCH", "split must be one of: " + MATRIX_SPLITS.join(", "));
   }
-  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(source.settled_at_utc)) {
-    fail("E_REUSE_SCHEMA_MISMATCH", "source settled_at_utc must be strict ISO-8601 UTC");
+  if (!(MATRIX_ARMS as readonly string[]).includes(target.arm_id) || source.arm_id !== target.arm_id) {
+    fail("E_REUSE_SCHEMA_MISMATCH", "source arm_id (" + String(source.arm_id) + ") != canonical target (" + String(target.arm_id) + ")");
+  }
+  if (
+    typeof source.settled_at_utc !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(source.settled_at_utc) ||
+    !Number.isFinite(Date.parse(source.settled_at_utc))
+  ) {
+    fail("E_REUSE_SCHEMA_MISMATCH", "source settled_at_utc must be a valid strict ISO-8601 UTC timestamp");
+  }
+  if (typeof source.profile_sha256 !== "string" || !SHA256_HEX_RE.test(source.profile_sha256)) {
+    fail("E_REUSE_SCHEMA_MISMATCH", "source profile_sha256 must be a valid 64-char hex sha256");
   }
 
-  // Strict zero budget transfer rule
+  // Strict zero budget transfer rule (fail-closed if omitted or non-boolean)
   if (
     !Number.isFinite(source.budget_transfer_usd) ||
     source.budget_transfer_usd !== 0 ||
-    source.draws_from_prior_study_budget === true ||
+    source.draws_from_prior_study_budget !== false ||
     !Number.isFinite(target.budget_transfer_usd) ||
     target.budget_transfer_usd !== 0
   ) {
@@ -88,7 +103,7 @@ export function validateEvidenceReuse(
   if (
     target.split === "confirmation" ||
     source.split === "confirmation" ||
-    source.cohort_sealed === true ||
+    source.cohort_sealed !== false ||
     source.cohort_unsealed_at_utc !== null
   ) {
     fail(
@@ -97,8 +112,8 @@ export function validateEvidenceReuse(
     );
   }
 
-  if (source.lookahead_contamination === true) {
-    fail("E_REUSE_LOOKAHEAD_BIAS", "source evidence carries lookahead_contamination=true");
+  if (source.lookahead_contamination !== false) {
+    fail("E_REUSE_LOOKAHEAD_BIAS", "source evidence must explicitly certify lookahead_contamination=false");
   }
   if (source.split !== target.split) {
     fail(
@@ -108,7 +123,12 @@ export function validateEvidenceReuse(
   }
 
   // Cohort digest parity and exclusion of previously opened suite
-  if (!SHA256_HEX_RE.test(source.cohort_sha256) || !SHA256_HEX_RE.test(target.cohort_sha256)) {
+  if (
+    typeof source.cohort_sha256 !== "string" ||
+    typeof target.cohort_sha256 !== "string" ||
+    !SHA256_HEX_RE.test(source.cohort_sha256) ||
+    !SHA256_HEX_RE.test(target.cohort_sha256)
+  ) {
     fail("E_REUSE_COHORT_MISMATCH", "cohort_sha256 must be a valid 64-char hex sha256");
   } else {
     if (
@@ -125,24 +145,29 @@ export function validateEvidenceReuse(
     }
   }
 
-  // Exact pinned + served model identity and route policy
+  // Exact canonical pinned + served model identity and route policy
+  const canonicalModel = (SUBJECT_MODEL_SLOTS as readonly string[]).includes(target.model_slot)
+    ? SUBJECT_MODEL_SPECS[target.model_slot]
+    : null;
   if (
+    !canonicalModel ||
+    target.pinned_model_id !== canonicalModel.pinned_model_id ||
     source.model_slot !== target.model_slot ||
-    source.pinned_model_id !== target.pinned_model_id ||
-    source.served_model_id !== target.pinned_model_id
+    source.pinned_model_id !== canonicalModel.pinned_model_id ||
+    source.served_model_id !== canonicalModel.pinned_model_id
   ) {
     fail(
       "E_REUSE_MODEL_MISMATCH",
-      "model mismatch: source (" +
-        source.model_slot +
+      "model mismatch against canonical slot pin: source (" +
+        String(source.model_slot) +
         ", pinned=" +
-        source.pinned_model_id +
+        String(source.pinned_model_id) +
         ", served=" +
-        source.served_model_id +
-        ") != target (" +
-        target.model_slot +
+        String(source.served_model_id) +
+        ") vs target (" +
+        String(target.model_slot) +
         ", pinned=" +
-        target.pinned_model_id +
+        String(target.pinned_model_id) +
         ")",
     );
   }
@@ -160,32 +185,41 @@ export function validateEvidenceReuse(
 
   // Exact rendered prompt SHA-256
   if (
+    typeof source.prompt_sha256 !== "string" ||
+    typeof target.prompt_sha256 !== "string" ||
     !SHA256_HEX_RE.test(source.prompt_sha256) ||
     !SHA256_HEX_RE.test(target.prompt_sha256) ||
     source.prompt_sha256 !== target.prompt_sha256
   ) {
     fail(
       "E_REUSE_PROMPT_MISMATCH",
-      "source prompt_sha256 (" + source.prompt_sha256 + ") != target (" + target.prompt_sha256 + ")",
+      "source prompt_sha256 (" + String(source.prompt_sha256) + ") != target (" + String(target.prompt_sha256) + ")",
     );
   }
 
-  // Exact tool access and budget policy SHA-256
+  // Exact canonical tool access and budget policy SHA-256 for the arm
+  const canonicalArm = (MATRIX_ARMS as readonly string[]).includes(target.arm_id)
+    ? MATRIX_ARM_SPECS[target.arm_id]
+    : null;
   if (
-    source.tool_policy_id !== target.tool_policy_id ||
+    !canonicalArm ||
+    target.tool_policy_id !== canonicalArm.tool_policy_id ||
+    target.tool_policy_sha256 !== canonicalArm.tool_policy_sha256 ||
+    source.tool_policy_id !== canonicalArm.tool_policy_id ||
+    typeof source.tool_policy_sha256 !== "string" ||
     !SHA256_HEX_RE.test(source.tool_policy_sha256) ||
-    source.tool_policy_sha256 !== target.tool_policy_sha256
+    source.tool_policy_sha256 !== canonicalArm.tool_policy_sha256
   ) {
     fail(
       "E_REUSE_TOOL_POLICY_MISMATCH",
-      "source tool_policy (" +
-        source.tool_policy_id +
+      "tool_policy disagrees with canonical arm policy: source (" +
+        String(source.tool_policy_id) +
         ":" +
-        source.tool_policy_sha256 +
-        ") != target (" +
-        target.tool_policy_id +
+        String(source.tool_policy_sha256) +
+        ") vs target (" +
+        String(target.tool_policy_id) +
         ":" +
-        target.tool_policy_sha256 +
+        String(target.tool_policy_sha256) +
         ")",
     );
   }
@@ -195,22 +229,26 @@ export function validateEvidenceReuse(
     fail("E_REUSE_RUBRIC_MISMATCH", "rubric_sha256 disagrees with frozen rubric " + FROZEN_RUBRIC_SHA256);
   }
 
-  // Matched PR unit IDs (deduplicated, non-empty)
-  const srcUnique = [...new Set(source.unit_ids)].sort();
-  const tgtUnique = [...new Set(target.unit_ids)].sort();
-  if (
-    srcUnique.length === 0 ||
-    srcUnique.length !== source.unit_ids.length ||
-    tgtUnique.length !== target.unit_ids.length ||
-    source.unit_count !== srcUnique.length ||
-    srcUnique.length !== tgtUnique.length
-  ) {
-    fail(
-      "E_REUSE_UNIT_COUNT_MISMATCH",
-      "source unit_count (" + source.unit_count + ") or duplicate unit_ids do not match unique target units (" + tgtUnique.length + ")",
-    );
-  } else if (canonicalJson(srcUnique) !== canonicalJson(tgtUnique)) {
-    fail("E_REUSE_UNIT_COUNT_MISMATCH", "source unit_ids do not cover the exact target unit set");
+  // Matched PR unit IDs (deduplicated, non-empty, array-guarded)
+  if (!Array.isArray(source.unit_ids) || !Array.isArray(target.unit_ids)) {
+    fail("E_REUSE_UNIT_COUNT_MISMATCH", "source and target unit_ids must be arrays");
+  } else {
+    const srcUnique = [...new Set(source.unit_ids)].sort();
+    const tgtUnique = [...new Set(target.unit_ids)].sort();
+    if (
+      srcUnique.length === 0 ||
+      srcUnique.length !== source.unit_ids.length ||
+      tgtUnique.length !== target.unit_ids.length ||
+      source.unit_count !== srcUnique.length ||
+      srcUnique.length !== tgtUnique.length
+    ) {
+      fail(
+        "E_REUSE_UNIT_COUNT_MISMATCH",
+        "source unit_count (" + source.unit_count + ") or duplicate unit_ids do not match unique target units (" + tgtUnique.length + ")",
+      );
+    } else if (canonicalJson(srcUnique) !== canonicalJson(tgtUnique)) {
+      fail("E_REUSE_UNIT_COUNT_MISMATCH", "source unit_ids do not cover the exact target unit set");
+    }
   }
 
   // Immutable evidence_id cryptographic verification

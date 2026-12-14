@@ -42,7 +42,18 @@ export const TOOL_EFFECT_CONTRAST_PAIRS = [
 
 export type ToolPolicyId = "standard_readonly_tools" | "verification_augmented_tools";
 
-export type MatrixSplit = "stage0" | "calibration" | "confirmation";
+export const MATRIX_SPLITS = ["stage0", "calibration", "confirmation"] as const;
+export type MatrixSplit = (typeof MATRIX_SPLITS)[number];
+
+export const COMPILER_PROFILE_KINDS = [
+  "shared_short",
+  "model_personalized",
+  "full_gstack",
+  "bare",
+  "tiny_evidence",
+  "tools_minimal",
+] as const;
+export type CompilerProfileKind = (typeof COMPILER_PROFILE_KINDS)[number];
 
 export type TrialVerdict = "block" | "clean" | "investigate" | "abstain";
 
@@ -186,13 +197,7 @@ export interface EvidenceManifestEntry extends EvidenceIdBindingInput {
 export interface CompilerProfileSpec {
   schema_version: typeof COMPILER_SCHEMA_VERSION;
   profile_id: string;
-  kind:
-    | "shared_short"
-    | "model_personalized"
-    | "full_gstack"
-    | "bare"
-    | "tiny_evidence"
-    | "tools_minimal";
+  kind: CompilerProfileKind;
   target_models: readonly SubjectModelSlot[];
   arm_id: MatrixArmId;
   prompt_sha256: string;
@@ -233,6 +238,8 @@ export type MatrixValidationCode =
   | "E_UNMATCHED_CELL_COHORT"
   | "E_RUBRIC_MISMATCH"
   | "E_REUSE_MISSING_EVIDENCE_ID"
+  | "E_REUSE_SEALED_COHORT_FORBIDDEN"
+  | "E_PROMPT_DRIFT"
   | "E_SAMPLE_SIZE_INFLATION"
   | "E_REUSE_DUPLICATE_EVIDENCE_ID";
 
@@ -387,6 +394,7 @@ export interface CompilerSelectionDecision {
   cell_scorecards: CellScorecard[];
   shared_vs_full_by_model: Record<SubjectModelSlot, CellPairComparison>;
   shared_vs_bare_by_model: Record<SubjectModelSlot, CellPairComparison>;
+  shared_vs_tiny_by_model: Record<SubjectModelSlot, CellPairComparison>;
   tool_vs_tiny_by_model: Record<SubjectModelSlot, CellPairComparison>;
   shared_vs_tools_by_model: Record<SubjectModelSlot, CellPairComparison>;
   interaction_audit: InteractionAudit;

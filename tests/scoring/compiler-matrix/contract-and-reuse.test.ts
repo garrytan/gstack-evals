@@ -11,8 +11,10 @@ import {
   CANONICAL_TOOL_POLICIES,
   COMPILER_MATRIX_CONTRACT,
   COMPILER_SCHEMA_VERSION,
+  MATRIX_ARMS,
   MATRIX_ARM_SPECS,
   STANDARD_READONLY_TOOL_POLICY,
+  SUBJECT_MODEL_SLOTS,
   SUBJECT_MODEL_SPECS,
   VERIFICATION_TOOLS_POLICY,
   auditEvidenceSampleSize,
@@ -421,5 +423,173 @@ describe("compatible evidence reuse and zero sample-size inflation", () => {
     ]);
     expect(overlapping.ok).toBe(false);
     expect(overlapping.overlapping_unit_ids).toContain(cohort.units[0]!.unit_id);
+  });
+
+  test("hardened trust-boundary guards reject confirmation reuse, malformed JSON, canonical drift, cross-cell reuse, and prompt drift", () => {
+    // 1. Confirmation split rejects reused_compatible in both validateTrialRecord and validateMatrixRun
+    const confCohort = buildCohort("confirmation", 4);
+    const fakeEvId = sha256Hex("fake-conf-ev");
+    const reusedConfTrial = buildTrial(confCohort, confCohort.units[0]!, "astra-6.3", "bare", {
+      evidence_origin: "reused_compatible",
+      source_evidence_id: fakeEvId,
+    });
+    expect(
+      validateTrialRecord(reusedConfTrial).issues.some((i) => i.code === "E_REUSE_SEALED_COHORT_FORBIDDEN"),
+    ).toBe(true);
+
+    // 2. Confirmation split enforces >= 12 distinct repo clusters even when units.length < 12
+    const smallConf = buildCohort("confirmation", 2); // 6 units, 6 clusters < 12
+    expect(
+      validateCompilerCohort(smallConf).issues.some(
+        (i) => i.code === "E_COHORT_SCHEMA" && i.message.includes("12 distinct repo clusters"),
+      ),
+    ).toBe(true);
+
+    // 3. Non-canonical split and malformed inputs return issues without throwing
+    expect(
+      validateCompilerCohort({ ...smallConf, split: "CONFIRMATION" as unknown as "confirmation" }).ok,
+    ).toBe(false);
+    expect(validateCompilerCohort(null as unknown as CompilerCohortManifest).ok).toBe(false);
+    expect(
+      validateCompilerCohort({
+        ...smallConf,
+        cohort_sha256: 123 as unknown as string,
+        units: "not-an-array" as unknown as CohortUnit[],
+      }).ok,
+    ).toBe(false);
+    expect(validateTrialRecord(null as unknown as MatrixTrialRecord).ok).toBe(false);
+    expect(
+      validateMatrixRun(null as unknown as CompilerCohortManifest, [null as unknown as MatrixTrialRecord]).ok,
+    ).toBe(false);
+
+    // 4. validateMatrixRun rejects cross-cell duplicate source_evidence_id and mid-cell prompt drift
+    const calCohort = buildCohort("calibration", 2);
+    const fullTrials: MatrixTrialRecord[] = [];
+    for (const slot of SUBJECT_MODEL_SLOTS) {
+      for (const arm of MATRIX_ARMS) {
+        for (const u of calCohort.units) {
+          fullTrials.push(buildTrial(calCohort, u, slot, arm));
+        }
+      }
+    }
+    const sharedEvId = sha256Hex("cross-cell-ev");
+    const withCrossCellReuse = fullTrials.map((t) =>
+      (t.model_slot === "astra-6.3" && t.arm_id === "bare") ||
+      (t.model_slot === "astra-6.3" && t.arm_id === "tiny-evidence-only")
+        ? { ...t, evidence_origin: "reused_compatible" as const, source_evidence_id: sharedEvId }
+        : t,
+    );
+    expect(
+      validateMatrixRun(calCohort, withCrossCellReuse).issues.some(
+        (i) => i.code === "E_REUSE_DUPLICATE_EVIDENCE_ID",
+      ),
+    ).toBe(true);
+
+    const withMidCellPromptDrift = fullTrials.map((t, idx) =>
+      idx === 0
+        ? { ...t, exposure: { ...t.exposure, rendered_prompt_sha256: sha256Hex("drifted-mid-cell") } }
+        : t,
+    );
+    expect(
+      validateMatrixRun(calCohort, withMidCellPromptDrift).issues.some(
+        (i) => i.code === "E_PROMPT_DRIFT" && i.message.includes("mixed rendered_prompt_sha256"),
+      ),
+    ).toBe(true);
+
+    // 5. validateEvidenceReuse fails closed on omitted booleans, non-canonical split, and non-canonical model/tool pins
+    const src = buildEvidence(calCohort, "astra-6.3", "bare");
+    const tgt = {
+      study_id: "compiler-3x5",
+      split: "calibration" as const,
+      cohort_sha256: calCohort.cohort_sha256,
+      model_slot: "astra-6.3" as const,
+      pinned_model_id: SUBJECT_MODEL_SPECS["astra-6.3"].pinned_model_id,
+      route_policy: { ...SUBJECT_MODEL_SPECS["astra-6.3"].route_policy },
+      arm_id: "bare" as const,
+      prompt_sha256: src.prompt_sha256,
+      tool_policy_id: src.tool_policy_id,
+      tool_policy_sha256: src.tool_policy_sha256,
+      rubric_sha256: FROZEN_RUBRIC_SHA256,
+      unit_ids: calCohort.units.map((u) => u.unit_id),
+      budget_transfer_usd: 0,
+    };
+
+    const omittedBooleans = {
+      ...src,
+      cohort_sealed: undefined as unknown as boolean,
+      draws_from_prior_study_budget: undefined as unknown as boolean,
+      lookahead_contamination: undefined as unknown as boolean,
+    };
+    const rOmitted = validateEvidenceReuse(tgt, omittedBooleans);
+    expect(rOmitted.compatible).toBe(false);
+    expect(rOmitted.reasons.some((r) => r.code === "E_REUSE_SEALED_COHORT_FORBIDDEN")).toBe(true);
+    expect(rOmitted.reasons.some((r) => r.code === "E_BUDGET_TRANSFER_FORBIDDEN")).toBe(true);
+
+    // Non-canonical pinned_model_id & tool_policy_sha256 matching each other still fail closed against canonical spec
+    const customModelId = "openai/gpt-custom-spoofed";
+    const spoofedSrc = buildEvidence(calCohort, "astra-6.3", "bare", {
+      pinned_model_id: customModelId,
+      served_model_id: customModelId,
+      tool_policy_id: VERIFICATION_TOOLS_POLICY.policy_id,
+      tool_policy_sha256: VERIFICATION_TOOLS_POLICY.tool_policy_sha256,
+    });
+    const spoofedTgt = {
+      ...tgt,
+      pinned_model_id: customModelId,
+      tool_policy_id: VERIFICATION_TOOLS_POLICY.policy_id,
+      tool_policy_sha256: VERIFICATION_TOOLS_POLICY.tool_policy_sha256,
+    };
+    const rSpoofed = validateEvidenceReuse(spoofedTgt, spoofedSrc);
+    expect(rSpoofed.compatible).toBe(false);
+    expect(rSpoofed.reasons.some((r) => r.code === "E_REUSE_MODEL_MISMATCH")).toBe(true);
+    expect(rSpoofed.reasons.some((r) => r.code === "E_REUSE_TOOL_POLICY_MISMATCH")).toBe(true);
+
+    // Malformed non-object reuse inputs return compatible: false without throwing
+    expect(
+      validateEvidenceReuse(null as unknown as typeof tgt, null as unknown as typeof src).compatible,
+    ).toBe(false);
+
+    // 6. computeCohortSha256 uses deterministic ASCII/UTF-16 order (independent of ICU localeCompare)
+    const uUpper: CohortUnit = { ...calCohort.units[0]!, unit_id: "A-1" };
+    const uLower: CohortUnit = { ...calCohort.units[0]!, unit_id: "a-1" };
+    expect(computeCohortSha256([uLower, uUpper])).toBe(computeCohortSha256([uUpper, uLower]));
+
+    // 7. validateCompilerCandidateManifest rejects invalid profile kind, duplicate profile_id, and bad evidence_ids
+    const pBase = {
+      schema_version: COMPILER_SCHEMA_VERSION,
+      profile_id: "dup-prof",
+      kind: "shared_short" as const,
+      target_models: [...SUBJECT_MODEL_SLOTS],
+      arm_id: "identical-stripped-calibrated" as const,
+      prompt_sha256: sha256Hex("p-dup"),
+      tool_policy_id: STANDARD_READONLY_TOOL_POLICY.policy_id,
+      tool_policy_sha256: STANDARD_READONLY_TOOL_POLICY.tool_policy_sha256,
+      components_included: ["evidence_rubric"],
+      components_deleted: ["severity_language"],
+      safety_invariants_preserved: [...REQUIRED_SAFETY_INVARIANTS],
+    };
+    const profDup = {
+      ...pBase,
+      evidence_ids: ["not-a-sha256"],
+      profile_sha256: computeProfileSha256(pBase),
+    };
+    const badCand: CompilerCandidateManifest = {
+      schema_version: COMPILER_SCHEMA_VERSION,
+      candidate_id: "dup-cand",
+      bound_contract_sha256: COMPILER_MATRIX_CONTRACT.contract_sha256,
+      profiles: [profDup, { ...profDup, kind: "bogus" as unknown as "shared_short" }],
+      revision_sha256: sha256Hex(
+        canonicalJson({
+          schema_version: COMPILER_SCHEMA_VERSION,
+          candidate_id: "dup-cand",
+          bound_contract_sha256: COMPILER_MATRIX_CONTRACT.contract_sha256,
+          profile_sha256s: [profDup.profile_sha256, profDup.profile_sha256],
+        }),
+      ),
+    };
+    const candRes = validateCompilerCandidateManifest(badCand);
+    expect(candRes.ok).toBe(false);
+    expect(candRes.issues.some((i) => i.message.includes("duplicate profile_id"))).toBe(true);
+    expect(candRes.issues.some((i) => i.message.includes("evidence_ids"))).toBe(true);
   });
 });

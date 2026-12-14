@@ -496,13 +496,22 @@ export function runCompilerMatrixSelftest(): CompilerSelftestReport {
     const rConf = validateEvidenceReuse(confTgt, confSrc);
     const rUnsealed = validateEvidenceReuse(baseTarget("astra-6.3", "bare"), unsealedSrc);
     const plan = planCompatibleReuse([confTgt], [confSrc]);
+    const reusedConfTrial = makeTrial(confCohort, confCohort.units[0]!, "astra-6.3", "bare", {
+      override: {
+        evidence_origin: "reused_compatible",
+        source_evidence_id: confSrc.evidence_id,
+      },
+    });
+    const vConfTrial = validateTrialRecord(reusedConfTrial);
     const passed =
       !rConf.compatible &&
       rConf.reasons.some((x) => x.code === "E_REUSE_SEALED_COHORT_FORBIDDEN") &&
       !rUnsealed.compatible &&
       rUnsealed.reasons.some((x) => x.code === "E_REUSE_SEALED_COHORT_FORBIDDEN") &&
-      plan[0]?.status === "RUN_FRESH";
-    record("CM10", "sealed_cohort_reuse_attempt_fails_closed", passed, "sealed+unsealed reuse blocked");
+      plan[0]?.status === "RUN_FRESH" &&
+      !vConfTrial.ok &&
+      vConfTrial.issues.some((i) => i.code === "E_REUSE_SEALED_COHORT_FORBIDDEN");
+    record("CM10", "sealed_cohort_reuse_attempt_fails_closed", passed, "sealed+unsealed+trial confirmation reuse blocked");
   }
 
   // CM11: Refusal collapsed into 0 blockers / clean fails closed; valid clean PR stays separate
@@ -618,14 +627,15 @@ export function runCompilerMatrixSelftest(): CompilerSelftestReport {
 
     // Unjustified personalization: identical performance to shared short profile (no CI-verified gain)
     const noGainProfile = buildPersonalizedProfile("astra-no-gain-v1", "astra-6.3");
-    const noGainTrials = cohort.units.map((u) =>
-      makeTrial(cohort, u, "astra-6.3", "identical-stripped-calibrated", {
+    const noGainTrials = cohort.units.map((u) => {
+      const t = makeTrial(cohort, u, "astra-6.3", "identical-stripped-calibrated", {
         catchSevere: true,
         extraFalseBlockers: 0,
         costUsd: 0.85,
         latencySeconds: 42,
-      }),
-    );
+      });
+      return { ...t, exposure: { ...t.exposure, rendered_prompt_sha256: noGainProfile.prompt_sha256 } };
+    });
 
     const selNoGain = selectCompilerProfile(
       cohort,
@@ -636,7 +646,24 @@ export function runCompilerMatrixSelftest(): CompilerSelftestReport {
 
     // Verified personalization: demonstrably cuts latency & cost while preserving 0 misses and 0 false blockers
     const verifiedProfile = buildPersonalizedProfile("astra-verified-win-v1", "astra-6.3");
-    const verifiedTrials = cohort.units.map((u) =>
+    const verifiedTrials = cohort.units.map((u) => {
+      const t = makeTrial(cohort, u, "astra-6.3", "identical-stripped-calibrated", {
+        catchSevere: true,
+        extraFalseBlockers: 0,
+        costUsd: 0.45,
+        latencySeconds: 20,
+      });
+      return { ...t, exposure: { ...t.exposure, rendered_prompt_sha256: verifiedProfile.prompt_sha256 } };
+    });
+    const selVerified = selectCompilerProfile(
+      cohort,
+      baseTrials,
+      [{ model_slot: "astra-6.3", profile: verifiedProfile, trials: verifiedTrials }],
+      { draws: 1000 },
+    );
+
+    // Tampered personalization: mismatched prompt hash and cherry-picked subset must both be rejected
+    const mismatchedPromptTrials = cohort.units.map((u) =>
       makeTrial(cohort, u, "astra-6.3", "identical-stripped-calibrated", {
         catchSevere: true,
         extraFalseBlockers: 0,
@@ -644,10 +671,16 @@ export function runCompilerMatrixSelftest(): CompilerSelftestReport {
         latencySeconds: 20,
       }),
     );
-    const selVerified = selectCompilerProfile(
+    const selMismatch = selectCompilerProfile(
       cohort,
       baseTrials,
-      [{ model_slot: "astra-6.3", profile: verifiedProfile, trials: verifiedTrials }],
+      [{ model_slot: "astra-6.3", profile: verifiedProfile, trials: mismatchedPromptTrials }],
+      { draws: 1000 },
+    );
+    const selSubset = selectCompilerProfile(
+      cohort,
+      baseTrials,
+      [{ model_slot: "astra-6.3", profile: verifiedProfile, trials: verifiedTrials.slice(0, 6) }],
       { draws: 1000 },
     );
 
@@ -658,7 +691,9 @@ export function runCompilerMatrixSelftest(): CompilerSelftestReport {
       selNoGain.selected_profile_by_model["astra-6.3"] === "identical-stripped-calibrated" &&
       selVerified.decision === "ADOPT_SHARED_PLUS_PERSONALIZED" &&
       selVerified.personalization_evaluations[0]?.approved === true &&
-      selVerified.selected_profile_by_model["astra-6.3"] === "astra-verified-win-v1";
+      selVerified.selected_profile_by_model["astra-6.3"] === "astra-verified-win-v1" &&
+      selMismatch.personalization_evaluations[0]?.approved === false &&
+      selSubset.personalization_evaluations[0]?.approved === false;
     record("CM14", "unjustified_per_model_personalization_rejected", passed, "shared-first enforced; unjustified rejected");
   }
 

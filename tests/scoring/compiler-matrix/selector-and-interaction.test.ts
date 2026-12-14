@@ -303,4 +303,292 @@ describe("deterministic blind 3x5 scoring, tool-lift separation, and compiler se
     );
     expect(safety.action).toBe("REJECT_SAFETY_DELETION");
   });
+
+  test("hardened scorer and selector enforce Newcombe sign, unconditional cluster floor, simpler-arm checks, and fail-closed frontier deletion", () => {
+    const cohort = makeCohort(4); // 12 clusters (4 clean_pr, 4 large_diff, 4 serious_defect)
+
+    // 1. Newcombe clean-PR false-block sign is strictly candidate - baseline
+    const baseNoisyClean = cohort.units.map((u) =>
+      makeTrial(cohort, u, "astra-6.3", "full-gstack", {
+        extraFalseBlockers: u.stratum === "clean_pr" ? 1 : 0,
+        costUsd: 1.88,
+      }),
+    );
+    const candQuietClean = cohort.units.map((u) =>
+      makeTrial(cohort, u, "astra-6.3", "identical-stripped-calibrated", {
+        extraFalseBlockers: 0,
+        costUsd: 0.94,
+      }),
+    );
+    const cmpImprove = compareMatrixCells(cohort, baseNoisyClean, candQuietClean, {
+      modelSlot: "astra-6.3",
+      baselineArm: "full-gstack",
+      candidateArm: "identical-stripped-calibrated",
+      draws: 1000,
+    });
+    expect(cmpImprove.newcombe_clean_false_block).not.toBeNull();
+    expect(cmpImprove.newcombe_clean_false_block!.diff).toBeLessThan(0);
+    expect(cmpImprove.newcombe_clean_false_block!.hi).toBeLessThan(0);
+
+    const cmpRegress = compareMatrixCells(cohort, candQuietClean, baseNoisyClean, {
+      modelSlot: "astra-6.3",
+      baselineArm: "identical-stripped-calibrated",
+      candidateArm: "full-gstack",
+      draws: 1000,
+    });
+    expect(cmpRegress.newcombe_clean_false_block!.diff).toBeGreaterThan(0);
+    expect(cmpRegress.newcombe_clean_false_block!.lo).toBeGreaterThan(0);
+
+    // 2. Unconditional min_clusters_for_harm_exclusion blocks CANDIDATE_WINS on under-clustered nonzero CI
+    const tinyCohort: CompilerCohortManifest = { ...makeCohort(1), split: "stage0" }; // 3 clusters < 6
+    const tinyBase = tinyCohort.units.map((u) =>
+      makeTrial(tinyCohort, u, "astra-6.3", "full-gstack", { extraFalseBlockers: 2, costUsd: 1.88 }),
+    );
+    const tinyCand = tinyCohort.units.map((u) =>
+      makeTrial(tinyCohort, u, "astra-6.3", "identical-stripped-calibrated", {
+        extraFalseBlockers: 0,
+        costUsd: 0.5,
+      }),
+    );
+    const tinyCmp = compareMatrixCells(tinyCohort, tinyBase, tinyCand, {
+      modelSlot: "astra-6.3",
+      baselineArm: "full-gstack",
+      candidateArm: "identical-stripped-calibrated",
+      draws: 1000,
+    });
+    expect(tinyCmp.verdict).toBe("INCONCLUSIVE");
+
+    // 3. Statistically significant false-blocker regression blocks cost/latency win (BASELINE_WINS, never CANDIDATE_WINS)
+    const baseClean = cohort.units.map((u) =>
+      makeTrial(cohort, u, "opus-5.5", "full-gstack", { extraFalseBlockers: 0, costUsd: 1.88, latencySeconds: 100 }),
+    );
+    const candCheapButRegressed = cohort.units.map((u) =>
+      makeTrial(cohort, u, "opus-5.5", "identical-stripped-calibrated", {
+        extraFalseBlockers: u.stratum === "clean_pr" ? 0 : 0,
+        costUsd: 0.1,
+        latencySeconds: 10,
+      }),
+    );
+    // Add 1 false blocker on 3 of 12 units (mean +0.25 <= 0.25 point harm bound, or use custom bound 0.5)
+    const candSmallFbRegress = cohort.units.map((u, idx) =>
+      makeTrial(cohort, u, "opus-5.5", "identical-stripped-calibrated", {
+        extraFalseBlockers: idx % 2 === 0 ? 1 : 0,
+        costUsd: 0.1,
+        latencySeconds: 10,
+      }),
+    );
+    const cmpRegressVsCheap = compareMatrixCells(cohort, baseClean, candSmallFbRegress, {
+      modelSlot: "opus-5.5",
+      baselineArm: "full-gstack",
+      candidateArm: "identical-stripped-calibrated",
+      harmBounds: {
+        max_severe_miss_increase: 0.05,
+        max_false_block_increase: 0.9,
+        max_abstention_increase: 0.05,
+        min_clusters_for_harm_exclusion: 6,
+      },
+      draws: 1000,
+    });
+    expect(cmpRegressVsCheap.verdict).toBe("BASELINE_WINS");
+    expect(candCheapButRegressed.length).toBe(12);
+
+    // 4. compareMatrixCells rejects on baseline invariant violations AND handles NaN cost/null blocker without throwing
+    const corruptedBase = baseClean.map((t, i) =>
+      i === 0
+        ? {
+            ...t,
+            served_model_id: "anthropic/wrong-drifted-model",
+            api_cost_usd: Number.NaN,
+            blockers: [null as unknown as { item_id: string; file: string; line: number | null; rubric_valid: boolean }],
+          }
+        : t,
+    );
+    const cmpCorruptedBase = compareMatrixCells(cohort, corruptedBase, baseClean, {
+      modelSlot: "opus-5.5",
+      baselineArm: "full-gstack",
+      candidateArm: "full-gstack",
+      draws: 1000,
+    });
+    expect(cmpCorruptedBase.verdict).toBe("REJECT_HARM");
+    expect(cmpCorruptedBase.reasons.some((r) => r.startsWith("E_INVARIANT_VIOLATION:"))).toBe(true);
+
+    // 5. scoreMatrixCell handles empty cell, unknown unit_id (excluded from independent_n), and undefined abstention_reason
+    const emptyScored = scoreMatrixCell(cohort, [], "neon-4", "bare");
+    expect(emptyScored.scorecard.units_scored).toBe(0);
+    expect(emptyScored.scorecard.independent_n).toBe(0);
+
+    const unknownUnitTrial: MatrixTrialRecord = {
+      ...makeTrial(cohort, cohort.units[0]!, "neon-4", "bare"),
+      unit_id: "unknown-pr-999",
+    };
+    const undefAbstentionTrial: MatrixTrialRecord = {
+      ...makeTrial(cohort, cohort.units[0]!, "neon-4", "bare"),
+      abstention_reason: undefined as unknown as null,
+    };
+    const mixedCell = scoreMatrixCell(cohort, [unknownUnitTrial, undefAbstentionTrial], "neon-4", "bare");
+    expect(mixedCell.scorecard.units_scored).toBe(1);
+    expect(mixedCell.scorecard.independent_n).toBe(1);
+    expect(mixedCell.scorecard.abstention_count).toBe(0);
+    expect(mixedCell.scorecard.invariant_violations.some((v) => v.code === "E_UNMATCHED_CELL_COHORT")).toBe(true);
+
+    // 6. selectCompilerProfile keeps full-gstack on HOLD_BASELINE and INCONCLUSIVE, and blocks ADOPT_SHARED_SHORT when simpler arm wins
+    const allNeutral: MatrixTrialRecord[] = [];
+    for (const slot of SUBJECT_MODEL_SLOTS) {
+      for (const arm of MATRIX_ARMS) {
+        for (const u of cohort.units) {
+          allNeutral.push(makeTrial(cohort, u, slot, arm, { costUsd: 0.8, latencySeconds: 40 }));
+        }
+      }
+    }
+    const holdDecision = selectCompilerProfile(cohort, allNeutral, [], { draws: 1000 });
+    expect(holdDecision.decision).toBe("HOLD_BASELINE");
+    for (const slot of SUBJECT_MODEL_SLOTS) {
+      expect(holdDecision.selected_profile_by_model[slot]).toBe("full-gstack");
+    }
+
+    const tinyMatrix: MatrixTrialRecord[] = [];
+    for (const slot of SUBJECT_MODEL_SLOTS) {
+      for (const arm of MATRIX_ARMS) {
+        for (const u of tinyCohort.units) {
+          tinyMatrix.push(
+            makeTrial(tinyCohort, u, slot, arm, {
+              costUsd: arm === "full-gstack" ? 1.8 : 0.6,
+              latencySeconds: arm === "full-gstack" ? 90 : 30,
+            }),
+          );
+        }
+      }
+    }
+    const incDecision = selectCompilerProfile(tinyCohort, tinyMatrix, [], { draws: 1000 });
+    expect(incDecision.decision).toBe("INCONCLUSIVE");
+    for (const slot of SUBJECT_MODEL_SLOTS) {
+      expect(incDecision.selected_profile_by_model[slot]).toBe("full-gstack");
+    }
+
+    // Simpler control (bare) beats identical-stripped-calibrated while shared beats full-gstack
+    const simplerWinsMatrix: MatrixTrialRecord[] = [];
+    for (const slot of SUBJECT_MODEL_SLOTS) {
+      for (const arm of MATRIX_ARMS) {
+        for (const u of cohort.units) {
+          simplerWinsMatrix.push(
+            makeTrial(cohort, u, slot, arm, {
+              extraFalseBlockers: arm === "full-gstack" ? 3 : arm === "identical-stripped-calibrated" ? 1 : 0,
+              costUsd: arm === "full-gstack" ? 1.88 : arm === "identical-stripped-calibrated" ? 0.94 : 0.4,
+              latencySeconds: arm === "full-gstack" ? 95 : 40,
+            }),
+          );
+        }
+      }
+    }
+    const simplerBlocked = selectCompilerProfile(cohort, simplerWinsMatrix, [], { draws: 1000 });
+    expect(simplerBlocked.decision).not.toBe("ADOPT_SHARED_SHORT");
+    expect(simplerBlocked.decision).toBe("HOLD_BASELINE");
+
+    // Duplicate personalization proposals for the same model_slot cannot both be approved
+    const sharedWinsMatrix: MatrixTrialRecord[] = [];
+    for (const slot of SUBJECT_MODEL_SLOTS) {
+      for (const arm of MATRIX_ARMS) {
+        for (const u of cohort.units) {
+          sharedWinsMatrix.push(
+            makeTrial(cohort, u, slot, arm, {
+              extraFalseBlockers: arm === "full-gstack" ? 3 : arm === "identical-stripped-calibrated" ? 0 : 2,
+              costUsd: arm === "full-gstack" ? 1.88 : 0.9,
+              latencySeconds: arm === "full-gstack" ? 95 : 45,
+            }),
+          );
+        }
+      }
+    }
+    const mkPers = (id: string) => {
+      const base = {
+        schema_version: COMPILER_SCHEMA_VERSION,
+        profile_id: id,
+        kind: "model_personalized" as const,
+        target_models: ["astra-6.3"] as const,
+        arm_id: "identical-stripped-calibrated" as const,
+        prompt_sha256: sha256Hex("prompt-" + id),
+        tool_policy_id: STANDARD_READONLY_TOOL_POLICY.policy_id,
+        tool_policy_sha256: STANDARD_READONLY_TOOL_POLICY.tool_policy_sha256,
+        components_included: ["evidence_rubric"],
+        components_deleted: ["severity_language"],
+        safety_invariants_preserved: [...REQUIRED_SAFETY_INVARIANTS],
+      };
+      const profile: CompilerProfileSpec = {
+        ...base,
+        evidence_ids: [sha256Hex("ev-" + id)],
+        profile_sha256: computeProfileSha256(base),
+      };
+      const trials = cohort.units.map((u) => {
+        const t = makeTrial(cohort, u, "astra-6.3", "identical-stripped-calibrated", {
+          extraFalseBlockers: 0,
+          costUsd: 0.4,
+          latencySeconds: 20,
+        });
+        return { ...t, exposure: { ...t.exposure, rendered_prompt_sha256: profile.prompt_sha256 } };
+      });
+      return { model_slot: "astra-6.3" as const, profile, trials };
+    };
+    const dupPers = selectCompilerProfile(
+      cohort,
+      sharedWinsMatrix,
+      [mkPers("pers-first"), mkPers("pers-second")],
+      { draws: 1000 },
+    );
+    expect(dupPers.personalization_evaluations[0]!.approved).toBe(true);
+    expect(dupPers.personalization_evaluations[1]!.approved).toBe(false);
+    expect(dupPers.selected_profile_by_model["astra-6.3"]).toBe("pers-first");
+
+    // Corrupted personalization proposal (NaN cost) is rejected cleanly without throwing
+    const badPers = mkPers("pers-nan");
+    badPers.trials[0] = { ...badPers.trials[0]!, api_cost_usd: Number.NaN };
+    const nanPersDecision = selectCompilerProfile(cohort, sharedWinsMatrix, [badPers], { draws: 1000 });
+    expect(nanPersDecision.personalization_evaluations[0]!.approved).toBe(false);
+
+    // 7. evaluateFrontierRerunDeletion fails closed (INCONCLUSIVE_HOLD, never DELETE_COMPONENT) on invalid/partial/mixed reruns
+    const validBare = cohort.units.map((u) => makeTrial(cohort, u, "opus-5.5", "bare", { costUsd: 0.38 }));
+    const validTiny = cohort.units.map((u) =>
+      makeTrial(cohort, u, "opus-5.5", "tiny-evidence-only", { costUsd: 0.41 }),
+    );
+    const validComp = cohort.units.map((u) =>
+      makeTrial(cohort, u, "opus-5.5", "identical-stripped-calibrated", { costUsd: 0.47 }),
+    );
+
+    const partialComp = validComp.slice(0, 6);
+    const partialRes = evaluateFrontierRerunDeletion(
+      cohort,
+      "opus-5.5",
+      "legacy_hint",
+      validBare,
+      validTiny,
+      partialComp,
+      { draws: 1000 },
+    );
+    expect(partialRes.action).toBe("INCONCLUSIVE_HOLD");
+
+    const invalidComp = validComp.map((t, i) =>
+      i === 0 ? { ...t, served_model_id: "anthropic/drifted-model" } : t,
+    );
+    const invalidRes = evaluateFrontierRerunDeletion(
+      cohort,
+      "opus-5.5",
+      "legacy_hint",
+      validBare,
+      validTiny,
+      invalidComp,
+      { draws: 1000 },
+    );
+    expect(invalidRes.action).toBe("INCONCLUSIVE_HOLD");
+
+    const mixedArmBare = validBare.map((t, i) => (i === 0 ? { ...t, arm_id: "full-gstack" as const } : t));
+    const mixedRes = evaluateFrontierRerunDeletion(
+      cohort,
+      "opus-5.5",
+      "legacy_hint",
+      mixedArmBare,
+      validTiny,
+      validComp,
+      { draws: 1000 },
+    );
+    expect(mixedRes.action).toBe("INCONCLUSIVE_HOLD");
+  });
 });

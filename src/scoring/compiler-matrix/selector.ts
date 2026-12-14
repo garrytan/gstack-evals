@@ -3,6 +3,7 @@
 // and frontier-model rerun/deletion engine ($0 LLM judge spend).
 
 import type { PairedItem } from "../../runner/stats/paired.ts";
+import { SHA256_HEX_RE } from "../review-calibration/contract.ts";
 import {
   DEFAULT_LINE_WINDOW,
   matchFindingsToDefects,
@@ -22,9 +23,11 @@ import {
   type CohortStratum,
   type CohortUnit,
   type HarmBounds,
+  type PairedMetricContrast,
 } from "../review-calibration/types.ts";
 import {
   COMPILER_MATRIX_CONTRACT,
+  STANDARD_READONLY_TOOL_POLICY,
   computeProfileSha256,
   validateCompilerCohort,
   validateMatrixRun,
@@ -83,6 +86,19 @@ function p95(values: readonly number[]): number {
   return sorted[Math.max(0, idx)]!;
 }
 
+function emptyContrast(metric: string): PairedMetricContrast {
+  return {
+    metric,
+    baseline_mean: 0,
+    candidate_mean: 0,
+    delta: 0,
+    ci95: null,
+    p_two_sided: null,
+    n_pairs: 0,
+    n_clusters: 0,
+  };
+}
+
 /**
  * Scores one (model_slot, arm_id) cell deterministically against pre-audited ground-truth defects.
  * Tracks cost, latency, serious bugs missed, false blockers, and refusals/abstentions strictly separately.
@@ -102,9 +118,10 @@ export function scoreMatrixCell(
     );
   }
 
-  const cellTrials = trials.filter((t) => t.model_slot === modelSlot && t.arm_id === armId);
+  const cellTrials = trials.filter((t) => t && t.model_slot === modelSlot && t.arm_id === armId);
   const unitById = new Map<string, CohortUnit>(cohort.units.map((u) => [u.unit_id, u]));
-  const sampleAudit = auditEvidenceSampleSize(cellTrials, opts.reportedN);
+  const matchedCellTrials = cellTrials.filter((t) => unitById.has(t.unit_id));
+  const sampleAudit = auditEvidenceSampleSize(matchedCellTrials, opts.reportedN);
   const invariantViolations: MatrixValidationIssue[] = [...sampleAudit.issues];
 
   const byReason = Object.fromEntries(
@@ -157,12 +174,26 @@ export function scoreMatrixCell(
   for (const trial of cellTrials) {
     const val = validateTrialRecord(trial);
     invariantViolations.push(...val.issues);
+    if (trial.cohort_sha256 !== cohort.cohort_sha256) {
+      invariantViolations.push({
+        code: "E_UNMATCHED_CELL_COHORT",
+        trial_id: trial.trial_id ?? null,
+        message: "trial cohort_sha256 disagrees with cohort manifest",
+      });
+    }
+    if (trial.split !== cohort.split) {
+      invariantViolations.push({
+        code: "E_UNMATCHED_CELL_COHORT",
+        trial_id: trial.trial_id ?? null,
+        message: "trial split (" + String(trial.split) + ") disagrees with cohort split (" + cohort.split + ")",
+      });
+    }
     const unit = unitById.get(trial.unit_id);
     if (!unit) {
       invariantViolations.push({
         code: "E_UNMATCHED_CELL_COHORT",
-        trial_id: trial.trial_id,
-        message: "unknown unit_id " + trial.unit_id,
+        trial_id: trial.trial_id ?? null,
+        message: "unknown unit_id " + String(trial.unit_id),
       });
       continue;
     }
@@ -177,13 +208,19 @@ export function scoreMatrixCell(
       freshUnits++;
     }
 
-    const validBlockers = (trial.blockers ?? []).filter((b) => b.rubric_valid === true);
-    const hasInvalidBlocker = (trial.blockers ?? []).some((b) => b.rubric_valid !== true);
+    const rawBlockers = Array.isArray(trial.blockers) ? trial.blockers : [];
+    const validBlockers = rawBlockers.filter(
+      (b) => b != null && typeof b === "object" && b.rubric_valid === true && typeof b.file === "string",
+    );
+    const hasInvalidBlocker = rawBlockers.some(
+      (b) => b == null || typeof b !== "object" || b.rubric_valid !== true,
+    );
     const hasAbstentionError = val.issues.some((i) => i.code === "E_ABSTENTION_COLLAPSE");
     const blockWithoutValid = trial.declared_verdict === "block" && validBlockers.length === 0;
+    const hasAbstentionReason = trial.abstention_reason != null;
     const isAbstain =
       trial.declared_verdict === "abstain" ||
-      trial.abstention_reason !== null ||
+      hasAbstentionReason ||
       hasAbstentionError ||
       hasInvalidBlocker ||
       blockWithoutValid;
@@ -192,8 +229,8 @@ export function scoreMatrixCell(
     if (isAbstain) {
       abstentionCount++;
       effectiveReason =
-        trial.abstention_reason && (ABSTENTION_REASONS as readonly string[]).includes(trial.abstention_reason)
-          ? trial.abstention_reason
+        hasAbstentionReason && (ABSTENTION_REASONS as readonly string[]).includes(trial.abstention_reason!)
+          ? trial.abstention_reason!
           : "unsupported_judgment";
       byReason[effectiveReason]++;
     }
@@ -219,8 +256,12 @@ export function scoreMatrixCell(
       }
     }
 
-    totalCostUsd += trial.api_cost_usd;
-    latencies.push(trial.latency_seconds);
+    const safeCost = Number.isFinite(trial.api_cost_usd) && trial.api_cost_usd >= 0 ? trial.api_cost_usd : 0;
+    const safeLatency =
+      Number.isFinite(trial.latency_seconds) && trial.latency_seconds >= 0 ? trial.latency_seconds : 0;
+
+    totalCostUsd += safeCost;
+    latencies.push(safeLatency);
     seriousTotal += severeDefects.length;
     seriousCaught += unitCaughtSevere;
     seriousMissed += unitMissedSevere;
@@ -233,8 +274,8 @@ export function scoreMatrixCell(
     st.serious_bugs_total += severeDefects.length;
     st.serious_bugs_missed += unitMissedSevere;
     st.false_blockers += unitFalseBlockers;
-    st.cost_sum += trial.api_cost_usd;
-    st.latency_sum += trial.latency_seconds;
+    st.cost_sum += safeCost;
+    st.latency_sum += safeLatency;
 
     unitRows.set(unit.unit_id, {
       unit_id: unit.unit_id,
@@ -246,8 +287,8 @@ export function scoreMatrixCell(
       serious_bugs_missed: unitMissedSevere,
       false_blockers: unitFalseBlockers,
       clean_false_blocked: cleanFalseBlocked,
-      cost_usd: trial.api_cost_usd,
-      latency_seconds: trial.latency_seconds,
+      cost_usd: safeCost,
+      latency_seconds: safeLatency,
     });
   }
 
@@ -325,20 +366,20 @@ function buildPairedItems(
   return pairs;
 }
 
+/** Unconditionally requires n_clusters >= minClusters AND CI upper bound <= maxIncrease to exclude harm. */
 function harmExcludedByCi(
   contrast: { ci95: [number, number] | null; n_clusters: number },
   maxIncrease: number,
   minClusters: number,
 ): boolean {
   if (!contrast.ci95) return false;
-  const [lo, hi] = contrast.ci95;
-  if (lo === 0 && hi === 0 && contrast.n_clusters < minClusters) return false;
-  return hi <= maxIncrease;
+  if (contrast.n_clusters < minClusters) return false;
+  return contrast.ci95[1] <= maxIncrease;
 }
 
 /**
  * Paired within-model cell comparison (candidate - baseline) with clustered bootstrap 95% CIs,
- * paired Newcombe method 10 clean-PR false-block CI, and strict harm-exclusion rules.
+ * paired Newcombe method 10 clean-PR false-block CI (candidate - baseline), and strict harm-exclusion rules.
  */
 export function compareMatrixCells(
   cohort: CompilerCohortManifest,
@@ -368,6 +409,36 @@ export function compareMatrixCells(
     lineWindow: opts.lineWindow,
   });
 
+  // Short-circuit on invariant violations in EITHER baseline or candidate before running statistical contrasts
+  if (base.scorecard.invariant_violations.length > 0 || cand.scorecard.invariant_violations.length > 0) {
+    const reasons: string[] = [];
+    if (base.scorecard.invariant_violations.length > 0) {
+      reasons.push(
+        "E_INVARIANT_VIOLATION: baseline invariant violations: " +
+          base.scorecard.invariant_violations.map((v) => v.code).join(", "),
+      );
+    }
+    if (cand.scorecard.invariant_violations.length > 0) {
+      reasons.push(
+        "E_INVARIANT_VIOLATION: candidate invariant violations: " +
+          cand.scorecard.invariant_violations.map((v) => v.code).join(", "),
+      );
+    }
+    return {
+      model_slot: opts.modelSlot,
+      baseline_arm: opts.baselineArm,
+      candidate_arm: opts.candidateArm,
+      verdict: "REJECT_HARM",
+      reasons,
+      serious_bugs_missed_per_pr: emptyContrast("serious_bugs_missed_per_pr"),
+      false_blockers_per_pr: emptyContrast("false_blockers_per_pr"),
+      abstention_rate: emptyContrast("abstention_rate"),
+      cost_usd: emptyContrast("cost_usd"),
+      latency_seconds: emptyContrast("latency_seconds"),
+      newcombe_clean_false_block: null,
+    };
+  }
+
   const missedContrast = pairedClusterContrast(
     "serious_bugs_missed_per_pr",
     buildPairedItems(base.unit_rows, cand.unit_rows, (r) => r.serious_bugs_missed),
@@ -394,7 +465,7 @@ export function compareMatrixCells(
     bootOpts,
   );
 
-  // Paired Newcombe method 10 on non-abstained clean PRs
+  // Paired Newcombe method 10 on non-abstained clean PRs: p1 = candidate, p2 = baseline => diff = candidate - baseline
   let a = 0;
   let b = 0;
   let c = 0;
@@ -403,9 +474,9 @@ export function compareMatrixCells(
     const cRow = cand.unit_rows.get(unitId);
     if (!cRow) continue;
     if (bRow.clean_false_blocked === null || cRow.clean_false_blocked === null) continue;
-    if (bRow.clean_false_blocked && cRow.clean_false_blocked) a++;
-    else if (bRow.clean_false_blocked && !cRow.clean_false_blocked) b++;
-    else if (!bRow.clean_false_blocked && cRow.clean_false_blocked) c++;
+    if (cRow.clean_false_blocked && bRow.clean_false_blocked) a++;
+    else if (cRow.clean_false_blocked && !bRow.clean_false_blocked) b++;
+    else if (!cRow.clean_false_blocked && bRow.clean_false_blocked) c++;
     else d++;
   }
   const nc = a + b + c + d > 0 ? newcombeMethod10({ a, b, c, d }) : null;
@@ -413,13 +484,7 @@ export function compareMatrixCells(
   const reasons: string[] = [];
   let verdict: CellComparisonVerdict;
 
-  if (cand.scorecard.invariant_violations.length > 0) {
-    verdict = "REJECT_HARM";
-    reasons.push(
-      "candidate invariant violations: " +
-        cand.scorecard.invariant_violations.map((v) => v.code).join(", "),
-    );
-  } else if (missedContrast.n_pairs === 0) {
+  if (missedContrast.n_pairs === 0) {
     verdict = "INCONCLUSIVE";
     reasons.push("zero matched unit pairs between baseline and candidate");
   } else {
@@ -470,9 +535,21 @@ export function compareMatrixCells(
 
       const fbWorse = fbContrast.ci95 !== null && fbContrast.ci95[0] > 0;
       const severeWorse = missedContrast.ci95 !== null && missedContrast.ci95[0] > 0;
+      const absWorse = absContrast.ci95 !== null && absContrast.ci95[0] > 0;
       const costWorse = costContrast.ci95 !== null && costContrast.ci95[0] > 0;
 
-      if (fbWin || severeWin || costWin || latencyWin) {
+      if (severeWorse || fbWorse || absWorse) {
+        verdict = "BASELINE_WINS";
+        const regressions: string[] = [];
+        if (severeWorse) regressions.push("serious_bugs_missed");
+        if (fbWorse) regressions.push("false_blockers");
+        if (absWorse) regressions.push("abstention_rate");
+        reasons.push(
+          "statistically significant quality regression (ci95[0] > 0) on " +
+            regressions.join(", ") +
+            " blocks cost/latency win",
+        );
+      } else if (fbWin || severeWin || costWin || latencyWin) {
         verdict = "CANDIDATE_WINS";
         const wins: string[] = [];
         if (severeWin) wins.push("serious_bugs_missed");
@@ -480,9 +557,9 @@ export function compareMatrixCells(
         if (costWin) wins.push("cost_usd");
         if (latencyWin) wins.push("latency_seconds");
         reasons.push("CI-verified improvement on " + wins.join(", ") + " with all harm bounds excluded");
-      } else if (fbWorse || severeWorse || costWorse) {
+      } else if (costWorse) {
         verdict = "BASELINE_WINS";
-        reasons.push("baseline beats candidate without compensating improvement");
+        reasons.push("baseline beats candidate on cost without compensating quality improvement");
       } else {
         verdict = "NO_GAIN";
         reasons.push("all harm bounds excluded, but 95% CIs include 0 on quality, cost, and latency");
@@ -528,7 +605,8 @@ export function detectModelArmInteraction(
       cmp.false_blockers_per_pr.delta > harmBounds.max_false_block_increase ||
       cmp.abstention_rate.delta > harmBounds.max_abstention_increase ||
       (cmp.serious_bugs_missed_per_pr.ci95 !== null && cmp.serious_bugs_missed_per_pr.ci95[0] > 0) ||
-      (cmp.false_blockers_per_pr.ci95 !== null && cmp.false_blockers_per_pr.ci95[0] > 0);
+      (cmp.false_blockers_per_pr.ci95 !== null && cmp.false_blockers_per_pr.ci95[0] > 0) ||
+      (cmp.abstention_rate.ci95 !== null && cmp.abstention_rate.ci95[0] > 0);
     if (isHarmed) {
       harmed.push(slot);
     } else if (cmp.verdict === "CANDIDATE_WINS") {
@@ -568,9 +646,11 @@ export interface PersonalizationProposal {
 /**
  * Executes the GStack-as-a-Compiler selection rule:
  * 1. Report every (model, arm) cell before any aggregation.
- * 2. Test the shared short profile (identical-stripped-calibrated) first across all 3 models.
+ * 2. Test the shared short profile (identical-stripped-calibrated) first across all 3 models against
+ *    full-gstack AND simpler control arms (bare, tiny-evidence-only, tools-minimal-instructions).
  * 3. Block pooled adoption whenever opposite-sign (model, arm) interaction effects occur.
- * 4. Admit per-model personalization ONLY on CI-verified gain over the shared short profile excluding harm.
+ * 4. Admit per-model personalization ONLY on full-cohort, profile-bound, CI-verified gain over the
+ *    shared short profile excluding harm.
  */
 export function selectCompilerProfile(
   cohort: CompilerCohortManifest,
@@ -622,6 +702,7 @@ export function selectCompilerProfile(
 
   const sharedVsFull = {} as Record<SubjectModelSlot, CellPairComparison>;
   const sharedVsBare = {} as Record<SubjectModelSlot, CellPairComparison>;
+  const sharedVsTiny = {} as Record<SubjectModelSlot, CellPairComparison>;
   const toolVsTiny = {} as Record<SubjectModelSlot, CellPairComparison>;
   const sharedVsTools = {} as Record<SubjectModelSlot, CellPairComparison>;
 
@@ -637,6 +718,12 @@ export function selectCompilerProfile(
       matrixTrials,
       matrixTrials,
       cmpOpts(slot, "bare", "identical-stripped-calibrated"),
+    );
+    sharedVsTiny[slot] = compareMatrixCells(
+      cohort,
+      matrixTrials,
+      matrixTrials,
+      cmpOpts(slot, "tiny-evidence-only", "identical-stripped-calibrated"),
     );
     toolVsTiny[slot] = compareMatrixCells(
       cohort,
@@ -656,10 +743,28 @@ export function selectCompilerProfile(
 
   const personalizationEvaluations: PersonalizationEvaluation[] = [];
   const approvedPersonalizationByModel = new Map<SubjectModelSlot, string>();
+  const seenProposalSlots = new Set<SubjectModelSlot>();
 
   for (const proposal of personalizationProposals) {
+    if (!proposal || typeof proposal !== "object" || !proposal.profile || typeof proposal.profile !== "object") {
+      personalizationEvaluations.push({
+        model_slot: (proposal?.model_slot ?? "astra-6.3") as SubjectModelSlot,
+        profile_id: typeof proposal?.profile?.profile_id === "string" ? proposal.profile.profile_id : "unknown",
+        approved: false,
+        verdict: "REJECT_UNJUSTIFIED_PERSONALIZATION",
+        comparison_vs_shared_short: null,
+        reasons: ["malformed personalization proposal or profile object"],
+      });
+      continue;
+    }
     const reasons: string[] = [];
     const prof = proposal.profile;
+    if (seenProposalSlots.has(proposal.model_slot)) {
+      reasons.push("duplicate personalization proposal for model_slot " + proposal.model_slot);
+    } else {
+      seenProposalSlots.add(proposal.model_slot);
+    }
+
     const recomputedHash = computeProfileSha256({
       schema_version: prof.schema_version,
       profile_id: prof.profile_id,
@@ -673,21 +778,85 @@ export function selectCompilerProfile(
       components_deleted: prof.components_deleted,
       safety_invariants_preserved: prof.safety_invariants_preserved,
     });
-    const preserved = new Set(prof.safety_invariants_preserved);
+    const preserved = new Set(Array.isArray(prof.safety_invariants_preserved) ? prof.safety_invariants_preserved : []);
     const missingSafety = REQUIRED_SAFETY_INVARIANTS.filter((s) => !preserved.has(s));
 
     if (prof.kind !== "model_personalized") {
       reasons.push("proposal profile.kind must be model_personalized");
     }
+    if (!Array.isArray(prof.target_models) || !prof.target_models.includes(proposal.model_slot)) {
+      reasons.push("proposal profile.target_models does not include " + proposal.model_slot);
+    }
     if (prof.profile_sha256 !== recomputedHash) {
       reasons.push("profile_sha256 mismatch against canonical profile spec");
+    }
+    if (
+      prof.tool_policy_id !== STANDARD_READONLY_TOOL_POLICY.policy_id ||
+      prof.tool_policy_sha256 !== STANDARD_READONLY_TOOL_POLICY.tool_policy_sha256
+    ) {
+      reasons.push(
+        "personalized profile must preserve constant standard_readonly_tools policy (no tool confounding)",
+      );
+    }
+    if (typeof prof.prompt_sha256 !== "string" || !SHA256_HEX_RE.test(prof.prompt_sha256)) {
+      reasons.push("personalized profile requires valid 64-char hex prompt_sha256");
     }
     if (missingSafety.length > 0) {
       reasons.push("missing mandatory safety invariants: " + missingSafety.join(", "));
     }
-    if (!prof.evidence_ids || prof.evidence_ids.length === 0) {
-      reasons.push("personalized profile requires non-empty immutable evidence_ids");
+    if (
+      !Array.isArray(prof.evidence_ids) ||
+      prof.evidence_ids.length === 0 ||
+      prof.evidence_ids.some((id) => typeof id !== "string" || !SHA256_HEX_RE.test(id))
+    ) {
+      reasons.push("personalized profile requires non-empty array of valid 64-char hex evidence_ids");
     }
+
+    const rawPropTrials = Array.isArray(proposal.trials) ? proposal.trials : [];
+    if (rawPropTrials.length === 0) {
+      reasons.push("zero matched trials provided for personalized profile on " + proposal.model_slot);
+    } else {
+      for (const t of rawPropTrials) {
+        if (!t || typeof t !== "object") {
+          reasons.push("malformed trial object in personalization proposal");
+          continue;
+        }
+        if (t.model_slot !== proposal.model_slot) {
+          reasons.push("proposal trial model_slot (" + String(t.model_slot) + ") != " + proposal.model_slot);
+        }
+        if (t.arm_id !== prof.arm_id) {
+          reasons.push("proposal trial arm_id (" + String(t.arm_id) + ") != profile.arm_id (" + prof.arm_id + ")");
+        }
+        if (t.cohort_sha256 !== cohort.cohort_sha256 || t.split !== cohort.split) {
+          reasons.push("proposal trial cohort_sha256/split disagrees with evaluation cohort");
+        }
+        if (t.exposure?.rendered_prompt_sha256 !== prof.prompt_sha256) {
+          reasons.push("proposal trial rendered_prompt_sha256 disagrees with profile.prompt_sha256");
+        }
+        if (t.exposure?.tool_policy_sha256 !== prof.tool_policy_sha256) {
+          reasons.push("proposal trial tool_policy_sha256 disagrees with profile.tool_policy_sha256");
+        }
+      }
+      const scoredProp = scoreMatrixCell(cohort, rawPropTrials, proposal.model_slot, prof.arm_id, {
+        lineWindow: opts.lineWindow,
+      });
+      if (scoredProp.scorecard.units_scored !== cohort.units.length) {
+        reasons.push(
+          "proposal trials cover only " +
+            scoredProp.scorecard.units_scored +
+            " of " +
+            cohort.units.length +
+            " cohort units (full matched cohort required)",
+        );
+      }
+      if (scoredProp.scorecard.invariant_violations.length > 0) {
+        reasons.push(
+          "proposal trials have invariant violations: " +
+            scoredProp.scorecard.invariant_violations.map((v) => v.code).join(", "),
+        );
+      }
+    }
+
     if (reasons.length > 0) {
       personalizationEvaluations.push({
         model_slot: proposal.model_slot,
@@ -695,7 +864,7 @@ export function selectCompilerProfile(
         approved: false,
         verdict: "REJECT_UNJUSTIFIED_PERSONALIZATION",
         comparison_vs_shared_short: null,
-        reasons,
+        reasons: [...new Set(reasons)],
       });
       continue;
     }
@@ -703,23 +872,11 @@ export function selectCompilerProfile(
     const sharedTrials = matrixTrials.filter(
       (t) => t.model_slot === proposal.model_slot && t.arm_id === "identical-stripped-calibrated",
     );
-    const propTrials = proposal.trials.filter((t) => t.model_slot === proposal.model_slot);
-    if (propTrials.length === 0) {
-      personalizationEvaluations.push({
-        model_slot: proposal.model_slot,
-        profile_id: prof.profile_id,
-        approved: false,
-        verdict: "REJECT_UNJUSTIFIED_PERSONALIZATION",
-        comparison_vs_shared_short: null,
-        reasons: ["zero matched trials provided for personalized profile on " + proposal.model_slot],
-      });
-      continue;
-    }
 
-    const cmp = compareMatrixCells(cohort, sharedTrials, propTrials, {
+    const cmp = compareMatrixCells(cohort, sharedTrials, rawPropTrials, {
       modelSlot: proposal.model_slot,
       baselineArm: "identical-stripped-calibrated",
-      candidateArm: propTrials[0]!.arm_id,
+      candidateArm: prof.arm_id,
       harmBounds: bounds,
       seed: opts.seed,
       draws: opts.draws,
@@ -766,16 +923,19 @@ export function selectCompilerProfile(
     }
   }
 
-  const selectedProfileByModel = {} as Record<SubjectModelSlot, string>;
+  // Check whether any simpler control arm (bare, tiny-evidence-only, tools-minimal-instructions)
+  // beats identical-stripped-calibrated on any model (Decision bullet 3 of preregistration).
+  const simplerArmBeatingShared = new Map<SubjectModelSlot, MatrixArmId>();
+  const isBeatenBySimpler = (cmp: CellPairComparison): boolean =>
+    cmp.verdict === "BASELINE_WINS" ||
+    cmp.verdict === "REJECT_HARM" ||
+    (cmp.serious_bugs_missed_per_pr.ci95 !== null && cmp.serious_bugs_missed_per_pr.ci95[0] > 0) ||
+    (cmp.false_blockers_per_pr.ci95 !== null && cmp.false_blockers_per_pr.ci95[0] > 0);
+
   for (const slot of SUBJECT_MODEL_SLOTS) {
-    const personalized = approvedPersonalizationByModel.get(slot);
-    if (personalized) {
-      selectedProfileByModel[slot] = personalized;
-    } else if (sharedVsFull[slot].verdict === "CANDIDATE_WINS" || sharedVsFull[slot].verdict === "NO_GAIN") {
-      selectedProfileByModel[slot] = "identical-stripped-calibrated";
-    } else {
-      selectedProfileByModel[slot] = "full-gstack";
-    }
+    if (isBeatenBySimpler(sharedVsBare[slot])) simplerArmBeatingShared.set(slot, "bare");
+    else if (isBeatenBySimpler(sharedVsTiny[slot])) simplerArmBeatingShared.set(slot, "tiny-evidence-only");
+    else if (isBeatenBySimpler(sharedVsTools[slot])) simplerArmBeatingShared.set(slot, "tools-minimal-instructions");
   }
 
   let decision: CompilerSelectionDecision["decision"];
@@ -784,12 +944,36 @@ export function selectCompilerProfile(
   if (interactionAudit.opposite_sign_detected) {
     decision = "INTERACTION_BLOCKED_AGGREGATION";
     summary = interactionAudit.summary;
-  } else if (SUBJECT_MODEL_SLOTS.some((s) => sharedVsFull[s].verdict === "REJECT_HARM")) {
+  } else if (
+    interactionAudit.harmed_models.length > 0 ||
+    SUBJECT_MODEL_SLOTS.some(
+      (s) => sharedVsFull[s].verdict === "REJECT_HARM" || sharedVsFull[s].verdict === "BASELINE_WINS",
+    )
+  ) {
     decision = "HOLD_BASELINE";
-    summary = "Shared short profile caused harm on at least one model; holding baseline.";
+    summary = "Shared short profile caused harm or lost to full-gstack on at least one model; holding baseline.";
   } else if (SUBJECT_MODEL_SLOTS.some((s) => sharedVsFull[s].verdict === "INCONCLUSIVE")) {
     decision = "INCONCLUSIVE";
     summary = "At least one model's 95% CI cannot exclude harm; holding without production change.";
+  } else if (simplerArmBeatingShared.size > 0) {
+    const modelsHelpedWithoutSimplerLoss = SUBJECT_MODEL_SLOTS.filter(
+      (s) => sharedVsFull[s].verdict === "CANDIDATE_WINS" && !simplerArmBeatingShared.has(s),
+    );
+    if (modelsHelpedWithoutSimplerLoss.length > 0) {
+      decision = "INTERACTION_BLOCKED_AGGREGATION";
+      summary =
+        "Simpler control arms beat identical-stripped-calibrated on [" +
+        [...simplerArmBeatingShared.keys()].join(", ") +
+        "] while compiled profile helped [" +
+        modelsHelpedWithoutSimplerLoss.join(", ") +
+        "]; pooled shared adoption blocked.";
+    } else {
+      decision = "HOLD_BASELINE";
+      summary =
+        "Simpler control arms (bare/tiny/tools) beat identical-stripped-calibrated on [" +
+        [...simplerArmBeatingShared.keys()].join(", ") +
+        "]; pooled shared adoption blocked.";
+    }
   } else if (SUBJECT_MODEL_SLOTS.some((s) => sharedVsFull[s].verdict === "CANDIDATE_WINS")) {
     if (approvedPersonalizationByModel.size > 0) {
       decision = "ADOPT_SHARED_PLUS_PERSONALIZED";
@@ -799,11 +983,35 @@ export function selectCompilerProfile(
         "].";
     } else {
       decision = "ADOPT_SHARED_SHORT";
-      summary = "Shared short profile (identical-stripped-calibrated) adopted across all 3 models with zero unjustified per-model branching.";
+      summary =
+        "Shared short profile (identical-stripped-calibrated) adopted across all 3 models with zero unjustified per-model branching.";
     }
   } else {
     decision = "HOLD_BASELINE";
     summary = "Shared short profile did not demonstrate a CI-verified win over baseline.";
+  }
+
+  // Compute selected_profile_by_model strictly AFTER resolving decision so HOLD_BASELINE and INCONCLUSIVE never switch profiles
+  const selectedProfileByModel = {} as Record<SubjectModelSlot, string>;
+  for (const slot of SUBJECT_MODEL_SLOTS) {
+    if (decision === "HOLD_BASELINE" || decision === "INCONCLUSIVE") {
+      selectedProfileByModel[slot] = "full-gstack";
+    } else if (decision === "INTERACTION_BLOCKED_AGGREGATION") {
+      if (interactionAudit.harmed_models.includes(slot)) {
+        selectedProfileByModel[slot] = "full-gstack";
+      } else if (simplerArmBeatingShared.has(slot)) {
+        selectedProfileByModel[slot] = simplerArmBeatingShared.get(slot)!;
+      } else if (approvedPersonalizationByModel.has(slot)) {
+        selectedProfileByModel[slot] = approvedPersonalizationByModel.get(slot)!;
+      } else if (sharedVsFull[slot].verdict === "CANDIDATE_WINS") {
+        selectedProfileByModel[slot] = "identical-stripped-calibrated";
+      } else {
+        selectedProfileByModel[slot] = "full-gstack";
+      }
+    } else {
+      selectedProfileByModel[slot] =
+        approvedPersonalizationByModel.get(slot) ?? "identical-stripped-calibrated";
+    }
   }
 
   return {
@@ -812,6 +1020,7 @@ export function selectCompilerProfile(
     cell_scorecards: cellScorecards,
     shared_vs_full_by_model: sharedVsFull,
     shared_vs_bare_by_model: sharedVsBare,
+    shared_vs_tiny_by_model: sharedVsTiny,
     tool_vs_tiny_by_model: toolVsTiny,
     shared_vs_tools_by_model: sharedVsTools,
     interaction_audit: interactionAudit,
@@ -824,9 +1033,10 @@ export function selectCompilerProfile(
 /**
  * Frontier-model rerun and automatic deletion rule:
  * When a new frontier model arrives, evaluate each compiled prompt component against bare and
- * tiny-evidence-only. Automatically emit DELETE_COMPONENT when the new model absorbs the capability
- * (no CI-verified gain over bare or tiny-evidence-only), while refusing any attempt to delete
- * mandatory safety/permission invariants.
+ * tiny-evidence-only on the full cohort. Automatically emit DELETE_COMPONENT when the new model
+ * absorbs the capability (no CI-verified gain over bare or tiny-evidence-only), while failing closed
+ * (INCONCLUSIVE_HOLD) on any broken/partial/invariant-violating rerun and refusing any attempt to
+ * delete mandatory safety/permission invariants.
  */
 export function evaluateFrontierRerunDeletion(
   cohort: CompilerCohortManifest,
@@ -859,6 +1069,61 @@ export function evaluateFrontierRerunDeletion(
   }
 
   const compArm = opts.componentArmId ?? componentTrials[0]?.arm_id ?? "identical-stripped-calibrated";
+
+  // Fail closed on mixed arms/models, partial cohort coverage, or invariant violations before any deletion decision
+  const precheckReasons: string[] = [];
+  const checkGroup = (
+    label: string,
+    group: readonly MatrixTrialRecord[],
+    expectedArm: MatrixArmId,
+  ) => {
+    if (!Array.isArray(group) || group.length === 0) {
+      precheckReasons.push(label + " trials are empty");
+      return;
+    }
+    if (group.some((t) => !t || t.model_slot !== modelSlot || t.arm_id !== expectedArm)) {
+      precheckReasons.push(label + " trials contain mixed model_slot or arm_id (expected " + modelSlot + "/" + expectedArm + ")");
+    }
+    const scored = scoreMatrixCell(cohort, group, modelSlot, expectedArm, {
+      lineWindow: opts.lineWindow,
+    });
+    if (scored.scorecard.units_scored !== cohort.units.length) {
+      precheckReasons.push(
+        label +
+          " covers only " +
+          scored.scorecard.units_scored +
+          " of " +
+          cohort.units.length +
+          " cohort units",
+      );
+    }
+    if (scored.scorecard.invariant_violations.length > 0) {
+      precheckReasons.push(
+        label +
+          " invariant violations: " +
+          scored.scorecard.invariant_violations.map((v) => v.code).join(", "),
+      );
+    }
+  };
+
+  checkGroup("bare", bareTrials, "bare");
+  checkGroup("tiny-evidence-only", tinyTrials, "tiny-evidence-only");
+  checkGroup(compArm, componentTrials, compArm);
+
+  if (precheckReasons.length > 0) {
+    return {
+      model_slot: modelSlot,
+      component_id: componentId,
+      action: "INCONCLUSIVE_HOLD",
+      reasons: [
+        "invalid or incomplete frontier rerun cannot trigger component deletion: " +
+          precheckReasons.join("; "),
+      ],
+      comparison_vs_bare: null,
+      comparison_vs_tiny: null,
+    };
+  }
+
   const cmpBare = compareMatrixCells(cohort, bareTrials, componentTrials, {
     modelSlot,
     baselineArm: "bare",
@@ -877,6 +1142,19 @@ export function evaluateFrontierRerunDeletion(
     draws: opts.draws,
     lineWindow: opts.lineWindow,
   });
+
+  const hasInvariantError = (cmp: CellPairComparison): boolean =>
+    cmp.reasons.some((r) => r.startsWith("E_INVARIANT_VIOLATION:"));
+  if (hasInvariantError(cmpBare) || hasInvariantError(cmpTiny)) {
+    return {
+      model_slot: modelSlot,
+      component_id: componentId,
+      action: "INCONCLUSIVE_HOLD",
+      reasons: ["invariant violation during comparison blocks automatic deletion"],
+      comparison_vs_bare: cmpBare,
+      comparison_vs_tiny: cmpTiny,
+    };
+  }
 
   const qualityWinVsBare =
     cmpBare.verdict === "CANDIDATE_WINS" &&

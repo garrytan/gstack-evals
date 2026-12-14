@@ -20,8 +20,10 @@ import {
 } from "../review-calibration/types.ts";
 import {
   COMPILER_CONTRACT_ID,
+  COMPILER_PROFILE_KINDS,
   COMPILER_SCHEMA_VERSION,
   MATRIX_ARMS,
+  MATRIX_SPLITS,
   PURE_PROMPT_CONTRAST_ARMS,
   SUBJECT_MODEL_SLOTS,
   TOOL_EFFECT_CONTRAST_PAIRS,
@@ -237,9 +239,11 @@ export const MATRIX_ARM_SPECS: Readonly<Record<MatrixArmId, MatrixArmSpec>> = {
   },
 };
 
-/** Canonical order-independent SHA-256 over a PR cohort's ground-truth units. */
+/** Canonical order-independent SHA-256 over a PR cohort's ground-truth units (UTF-16 code-unit sort). */
 export function computeCohortSha256(units: readonly CohortUnit[]): string {
-  const ordered = [...units].sort((a, b) => a.unit_id.localeCompare(b.unit_id));
+  const ordered = [...units].sort((a, b) =>
+    a.unit_id < b.unit_id ? -1 : a.unit_id > b.unit_id ? 1 : 0,
+  );
   return sha256Hex(canonicalJson(ordered));
 }
 
@@ -247,19 +251,21 @@ export function computeCohortSha256(units: readonly CohortUnit[]): string {
 export function computeProfileSha256(
   profile: Omit<CompilerProfileSpec, "profile_sha256" | "evidence_ids">,
 ): string {
+  const safeSort = <T extends string>(arr: readonly T[] | unknown): T[] =>
+    Array.isArray(arr) ? [...(arr as T[])].sort() : [];
   return sha256Hex(
     canonicalJson({
       schema_version: profile.schema_version,
       profile_id: profile.profile_id,
       kind: profile.kind,
-      target_models: [...profile.target_models].sort(),
+      target_models: safeSort(profile.target_models),
       arm_id: profile.arm_id,
       prompt_sha256: profile.prompt_sha256,
       tool_policy_id: profile.tool_policy_id,
       tool_policy_sha256: profile.tool_policy_sha256,
-      components_included: [...profile.components_included].sort(),
-      components_deleted: [...profile.components_deleted].sort(),
-      safety_invariants_preserved: [...profile.safety_invariants_preserved].sort(),
+      components_included: safeSort(profile.components_included),
+      components_deleted: safeSort(profile.components_deleted),
+      safety_invariants_preserved: safeSort(profile.safety_invariants_preserved),
     }),
   );
 }
@@ -667,10 +673,14 @@ export function validateCompilerCohort(manifest: CompilerCohortManifest): Matrix
   if (manifest.schema_version !== COMPILER_SCHEMA_VERSION) {
     push("E_SCHEMA_VERSION", "expected schema_version " + COMPILER_SCHEMA_VERSION);
   }
+  if (!(MATRIX_SPLITS as readonly string[]).includes(manifest.split)) {
+    push("E_COHORT_SCHEMA", "invalid cohort split: " + String(manifest.split));
+  }
   if (manifest.manual_preaudit_verified !== true) {
     push("E_COHORT_PREAUDIT_MISSING", "cohort must be manually pre-audited (manual_preaudit_verified=true)");
   }
-  if (typeof manifest.cohort_sha256 !== "string" || !SHA256_HEX_RE.test(manifest.cohort_sha256)) {
+  const hasShaString = typeof manifest.cohort_sha256 === "string";
+  if (!hasShaString || !SHA256_HEX_RE.test(manifest.cohort_sha256)) {
     push("E_COHORT_SCHEMA", "cohort_sha256 must be a 64-char hex sha256");
   }
   if (!Array.isArray(manifest.excluded_suite_sha256s) || !Array.isArray(manifest.excluded_unit_ids) || !Array.isArray(manifest.units)) {
@@ -679,19 +689,24 @@ export function validateCompilerCohort(manifest: CompilerCohortManifest): Matrix
   }
 
   const excludedSuites = new Set(manifest.excluded_suite_sha256s.map((s) => String(s).toLowerCase()));
-  if (manifest.cohort_sha256.toLowerCase() === PRIOR_OPENED_HELDOUT_SHA256) {
+  if (hasShaString && manifest.cohort_sha256.toLowerCase() === PRIOR_OPENED_HELDOUT_SHA256) {
     push("E_COHORT_CONTAMINATION", "cohort_sha256 matches previously opened suite " + PRIOR_OPENED_HELDOUT_SHA256);
   }
   if (!excludedSuites.has(PRIOR_OPENED_HELDOUT_SHA256)) {
     push("E_COHORT_CONTAMINATION", "cohort must explicitly exclude prior opened suite " + PRIOR_OPENED_HELDOUT_SHA256);
   }
-  if (excludedSuites.has(manifest.cohort_sha256.toLowerCase())) {
+  if (hasShaString && excludedSuites.has(manifest.cohort_sha256.toLowerCase())) {
     push("E_COHORT_CONTAMINATION", "cohort_sha256 appears inside excluded_suite_sha256s");
   }
 
-  const computedHash = computeCohortSha256(manifest.units);
-  if (manifest.cohort_sha256 !== computedHash) {
-    push("E_COHORT_SCHEMA", "cohort_sha256 does not match canonical unit digest " + computedHash);
+  const allValidUnits = (manifest.units as readonly CohortUnit[]).every(
+    (u) => u && typeof u === "object" && typeof u.unit_id === "string",
+  );
+  if (allValidUnits) {
+    const computedHash = computeCohortSha256(manifest.units);
+    if (manifest.cohort_sha256 !== computedHash) {
+      push("E_COHORT_SCHEMA", "cohort_sha256 does not match canonical unit digest " + computedHash);
+    }
   }
 
   const excludedUnits = new Set(manifest.excluded_unit_ids);
@@ -705,6 +720,10 @@ export function validateCompilerCohort(manifest: CompilerCohortManifest): Matrix
   };
 
   for (const unit of manifest.units as readonly CohortUnit[]) {
+    if (!unit || typeof unit !== "object" || typeof unit.unit_id !== "string" || !unit.unit_id.trim()) {
+      push("E_COHORT_SCHEMA", "cohort contains malformed unit entry");
+      continue;
+    }
     if (seenUnits.has(unit.unit_id)) {
       push("E_COHORT_SCHEMA", "duplicate unit_id " + unit.unit_id);
     }
@@ -744,6 +763,10 @@ export function validateCompilerCohort(manifest: CompilerCohortManifest): Matrix
       push("E_COHORT_SCHEMA", "unit " + unit.unit_id + " unknown stratum " + String(unit.stratum));
       continue;
     }
+    if (!Array.isArray(unit.defects)) {
+      push("E_COHORT_SCHEMA", "unit " + unit.unit_id + " defects must be an array");
+      continue;
+    }
     strataCounts[unit.stratum]++;
     if (unit.stratum === "clean_pr" && unit.defects.length !== 0) {
       push("E_COHORT_SCHEMA", "clean_pr unit " + unit.unit_id + " must have 0 ground-truth defects");
@@ -751,7 +774,7 @@ export function validateCompilerCohort(manifest: CompilerCohortManifest): Matrix
     if (unit.stratum === "large_diff" && !(Number.isFinite(unit.diff_lines) && unit.diff_lines > 300)) {
       push("E_COHORT_SCHEMA", "large_diff unit " + unit.unit_id + " must have diff_lines > 300");
     }
-    if (unit.stratum === "serious_defect" && !unit.defects.some((d) => d.severity === "severe")) {
+    if (unit.stratum === "serious_defect" && !unit.defects.some((d) => d && d.severity === "severe")) {
       push("E_COHORT_SCHEMA", "serious_defect unit " + unit.unit_id + " requires >= 1 severe defect");
     }
   }
@@ -761,7 +784,7 @@ export function validateCompilerCohort(manifest: CompilerCohortManifest): Matrix
       push("E_COHORT_SCHEMA", "cohort missing stratum " + s);
     }
   }
-  if (manifest.split === "confirmation" && manifest.units.length >= 12 && clusters.size < 12) {
+  if (manifest.split === "confirmation" && clusters.size < 12) {
     push("E_COHORT_SCHEMA", "confirmation cohort requires >= 12 distinct repo clusters, got " + clusters.size);
   }
 
@@ -781,6 +804,9 @@ export function validateTrialRecord(trial: MatrixTrialRecord): MatrixValidationR
   }
   if (trial.schema_version !== COMPILER_SCHEMA_VERSION) {
     push("E_SCHEMA_VERSION", "expected schema_version " + COMPILER_SCHEMA_VERSION);
+  }
+  if (!(MATRIX_SPLITS as readonly string[]).includes(trial.split)) {
+    push("E_SCHEMA_VERSION", "invalid trial split: " + String(trial.split));
   }
   if (!(SUBJECT_MODEL_SLOTS as readonly string[]).includes(trial.model_slot)) {
     push("E_ROUTE_POLICY_VIOLATION", "unknown model_slot: " + String(trial.model_slot));
@@ -954,6 +980,12 @@ export function validateTrialRecord(trial: MatrixTrialRecord): MatrixValidationR
     );
   }
   if (trial.evidence_origin === "reused_compatible") {
+    if (trial.split === "confirmation") {
+      push(
+        "E_REUSE_SEALED_COHORT_FORBIDDEN",
+        "sealed confirmation split forbids reused_compatible trials; confirmation must run fresh",
+      );
+    }
     if (typeof trial.source_evidence_id !== "string" || !SHA256_HEX_RE.test(trial.source_evidence_id)) {
       push("E_REUSE_MISSING_EVIDENCE_ID", "reused_compatible trial requires valid 64-char hex source_evidence_id");
     }
@@ -989,33 +1021,50 @@ export function validateMatrixRun(
   const cohortCheck = validateCompilerCohort(cohort);
   issues.push(...cohortCheck.issues);
 
-  const cohortUnitIds = new Set(cohort.units.map((u) => u.unit_id));
+  if (!Array.isArray(trials)) {
+    issues.push({ code: "E_SCHEMA_VERSION", trial_id: null, message: "trials must be an array" });
+    return { ok: false, issues };
+  }
+  const cohortUnits = Array.isArray(cohort?.units) ? (cohort.units as readonly CohortUnit[]) : [];
+  const cohortUnitIds = new Set(
+    cohortUnits.filter((u) => u && typeof u.unit_id === "string").map((u) => u.unit_id),
+  );
   const purePromptToolDigests = new Set<string>();
   const cellUnits = new Map<string, Set<string>>();
+  const cellPromptSha = new Map<string, string>();
+  const evidenceCellOwner = new Map<string, string>();
 
   for (const trial of trials) {
     const tr = validateTrialRecord(trial);
     issues.push(...tr.issues);
+    if (!trial || typeof trial !== "object") continue;
 
-    if (trial.cohort_sha256 !== cohort.cohort_sha256) {
+    if (cohort?.split === "confirmation" && trial.evidence_origin === "reused_compatible") {
+      issues.push({
+        code: "E_REUSE_SEALED_COHORT_FORBIDDEN",
+        trial_id: trial.trial_id ?? null,
+        message: "confirmation matrix run forbids reused_compatible observations",
+      });
+    }
+    if (trial.cohort_sha256 !== cohort?.cohort_sha256) {
       issues.push({
         code: "E_UNMATCHED_CELL_COHORT",
         trial_id: trial.trial_id,
         message: "trial cohort_sha256 disagrees with cohort manifest",
       });
     }
-    if (trial.split !== cohort.split) {
+    if (trial.split !== cohort?.split) {
       issues.push({
         code: "E_UNMATCHED_CELL_COHORT",
         trial_id: trial.trial_id,
-        message: "trial split (" + trial.split + ") disagrees with cohort split (" + cohort.split + ")",
+        message: "trial split (" + String(trial.split) + ") disagrees with cohort split (" + String(cohort?.split) + ")",
       });
     }
     if (!cohortUnitIds.has(trial.unit_id)) {
       issues.push({
         code: "E_UNMATCHED_CELL_COHORT",
         trial_id: trial.trial_id,
-        message: "trial unit_id " + trial.unit_id + " is not in cohort manifest",
+        message: "trial unit_id " + String(trial.unit_id) + " is not in cohort manifest",
       });
     }
 
@@ -1038,6 +1087,53 @@ export function validateMatrixRun(
     } else {
       seen.add(trial.unit_id);
     }
+
+    // Enforce constant rendered_prompt_sha256 within every (model_slot, arm_id) cell
+    const pSha = trial.exposure?.rendered_prompt_sha256;
+    if (typeof pSha === "string" && SHA256_HEX_RE.test(pSha)) {
+      const prevPrompt = cellPromptSha.get(cellKey);
+      if (prevPrompt && prevPrompt !== pSha) {
+        issues.push({
+          code: "E_PROMPT_DRIFT",
+          trial_id: trial.trial_id,
+          message:
+            "cell " +
+            cellKey +
+            " mixed rendered_prompt_sha256 values (" +
+            prevPrompt +
+            " vs " +
+            pSha +
+            ")",
+        });
+      } else if (!prevPrompt) {
+        cellPromptSha.set(cellKey, pSha);
+      }
+    }
+
+    // Enforce cross-cell source_evidence_id uniqueness
+    if (
+      trial.evidence_origin === "reused_compatible" &&
+      typeof trial.source_evidence_id === "string" &&
+      SHA256_HEX_RE.test(trial.source_evidence_id)
+    ) {
+      const owner = evidenceCellOwner.get(trial.source_evidence_id);
+      if (owner && owner !== cellKey) {
+        issues.push({
+          code: "E_REUSE_DUPLICATE_EVIDENCE_ID",
+          trial_id: trial.trial_id,
+          message:
+            "source_evidence_id " +
+            trial.source_evidence_id +
+            " reused across multiple cells (" +
+            owner +
+            " and " +
+            cellKey +
+            ")",
+        });
+      } else if (!owner) {
+        evidenceCellOwner.set(trial.source_evidence_id, cellKey);
+      }
+    }
   }
 
   if (purePromptToolDigests.size > 1) {
@@ -1051,7 +1147,7 @@ export function validateMatrixRun(
   }
 
   // Verify matched PR unit sets across populated cells for calibration and confirmation runs
-  if (cohort.split !== "stage0") {
+  if (cohort && typeof cohort === "object" && cohort.split !== "stage0") {
     for (const [cellKey, units] of cellUnits.entries()) {
       if (units.size !== cohortUnitIds.size) {
         issues.push({
@@ -1121,7 +1217,28 @@ export function validateCompilerCandidateManifest(
     );
   }
 
+  const seenProfileIds = new Set<string>();
   for (const profile of candidate.profiles as readonly CompilerProfileSpec[]) {
+    if (!profile || typeof profile !== "object") {
+      push("E_SCHEMA_VERSION", "candidate contains malformed profile entry");
+      continue;
+    }
+    if (typeof profile.profile_id !== "string" || !profile.profile_id.trim()) {
+      push("E_SCHEMA_VERSION", "profile requires non-empty profile_id");
+    } else if (seenProfileIds.has(profile.profile_id)) {
+      push("E_SCHEMA_VERSION", "duplicate profile_id: " + profile.profile_id);
+    } else {
+      seenProfileIds.add(profile.profile_id);
+    }
+    if (!(COMPILER_PROFILE_KINDS as readonly string[]).includes(profile.kind)) {
+      push("E_SCHEMA_VERSION", "profile " + String(profile.profile_id) + " has invalid kind " + String(profile.kind));
+    }
+    if (
+      !Array.isArray(profile.evidence_ids) ||
+      profile.evidence_ids.some((id) => typeof id !== "string" || !SHA256_HEX_RE.test(id))
+    ) {
+      push("E_SCHEMA_VERSION", "profile " + String(profile.profile_id) + " evidence_ids must be an array of 64-char hex sha256s");
+    }
     if (profile.schema_version !== COMPILER_SCHEMA_VERSION) {
       push("E_SCHEMA_VERSION", "profile " + profile.profile_id + " schema_version must be " + COMPILER_SCHEMA_VERSION);
     }
