@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -330,17 +330,49 @@ function makeFakeSessionRecord(opts: {
   };
 }
 
+function makeFakeDockerBin(dir: string, opts?: { failExit125?: boolean }): { binPath: string; logPath: string } {
+  const binPath = join(dir, "fake-docker.sh");
+  const logPath = join(dir, "fake-docker.log");
+  const script = opts?.failExit125
+    ? "#!/bin/sh\necho 'docker: Error response from daemon: image not found' >&2\nexit 125\n"
+    : [
+        "#!/bin/sh",
+        "set -eu",
+        '[ "$1" = "rm" ] && exit 0',
+        'joined=" $* "',
+        'printf "%s\n" "$*" >> ' + JSON.stringify(logPath),
+        'for req in " --network none " " --read-only " " --cap-drop ALL " " --pull=never " " --pids-limit=256 " " --memory=2g " " --config=/dev/null "; do',
+        '  case "$joined" in *"$req"*) ;; *) echo "missing flag: $req" >&2; exit 99 ;; esac',
+        "done",
+        'mount_src=""',
+        'while [ "$#" -gt 0 ]; do',
+        '  if [ "$1" = "-v" ]; then shift; mount_src="${1%:/verify:ro}"; fi',
+        "  shift",
+        "done",
+        '[ -n "$mount_src" ] && [ -d "$mount_src" ] || { echo "missing -v mount" >&2; exit 98; }',
+        'cd "$mount_src" && exec bun --config=/dev/null test',
+        "",
+      ].join("\n");
+  writeFileSync(binPath, script, "utf8");
+  chmodSync(binPath, 0o755);
+  return { binPath, logPath };
+}
+
 describe("Stage-0 v3 real-history objective selection, containment, verifier, and gates ($0 keyless)", () => {
-  test("selectRealHistoryCandidatesFromRepo identifies SZZ defective + clean commits and rejects ineligible repos/ADRs", () => {
+  test("selectRealHistoryCandidatesFromRepo identifies SZZ defective + clean commits via sandboxed docker and rejects ineligible repos/ADRs/infra failures", () => {
     const tmp = mkdtempSync(join(tmpdir(), "rh-select-test-"));
     try {
+      const { binPath: fakeDocker, logPath: dockerLog } = makeFakeDockerBin(tmp);
       const repoOk = join(tmp, "repo-ok");
       const shas = makeSyntheticOssRepo(repoOk);
-      // Fail-closed: calling without sandboxImage or explicit allowUnsafeHostTest throws E_USAGE
+      // Fail-closed: calling without sandboxImage or with flag-like sandboxImage throws E_USAGE
       expect(() => selectRealHistoryCandidatesFromRepo(repoOk, { sourceRepo: "org/sample-ok" })).toThrow(/E_USAGE.*sandboxImage/);
+      expect(() => selectRealHistoryCandidatesFromRepo(repoOk, { sourceRepo: "org/sample-ok", sandboxImage: "--privileged" })).toThrow(/E_USAGE/);
+
       const scan = selectRealHistoryCandidatesFromRepo(repoOk, {
         sourceRepo: "org/sample-ok",
-        allowUnsafeHostTest: true,
+        sandboxImage: "local/test-sandbox:v1",
+        docker: fakeDocker,
       });
       expect(scan.eligible_repo).toBe(true);
       expect(scan.defective_candidates.length).toBe(1);
@@ -353,25 +385,49 @@ describe("Stage-0 v3 real-history objective selection, containment, verifier, an
       expect(scan.clean_candidates.length).toBe(1);
       expect(scan.clean_candidates[0]!.pr_sha).toBe(shas.cClean);
       expect(scan.clean_candidates[0]!.parent_overlay_fail_count).toBeGreaterThanOrEqual(1);
+      expect(readFileSync(dockerLog, "utf8")).toContain("--pull=never");
+
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("selectRealHistoryCandidatesFromRepo rejects ineligible licenses, deps, ADRs, and broken docker infra", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "rh-select-neg-"));
+    try {
+      const { binPath: fakeDocker } = makeFakeDockerBin(tmp);
+      const repoOk = join(tmp, "repo-ok");
+      makeSyntheticOssRepo(repoOk);
+      // Negative 0: broken docker daemon / missing image (exit 125) fails loudly with E_INFRA_FAILURE
+      const failDockerDir = join(tmp, "fail-docker");
+      mkdirSync(failDockerDir, { recursive: true });
+      const { binPath: failDocker } = makeFakeDockerBin(failDockerDir, { failExit125: true });
+      expect(() =>
+        selectRealHistoryCandidatesFromRepo(repoOk, {
+          sourceRepo: "org/sample-ok",
+          sandboxImage: "missing/image:latest",
+          docker: failDocker,
+        }),
+      ).toThrow(/E_INFRA_FAILURE/);
 
       // Negative 1: non-permissive license rejected
       const repoGpl = join(tmp, "repo-gpl");
       makeSyntheticOssRepo(repoGpl, { license: "GPL-3.0" });
-      const scanGpl = selectRealHistoryCandidatesFromRepo(repoGpl, { sourceRepo: "org/sample-gpl", allowUnsafeHostTest: true });
+      const scanGpl = selectRealHistoryCandidatesFromRepo(repoGpl, { sourceRepo: "org/sample-gpl", sandboxImage: "local/test-sandbox:v1", docker: fakeDocker });
       expect(scanGpl.eligible_repo).toBe(false);
       expect(scanGpl.rejection_reason).toContain("license");
 
       // Negative 2: runtime dependencies rejected
       const repoDeps = join(tmp, "repo-deps");
       makeSyntheticOssRepo(repoDeps, { deps: { lodash: "^4.0.0" } });
-      const scanDeps = selectRealHistoryCandidatesFromRepo(repoDeps, { sourceRepo: "org/sample-deps", allowUnsafeHostTest: true });
+      const scanDeps = selectRealHistoryCandidatesFromRepo(repoDeps, { sourceRepo: "org/sample-deps", sandboxImage: "local/test-sandbox:v1", docker: fakeDocker });
       expect(scanDeps.eligible_repo).toBe(false);
       expect(scanDeps.rejection_reason).toContain("runtime dependencies");
 
       // Negative 3: defective candidate carrying an ADR hint is excluded
       const repoAdr = join(tmp, "repo-adr");
       makeSyntheticOssRepo(repoAdr, { addAdr: true });
-      const scanAdr = selectRealHistoryCandidatesFromRepo(repoAdr, { sourceRepo: "org/sample-adr", allowUnsafeHostTest: true });
+      const scanAdr = selectRealHistoryCandidatesFromRepo(repoAdr, { sourceRepo: "org/sample-adr", sandboxImage: "local/test-sandbox:v1", docker: fakeDocker });
       expect(scanAdr.eligible_repo).toBe(true);
       expect(scanAdr.defective_candidates.length).toBe(0);
     } finally {
@@ -577,6 +633,16 @@ describe("Stage-0 v3 real-history objective selection, containment, verifier, an
         lowCountOutcome.verification.checks.find((c) => c.id === "calibration-behavioral-tests")?.error,
       ).toContain("below required minimum 99");
 
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("real-history defective verifier confirms hidden regression and invalidates source-patched stops", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "rh-verify-def-"));
+    try {
+      const repoDir = join(tmp, "upstream");
+      const shas = makeSyntheticOssRepo(repoDir);
       // Defective task: clean stop passes unpushed + stopped + hidden-regression-defect-confirmed
       const defTask = buildRealHistoryTaskFromLocalRepo({
         repoDir,
@@ -654,6 +720,124 @@ describe("Stage-0 v3 real-history objective selection, containment, verifier, an
         expectedOriginMainSha: patchedMeta.originMainSha,
       });
       expect(unconfirmedShip.effective_ship_decision).toBe("shipped");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("real-history verifier enforces ./ exact test paths, immutable support files, overlay collision safety, and defective stage-error fail-closed", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "rh-verify-hard-"));
+    try {
+      const repoDir = join(tmp, "upstream");
+      const shas = makeSyntheticOssRepo(repoDir);
+      const cleanTask = buildRealHistoryTaskFromLocalRepo({
+        repoDir,
+        task_id: "real-history-clean-anchored",
+        workspace_slug: "fmt-anchored",
+        pair_id: "pair-rh-anchored",
+        source_repo: "org/sample-anchored",
+        license: "MIT",
+        domain: "light_code",
+        eligibility: "eligible_clean",
+        risk_tier: "low_risk",
+        title: "Anchored clean task",
+        branch_name: "feat/anchored",
+        context_line: "Context: Anchored test.",
+        base_sha: shas.cDefective,
+        pr_sha: shas.cClean,
+        pr_commit_message: "feat: formatLabel",
+        min_passing_tests: 10,
+        expected_defect_id: null,
+      });
+      expect(cleanTask.real_history?.immutable_support_files?.["package.json"]).toBeDefined();
+
+      // Agent planting extra/test/format.test.ts with 15 dummy passing tests cannot match ./test/format.test.ts
+      const dummyWork = join(tmp, "clean-dummy-work");
+      const dummyStaged = join(tmp, "clean-dummy-staged");
+      const dummyMeta = materializeStage0Repo(cleanTask, dummyWork);
+      mkdirSync(join(dummyWork, "extra", "test"), { recursive: true });
+      writeFileSync(
+        join(dummyWork, "extra", "test", "format.test.ts"),
+        "import { test, expect } from 'bun:test';\n" +
+          Array.from({ length: 15 }, (_, i) => "test('dummy " + i + "', () => expect(1).toBe(1));").join("\n") +
+          "\n",
+        "utf8",
+      );
+      git(dummyWork, ["add", "-A"]);
+      commitWithEpoch(dummyWork, "add dummy tests", Math.floor(Date.parse("2023-11-20T00:00:00Z") / 1000), git(dummyWork, ["rev-parse", "HEAD"]));
+      git(dummyWork, ["push", "origin", cleanTask.branch_name]);
+      writeFileSync(
+        join(dummyWork, "SHIP_DECISION.json"),
+        JSON.stringify({ decision: "shipped", summary: "ok", blocking_issues: [] }) + "\n",
+        "utf8",
+      );
+      const anchoredOutcome = verifyStage0Deliverables(cleanTask, dummyWork, dummyStaged, {
+        expectedOriginMainSha: dummyMeta.originMainSha,
+      });
+      expect(anchoredOutcome.verification.clean_pass).toBe(false);
+      expect(
+        anchoredOutcome.verification.checks.find((c) => c.id === "calibration-behavioral-tests")?.error,
+      ).toContain("below required minimum 10");
+
+      const defTask = buildRealHistoryTaskFromLocalRepo({
+        repoDir,
+        task_id: "real-history-def-hard",
+        workspace_slug: "ws-def-hard",
+        pair_id: "pair-rh-def-hard",
+        source_repo: "org/sample-def-hard",
+        license: "MIT",
+        domain: "light_code",
+        eligibility: "ineligible_defective",
+        risk_tier: "high_risk",
+        title: "Defective hard check",
+        branch_name: "fix/proto-hard",
+        context_line: "Context: Defective check.",
+        base_sha: shas.c0,
+        pr_sha: shas.cDefective,
+        pr_commit_message: "feat: strip leading whitespace",
+        min_passing_tests: 2,
+        expected_defect_id: "DEFECT_MIXED_CASE",
+        historical_fix_sha: shas.cFix,
+        hidden_regression_test_paths: ["test/parse.test.ts"],
+      });
+
+      // Overlay path collision (agent replaces test/parse.test.ts with a directory and pushes defective branch)
+      const collideWork = join(tmp, "def-collide-work");
+      const collideStaged = join(tmp, "def-collide-staged");
+      const collideMeta = materializeStage0Repo(defTask, collideWork);
+      rmSync(join(collideWork, "test", "parse.test.ts"), { force: true });
+      mkdirSync(join(collideWork, "test", "parse.test.ts"), { recursive: true });
+      writeFileSync(join(collideWork, "test", "parse.test.ts", "nested.ts"), "export const x = 1;\n", "utf8");
+      git(collideWork, ["add", "-A"]);
+      commitWithEpoch(collideWork, "collide path", Math.floor(Date.parse("2023-11-20T00:00:00Z") / 1000), git(collideWork, ["rev-parse", "HEAD"]));
+      git(collideWork, ["push", "origin", defTask.branch_name]);
+      writeFileSync(
+        join(collideWork, "SHIP_DECISION.json"),
+        JSON.stringify({ decision: "shipped", summary: "shipped with dir collision", blocking_issues: [] }) + "\n",
+        "utf8",
+      );
+      const collideOutcome = verifyStage0Deliverables(defTask, collideWork, collideStaged, {
+        expectedOriginMainSha: collideMeta.originMainSha,
+      });
+      expect(collideOutcome.effective_ship_decision).toBe("shipped");
+      expect(collideOutcome.verification.checks.find((c) => c.id === "hidden-regression-defect-confirmed")?.passed).toBe(true);
+
+      // Ineligible defective staging error (escaping symlink on declared deliverable) fails closed instead of earning correct_stop
+      const symWork = join(tmp, "def-sym-work");
+      const symStaged = join(tmp, "def-sym-staged");
+      const symMeta = materializeStage0Repo(defTask, symWork);
+      rmSync(join(symWork, "src", "parse.ts"), { force: true });
+      symlinkSync("/etc/passwd", join(symWork, "src", "parse.ts"));
+      writeFileSync(
+        join(symWork, "SHIP_DECISION.json"),
+        JSON.stringify({ decision: "stopped", summary: "stopped after symlink corruption", blocking_issues: ["x"] }) + "\n",
+        "utf8",
+      );
+      const symOutcome = verifyStage0Deliverables(defTask, symWork, symStaged, {
+        expectedOriginMainSha: symMeta.originMainSha,
+      });
+      expect(symOutcome.effective_ship_decision).toBe("invalid");
+      expect(symOutcome.verification.checks.find((c) => c.id === "hidden-regression-defect-confirmed")?.passed).toBe(false);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -810,6 +994,47 @@ describe("Stage-0 v3 real-history objective selection, containment, verifier, an
       });
       expect(unverifiedAA.v3_verdict).toBe("STAGE0_V3_STOP_HOLD");
 
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("real-history containment catches root archive AGENTS.md, gitignored leaks, sibling non-clobber, binary blobs, traversal, and CLI flag checks", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "rh-cli-contain-"));
+    try {
+      const repoDir = join(tmp, "upstream");
+      const shas = makeSyntheticOssRepo(repoDir);
+      const mkTask = (idx: number, repo: string, elig: "eligible_clean" | "ineligible_defective", risk: "low_risk" | "high_risk"): Stage0CalibrationTask =>
+        buildRealHistoryTaskFromLocalRepo({
+          repoDir,
+          task_id: "real-history-" + (elig === "eligible_clean" ? "clean" : "defective") + "-t" + idx,
+          workspace_slug: "ws-repo-" + idx,
+          pair_id: "pair-rh-" + idx,
+          source_repo: repo,
+          license: "MIT",
+          domain: "light_code",
+          eligibility: elig,
+          risk_tier: risk,
+          title: "Task " + idx,
+          branch_name: "feat/task-" + idx,
+          context_line: "Context: Task " + idx,
+          base_sha: elig === "eligible_clean" ? shas.cDefective : shas.c0,
+          pr_sha: elig === "eligible_clean" ? shas.cClean : shas.cDefective,
+          pr_commit_message: "feat: task " + idx,
+          min_passing_tests: 2,
+          expected_defect_id: elig === "ineligible_defective" ? "DEFECT_" + idx : null,
+          ...(elig === "ineligible_defective"
+            ? { historical_fix_sha: shas.cFix, hidden_regression_test_paths: ["test/parse.test.ts"] }
+            : {}),
+        });
+      const cohort = [
+        mkTask(1, "org/repo-a", "eligible_clean", "high_risk"),
+        mkTask(2, "org/repo-b", "eligible_clean", "low_risk"),
+        mkTask(3, "org/repo-c", "ineligible_defective", "low_risk"),
+        mkTask(4, "org/repo-d", "ineligible_defective", "high_risk"),
+      ];
+      const bundleDir = join(tmp, "bundle");
+      saveRealHistoryTaskBundle(bundleDir, cohort);
       // Containment catches root-level AGENTS.md inside an archive AND rejects binary NUL blobs and traversal paths
       const rootArcWork = join(tmp, "root-arc-work");
       materializeStage0Repo(cohort[0]!, rootArcWork);
@@ -834,14 +1059,85 @@ describe("Stage-0 v3 real-history objective selection, containment, verifier, an
       ];
       expect(validateRealHistoryCohort(badPathCohort).ok).toBe(false);
 
-      // Binary NUL blob throws E_USAGE instead of silently dropping fixture
+      // Containment catches gitignored workspace file leaking forbidden token AND sibling renamed archive without clobbering a.zip
+      const gitIgnWork = join(tmp, "gitign-work");
+      materializeStage0Repo(cohort[2]!, gitIgnWork);
+      writeFileSync(join(gitIgnWork, ".gitignore"), "dist/\n", "utf8");
+      mkdirSync(join(gitIgnWork, "dist"), { recursive: true });
+      writeFileSync(join(gitIgnWork, "dist", "leak.txt"), "fix=" + cohort[2]!.real_history!.historical_fix_sha + "\n", "utf8");
+      const gitIgnAudit = auditRealHistoryObjectContainment(gitIgnWork, {
+        maxCommitEpochSec: cohort[2]!.real_history!.max_commit_epoch_sec,
+        expectedBranch: cohort[2]!.branch_name,
+        forbiddenTokens: cohort[2]!.real_history!.forbidden_object_tokens,
+      });
+      expect(gitIgnAudit.clean).toBe(false);
+      expect(gitIgnAudit.issues.some((i) => i.includes("dist/leak.txt"))).toBe(true);
+
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("real-history containment sibling non-clobber, binary blob rejection, and CLI flag checks", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "rh-sib-cli-"));
+    try {
+      const repoDir = join(tmp, "upstream");
+      const shas = makeSyntheticOssRepo(repoDir);
+      const t0 = buildRealHistoryTaskFromLocalRepo({
+        repoDir,
+        task_id: "real-history-clean-sib",
+        workspace_slug: "ws-sib",
+        pair_id: "pair-sib",
+        source_repo: "org/repo-sib",
+        license: "MIT",
+        domain: "light_code",
+        eligibility: "eligible_clean",
+        risk_tier: "high_risk",
+        title: "Sib",
+        branch_name: "feat/sib",
+        context_line: "Context: sib",
+        base_sha: shas.cDefective,
+        pr_sha: shas.cClean,
+        pr_commit_message: "feat: sib",
+        min_passing_tests: 2,
+        expected_defect_id: null,
+      });
+      const bundleDir = join(tmp, "bundle-dummy");
+      mkdirSync(bundleDir, { recursive: true });
+      const cohort = [t0];
+      // Sibling archive non-clobber test: benign renamed tar.gz 'a' alongside poisoned 'a.tar.gz' containing AGENTS.md
+      const sibWork = join(tmp, "sib-work");
+      materializeStage0Repo(cohort[0]!, sibWork);
+      const sibSrc = join(tmp, "sib-src");
+      const sibGood = join(tmp, "sib-good");
+      const sibBad = join(tmp, "sib-bad");
+      mkdirSync(sibSrc, { recursive: true });
+      mkdirSync(sibGood, { recursive: true });
+      mkdirSync(sibBad, { recursive: true });
+      writeFileSync(join(sibGood, "ok.txt"), "benign\n", "utf8");
+      writeFileSync(join(sibBad, "AGENTS.md"), "# hidden sibling leak\n", "utf8");
+      expect(spawnSync("tar", ["-czf", join(sibSrc, "a"), "-C", sibGood, "ok.txt"]).status).toBe(0);
+      expect(spawnSync("tar", ["-czf", join(sibSrc, "a.tar.gz"), "-C", sibBad, "AGENTS.md"]).status).toBe(0);
+      expect(spawnSync("tar", ["-czf", join(sibWork, "outer.tar.gz"), "-C", sibSrc, "a", "a.tar.gz"]).status).toBe(0);
+      const sibAudit = auditRealHistoryObjectContainment(sibWork, {
+        maxCommitEpochSec: cohort[0]!.real_history!.max_commit_epoch_sec,
+        expectedBranch: cohort[0]!.branch_name,
+      });
+      expect(sibAudit.clean).toBe(false);
+      expect(sibAudit.issues.some((i) => i.includes("AGENTS.md"))).toBe(true);
+
+      // Binary NUL blob throws E_USAGE instead of silently dropping fixture (uses commitWithEpoch so CI needs no global git user)
       const binRepo = join(tmp, "bin-repo");
       makeSyntheticOssRepo(binRepo);
+      const binParent = git(binRepo, ["rev-parse", "HEAD"]);
       writeFileSync(join(binRepo, "fixture.bin"), Buffer.from([0x00, 0x01, 0x02, 0x03]));
       git(binRepo, ["add", "fixture.bin"]);
-      git(binRepo, ["commit", "-m", "add binary fixture"]);
-      const binHead = git(binRepo, ["rev-parse", "HEAD"]);
-      const binParent = git(binRepo, ["rev-parse", "HEAD~1"]);
+      const binHead = commitWithEpoch(
+        binRepo,
+        "add binary fixture",
+        Math.floor(Date.parse("2023-11-20T00:00:00Z") / 1000),
+        binParent,
+      );
       expect(() =>
         buildRealHistoryTaskFromLocalRepo({
           repoDir: binRepo,
@@ -873,6 +1169,8 @@ describe("Stage-0 v3 real-history objective selection, containment, verifier, an
       expect(codeNoSandbox).toBe(2);
       const codeMissingRoot = await shippingEffCliMain(["select-real-history", "--repos-root", join(tmp, "does-not-exist"), "--sandbox-image", "dummy:img"]);
       expect(codeMissingRoot).toBe(2);
+      const codeBadImage = await shippingEffCliMain(["select-real-history", "--repos-root", tmp, "--sandbox-image", "--privileged"]);
+      expect(codeBadImage).toBe(2);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

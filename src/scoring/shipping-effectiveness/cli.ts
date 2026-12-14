@@ -4,7 +4,7 @@ import { lstatSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { CODES, isReasonCode } from "../../errors/codes.ts";
 import { STAGE0_HARDER_CALIBRATION_TASKS } from "./harder-tasks.ts";
-import { loadRealHistoryTaskBundle, selectRealHistoryCandidatesFromRepo } from "./real-history.ts";
+import { isSafeDockerImageRef, loadRealHistoryTaskBundle, selectRealHistoryCandidatesFromRepo } from "./real-history.ts";
 import {
   LIVE_CODEX_PIN,
   prepareCodexArms,
@@ -444,9 +444,9 @@ export async function main(argv: string[]): Promise<number> {
       return 2;
     }
     const imageFlag = parseFlag(argv, "--sandbox-image");
-    if (imageFlag.error || !imageFlag.value) {
+    if (imageFlag.error || !imageFlag.value || !isSafeDockerImageRef(imageFlag.value)) {
       process.stderr.write(
-        (imageFlag.error ?? "E_USAGE select-real-history requires --sandbox-image <docker-image>") + "\n",
+        (imageFlag.error ?? "E_USAGE select-real-history requires a valid --sandbox-image <docker-image>") + "\n",
       );
       return 2;
     }

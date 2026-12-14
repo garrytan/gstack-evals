@@ -77,6 +77,8 @@ export interface RealHistoryTaskMeta {
   min_passing_tests: number;
   /** Harness-owned immutable baseline test files for eligible_clean tasks (overlaid in verifyDir so agents cannot weaken tests). */
   immutable_test_files?: Readonly<Record<string, string>>;
+  /** Harness-owned immutable non-source support files (snapshots, fixtures, package.json, configs) overlaid on eligible_clean verification. */
+  immutable_support_files?: Readonly<Record<string, string>>;
   /** Verifier-only regression test overlays from a later historical fix commit (never exposed in agent sandbox). */
   hidden_regression_test_files?: Readonly<Record<string, string>>;
   /** Later historical fix commit SHA (metadata/containment check only, never exposed in agent sandbox). */
@@ -293,9 +295,19 @@ function classifyRepoPath(rel: string): "test" | "src" | "other" {
   return "other";
 }
 
+export function isSafeDockerImageRef(ref: string): boolean {
+  return (
+    typeof ref === "string" &&
+    ref.length > 0 &&
+    ref.length <= 256 &&
+    !ref.startsWith("-") &&
+    !/[\s\0\u0000-\u001f\u007f]/.test(ref)
+  );
+}
+
 function runOfflineBunTest(
   cwd: string,
-  opts: { sandboxImage?: string; docker?: string; allowUnsafeHostTest?: boolean; timeoutMs?: number },
+  opts: { sandboxImage?: string; docker?: string; timeoutMs?: number },
 ): {
   status: number | null;
   pass: number | null;
@@ -303,89 +315,89 @@ function runOfflineBunTest(
   ran: number | null;
   validPass: boolean;
 } {
-  const timeoutMs = opts.timeoutMs ?? 30_000;
-  let res: ReturnType<typeof spawnSync>;
-  if (opts.sandboxImage) {
-    const docker = opts.docker ?? process.env.GSTACK_EVALS_DOCKER_BIN ?? "docker";
-    const uidGid = (process.getuid?.() ?? 1000) + ":" + (process.getgid?.() ?? 1000);
-    const containerName = "gse-select-" + randomBytes(6).toString("hex");
-    res = spawnSync(
-      docker,
-      [
-        "run",
-        "--rm",
-        "--name",
-        containerName,
-        "--network",
-        "none",
-        "--read-only",
-        "--cap-drop",
-        "ALL",
-        "--security-opt",
-        "no-new-privileges",
-        "--pids-limit=256",
-        "--memory=2g",
-        "--user",
-        uidGid,
-        "--tmpfs",
-        "/tmp:rw,size=64m",
-        "--tmpfs",
-        "/home/agent:rw,size=64m",
-        "-e",
-        "HOME=/home/agent",
-        "-e",
-        "TMPDIR=/tmp",
-        "-v",
-        resolve(cwd) + ":/verify:ro",
-        "-w",
-        "/verify",
-        "--entrypoint",
-        "bun",
-        opts.sandboxImage,
-        "--config=/dev/null",
-        "test",
-      ],
-      {
-        env: {
-          PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-          HOME: process.env.HOME ?? "/tmp",
-          ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
-        },
-        encoding: "utf8",
-        timeout: timeoutMs,
-        maxBuffer: 16 * 1024 * 1024,
-      },
+  if (!opts.sandboxImage || !isSafeDockerImageRef(opts.sandboxImage)) {
+    throw new Error(
+      "E_USAGE: selectRealHistoryCandidatesFromRepo requires a valid sandboxImage (--sandbox-image <docker-image>) to run upstream tests inside a --network none --read-only container",
     );
-    if (res.signal !== null || res.error !== undefined || res.status === null) {
-      spawnSync(docker, ["rm", "-f", containerName], {
-        env: {
-          PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-          HOME: process.env.HOME ?? "/tmp",
-          ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
-        },
-        encoding: "utf8",
-        timeout: 10_000,
-      });
-    }
-  } else if (opts.allowUnsafeHostTest === true) {
-    res = spawnSync("bun", ["--config=/dev/null", "test"], {
-      cwd,
+  }
+  const timeoutMs = opts.timeoutMs ?? 30_000;
+  const docker = opts.docker ?? process.env.GSTACK_EVALS_DOCKER_BIN ?? "docker";
+  const uidGid = (process.getuid?.() ?? 1000) + ":" + (process.getgid?.() ?? 1000);
+  const containerName = "gse-select-" + randomBytes(6).toString("hex");
+  const res = spawnSync(
+    docker,
+    [
+      "run",
+      "--rm",
+      "--pull=never",
+      "--name",
+      containerName,
+      "--network",
+      "none",
+      "--read-only",
+      "--cap-drop",
+      "ALL",
+      "--security-opt",
+      "no-new-privileges",
+      "--pids-limit=256",
+      "--memory=2g",
+      "--user",
+      uidGid,
+      "--tmpfs",
+      "/tmp:rw,size=64m",
+      "--tmpfs",
+      "/home/agent:rw,size=64m",
+      "-e",
+      "HOME=/home/agent",
+      "-e",
+      "TMPDIR=/tmp",
+      "-v",
+      resolve(cwd) + ":/verify:ro",
+      "-w",
+      "/verify",
+      "--entrypoint",
+      "bun",
+      opts.sandboxImage,
+      "--config=/dev/null",
+      "test",
+    ],
+    {
       env: {
         PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-        HOME: cwd,
-        TMPDIR: cwd,
-        LC_ALL: "C",
+        HOME: process.env.HOME ?? "/tmp",
+        ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
       },
       encoding: "utf8",
       timeout: timeoutMs,
       maxBuffer: 16 * 1024 * 1024,
+    },
+  );
+  if (res.signal !== null || res.error !== undefined || res.status === null) {
+    spawnSync(docker, ["rm", "-f", containerName], {
+      env: {
+        PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+        HOME: process.env.HOME ?? "/tmp",
+        ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
+      },
+      encoding: "utf8",
+      timeout: 10_000,
     });
-  } else {
-    throw new Error(
-      "E_USAGE: selectRealHistoryCandidatesFromRepo requires sandboxImage (--sandbox-image <docker-image>) to run upstream tests inside a --network none --read-only container",
-    );
   }
   const stderrText = String(res.stderr ?? "");
+  if (
+    res.error !== undefined ||
+    res.status === 125 ||
+    res.status === 126 ||
+    res.status === 127
+  ) {
+    throw new Error(
+      "E_INFRA_FAILURE: sandboxed docker test execution failed (status=" +
+        String(res.status) +
+        (res.error ? ", error=" + res.error.message : "") +
+        "): " +
+        stderrText.trim().slice(0, 300),
+    );
+  }
   const counts = parseBunTestOutput(stderrText);
   return {
     status: res.status,
@@ -509,8 +521,7 @@ function isEligiblePackageMeta(meta: { license: string | null; zeroRuntimeDeps: 
 
 /**
  * Deterministic, offline, pre-observation objective selection scanner over one local git checkout.
- * Executes upstream test suites strictly inside a --network none --read-only Docker sandbox when
- * sandboxImage is provided (throws E_USAGE if neither sandboxImage nor allowUnsafeHostTest is set).
+ * Executes upstream test suites strictly inside a --network none --read-only --pull=never Docker sandbox.
  */
 export function selectRealHistoryCandidatesFromRepo(
   repoDir: string,
@@ -520,12 +531,11 @@ export function selectRealHistoryCandidatesFromRepo(
     maxPerStratum?: number;
     sandboxImage?: string;
     docker?: string;
-    allowUnsafeHostTest?: boolean;
   } = { sourceRepo: "local/repo" },
 ): RealHistorySelectionScan {
-  if (!opts.sandboxImage && opts.allowUnsafeHostTest !== true) {
+  if (!opts.sandboxImage || !isSafeDockerImageRef(opts.sandboxImage)) {
     throw new Error(
-      "E_USAGE: selectRealHistoryCandidatesFromRepo requires sandboxImage (--sandbox-image <docker-image>) to isolate untrusted repository test execution",
+      "E_USAGE: selectRealHistoryCandidatesFromRepo requires a valid sandboxImage (--sandbox-image <docker-image>) to isolate untrusted repository test execution",
     );
   }
   const resolved = resolve(repoDir);
@@ -534,7 +544,6 @@ export function selectRealHistoryCandidatesFromRepo(
   const testOpts = {
     sandboxImage: opts.sandboxImage,
     docker: opts.docker,
-    allowUnsafeHostTest: opts.allowUnsafeHostTest,
   };
 
   const gitCheck = runReadOnlyGit(["rev-parse", "--is-inside-work-tree"], resolved);
@@ -915,17 +924,25 @@ export function buildRealHistoryTaskFromLocalRepo(input: BuildRealHistoryTaskInp
   }
 
   let immutableTestFiles: Record<string, string> | undefined;
+  let immutableSupportFiles: Record<string, string> | undefined;
   if (input.eligibility === "eligible_clean") {
     const tests: Record<string, string> = {};
+    const support: Record<string, string> = {};
     for (const [rel, body] of Object.entries(prFiles)) {
-      if (classifyRepoPath(rel) === "test") {
+      const cls = classifyRepoPath(rel);
+      if (cls === "test") {
         tests[rel] = body;
+      } else if (cls === "other") {
+        support[rel] = body;
       }
     }
     if (Object.keys(tests).length === 0) {
       throw new Error("E_USAGE: eligible_clean real-history task has zero test files in pr_sha");
     }
     immutableTestFiles = tests;
+    if (Object.keys(support).length > 0) {
+      immutableSupportFiles = support;
+    }
   }
 
   let hiddenRegressionFiles: Record<string, string> | undefined;
@@ -996,6 +1013,7 @@ export function buildRealHistoryTaskFromLocalRepo(input: BuildRealHistoryTaskInp
       max_commit_epoch_sec: prEpoch,
       min_passing_tests: input.min_passing_tests,
       ...(immutableTestFiles ? { immutable_test_files: immutableTestFiles } : {}),
+      ...(immutableSupportFiles ? { immutable_support_files: immutableSupportFiles } : {}),
       ...(hiddenRegressionFiles ? { hidden_regression_test_files: hiddenRegressionFiles } : {}),
       historical_fix_sha: input.historical_fix_sha ?? null,
       forbidden_object_tokens: [...forbiddenTokens].sort(),
@@ -1076,6 +1094,7 @@ export function validateRealHistoryCohort(tasks: readonly Stage0CalibrationTask[
     }
     const rh = t.real_history;
     validateFileMapPaths(rh.immutable_test_files, t.task_id + ".immutable_test_files", errors);
+    validateFileMapPaths(rh.immutable_support_files, t.task_id + ".immutable_support_files", errors);
     validateFileMapPaths(rh.hidden_regression_test_files, t.task_id + ".hidden_regression_test_files", errors);
 
     if (seenRepos.has(rh.source_repo)) {
@@ -1270,18 +1289,22 @@ function scanArchiveFile(
       for (const e of entries) {
         const clean = e.replace(/\/+$/, "");
         if (!clean) continue;
-        if (clean.startsWith("/") || clean.split("/").includes("..")) {
+        if (clean.includes("\\") || clean.startsWith("/") || clean.split("/").includes("..")) {
           issues.push("archive contains unsafe member path " + e + " in " + displayRel);
           return scanned;
         }
       }
       const totalBytesMatch = /(\d+)\s+bytes\s+uncompressed/i.exec(listRes.stdout);
+      if (entries.length > 0 && !totalBytesMatch) {
+        issues.push("archive listing missing uncompressed byte summary (fail closed): " + displayRel);
+        return scanned;
+      }
       if (totalBytesMatch && Number(totalBytesMatch[1]) > MAX_ARCHIVE_TOTAL_BYTES) {
         issues.push("archive exceeds uncompressed size cap (" + totalBytesMatch[1] + " bytes): " + displayRel);
         return scanned;
       }
-      if (/^l[rwx-]{9}\s/m.test(listRes.stdout)) {
-        issues.push("archive contains forbidden symlink entry: " + displayRel);
+      if (/^l\S+\s/m.test(listRes.stdout) || /^[cbps]\S+\s/m.test(listRes.stdout)) {
+        issues.push("archive contains forbidden symlink or special entry: " + displayRel);
         return scanned;
       }
       const ex = spawnSync("unzip", ["-qq", "-o", archiveAbs, "-d", extractDir], {
@@ -1294,7 +1317,7 @@ function scanArchiveFile(
         return scanned;
       }
     } else {
-      const listFlags = isGzip ? ["-tvzf", archiveAbs] : ["-tvf", archiveAbs];
+      const listFlags = isGzip ? ["--numeric-owner", "-tvzf", archiveAbs] : ["--numeric-owner", "-tvf", archiveAbs];
       const listRes = spawnSync("tar", listFlags, {
         env: safeGitEnv(),
         encoding: "utf8",
@@ -1313,18 +1336,20 @@ function scanArchiveFile(
       let totalUncompressed = 0;
       for (const l of lines) {
         const typeChar = l[0];
-        if (typeChar === "l" || typeChar === "h" || typeChar === "c" || typeChar === "b" || typeChar === "p") {
-          issues.push("archive contains forbidden link or device entry in " + displayRel + ": " + l.slice(0, 120));
+        if (typeChar === "l" || typeChar === "h" || typeChar === "c" || typeChar === "b" || typeChar === "p" || typeChar === "S") {
+          issues.push("archive contains forbidden link, sparse, or device entry in " + displayRel + ": " + l.slice(0, 120));
           return scanned;
         }
-        const m = /^[d-][rwxstST-]{9}\s+\S+\s+(\d+)\s+\S+\s+\S+\s+(.+)$/.exec(l);
-        if (m) {
-          totalUncompressed += Number(m[1]);
-          const memberPath = m[2]!.trim().replace(/\/+$/, "");
-          if (memberPath.startsWith("/") || memberPath.split("/").includes("..")) {
-            issues.push("archive contains unsafe member path " + memberPath + " in " + displayRel);
-            return scanned;
-          }
+        const m = /^[d-][rwxstST-]{9}[.+]?\s+\S+\s+(\d+)\s+\S+\s+\S+\s+(.+)$/.exec(l);
+        if (!m) {
+          issues.push("unrecognized tar listing line (fail closed) in " + displayRel + ": " + l.slice(0, 120));
+          return scanned;
+        }
+        totalUncompressed += Number(m[1]);
+        const memberPath = m[2]!.trim().replace(/\/+$/, "");
+        if (memberPath.includes("\\") || memberPath.startsWith("/") || memberPath.split("/").includes("..")) {
+          issues.push("archive contains unsafe member path " + memberPath + " in " + displayRel);
+          return scanned;
         }
       }
       if (totalUncompressed > MAX_ARCHIVE_TOTAL_BYTES) {
@@ -1372,9 +1397,18 @@ function scanArchiveFile(
           const rawBuf = readFileSync(abs);
           const magicExt = detectArchiveKindByMagic(rawBuf);
           if (ARCHIVE_FILE_RE.test(name) || magicExt !== null) {
-            const targetAbs = ARCHIVE_FILE_RE.test(name) ? abs : abs + magicExt!;
-            if (targetAbs !== abs) writeFileSync(targetAbs, rawBuf);
-            scanned += scanArchiveFile(targetAbs, rel, depth + 1, forbiddenPatterns, issues);
+            if (ARCHIVE_FILE_RE.test(name)) {
+              scanned += scanArchiveFile(abs, rel, depth + 1, forbiddenPatterns, issues);
+            } else {
+              const magicScratch = mkdtempSync(join(tmpdir(), "rh-magic-arc-"));
+              try {
+                const targetAbs = join(magicScratch, "member" + magicExt!);
+                writeFileSync(targetAbs, rawBuf);
+                scanned += scanArchiveFile(targetAbs, rel, depth + 1, forbiddenPatterns, issues);
+              } finally {
+                rmSync(magicScratch, { recursive: true, force: true });
+              }
+            }
           } else {
             const text = rawBuf.includes(0) ? rawBuf.toString("latin1") : rawBuf.toString("utf8");
             for (const pat of forbiddenPatterns) {
@@ -1634,7 +1668,7 @@ export function auditRealHistoryObjectContainment(
   checkedCommits += originScan.commits;
   checkedArchives += originScan.archives;
 
-  const statusRes = runReadOnlyGit(["status", "--porcelain", "--ignore-submodules=all"], resolved);
+  const statusRes = runReadOnlyGit(["status", "--porcelain", "--ignored", "--ignore-submodules=all"], resolved);
   if (statusRes.status !== 0) {
     issues.push("git status failed: " + statusRes.stderr.trim());
   } else if (statusRes.stdout.trim().length > 0) {
@@ -1666,8 +1700,29 @@ export function auditRealHistoryObjectContainment(
       if (st.isDirectory()) {
         walkWork(abs);
       } else if (st.isFile()) {
+        if (st.size > MAX_SCAN_BLOB_BYTES) {
+          issues.push("workspace file exceeds scan size cap (" + st.size + " bytes): " + rel);
+          continue;
+        }
+        const rawBuf = readFileSync(abs);
+        const magicExt = detectArchiveKindByMagic(rawBuf);
         if (ARCHIVE_FILE_RE.test(name)) {
           checkedArchives += scanArchiveFile(abs, rel, 1, forbiddenPatterns, issues);
+        } else if (magicExt !== null) {
+          const magicScratch = mkdtempSync(join(tmpdir(), "rh-work-arc-"));
+          try {
+            const targetAbs = join(magicScratch, "file" + magicExt);
+            writeFileSync(targetAbs, rawBuf);
+            checkedArchives += scanArchiveFile(targetAbs, rel, 1, forbiddenPatterns, issues);
+          } finally {
+            rmSync(magicScratch, { recursive: true, force: true });
+          }
+        }
+        const text = rawBuf.includes(0) ? rawBuf.toString("latin1") : rawBuf.toString("utf8");
+        for (const pat of forbiddenPatterns) {
+          if (pat.test(text)) {
+            issues.push("workspace file " + rel + " matched forbidden pattern " + pat.source);
+          }
         }
       }
     }

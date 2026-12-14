@@ -3428,6 +3428,38 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       expect(aaWithPartialCrash.total_usd).toBeNull();
       expect(aaWithPartialCrash.gate3_passed).toBe(false);
 
+      // Direct verifyAAEvidenceBundle negative test: bundle containing non-null partial_crash MUST fail verification
+      const aaPcDir = join(root, "aa-pc-bundle");
+      mkdirSync(aaPcDir, { recursive: true });
+      const cleanAaForBundle = summarizeLiveAA({
+        runId: "aa-pc-bundle",
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+        prepared: prepStub,
+        baselineSource: "run-aa-pc",
+        tasks: STAGE0_HARDER_CALIBRATION_TASKS,
+        pass1Records: p1aa,
+        pass2Records: p2aa,
+        abortedEarlyReason: null,
+        sessionsPath: join(aaPcDir, "sessions.jsonl"),
+        summaryPath: join(aaPcDir, "aa-summary.json"),
+      });
+      writeFileSync(join(aaPcDir, "sessions.jsonl"), p2aa.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+      writeFileSync(join(aaPcDir, "baseline-sessions.jsonl"), p1aa.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+      writeFileSync(
+        join(aaPcDir, "aa-summary.json"),
+        JSON.stringify({ ...cleanAaForBundle, partial_crash: overRecordedRecon.partial_crash }, null, 2) + "\n",
+        "utf8",
+      );
+      writeSha256Sums(aaPcDir);
+      const aaPcVerified = verifyAAEvidenceBundle(aaPcDir, {
+        model_id: LIVE_CODEX_PIN.model_id,
+        gstack_sha: prepStub.gstack_commit_sha,
+        task_ids: STAGE0_HARDER_CALIBRATION_TASKS.map((t) => t.task_id),
+      });
+      expect(aaPcVerified.ok).toBe(false);
+      expect(aaPcVerified.errors.some((e) => e.includes("partial_crash"))).toBe(true);
+
       // D) evaluateLiveStage0Gates fails closed on omitted model_mismatches/missing_response_models AND on non-null partialCrash
       const bareWithMissingField = p1aa.map((r, i) =>
         i === 0 ? { ...r, meter: { ...r.meter, missing_response_models: undefined } } : r,
@@ -3486,14 +3518,17 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       expect(parseBunTestOutput(spoofed)).toEqual({ pass: 0, fail: 2, ran: 2 });
       expect(parseBunTestOutput("console said 5 pass inline\n")).toEqual({ pass: null, fail: null, ran: null });
 
-      // G) isAllowedStagedHelperPath rejects bunfig.toml, .bunfig.toml, .gitmodules, globs, whitespace, backslashes
+      // G) isAllowedStagedHelperPath accepts brackets/braces/interior spaces while rejecting bunfig.toml, .gitmodules, globs, trailing space, and backslashes
       expect(isAllowedStagedHelperPath("src/index.ts")).toBe(true);
+      expect(isAllowedStagedHelperPath("src/app/[slug]/helpers.ts")).toBe(true);
+      expect(isAllowedStagedHelperPath("src/my util.ts")).toBe(true);
+      expect(isAllowedStagedHelperPath("src/my util.ts ")).toBe(false);
       expect(isAllowedStagedHelperPath("bunfig.toml")).toBe(false);
       expect(isAllowedStagedHelperPath(".bunfig.toml")).toBe(false);
       expect(isAllowedStagedHelperPath("src/bunfig.toml")).toBe(false);
       expect(isAllowedStagedHelperPath(".gitmodules")).toBe(false);
-      expect(isAllowedStagedHelperPath("src/a b.ts")).toBe(false);
       expect(isAllowedStagedHelperPath("src/*.ts")).toBe(false);
+      expect(isAllowedStagedHelperPath("src/a?.ts")).toBe(false);
       expect(isAllowedStagedHelperPath("src\\index.ts")).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });

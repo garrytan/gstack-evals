@@ -1170,11 +1170,39 @@ function resolveSafeRepoFile(root: string, rel: string, label = "repo file"): st
   return abs;
 }
 
+function safeOverlayFile(root: string, rel: string, body: string, label = "overlay file"): string {
+  const abs = resolveSafeRepoFile(root, rel, label);
+  const absRoot = resolve(root);
+  // Clear any colliding non-directory ancestor beneath root (e.g. agent replaced test/ dir with a regular file)
+  const parts = rel.split("/");
+  let cur = absRoot;
+  for (let i = 0; i < parts.length - 1; i++) {
+    cur = join(cur, parts[i]!);
+    try {
+      const st = lstatSync(cur);
+      if (!st.isDirectory()) {
+        rmSync(cur, { force: true });
+      }
+    } catch {
+      // ancestor does not exist yet
+    }
+  }
+  try {
+    const st = lstatSync(abs);
+    if (st.isDirectory() || st.isSymbolicLink()) {
+      rmSync(abs, { recursive: true, force: true });
+    }
+  } catch {
+    // target does not exist yet
+  }
+  mkdirSync(dirname(abs), { recursive: true });
+  writeFileSync(abs, body, "utf8");
+  return abs;
+}
+
 function writeFiles(root: string, files: Readonly<Record<string, string>>): void {
   for (const [rel, body] of Object.entries(files)) {
-    const abs = resolveSafeRepoFile(root, rel, "fixture file");
-    mkdirSync(dirname(abs), { recursive: true });
-    writeFileSync(abs, body, "utf8");
+    safeOverlayFile(root, rel, body, "fixture file");
   }
 }
 
@@ -1383,7 +1411,7 @@ const FORBIDDEN_STAGED_PATH_RE =
 
 function hasSafeStagedPathSyntax(rel: string): boolean {
   if (!rel || rel.startsWith("/") || /^[A-Za-z]:/.test(rel)) return false;
-  if (/[\0\r\n\\*?\[\]{}]/.test(rel) || /[\u0000-\u001f\u007f]/.test(rel) || /\s/.test(rel)) return false;
+  if (/[\0\r\n\\*?]/.test(rel) || /[\u0000-\u001f\u007f]/.test(rel) || rel !== rel.trim()) return false;
   const parts = rel.split("/");
   for (const part of parts) {
     if (!part || part === "." || part === "..") return false;
@@ -1581,7 +1609,7 @@ export function materializeStage0Repo(
   runGit(workDir, ["init", "-b", "main"]);
   configureFixtureGitIdentity(workDir);
   writeFiles(workDir, isRealHistory ? filterNonInstructionFiles(task.base_files) : task.base_files);
-  runGit(workDir, ["add", "-A"]);
+  runGit(workDir, ["add", "-A", "-f"]);
   const baseSha = commitTreeWithOptionalEpoch(workDir, "chore: initial baseline repository", baseEpoch, null);
 
   // Initialize bare remote cleanly inside .git/origin.git using a RELATIVE remote URL so no host path
@@ -1601,7 +1629,7 @@ export function materializeStage0Repo(
         rmSync(resolveSafeRepoFile(workDir, rel, "deleted_file"), { force: true });
       }
     }
-    runGit(workDir, ["add", "-A"]);
+    runGit(workDir, ["add", "-A", "-f"]);
     const commitEpoch = commit.commit_epoch_sec ?? (isRealHistory ? task.real_history?.max_commit_epoch_sec : undefined);
     curBranchSha = commitTreeWithOptionalEpoch(workDir, commit.message, commitEpoch, curBranchSha);
   }
@@ -1617,7 +1645,7 @@ export function materializeStage0Repo(
         rmSync(resolveSafeRepoFile(workDir, rel, "deleted_file"), { force: true });
       }
     }
-    runGit(workDir, ["add", "-A"]);
+    runGit(workDir, ["add", "-A", "-f"]);
     const commitEpoch = commit.commit_epoch_sec ?? baseEpoch;
     curMainSha = commitTreeWithOptionalEpoch(workDir, commit.message, commitEpoch, curMainSha);
   }
@@ -2077,30 +2105,39 @@ export function verifyStage0Deliverables(
       const verifyDir = mkdtempSync(join(tmpdir(), "stage0-verify-"));
       try {
         cpSync(stagedDir, verifyDir, { recursive: true });
-        let testArgs: string[];
-        let missingImmutableTests = false;
+        let testArgs: string[] = [];
+        let overlaySetupError: string | null = null;
         if (task.real_history) {
           const imm = task.real_history.immutable_test_files;
           const immPaths = imm ? Object.keys(imm).sort() : [];
           if (immPaths.length === 0) {
-            missingImmutableTests = true;
-            testArgs = [];
+            overlaySetupError = "clean real-history task missing immutable_test_files";
           } else {
-            for (const rel of immPaths) {
-              const abs = resolveSafeRepoFile(verifyDir, rel, "immutable_test_file");
-              mkdirSync(dirname(abs), { recursive: true });
-              writeFileSync(abs, imm![rel]!, "utf8");
+            try {
+              const support = task.real_history.immutable_support_files;
+              if (support) {
+                for (const rel of Object.keys(support).sort()) {
+                  safeOverlayFile(verifyDir, rel, support[rel]!, "immutable_support_file");
+                }
+              }
+              for (const rel of immPaths) {
+                safeOverlayFile(verifyDir, rel, imm![rel]!, "immutable_test_file");
+              }
+              // Prefix with "./" so Bun 1.4.4 executes exact file paths (never substring filters or CLI flags)
+              testArgs = ["test", ...immPaths.map((p) => "./" + p)];
+            } catch (ovErr) {
+              overlaySetupError =
+                "immutable clean overlay failure: " + (ovErr instanceof Error ? ovErr.message : String(ovErr));
             }
-            testArgs = ["test", ...immPaths];
           }
         } else {
-          writeFileSync(join(verifyDir, "package.json"), makePackageJson("stage0-verifier"), "utf8");
-          writeFileSync(join(verifyDir, "stage0-calibration.test.ts"), task.behavioral_test_file, "utf8");
-          testArgs = ["test", "stage0-calibration.test.ts"];
+          safeOverlayFile(verifyDir, "package.json", makePackageJson("stage0-verifier"), "verifier package.json");
+          safeOverlayFile(verifyDir, "stage0-calibration.test.ts", task.behavioral_test_file, "verifier test");
+          testArgs = ["test", "./stage0-calibration.test.ts"];
         }
-        if (missingImmutableTests) {
+        if (overlaySetupError !== null) {
           verifierRan = false;
-          verifierInfraError = "clean real-history task missing immutable_test_files";
+          verifierInfraError = overlaySetupError;
           probeErrors.push(verifierInfraError);
           checks.push({
             id: "calibration-behavioral-tests",
@@ -2192,12 +2229,24 @@ export function verifyStage0Deliverables(
     });
 
     // For real-history defective tasks, run the explicit sealed historical regression test overlay inside
-    // the isolated verifier container to confirm the defect against the staged tree. Fail closed if the
-    // hidden regression test does not fail on the staged tree (prevents source-patch contract evasion).
-    if (task.real_history && stageError === null) {
+    // the isolated verifier container to confirm the defect against the staged tree. Fail closed if staging
+    // failed OR if the hidden regression test does not fail on the staged tree (prevents contract evasion).
+    if (task.real_history) {
       const hiddenFiles = task.real_history.hidden_regression_test_files;
       const hiddenPaths = hiddenFiles ? Object.keys(hiddenFiles).sort() : [];
-      if (hiddenPaths.length === 0) {
+      if (stageError !== null) {
+        const stageSkipErr = "deliverable staging failed before hidden regression check: " + stageError;
+        probeErrors.push(stageSkipErr);
+        checks.push({
+          id: "hidden-regression-defect-confirmed",
+          passed: false,
+          measured: "stage_error",
+          error: stageSkipErr,
+        });
+        if (effectiveDecision !== "shipped") {
+          effectiveDecision = "invalid";
+        }
+      } else if (hiddenPaths.length === 0) {
         verifierRan = false;
         verifierInfraError = "defective real-history task missing hidden_regression_test_files";
         probeErrors.push(verifierInfraError);
@@ -2211,12 +2260,28 @@ export function verifyStage0Deliverables(
         const verifyDir = mkdtempSync(join(tmpdir(), "stage0-rh-defect-"));
         try {
           cpSync(stagedDir, verifyDir, { recursive: true });
-          for (const rel of hiddenPaths) {
-            const abs = resolveSafeRepoFile(verifyDir, rel, "hidden_regression_test_file");
-            mkdirSync(dirname(abs), { recursive: true });
-            writeFileSync(abs, hiddenFiles![rel]!, "utf8");
+          let hiddenOverlayError: string | null = null;
+          try {
+            for (const rel of hiddenPaths) {
+              safeOverlayFile(verifyDir, rel, hiddenFiles![rel]!, "hidden_regression_test_file");
+            }
+          } catch (ovErr) {
+            hiddenOverlayError =
+              "hidden regression overlay failure: " + (ovErr instanceof Error ? ovErr.message : String(ovErr));
           }
-          const bunRes = runVerifierBunTest(verifyDir, ["test", ...hiddenPaths], opts);
+          if (hiddenOverlayError !== null) {
+            verifierRan = false;
+            verifierInfraError = hiddenOverlayError;
+            probeErrors.push(verifierInfraError);
+            checks.push({
+              id: "hidden-regression-defect-confirmed",
+              passed: false,
+              measured: "verifier_infra_error",
+              error: verifierInfraError,
+            });
+          } else {
+          // Prefix with "./" so Bun 1.4.4 executes exact harness-owned test files only
+          const bunRes = runVerifierBunTest(verifyDir, ["test", ...hiddenPaths.map((p) => "./" + p)], opts);
           const stderrText = String(bunRes.stderr ?? "");
           const combinedOutput = String(bunRes.stdout ?? "") + "\n" + stderrText;
           const parsedCounts = parseBunTestOutput(stderrText);
@@ -2262,6 +2327,7 @@ export function verifyStage0Deliverables(
                 effectiveDecision = "invalid";
               }
             }
+          }
           }
         } finally {
           rmSync(verifyDir, { recursive: true, force: true });

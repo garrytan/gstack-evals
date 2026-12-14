@@ -3440,6 +3440,13 @@ async function executeLiveTrial(opts: {
 
   try {
   for (let attemptNum = 1; attemptNum <= maxAttempts; attemptNum++) {
+    const remainingRetryBudgetMicros =
+      arm === "bare-retry" && opts.retryBudgetUsd !== undefined
+        ? Math.max(0, Math.round(opts.retryBudgetUsd * 1_000_000) - totalMicros)
+        : null;
+    const retryBudgetIsBindingCap =
+      remainingRetryBudgetMicros !== null &&
+      remainingRetryBudgetMicros <= OBSERVATIONAL_SESSION_ALLOWANCE_MICROS;
     const attemptAllowanceMicros = computeAttemptAllowanceMicros({
       arm,
       retryBudgetUsd: opts.retryBudgetUsd,
@@ -3577,17 +3584,6 @@ async function executeLiveTrial(opts: {
     const attemptTelemetry = auditLiveSessionTelemetry({ arm, sessionDir: attemptSessionDir });
     attemptTelemetries.push(attemptTelemetry);
 
-    const attemptMeterComplete =
-      meter.unknown === 0 &&
-      meter.unsettled === 0 &&
-      meter.refused === 0 &&
-      meter.allowance_stops === 0 &&
-      (meter.undrained ?? 0) === 0 &&
-      (meter.lost_answers ?? 0) === 0 &&
-      (meter.model_mismatches ?? 0) === 0 &&
-      (meter.missing_response_models ?? 0) === 0 &&
-      meter.requests > 0;
-
     const attemptModelViolation =
       (meter.model_mismatches ?? 0) > 0 ||
       (meter.missing_response_models ?? 0) > 0 ||
@@ -3599,6 +3595,7 @@ async function executeLiveTrial(opts: {
     const isIntentionalRetryBudgetStop =
       arm === "bare-retry" &&
       opts.retryBudgetUsd !== undefined &&
+      retryBudgetIsBindingCap &&
       meter.allowance_stops > 0 &&
       meter.refused === meter.allowance_stops &&
       meter.unknown === 0 &&
@@ -3614,6 +3611,15 @@ async function executeLiveTrial(opts: {
         failure: "bare-retry reached --retry-budget-usd ($" + opts.retryBudgetUsd!.toFixed(2) + ")",
       };
     }
+
+    const attemptMeterComplete =
+      meter.unknown === 0 &&
+      meter.unsettled === 0 &&
+      (isIntentionalRetryBudgetStop || (meter.refused === 0 && meter.allowance_stops === 0 && meter.requests > 0)) &&
+      (meter.undrained ?? 0) === 0 &&
+      (meter.lost_answers ?? 0) === 0 &&
+      (meter.model_mismatches ?? 0) === 0 &&
+      (meter.missing_response_models ?? 0) === 0;
 
     // For bare-retry: stop immediately on any model-pin violation; otherwise validate SHIP_DECISION.json with the
     // shared schema validator and run any local Docker bun test check BEFORE recording attemptWall so all retry-check
@@ -3690,7 +3696,9 @@ async function executeLiveTrial(opts: {
     }
 
     const attemptWall = Math.max(0.001, (performance.now() - attemptStart) / 1000);
-    const mappedAttempt = mapTerminationToAttemptStatus(termination.kind);
+    const mappedAttempt = isIntentionalRetryBudgetStop
+      ? { status: "completed" as AttemptStatus, infra_error: null }
+      : mapTerminationToAttemptStatus(termination.kind);
     allAttempts.push(
       ...buildLiveAttemptTelemetry({
         trialId,
@@ -3789,7 +3797,10 @@ async function executeLiveTrial(opts: {
     docker,
     expectedOriginMainSha: repoMeta.originMainSha,
   });
-  const mapped = mapTerminationToAttemptStatus(termination.kind);
+  const intentionalRetryBudgetComplete = refusalsStrictlyRetryBudget && totalRequests > 0;
+  const mapped = intentionalRetryBudgetComplete
+    ? { status: "completed" as AttemptStatus, infra_error: null }
+    : mapTerminationToAttemptStatus(termination.kind);
   const infraErr: AttemptTelemetry["infra_error"] =
     mapped.infra_error ??
     (retryCheckInfraError || verificationOutcome.verifier_infra_error ? "container_crash" : null);
@@ -3799,7 +3810,7 @@ async function executeLiveTrial(opts: {
       : mapped.status;
 
   const invalidReasons: string[] = [];
-  if (termination.kind !== "completed") {
+  if (termination.kind !== "completed" && !intentionalRetryBudgetComplete) {
     invalidReasons.push("agent termination: " + termination.kind + (termination.failure ? " (" + termination.failure + ")" : ""));
   }
   if (retryCheckInfraError) {
@@ -3810,7 +3821,7 @@ async function executeLiveTrial(opts: {
   } else if (verificationOutcome.probe_error) {
     invalidReasons.push("verifier probe error: " + verificationOutcome.probe_error);
   }
-  if (totalAllowanceStops > 0) {
+  if (totalAllowanceStops > 0 && !intentionalRetryBudgetComplete) {
     invalidReasons.push("proxy allowance stop triggered (" + totalAllowanceStops + ")");
   }
   if (!meterComplete) {
@@ -4370,6 +4381,8 @@ export async function runLiveShippingStage0(opts: {
   let abortedEarlyReason: string | null = null;
   let liveAAFailureReason: string | null = null;
   let liveAAUsd: number | null = null;
+  let integratedAaReport: LiveAANoiseReport | null = null;
+  let integratedAaDir: string | null = null;
   let caughtLoopError: unknown = null;
   const schedule = buildInterleavedSchedule(
     tasks.map((t) => t.task_id),
@@ -4575,6 +4588,8 @@ export async function runLiveShippingStage0(opts: {
           pass1BareRows.map((r) => JSON.stringify(r)).join("\n") + (pass1BareRows.length > 0 ? "\n" : ""),
           "utf8",
         );
+        integratedAaReport = aaReport;
+        integratedAaDir = aaDir;
         writeFileSync(aaSummaryPath, JSON.stringify(aaReport, null, 2) + "\n", "utf8");
         writeSha256Sums(aaDir);
         liveAAUsd = aaReport.total_usd;
@@ -4692,6 +4707,32 @@ export async function runLiveShippingStage0(opts: {
     crashedTrials,
     settledClose,
   });
+
+  // Propagate settled-lease discrepancies discovered in finally into the integrated aa-noise sub-bundle
+  // so aa-noise/aa-summary.json can never remain sealed as gate3_passed=true when lease settlement failed.
+  if (opts.runLiveAA && integratedAaReport !== null && integratedAaDir !== null && crashRecon.partial_crash !== null) {
+    const poisonedAaReport: LiveAANoiseReport = {
+      ...integratedAaReport,
+      meters_complete: false,
+      zero_invalid_runs: false,
+      total_usd: null,
+      gate3_passed: false,
+      settled_ledger_usd: crashRecon.settled_ledger_usd,
+      partial_crash: crashRecon.partial_crash,
+    };
+    writeFileSync(join(integratedAaDir, "aa-summary.json"), JSON.stringify(poisonedAaReport, null, 2) + "\n", "utf8");
+    writeSha256Sums(integratedAaDir);
+    liveAAUsd = null;
+    verifiedAA = verifyAAEvidenceBundle(integratedAaDir, {
+      model_id: LIVE_CODEX_PIN.model_id,
+      gstack_sha: prepared.gstack_commit_sha,
+      task_ids: tasks.map((t) => t.task_id),
+      target_mdd: 0.15,
+    });
+    liveAAFailureReason =
+      liveAAFailureReason ??
+      "integrated live A/A invalidated by settled ledger discrepancy or partial crash";
+  }
 
   const gates = evaluateLiveStage0Gates({
     preflightOk: preflight.ok,
