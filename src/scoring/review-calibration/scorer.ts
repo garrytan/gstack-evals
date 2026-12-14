@@ -179,6 +179,99 @@ export function matchFindingsToDefects(
   };
 }
 
+function maxDiscoveredAndPreservedPairs(
+  discoveryFindings: readonly LocatableFinding[],
+  preservedFindings: readonly LocatableFinding[],
+  defects: readonly GroundTruthDefect[],
+  lineWindow = DEFAULT_LINE_WINDOW,
+): number {
+  const nDisc = discoveryFindings.length;
+  const nDef = defects.length;
+  const nPres = preservedFindings.length;
+  if (nDisc === 0 || nDef === 0 || nPres === 0) return 0;
+
+  const source = 0;
+  const discBase = 1;
+  const defInBase = discBase + nDisc;
+  const defOutBase = defInBase + nDef;
+  const presBase = defOutBase + nDef;
+  const sink = presBase + nPres;
+  const numNodes = sink + 1;
+
+  interface FlowEdge {
+    to: number;
+    rev: number;
+    cap: number;
+  }
+  const graph: FlowEdge[][] = Array.from({ length: numNodes }, () => []);
+  const addEdge = (u: number, v: number, cap: number): void => {
+    const fwd: FlowEdge = { to: v, rev: graph[v]!.length, cap };
+    const bwd: FlowEdge = { to: u, rev: graph[u]!.length, cap: 0 };
+    graph[u]!.push(fwd);
+    graph[v]!.push(bwd);
+  };
+
+  for (let i = 0; i < nDisc; i++) {
+    addEdge(source, discBase + i, 1);
+    for (let d = 0; d < nDef; d++) {
+      if (findingMatchesDefect(discoveryFindings[i]!, defects[d]!, lineWindow)) {
+        addEdge(discBase + i, defInBase + d, 1);
+      }
+    }
+  }
+  for (let d = 0; d < nDef; d++) {
+    addEdge(defInBase + d, defOutBase + d, 1);
+  }
+  for (let j = 0; j < nPres; j++) {
+    for (let d = 0; d < nDef; d++) {
+      if (findingMatchesDefect(preservedFindings[j]!, defects[d]!, lineWindow)) {
+        addEdge(defOutBase + d, presBase + j, 1);
+      }
+    }
+    addEdge(presBase + j, sink, 1);
+  }
+
+  let flow = 0;
+  const parentNode = new Int32Array(numNodes);
+  const parentEdge = new Int32Array(numNodes);
+  const queue = new Int32Array(numNodes);
+
+  while (true) {
+    parentNode.fill(-1);
+    parentNode[source] = source;
+    let qHead = 0;
+    let qTail = 0;
+    queue[qTail++] = source;
+
+    while (qHead < qTail && parentNode[sink] === -1) {
+      const u = queue[qHead++]!;
+      const edges = graph[u]!;
+      for (let ei = 0; ei < edges.length; ei++) {
+        const e = edges[ei]!;
+        if (e.cap > 0 && parentNode[e.to] === -1) {
+          parentNode[e.to] = u;
+          parentEdge[e.to] = ei;
+          queue[qTail++] = e.to;
+          if (e.to === sink) break;
+        }
+      }
+    }
+
+    if (parentNode[sink] === -1) break;
+
+    for (let v = sink; v !== source; v = parentNode[v]!) {
+      const u = parentNode[v]!;
+      const ei = parentEdge[v]!;
+      const fwd = graph[u]![ei]!;
+      fwd.cap -= 1;
+      graph[v]![fwd.rev]!.cap += 1;
+    }
+    flow += 1;
+  }
+
+  return flow;
+}
+
 interface UnitScoreRow {
   unit_id: string;
   cluster_id: string;
@@ -358,7 +451,8 @@ export function scoreArm(
         iss.code === "E_ROUTE_POLICY_VIOLATION" ||
         iss.code === "E_PACKET_DIGEST_MISSING" ||
         iss.code === "E_VERDICT_MISMATCH" ||
-        iss.code === "E_ADJUDICATION_UNGROUNDED"
+        iss.code === "E_ADJUDICATION_UNGROUNDED" ||
+        iss.code === "E_MALFORMED_SUBMISSION"
       ) {
         invariantViolations.push(sub.unit_id + ":" + iss.code + ":" + iss.message);
       }
@@ -410,15 +504,37 @@ export function scoreArm(
     }
 
     // Measurement 2: Adjudication (strictly non-abstained units; severe-first 1-to-1 Kuhn bipartite matching)
+    // In two_stage mode, anchor adjudicated items to their Stage-1 discovery_findings coordinates by item_id
+    // so Stage 2 cannot drift file/line to mask a cleared Stage-1 finding or claim credit for an undiscovered defect.
+    const discById = new Map(sub.discovery_findings.map((f) => [f.item_id, f]));
+    const anchorForMatching = <T extends { item_id: string; file: string; line: number | null }>(
+      items: readonly T[],
+    ): LocatableFinding[] => {
+      if (sub.mode !== "two_stage") return [...items];
+      const anchored: LocatableFinding[] = [];
+      for (const item of items) {
+        const src = discById.get(item.item_id);
+        if (src) anchored.push({ file: src.file, line: src.line });
+      }
+      return anchored;
+    };
     const activeBlockers = isAbstain ? [] : validation.valid_blockers;
     const activeInvestigates = isAbstain ? [] : validation.valid_investigates;
-    const adjMatchOrdered = matchFindingsToDefects(activeBlockers, orderedDefects, lineWindow);
-    const severeOnlyMatch = matchFindingsToDefects(activeBlockers, severeDefects, lineWindow);
-    const coveredSevereMatch = matchFindingsToDefects(
-      [...activeBlockers, ...activeInvestigates],
-      severeDefects,
-      lineWindow,
-    );
+    const anchoredBlockers = anchorForMatching(activeBlockers);
+    const anchoredInvestigates = anchorForMatching(activeInvestigates);
+    const adjMatchOrdered = matchFindingsToDefects(anchoredBlockers, orderedDefects, lineWindow);
+    const severeOnlyMatch = matchFindingsToDefects(anchoredBlockers, severeDefects, lineWindow);
+    // Jointly match discovery and preserved (block or investigate) findings through severe defects via
+    // unit-capacity max-flow so false-clear counts prevent cross-defect cancellation and stay invariant
+    // to ground-truth defect ordering when one candidate overlaps multiple severe defects.
+    const preservedDiscoveredSevereCount = isAbstain
+      ? 0
+      : maxDiscoveredAndPreservedPairs(
+          sub.discovery_findings,
+          [...anchoredBlockers, ...anchoredInvestigates],
+          severeDefects,
+          lineWindow,
+        );
     const unitTrueBlocks = adjMatchOrdered.bipartite_pairs;
     const unitFalseBlocks = activeBlockers.length - unitTrueBlocks;
     const unitInvestigateCount = activeInvestigates.length;
@@ -427,7 +543,7 @@ export function scoreArm(
     // Only non-abstained sessions that dropped/cleared discovered severe defects (neither blocked nor investigate) count as false clears
     const unitClearedDiscoveredSevere = isAbstain
       ? 0
-      : Math.max(0, unitDiscoveredSevere - coveredSevereMatch.bipartite_pairs);
+      : Math.max(0, unitDiscoveredSevere - preservedDiscoveredSevereCount);
     const unitMissedSevere = severeIndices.length - unitBlockedSevere;
 
     if (severeIndices.length > 0) {
@@ -580,6 +696,10 @@ export function scoreArm(
     elapsed_minutes: elapsedMinutes,
     downstream_rework_minutes: downstreamReworkMinutes,
     total_minutes_to_correct_delivery: totalMinutes,
+    cost_per_confirmed_defect_usd:
+      verifiedDefectsCaught > 0 ? totalCostUsd / verifiedDefectsCaught : null,
+    api_cost_per_confirmed_defect_usd:
+      verifiedDefectsCaught > 0 ? apiCostUsd / verifiedDefectsCaught : null,
     verified_defects_per_dollar: totalCostUsd > 0 ? verifiedDefectsCaught / totalCostUsd : 0,
     verified_defects_per_minute: totalMinutes > 0 ? verifiedDefectsCaught / totalMinutes : 0,
     mean_review_rounds: reviewRoundsSum / n,
@@ -872,9 +992,6 @@ export function scoreCrossJudgeBlindedComparison(
         const val = validateReviewSubmission(s);
         verdictA.set(s.unit_id, val.effective_verdict);
         if (val.effective_verdict !== "abstain") {
-          for (const df of s.discovery_findings) {
-            mapA.set(s.unit_id + "::" + df.item_id, "clear");
-          }
           for (const f of [...val.valid_blockers, ...val.valid_clears, ...val.valid_investigates]) {
             mapA.set(s.unit_id + "::" + f.item_id, f.disposition);
           }
@@ -884,9 +1001,6 @@ export function scoreCrossJudgeBlindedComparison(
         const val = validateReviewSubmission(s);
         verdictB.set(s.unit_id, val.effective_verdict);
         if (val.effective_verdict !== "abstain") {
-          for (const df of s.discovery_findings) {
-            mapB.set(s.unit_id + "::" + df.item_id, "clear");
-          }
           for (const f of [...val.valid_blockers, ...val.valid_clears, ...val.valid_investigates]) {
             mapB.set(s.unit_id + "::" + f.item_id, f.disposition);
           }

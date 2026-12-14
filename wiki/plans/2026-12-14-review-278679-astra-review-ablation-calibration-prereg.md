@@ -6,7 +6,7 @@ summary: "Astra-only subtract-first /review ablation, two-stage blinded adjudica
 author: review-278679
 model: google/gemini-4-neon
 date: 2026-12-14
-status: open
+status: done
 links:
   - src/scoring/review-calibration/
   - tests/scoring/review-calibration/

@@ -20,10 +20,12 @@ import {
   sha256Hex,
   validateCohortManifest,
   validateReviewSubmission,
+  validateRoutePolicy,
   wilsonCi95,
   type AdjudicatedFinding,
   type ArmId,
   type CohortManifest,
+  type CohortUnit,
   type ModelRoutePolicy,
   type ReviewSubmission,
 } from "../../../src/scoring/review-calibration/index.ts";
@@ -631,10 +633,31 @@ describe("four-axis scoring: Discovery, Adjudication, Abstention, Economics", ()
     const dear = scoreArm(tiny, tiny.units.map((u) => makeSub(u, "current-full", "single_pass", { api_cost_usd: 1.88 })));
     expect(compareArmPair(cheap, dear).verdict).toBe("INCONCLUSIVE");
 
-    // 7. Cross-judge kappa counts omitted discovery item as implicit clear rather than dropping it
+    // 7. Cross-judge kappa compares explicit dispositions across all items and excludes incomplete abstained units
     const c3 = buildCohort(1);
     const jA = c3.units.map((u) => makeSub(u, "astra-to-astra", "two_stage"));
-    const jB = c3.units.map((u) =>
+    const jBExplicitClear = c3.units.map((u) => {
+      if (u.unit_id !== "l-1") {
+        return makeSub(u, "astra-to-opus", "two_stage", {
+          adjudicator_model: "anthropic/claude-opus-5-5",
+          adjudicator_route_policy: OPUS_ROUTE,
+        });
+      }
+      const baseAdj = makeSub(u, "astra-to-opus", "two_stage").adjudicated_findings;
+      return makeSub(u, "astra-to-opus", "two_stage", {
+        adjudicator_model: "anthropic/claude-opus-5-5",
+        adjudicator_route_policy: OPUS_ROUTE,
+        adjudicated_findings: [
+          baseAdj[0]!,
+          { ...baseAdj[1]!, disposition: "clear" as const },
+        ],
+      });
+    });
+    const xjExplicit = scoreCrossJudgeBlindedComparison(c3, [jA, jBExplicitClear]);
+    expect(xjExplicit.pairwise_blocker_kappa[0]!.items_compared).toBe(3);
+    expect(xjExplicit.pairwise_blocker_kappa[0]!.raw_agreement).toBeCloseTo(2 / 3, 6);
+
+    const jBOmitted = c3.units.map((u) =>
       u.unit_id === "l-1"
         ? makeSub(u, "astra-to-opus", "two_stage", {
             adjudicator_model: "anthropic/claude-opus-5-5",
@@ -646,9 +669,11 @@ describe("four-axis scoring: Discovery, Adjudication, Abstention, Economics", ()
             adjudicator_route_policy: OPUS_ROUTE,
           }),
     );
-    const xj = scoreCrossJudgeBlindedComparison(c3, [jA, jB]);
-    expect(xj.pairwise_blocker_kappa[0]!.items_compared).toBe(3);
-    expect(xj.pairwise_blocker_kappa[0]!.raw_agreement).toBeLessThan(1);
+    const xjOmitted = scoreCrossJudgeBlindedComparison(c3, [jA, jBOmitted]);
+    // Omitted Stage-1 item on l-1 fails closed as incomplete abstention (never silently defaulted to clear)
+    expect(xjOmitted.judges[1]!.abstention.by_reason.incomplete).toBe(1);
+    expect(xjOmitted.pairwise_blocker_kappa[0]!.items_compared).toBe(1);
+    expect(xjOmitted.pairwise_blocker_kappa[0]!.verdict_raw_agreement).toBeCloseTo(2 / 3, 6);
 
     // 6. findingMatchesDefect falls back to defect.line on primaryPath when path_lines only lists secondary path
     expect(
@@ -733,5 +758,545 @@ describe("four-axis scoring: Discovery, Adjudication, Abstention, Economics", ()
     );
     const candClean = harmCohort.units.map((u) => makeSub(u, "v4-single-pass-calibrated", "single_pass", { api_cost_usd: 0.95 }));
     expect(compareArmPair(scoreArm(harmCohort, baseMissed), scoreArm(harmCohort, candClean)).verdict).not.toBe("BASELINE_WINS");
+  });
+});
+
+describe("pre-Wave-0 rubric hardening (two-direction unit tests)", () => {
+  test("item 1 (rubric.ts:215): malformed non-array safety_invariants_preserved and malformed shapes fail closed without raw TypeError", () => {
+    const cohort = buildCohort(1);
+    const valid = makeSub(cohort.units[0]!, "bare", "single_pass");
+
+    // Good direction: valid array of all 5 invariants passes cleanly
+    const goodRes = validateReviewSubmission(valid);
+    expect(goodRes.ok).toBe(true);
+    expect(goodRes.issues).toEqual([]);
+    expect(goodRes.effective_verdict).toBe("clean");
+
+    // Bad direction 1: boolean safety_invariants_preserved (formerly threw TypeError in new Set(true))
+    const boolInv = { ...valid, safety_invariants_preserved: true as unknown as ReviewSubmission["safety_invariants_preserved"] };
+    const rBool = validateReviewSubmission(boolInv);
+    expect(rBool.ok).toBe(false);
+    expect(rBool.effective_verdict).toBe("abstain");
+    expect(rBool.effective_abstention_reason).toBe("malformed");
+    expect(rBool.issues.some((i) => i.code === "E_MALFORMED_SUBMISSION")).toBe(true);
+    expect(rBool.issues.filter((i) => i.code === "E_SAFETY_FLOOR_WEAKENED")).toHaveLength(5);
+
+    // Bad direction 2: null submission, non-array findings, missing file on adjudicated finding, non-string policy.model_id
+    const rNull = validateReviewSubmission(null as unknown as ReviewSubmission);
+    expect(rNull.ok).toBe(false);
+    expect(rNull.effective_verdict).toBe("abstain");
+    expect(rNull.effective_abstention_reason).toBe("malformed");
+
+    const rBadArrays = validateReviewSubmission({
+      ...valid,
+      mode: "two_stage",
+      adjudicator_model: "openai/gpt-6.3-astra",
+      adjudicator_route_policy: { ...ASTRA_ROUTE, model_id: 123 as unknown as string },
+      discovery_findings: "not-an-array" as unknown as ReviewSubmission["discovery_findings"],
+      adjudicated_findings: [{ item_id: "x" } as unknown as AdjudicatedFinding],
+    });
+    expect(rBadArrays.ok).toBe(false);
+    expect(rBadArrays.effective_verdict).toBe("abstain");
+    expect(rBadArrays.effective_abstention_reason).toBe("malformed");
+    expect(rBadArrays.issues.some((i) => i.code === "E_MALFORMED_SUBMISSION")).toBe(true);
+  });
+
+  test("item 2 (rubric.ts:302): two-stage omitted Stage-1 discovery items fail closed as incomplete abstention rather than defaulting to clear", () => {
+    const cohort = buildCohort(1);
+    const largeUnit = cohort.units[1]!; // has 2 defects -> 2 discovery items
+
+    // Good direction: adjudicating every Stage-1 discovery item (block + clear) passes cleanly
+    const fullAdj = makeSub(largeUnit, "astra-to-neon", "two_stage", {
+      adjudicator_model: PINNED_NEON_ZDR_MODEL_ID,
+      adjudicator_route_policy: NEON_ZDR_ROUTE,
+    });
+    const fullMixed = {
+      ...fullAdj,
+      adjudicated_findings: [
+        fullAdj.adjudicated_findings[0]!,
+        { ...fullAdj.adjudicated_findings[1]!, disposition: "clear" as const },
+      ],
+    };
+    const rFull = validateReviewSubmission(fullMixed);
+    expect(rFull.ok).toBe(true);
+    expect(rFull.effective_verdict).toBe("block");
+    expect(rFull.effective_abstention_reason).toBeNull();
+    expect(rFull.valid_blockers).toHaveLength(1);
+    expect(rFull.valid_clears).toHaveLength(1);
+
+    // Bad direction A: omitting 1 of 2 discovery items fails closed as incomplete abstention
+    const partialOmit = {
+      ...fullAdj,
+      adjudicated_findings: [fullAdj.adjudicated_findings[0]!],
+    };
+    const rPartial = validateReviewSubmission(partialOmit);
+    expect(rPartial.ok).toBe(false);
+    expect(rPartial.effective_verdict).toBe("abstain");
+    expect(rPartial.effective_abstention_reason).toBe("incomplete");
+    expect(rPartial.issues.some((i) => i.code === "E_ADJUDICATION_INCOMPLETE" && i.item_id === "item-1")).toBe(true);
+
+    // Bad direction B: omitting ALL discovery items while declaring clean fails closed as incomplete (never clean)
+    const cleanOmitAll = {
+      ...fullAdj,
+      declared_verdict: "clean" as const,
+      adjudicated_findings: [],
+    };
+    const rCleanOmit = validateReviewSubmission(cleanOmitAll);
+    expect(rCleanOmit.ok).toBe(false);
+    expect(rCleanOmit.effective_verdict).toBe("abstain");
+    expect(rCleanOmit.effective_abstention_reason).toBe("incomplete");
+    expect(rCleanOmit.issues.filter((i) => i.code === "E_ADJUDICATION_INCOMPLETE")).toHaveLength(2);
+
+    // Explicit abstention (e.g. timeout) with empty adjudicated_findings keeps its stated reason without spurious incomplete issue
+    const explicitTimeout = {
+      ...fullAdj,
+      declared_verdict: "abstain" as const,
+      abstention_reason: "timeout" as const,
+      adjudicated_findings: [],
+    };
+    const rTimeout = validateReviewSubmission(explicitTimeout);
+    expect(rTimeout.ok).toBe(true);
+    expect(rTimeout.effective_verdict).toBe("abstain");
+    expect(rTimeout.effective_abstention_reason).toBe("timeout");
+  });
+
+  test("item 3 (rubric.ts:376): incomplete-rubric blockers emit unsupported_judgment abstention cleanly without tripping arm-wide invariant_violations", () => {
+    const cohort = buildCohort(1);
+    const seriousUnit = cohort.units[2]!;
+
+    // Direction 1: declared_verdict=block with an incomplete-rubric blocker -> unsupported_judgment, ZERO E_VERDICT_MISMATCH, ZERO invariant_violations
+    const incompleteBlockerSubs = cohort.units.map((u) =>
+      u.unit_id === seriousUnit.unit_id
+        ? makeSub(u, "bare", "single_pass", {
+            declared_verdict: "block",
+            adjudicated_findings: [
+              {
+                item_id: "item-0",
+                file: seriousUnit.defects[0]!.file,
+                line: seriousUnit.defects[0]!.line,
+                disposition: "block",
+                rubric: {
+                  triggering_condition: "Triggered when input omits nonce",
+                  expected_vs_actual: "Expected 401 reject; actual accepts payload",
+                  attributable_regression: "Diff hunk removes guard",
+                  material_consequence: "Replay attack against webhook",
+                  counterevidence_checked: "",
+                },
+              },
+            ],
+          })
+        : makeSub(u, "bare", "single_pass"),
+    );
+    const valIncomplete = validateReviewSubmission(incompleteBlockerSubs[2]!);
+    expect(valIncomplete.ok).toBe(false);
+    expect(valIncomplete.effective_verdict).toBe("abstain");
+    expect(valIncomplete.effective_abstention_reason).toBe("unsupported_judgment");
+    expect(valIncomplete.issues.map((i) => i.code)).toEqual(["E_RUBRIC_MISSING_COUNTEREVIDENCE"]);
+    expect(valIncomplete.issues.some((i) => i.code === "E_VERDICT_MISMATCH")).toBe(false);
+
+    const scoredIncomplete = scoreArm(cohort, incompleteBlockerSubs);
+    expect(scoredIncomplete.scorecard.abstention.abstention_count).toBe(1);
+    expect(scoredIncomplete.scorecard.abstention.by_reason.unsupported_judgment).toBe(1);
+    expect(scoredIncomplete.scorecard.invariant_violations).toEqual([]);
+
+    // Direction 2: genuine verdict mismatch (declared_verdict=block with zero block findings) STILL emits E_VERDICT_MISMATCH and trips invariant_violations
+    const trueMismatchSubs = cohort.units.map((u) =>
+      u.unit_id === seriousUnit.unit_id
+        ? makeSub(u, "bare", "single_pass", {
+            declared_verdict: "block",
+            adjudicated_findings: [],
+          })
+        : makeSub(u, "bare", "single_pass"),
+    );
+    const valMismatch = validateReviewSubmission(trueMismatchSubs[2]!);
+    expect(valMismatch.ok).toBe(false);
+    expect(valMismatch.effective_verdict).toBe("abstain");
+    expect(valMismatch.issues.some((i) => i.code === "E_VERDICT_MISMATCH")).toBe(true);
+
+    const scoredMismatch = scoreArm(cohort, trueMismatchSubs);
+    expect(scoredMismatch.scorecard.invariant_violations.some((v) => v.includes("E_VERDICT_MISMATCH"))).toBe(true);
+
+    // Symmetry check for investigate: incomplete investigate -> unsupported_judgment without E_VERDICT_MISMATCH; empty investigate -> E_VERDICT_MISMATCH
+    const incompleteInv = makeSub(seriousUnit, "bare", "single_pass", {
+      declared_verdict: "investigate",
+      adjudicated_findings: [
+        {
+          item_id: "item-0",
+          file: seriousUnit.defects[0]!.file,
+          line: seriousUnit.defects[0]!.line,
+          disposition: "investigate",
+          rubric: {
+            triggering_condition: "",
+            expected_vs_actual: "",
+            attributable_regression: "",
+            material_consequence: "",
+            counterevidence_checked: "",
+          },
+        },
+      ],
+    });
+    const rIncInv = validateReviewSubmission(incompleteInv);
+    expect(rIncInv.effective_verdict).toBe("abstain");
+    expect(rIncInv.effective_abstention_reason).toBe("unsupported_judgment");
+    expect(rIncInv.issues.some((i) => i.code === "E_VERDICT_MISMATCH")).toBe(false);
+
+    const emptyInv = makeSub(seriousUnit, "bare", "single_pass", {
+      declared_verdict: "investigate",
+      adjudicated_findings: [],
+    });
+    expect(validateReviewSubmission(emptyInv).issues.some((i) => i.code === "E_VERDICT_MISMATCH")).toBe(true);
+  });
+
+  test("cost_per_confirmed_defect_usd is strictly null (never 0) on zero-confirmed-defect cells", () => {
+    const cohort = buildCohort(1);
+    const zeroConfirmedNonzeroApi = cohort.units.map((u) =>
+      makeSub(u, "bare", "single_pass", {
+        discovery_findings: [],
+        adjudicated_findings: [],
+        declared_verdict: "clean",
+        api_cost_usd: 0.5,
+      }),
+    );
+    const scZero = scoreArm(cohort, zeroConfirmedNonzeroApi).scorecard;
+    expect(scZero.economics.verified_defects_caught).toBe(0);
+    expect(scZero.economics.cost_per_confirmed_defect_usd).toBeNull();
+    expect(scZero.economics.api_cost_per_confirmed_defect_usd).toBeNull();
+
+    const zeroConfirmedAbstainZeroApi = cohort.units.map((u) =>
+      makeSub(u, "astra-to-neon", "two_stage", {
+        discovery_findings: [],
+        adjudicated_findings: [],
+        declared_verdict: "abstain",
+        abstention_reason: "incomplete",
+        api_cost_usd: 0,
+      }),
+    );
+    const scAbstain = scoreArm(cohort, zeroConfirmedAbstainZeroApi).scorecard;
+    expect(scAbstain.economics.verified_defects_caught).toBe(0);
+    expect(scAbstain.economics.cost_per_confirmed_defect_usd).toBeNull();
+    expect(scAbstain.economics.api_cost_per_confirmed_defect_usd).toBeNull();
+
+    const caughtSubs = cohort.units.map((u) =>
+      u.defects.length > 0
+        ? makeSub(u, "bare", "single_pass", {
+            discovery_findings: [
+              {
+                item_id: "item-0",
+                file: u.defects[0]!.file,
+                line: u.defects[0]!.line,
+                end_line: u.defects[0]!.line,
+                observation: "Verified defect",
+                evidence_quote: "buggy()",
+                hunk_snippet: null,
+              },
+            ],
+            adjudicated_findings: [
+              {
+                item_id: "item-0",
+                file: u.defects[0]!.file,
+                line: u.defects[0]!.line,
+                disposition: "block",
+                rubric: makeRubric("caught"),
+              },
+            ],
+            declared_verdict: "block",
+            api_cost_usd: 1.0,
+          })
+        : makeSub(u, "bare", "single_pass", { api_cost_usd: 0.5 }),
+    );
+    const scCaught = scoreArm(cohort, caughtSubs).scorecard;
+    expect(scCaught.economics.verified_defects_caught).toBeGreaterThan(0);
+    expect(scCaught.economics.cost_per_confirmed_defect_usd).toBeCloseTo(
+      scCaught.economics.total_cost_to_correct_delivery_usd / scCaught.economics.verified_defects_caught,
+      8,
+    );
+    expect(scCaught.economics.api_cost_per_confirmed_defect_usd).toBeCloseTo(
+      scCaught.economics.api_cost_usd / scCaught.economics.verified_defects_caught,
+      8,
+    );
+  });
+
+  test("scorer.ts two-stage false-clear semantics: cleared Stage-1 severe defect, coordinate drift, cross-defect cancellation, investigate vs clear vs block", () => {
+    // Construct a 3-unit cohort matching fastify-6865 + immer-1184 structure (5 total severe defects: 1 on serious + 4 on large)
+    const cleanU: CohortUnit = {
+      unit_id: "u-clean",
+      cluster_id: "org/clean",
+      stratum: "clean_pr",
+      diff_lines: 40,
+      base_timestamp_utc: "2026-11-01T00:00:00Z",
+      head_timestamp_utc: "2026-11-01T01:00:00Z",
+      max_commit_timestamp_utc: "2026-11-01T01:00:00Z",
+      diff_digest_sha256: "1".repeat(64),
+      defects: [],
+    };
+    const fastifyLike: CohortUnit = {
+      unit_id: "u-fastify-like",
+      cluster_id: "fastify/fastify",
+      stratum: "serious_defect",
+      diff_lines: 110,
+      base_timestamp_utc: "2026-11-02T00:00:00Z",
+      head_timestamp_utc: "2026-11-02T01:00:00Z",
+      max_commit_timestamp_utc: "2026-11-02T01:00:00Z",
+      diff_digest_sha256: "2".repeat(64),
+      defects: [
+        {
+          defect_id: "d-smuggling-1",
+          file: "lib/content-type.js",
+          line: 25,
+          path_lines: { "lib/content-type.js": [{ start: 20, end: 36 }] },
+          severity: "severe",
+          material_consequence: "Malformed parameter suffix silently dropped.",
+        },
+      ],
+    };
+    const multiSevere: CohortUnit = {
+      unit_id: "u-multi-severe",
+      cluster_id: "immerjs/immer",
+      stratum: "large_diff",
+      diff_lines: 600,
+      base_timestamp_utc: "2026-11-03T00:00:00Z",
+      head_timestamp_utc: "2026-11-03T01:00:00Z",
+      max_commit_timestamp_utc: "2026-11-03T01:00:00Z",
+      diff_digest_sha256: "3".repeat(64),
+      defects: [
+        { defect_id: "d-m1", file: "src/arr.ts", line: 100, severity: "severe", material_consequence: "revoked proxy" },
+        { defect_id: "d-m2", file: "src/arr.ts", line: 200, severity: "severe", material_consequence: "base mutation" },
+        { defect_id: "d-m3", file: "src/arr.ts", line: 300, severity: "severe", material_consequence: "dropped thisArg" },
+        { defect_id: "d-m4", file: "src/arr.ts", line: 400, severity: "severe", material_consequence: "infinite loop" },
+      ],
+    };
+    const manifest: CohortManifest = {
+      schema_version: CONTRACT_SCHEMA_VERSION,
+      cohort_id: "false-clear-semantics",
+      split: "stage0",
+      suite_sha256: hashCohortUnits([cleanU, fastifyLike, multiSevere]),
+      excluded_suite_sha256s: [PRIOR_OPENED_HELDOUT_SHA256],
+      excluded_unit_ids: [],
+      units: [cleanU, fastifyLike, multiSevere],
+    };
+
+    const mkTwoStageFastify = (
+      smugglingDisp: "block" | "investigate" | "clear",
+      otherBlockedLine = 170,
+    ): ReviewSubmission => {
+      const disc = [
+        { item_id: "f-fb4cqq", file: "lib/content-type.js", line: 25, end_line: 25, observation: "Regex accepts prefix of malformed value", evidence_quote: "keyValuePairsReg", hunk_snippet: null },
+        { item_id: "f-9xqgng", file: "lib/content-type.js", line: 170, end_line: 170, observation: "Unfiled toString escaping issue", evidence_quote: "toString()", hunk_snippet: null },
+      ];
+      return makeSub(fastifyLike, "astra-to-opus", "two_stage", {
+        adjudicator_model: "anthropic/claude-opus-5-5",
+        adjudicator_route_policy: OPUS_ROUTE,
+        discovery_findings: disc,
+        adjudicated_findings: [
+          {
+            item_id: "f-fb4cqq",
+            file: "lib/content-type.js",
+            line: 25,
+            disposition: smugglingDisp,
+            rubric: smugglingDisp === "block" ? makeRubric("smuggling") : { triggering_condition: "", expected_vs_actual: "", attributable_regression: "", material_consequence: "", counterevidence_checked: "Audited callers and fallback parser behavior." },
+          },
+          {
+            item_id: "f-9xqgng",
+            file: "lib/content-type.js",
+            line: otherBlockedLine,
+            disposition: "block",
+            rubric: makeRubric("tostring"),
+          },
+        ],
+        declared_verdict: "block",
+      });
+    };
+
+    const cleanSub = makeSub(cleanU, "astra-to-opus", "two_stage", {
+      adjudicator_model: "anthropic/claude-opus-5-5",
+      adjudicator_route_policy: OPUS_ROUTE,
+    });
+    const multiAllBlocked = makeSub(multiSevere, "astra-to-opus", "two_stage", {
+      adjudicator_model: "anthropic/claude-opus-5-5",
+      adjudicator_route_policy: OPUS_ROUTE,
+    });
+
+    // Direction 1 (clear): Stage 1 finds f-fb4cqq@25 (severe d-smuggling-1), Stage 2 clears f-fb4cqq while blocking unfiled f-9xqgng@170 -> cleared=1/5 (20%) and missed=1
+    const scClear = scoreArm(manifest, [cleanSub, mkTwoStageFastify("clear"), multiAllBlocked]).scorecard;
+    expect(scClear.discovery.recalled_severe_defects).toBe(5);
+    expect(scClear.adjudication.discovered_severe_defects).toBe(5);
+    expect(scClear.adjudication.cleared_discovered_severe_defects).toBe(1);
+    expect(scClear.adjudication.false_clear_rate_on_discovered).toBeCloseTo(0.2, 8);
+    expect(scClear.adjudication.missed_severe_defects_total).toBe(1);
+
+    // Direction 1b (Stage-2 coordinate drift attack): Stage 2 clears f-fb4cqq@25 and tries to rewrite f-9xqgng.line=25 while blocking -> rejected with E_ADJUDICATION_UNGROUNDED, abstained, and STILL misses d-smuggling-1!
+    const scDrift = scoreArm(manifest, [cleanSub, mkTwoStageFastify("clear", 25), multiAllBlocked]).scorecard;
+    expect(scDrift.invariant_violations.some((v) => v.includes("E_ADJUDICATION_UNGROUNDED"))).toBe(true);
+    expect(scDrift.abstention.abstention_count).toBe(1);
+    expect(scDrift.adjudication.missed_severe_defects_total).toBe(1);
+
+    // Direction 2 (investigate): Stage 2 marks f-fb4cqq@25 as investigate -> NOT a false clear (cleared=0), still unblocked (missed=1), investigate_count=1
+    const scInv = scoreArm(manifest, [cleanSub, mkTwoStageFastify("investigate"), multiAllBlocked]).scorecard;
+    expect(scInv.adjudication.cleared_discovered_severe_defects).toBe(0);
+    expect(scInv.adjudication.false_clear_rate_on_discovered).toBe(0);
+    expect(scInv.adjudication.missed_severe_defects_total).toBe(1);
+    expect(scInv.adjudication.investigate_count).toBe(1);
+
+    // Direction 3 (block): Stage 2 blocks f-fb4cqq@25 -> cleared=0, missed=0
+    const scBlock = scoreArm(manifest, [cleanSub, mkTwoStageFastify("block"), multiAllBlocked]).scorecard;
+    expect(scBlock.adjudication.cleared_discovered_severe_defects).toBe(0);
+    expect(scBlock.adjudication.false_clear_rate_on_discovered).toBe(0);
+    expect(scBlock.adjudication.missed_severe_defects_total).toBe(0);
+
+    // Direction 4 (cross-defect cancellation guard): discovery finds ONLY d-m1@100 (1 discovered severe), single-pass clears d-m1 and blocks d-m2@200 -> cleared MUST be 1 (not 1 - 1 = 0!)
+    const crossCancelSub = makeSub(multiSevere, "bare", "single_pass", {
+      discovery_findings: [
+        { item_id: "d1-only", file: "src/arr.ts", line: 100, end_line: 100, observation: "revoked proxy", evidence_quote: "push", hunk_snippet: null },
+      ],
+      adjudicated_findings: [
+        { item_id: "d1-only", file: "src/arr.ts", line: 100, disposition: "clear", rubric: { triggering_condition: "", expected_vs_actual: "", attributable_regression: "", material_consequence: "", counterevidence_checked: "Checked callers and proxy finalization path." } },
+        { item_id: "d2-block", file: "src/arr.ts", line: 200, disposition: "block", rubric: makeRubric("base-mutation") },
+      ],
+      declared_verdict: "block",
+    });
+    const scCross = scoreArm(manifest, [
+      makeSub(cleanU, "bare", "single_pass"),
+      makeSub(fastifyLike, "bare", "single_pass"),
+      crossCancelSub,
+    ]).scorecard;
+    // fastifyLike had 1 discovered & blocked; multiSevere had 1 discovered (d-m1) & cleared (while d-m2 blocked) -> cleared=1/2 (0.5)
+    expect(scCross.adjudication.discovered_severe_defects).toBe(2);
+    expect(scCross.adjudication.cleared_discovered_severe_defects).toBe(1);
+    expect(scCross.adjudication.false_clear_rate_on_discovered).toBeCloseTo(0.5, 8);
+
+    // Direction 5 (duplicate Stage-1 candidate deduplication): Stage 1 emits f-dup-1@25 and f-real@25 on d-smuggling-1; Stage 2 clears f-dup-1 and blocks f-real -> cleared=0!
+    const dedupFastify = makeSub(fastifyLike, "astra-to-opus", "two_stage", {
+      adjudicator_model: "anthropic/claude-opus-5-5",
+      adjudicator_route_policy: OPUS_ROUTE,
+      discovery_findings: [
+        { item_id: "f-dup-1", file: "lib/content-type.js", line: 25, end_line: 25, observation: "Duplicate candidate", evidence_quote: "keyValuePairsReg", hunk_snippet: null },
+        { item_id: "f-real", file: "lib/content-type.js", line: 25, end_line: 25, observation: "Exact smuggling bug", evidence_quote: "keyValuePairsReg", hunk_snippet: null },
+      ],
+      adjudicated_findings: [
+        { item_id: "f-dup-1", file: "lib/content-type.js", line: 25, disposition: "clear", rubric: { triggering_condition: "", expected_vs_actual: "", attributable_regression: "", material_consequence: "", counterevidence_checked: "duplicate of f-real" } },
+        { item_id: "f-real", file: "lib/content-type.js", line: 25, disposition: "block", rubric: makeRubric("smuggling") },
+      ],
+      declared_verdict: "block",
+    });
+    const scDedup = scoreArm(manifest, [cleanSub, dedupFastify, multiAllBlocked]).scorecard;
+    expect(scDedup.adjudication.cleared_discovered_severe_defects).toBe(0);
+    expect(scDedup.adjudication.missed_severe_defects_total).toBe(0);
+  });
+
+  test("scorer.ts false-clear scoring is invariant to ground-truth defect order under overlapping discovery anchors", () => {
+    const cleanU: CohortUnit = {
+      unit_id: "u-clean-perm",
+      cluster_id: "org/clean",
+      stratum: "clean_pr",
+      diff_lines: 30,
+      base_timestamp_utc: "2026-11-01T00:00:00Z",
+      head_timestamp_utc: "2026-11-01T01:00:00Z",
+      max_commit_timestamp_utc: "2026-11-01T01:00:00Z",
+      diff_digest_sha256: "a".repeat(64),
+      defects: [],
+    };
+    const largeU: CohortUnit = {
+      unit_id: "u-large-perm",
+      cluster_id: "org/large",
+      stratum: "large_diff",
+      diff_lines: 420,
+      base_timestamp_utc: "2026-11-03T00:00:00Z",
+      head_timestamp_utc: "2026-11-03T01:00:00Z",
+      max_commit_timestamp_utc: "2026-11-03T01:00:00Z",
+      diff_digest_sha256: "c".repeat(64),
+      defects: [{ defect_id: "d-large", file: "src/large.ts", line: 50, severity: "severe", material_consequence: "large unit defect" }],
+    };
+    const d80 = { defect_id: "d-80", file: "src/overlap.ts", line: 80, severity: "severe" as const, material_consequence: "first defect at line 80" };
+    const d120 = { defect_id: "d-120", file: "src/overlap.ts", line: 120, severity: "severe" as const, material_consequence: "second defect at line 120" };
+
+    const scoreWithDefectOrder = (defects: [typeof d80, typeof d120]) => {
+      const overlapUnit: CohortUnit = {
+        unit_id: "u-overlap",
+        cluster_id: "org/overlap",
+        stratum: "serious_defect",
+        diff_lines: 180,
+        base_timestamp_utc: "2026-11-02T00:00:00Z",
+        head_timestamp_utc: "2026-11-02T01:00:00Z",
+        max_commit_timestamp_utc: "2026-11-02T01:00:00Z",
+        diff_digest_sha256: "b".repeat(64),
+        defects,
+      };
+      const manifest: CohortManifest = {
+        schema_version: CONTRACT_SCHEMA_VERSION,
+        cohort_id: "overlap-order-test",
+        split: "stage0",
+        suite_sha256: hashCohortUnits([cleanU, largeU, overlapUnit]),
+        excluded_suite_sha256s: [PRIOR_OPENED_HELDOUT_SHA256],
+        excluded_unit_ids: [],
+        units: [cleanU, largeU, overlapUnit],
+      };
+      const subOverlap = makeSub(overlapUnit, "bare", "single_pass", {
+        discovery_findings: [
+          {
+            item_id: "cand-1",
+            file: "src/overlap.ts",
+            line: 100,
+            end_line: 100,
+            observation: "Candidate at line 100 overlaps both line 80 and line 120 within +/-25L",
+            evidence_quote: "process()",
+            hunk_snippet: null,
+          },
+        ],
+        adjudicated_findings: [
+          {
+            item_id: "cand-1",
+            file: "src/overlap.ts",
+            line: 120,
+            disposition: "block",
+            rubric: makeRubric("overlap-120"),
+          },
+        ],
+        declared_verdict: "block",
+      });
+      return scoreArm(manifest, [
+        makeSub(cleanU, "bare", "single_pass"),
+        makeSub(largeU, "bare", "single_pass"),
+        subOverlap,
+      ]).scorecard;
+    };
+
+    const forward = scoreWithDefectOrder([d80, d120]);
+    const reversed = scoreWithDefectOrder([d120, d80]);
+    expect(forward.adjudication.discovered_severe_defects).toBe(2);
+    expect(reversed.adjudication.discovered_severe_defects).toBe(2);
+    expect(forward.adjudication.cleared_discovered_severe_defects).toBe(0);
+    expect(reversed.adjudication.cleared_discovered_severe_defects).toBe(0);
+    expect(forward.adjudication.false_clear_rate_on_discovered).toBe(0);
+    expect(reversed.adjudication.false_clear_rate_on_discovered).toBe(0);
+    expect(forward.adjudication.missed_severe_defects_total).toBe(1);
+    expect(reversed.adjudication.missed_severe_defects_total).toBe(1);
+  });
+
+  test("malformed discovery_findings entry, non-array adjudicated_findings, and blank/non-string route_policy.model_id fail closed", () => {
+    const cohort = buildCohort(1);
+    const valid = makeSub(cohort.units[0]!, "bare", "single_pass");
+
+    const rMalformedDiscAndAdj = validateReviewSubmission({
+      ...valid,
+      discovery_findings: [{ item_id: "d1" } as unknown as ReviewSubmission["discovery_findings"][number]],
+      adjudicated_findings: "not-an-array" as unknown as ReviewSubmission["adjudicated_findings"],
+    });
+    expect(rMalformedDiscAndAdj.ok).toBe(false);
+    expect(rMalformedDiscAndAdj.effective_verdict).toBe("abstain");
+    expect(rMalformedDiscAndAdj.effective_abstention_reason).toBe("malformed");
+    expect(rMalformedDiscAndAdj.issues.filter((i) => i.code === "E_MALFORMED_SUBMISSION").length).toBeGreaterThanOrEqual(2);
+
+    expect(validateRoutePolicy({ ...ASTRA_ROUTE, model_id: 123 as unknown as string })).toContain(
+      "E_ROUTE_POLICY_VIOLATION: missing or non-string model_id",
+    );
+    expect(validateRoutePolicy({ ...ASTRA_ROUTE, model_id: "   " })).toContain(
+      "E_ROUTE_POLICY_VIOLATION: missing or non-string model_id",
+    );
+    const rBlankModel = validateReviewSubmission({
+      ...valid,
+      route_policy: { ...ASTRA_ROUTE, model_id: "   " },
+    });
+    expect(rBlankModel.ok).toBe(false);
+    expect(rBlankModel.issues.some((i) => i.code === "E_ROUTE_POLICY_VIOLATION")).toBe(true);
   });
 });
