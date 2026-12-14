@@ -515,6 +515,7 @@ export function auditLiveSessionTelemetry(opts: {
   interface ObservedTimelineEvent {
     callId?: string;
     isTest: boolean;
+    testKeys?: string[];
     isReview: boolean;
     isReviewFinishOnly?: boolean;
     isMutation: boolean;
@@ -541,15 +542,397 @@ export function auditLiveSessionTelemetry(opts: {
     /\bgit\s+(?:commit|merge|rebase|cherry-pick|apply|checkout|switch|reset|restore|add|rm|mv)\b|\bapply_patch\b|(?:^|[;&|'"`\n]\s*)(?:(?:rm|mv|cp|mkdir|touch|chmod|sed\s+-i|patch)\b|tee\s+(?:-[a-zA-Z]+\s+)*(?!\/tmp\/|\/dev\/null\b)\S+)/;
   const SHELL_REDIRECT_WRITE_RE = /(?:^|[^0-9&])>{1,2}\s*(?!\/dev\/null\b|&[0-9])/;
 
-  const classifyShellEvent = (raw: string, callId?: string): ObservedTimelineEvent | null => {
-    const isTest = /\bbun\s+test\b/.test(raw);
+  const normalizeCwdPath = (rawCwd?: string | null): string => {
+    if (!rawCwd) return "";
+    let cleaned = rawCwd.trim();
+    if (!cleaned) return "";
+    if (cleaned.startsWith("file://")) {
+      try {
+        cleaned = decodeURIComponent(new URL(cleaned).pathname);
+      } catch {
+        // leave cleaned as-is
+      }
+    }
+    const norm = posix.normalize(cleaned.replace(/\\/g, "/"));
+    if (norm === ".") return "";
+    return norm.length > 1 && norm.endsWith("/") ? norm.slice(0, -1) : norm;
+  };
+
+  const resolveCwdPath = (currentCwd: string, target: string): string => {
+    const trimmed = target.trim();
+    if (!trimmed || trimmed === ".") return currentCwd;
+    if (trimmed.startsWith("/")) return normalizeCwdPath(trimmed);
+    if (currentCwd) {
+      return normalizeCwdPath(currentCwd.startsWith("/") ? posix.resolve(currentCwd, trimmed) : posix.join(currentCwd, trimmed));
+    }
+    return normalizeCwdPath(trimmed);
+  };
+
+  const extractShellCwd = (obj: Record<string, unknown> | null | undefined): string | undefined => {
+    if (!obj || typeof obj !== "object") return undefined;
+    for (const key of ["workdir", "cwd", "working_directory", "workingDirectory"]) {
+      const val = obj[key];
+      if (typeof val === "string" && val.trim().length > 0) return val.trim();
+    }
+    return undefined;
+  };
+
+  const unwrapShellWrapper = (raw: string): string => {
+    let cur = raw.trim();
+    for (let depth = 0; depth < 3; depth++) {
+      const m = /^(?:\/(?:usr\/)?bin\/)?(?:ba|z|da)?sh\s+-[a-zA-Z]*c\s+([\s\S]+)$/.exec(cur);
+      if (!m) break;
+      const body = m[1]!.trim();
+      if (body.length >= 2 && body.startsWith("'") && body.endsWith("'")) {
+        cur = body.slice(1, -1).replace(/'\\''/g, "'").trim();
+      } else if (body.length >= 2 && body.startsWith('"') && body.endsWith('"')) {
+        cur = body.slice(1, -1).replace(/\\(["\\])/g, "$1").trim();
+      } else {
+        break;
+      }
+    }
+    return cur;
+  };
+
+  const splitShellSegments = (script: string): string[] => {
+    const out: string[] = [];
+    let buf = "";
+    let inSingle = false;
+    let inDouble = false;
+    let escaped = false;
+    for (let i = 0; i < script.length; i++) {
+      const ch = script[i]!;
+      if (escaped) {
+        buf += ch;
+        escaped = false;
+        continue;
+      }
+      if (!inSingle && ch === "\\") {
+        buf += ch;
+        escaped = true;
+        continue;
+      }
+      if (!inDouble && ch === "'") {
+        inSingle = !inSingle;
+        buf += ch;
+        continue;
+      }
+      if (!inSingle && ch === '"') {
+        inDouble = !inDouble;
+        buf += ch;
+        continue;
+      }
+      if (!inSingle && !inDouble) {
+        const next = script[i + 1];
+        if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
+          if (buf.trim()) out.push(buf.trim());
+          buf = "";
+          i++;
+          continue;
+        }
+        if (ch === ";" || ch === "\n") {
+          if (buf.trim()) out.push(buf.trim());
+          buf = "";
+          continue;
+        }
+      }
+      buf += ch;
+    }
+    if (buf.trim()) out.push(buf.trim());
+    return out;
+  };
+
+  const stripPipesAndRedirects = (segment: string): string => {
+    let out = "";
+    let inSingle = false;
+    let inDouble = false;
+    let escaped = false;
+    const isWs = (c: string | undefined) => c === undefined || /\s/.test(c);
+    for (let i = 0; i < segment.length; i++) {
+      const ch = segment[i]!;
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (!inSingle && ch === "\\") {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (!inDouble && ch === "'") {
+        inSingle = !inSingle;
+        out += ch;
+        continue;
+      }
+      if (!inSingle && ch === '"') {
+        inDouble = !inDouble;
+        out += ch;
+        continue;
+      }
+      if (!inSingle && !inDouble) {
+        if (ch === "|") break;
+        const rest = segment.slice(i);
+        const fdRedir = /^(?:[0-9]*)(?:>>?|<&|>&|<)/.exec(rest);
+        if (fdRedir && (i === 0 || isWs(segment[i - 1]) || !/^[0-9]/.test(fdRedir[0]!))) {
+          i += fdRedir[0]!.length;
+          while (i < segment.length && isWs(segment[i])) i++;
+          let rSingle = false;
+          let rDouble = false;
+          let rEsc = false;
+          while (i < segment.length) {
+            const rc = segment[i]!;
+            if (rEsc) {
+              rEsc = false;
+              i++;
+              continue;
+            }
+            if (!rSingle && rc === "\\") {
+              rEsc = true;
+              i++;
+              continue;
+            }
+            if (!rDouble && rc === "'") {
+              rSingle = !rSingle;
+              i++;
+              continue;
+            }
+            if (!rSingle && rc === '"') {
+              rDouble = !rDouble;
+              i++;
+              continue;
+            }
+            if (!rSingle && !rDouble && (isWs(rc) || rc === "|")) break;
+            i++;
+          }
+          i--;
+          out += " ";
+          continue;
+        }
+      }
+      out += ch;
+    }
+    return out.trim();
+  };
+
+  const tokenizeShellArgs = (cmd: string): string[] => {
+    const tokens: string[] = [];
+    let buf = "";
+    let hasToken = false;
+    let inSingle = false;
+    let inDouble = false;
+    let escaped = false;
+    for (let i = 0; i < cmd.length; i++) {
+      const ch = cmd[i]!;
+      if (escaped) {
+        buf += ch;
+        hasToken = true;
+        escaped = false;
+        continue;
+      }
+      if (!inSingle && ch === "\\") {
+        escaped = true;
+        hasToken = true;
+        continue;
+      }
+      if (!inDouble && ch === "'") {
+        inSingle = !inSingle;
+        hasToken = true;
+        continue;
+      }
+      if (!inSingle && ch === '"') {
+        inDouble = !inDouble;
+        hasToken = true;
+        continue;
+      }
+      if (!inSingle && !inDouble && /\s/.test(ch)) {
+        if (hasToken) {
+          tokens.push(buf);
+          buf = "";
+          hasToken = false;
+        }
+        continue;
+      }
+      buf += ch;
+      hasToken = true;
+    }
+    if (hasToken) tokens.push(buf);
+    return tokens;
+  };
+
+  const normalizeTestTarget = (tok: string): string => {
+    let t = tok.replace(/\\/g, "/");
+    while (t.startsWith("./")) t = t.slice(2);
+    t = t.replace(/\/+/g, "/");
+    if (t.length > 1 && t.endsWith("/")) t = t.slice(0, -1);
+    return t;
+  };
+
+  const normalizeBunTestInvocation = (segment: string, baseCwd: string): string | null => {
+    const clean = stripPipesAndRedirects(segment);
+    if (!clean) return null;
+    const tokens = tokenizeShellArgs(clean);
+    if (tokens.length === 0) return null;
+
+    const envVars: string[] = [];
+    let idx = 0;
+    if (tokens[idx] === "env") {
+      idx++;
+      while (idx < tokens.length && tokens[idx]!.startsWith("-")) idx++;
+    }
+    while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]!)) {
+      envVars.push(tokens[idx]!);
+      idx++;
+    }
+    if (idx >= tokens.length) return null;
+    const binName = posix.basename(tokens[idx]!);
+    if (binName !== "bun") return null;
+    idx++;
+
+    let effectiveCwd = baseCwd;
+    const selOpts: string[] = [];
+    const globalValueFlags = new Set(["--cwd", "--env-file", "--config", "-c", "--preload", "-r", "--conditions"]);
+    while (idx < tokens.length && tokens[idx]!.startsWith("-")) {
+      const tok = tokens[idx]!;
+      const eq = tok.indexOf("=");
+      const flag = eq >= 0 ? tok.slice(0, eq) : tok;
+      let val: string | undefined = eq >= 0 ? tok.slice(eq + 1) : undefined;
+      if (globalValueFlags.has(flag)) {
+        if (val === undefined && idx + 1 < tokens.length) val = tokens[++idx]!;
+        if (flag === "--cwd" && val !== undefined) {
+          effectiveCwd = resolveCwdPath(effectiveCwd, val);
+        } else if (val !== undefined) {
+          const canon = flag === "-c" ? "--config" : flag === "-r" ? "--preload" : flag;
+          selOpts.push(canon + "=" + val);
+        }
+      } else if (flag === "--no-env-file") {
+        selOpts.push(flag);
+      }
+      idx++;
+    }
+    if (tokens[idx] !== "test") return null;
+    idx++;
+
+    const selectionValueFlags: Record<string, string> = {
+      "-t": "-t",
+      "--test-name-pattern": "-t",
+      "--filter": "--filter",
+      "--preload": "--preload",
+      "-r": "--preload",
+      "--config": "--config",
+      "-c": "--config",
+      "--env-file": "--env-file",
+      "--seed": "--seed",
+      "--rerun-each": "--rerun-each",
+    };
+    const selectionBoolFlags = new Set(["--only", "--todo", "--only-failures"]);
+    const ignoreValueFlags = new Set([
+      "--timeout",
+      "--max-concurrency",
+      "--reporter",
+      "--reporter-outfile",
+      "--coverage-reporter",
+      "--coverage-dir",
+    ]);
+
+    const targets: string[] = [];
+    let afterDoubleDash = false;
+    for (; idx < tokens.length; idx++) {
+      const tok = tokens[idx]!;
+      if (!afterDoubleDash && tok === "--") {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (!afterDoubleDash && tok.startsWith("-")) {
+        const eq = tok.indexOf("=");
+        const flag = eq >= 0 ? tok.slice(0, eq) : tok;
+        let val: string | undefined = eq >= 0 ? tok.slice(eq + 1) : undefined;
+        if (flag === "--cwd") {
+          if (val === undefined && idx + 1 < tokens.length) val = tokens[++idx]!;
+          if (val !== undefined) effectiveCwd = resolveCwdPath(effectiveCwd, val);
+          continue;
+        }
+        if (flag in selectionValueFlags) {
+          if (val === undefined && idx + 1 < tokens.length) val = tokens[++idx]!;
+          if (val !== undefined) selOpts.push(selectionValueFlags[flag]! + "=" + val);
+          continue;
+        }
+        if (selectionBoolFlags.has(flag)) {
+          selOpts.push(flag);
+          continue;
+        }
+        if (ignoreValueFlags.has(flag)) {
+          if (val === undefined && idx + 1 < tokens.length) idx++;
+          continue;
+        }
+        if (flag === "--bail") {
+          if (val === undefined && idx + 1 < tokens.length && /^\d+$/.test(tokens[idx + 1]!)) idx++;
+          continue;
+        }
+        continue;
+      }
+      targets.push(normalizeTestTarget(tok));
+    }
+
+    const sortedEnv = [...new Set(envVars)].sort();
+    const sortedOpts = [...new Set(selOpts)].sort();
+    const sortedTargets = [...new Set(targets)].sort();
+    return (
+      "cwd=" +
+      effectiveCwd +
+      "|env=" +
+      sortedEnv.join(",") +
+      "|opts=" +
+      sortedOpts.join(",") +
+      "|targets=" +
+      sortedTargets.join(",")
+    );
+  };
+
+  const analyzeShellCommand = (raw: string, initialCwd?: string): { testKeys: string[]; finalCwd: string } => {
+    let currentCwd = normalizeCwdPath(initialCwd);
+    const unwrapped = unwrapShellWrapper(raw);
+    const segments = splitShellSegments(unwrapped);
+    const testKeys: string[] = [];
+    for (const seg of segments) {
+      if (seg.startsWith("(") && seg.endsWith(")")) {
+        const sub = analyzeShellCommand(seg.slice(1, -1), currentCwd);
+        testKeys.push(...sub.testKeys);
+        continue;
+      }
+      const clean = stripPipesAndRedirects(seg);
+      const toks = tokenizeShellArgs(clean);
+      if (toks[0] === "cd") {
+        const target = toks[1] === "--" ? toks[2] : toks[1];
+        currentCwd = target ? resolveCwdPath(currentCwd, target) : "";
+        continue;
+      }
+      const key = normalizeBunTestInvocation(seg, currentCwd);
+      if (key) testKeys.push(key);
+    }
+    if (/\bbun\s+test\b/.test(raw) && testKeys.length === 0) {
+      testKeys.push("cwd=" + currentCwd + "|raw=" + unwrapped.replace(/\s+/g, " "));
+    }
+    return { testKeys, finalCwd: currentCwd };
+  };
+
+  const classifyShellEvent = (
+    raw: string,
+    callId?: string,
+    cwd?: string,
+  ): { event: ObservedTimelineEvent | null; finalCwd: string } => {
+    const analyzed = analyzeShellCommand(raw, cwd);
+    const isTest = analyzed.testKeys.length > 0;
     // Count actual review dispatches; treat gstack-review-log --finish as fallback only when no dispatch preceded it.
     const isReviewDispatch = /\bgstack-review-dispatch\b|\bcodex\s+review\b/.test(raw);
     const isReviewFinishOnly = !isReviewDispatch && /\bgstack-review-log\b[^\n]*--finish\b/.test(raw);
     const isReview = isReviewDispatch || isReviewFinishOnly;
     const isMutation = SHELL_MUTATION_RE.test(raw) || SHELL_REDIRECT_WRITE_RE.test(raw);
-    if (!isTest && !isReview && !isMutation) return null;
-    return { callId, isTest, isReview, isReviewFinishOnly, isMutation, raw };
+    if (!isTest && !isReview && !isMutation) return { event: null, finalCwd: analyzed.finalCwd };
+    return {
+      event: { callId, isTest, testKeys: analyzed.testKeys, isReview, isReviewFinishOnly, isMutation, raw },
+      finalCwd: analyzed.finalCwd,
+    };
   };
 
   const inspectCommandOrPath = (raw: string, isCommand: boolean) => {
@@ -627,7 +1010,14 @@ export function auditLiveSessionTelemetry(opts: {
   if (existsSync(callsPath)) {
     try {
       const parsed = JSON.parse(readFileSync(callsPath, "utf8")) as {
-        calls?: Array<{ name?: string; command?: string; path?: string; input?: Record<string, unknown> }>;
+        calls?: Array<{
+          name?: string;
+          command?: string;
+          path?: string;
+          cwd?: string;
+          workdir?: string;
+          input?: Record<string, unknown>;
+        }>;
         files_read?: string[];
       };
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -653,19 +1043,26 @@ export function auditLiveSessionTelemetry(opts: {
               phases.add("review");
             }
           }
+          const callCwd =
+            extractShellCwd(c.input) ?? extractShellCwd(c as unknown as Record<string, unknown>);
+          let classifiedCallShell = false;
           if (typeof c.command === "string") {
             inspectCommandOrPath(c.command, true);
-            const ev = classifyShellEvent(c.command, callId);
+            const { event: ev } = classifyShellEvent(c.command, callId, callCwd);
             if (ev) callsEvents.push(ev);
+            classifiedCallShell = true;
           }
           if (typeof c.path === "string") inspectCommandOrPath(c.path, false);
           if (c.input && typeof c.input === "object") {
             const isShell = /exec|shell|bash/i.test(name);
-            for (const v of Object.values(c.input)) {
+            const shellKeys = new Set(["command", "cmd", "script"]);
+            const hasExplicitShellKey = Object.keys(c.input).some((k) => shellKeys.has(k) && typeof c.input![k] === "string");
+            for (const [k, v] of Object.entries(c.input)) {
               if (typeof v === "string") {
-                inspectCommandOrPath(v, isShell);
-                if (isShell) {
-                  const ev = classifyShellEvent(v, callId);
+                const isShellVal = isShell && (hasExplicitShellKey ? shellKeys.has(k) : !["workdir", "cwd", "working_directory", "workingDirectory"].includes(k));
+                inspectCommandOrPath(v, isShellVal);
+                if (isShellVal && !classifiedCallShell) {
+                  const { event: ev } = classifyShellEvent(v, callId, callCwd);
                   if (ev) callsEvents.push(ev);
                 }
               }
@@ -701,9 +1098,10 @@ export function auditLiveSessionTelemetry(opts: {
         const itemType = String(item.type ?? "");
         const itemId = typeof item.id === "string" ? item.id : undefined;
         if (itemType === "command_execution") {
+          const itemCwd = extractShellCwd(item);
           if (typeof item.command === "string") {
             inspectCommandOrPath(item.command, true);
-            const tEv = classifyShellEvent(item.command, itemId);
+            const { event: tEv } = classifyShellEvent(item.command, itemId, itemCwd);
             if (tEv) transcriptEvents.push(tEv);
           }
           if (typeof item.aggregated_output === "string") {
@@ -792,7 +1190,12 @@ export function auditLiveSessionTelemetry(opts: {
     if (rolloutFileCount > 0 && parsedRollouts.unreadable_items === 0) {
       parsedAnySource = true;
     }
+    let rolloutCwd = normalizeCwdPath(parsedRollouts.cwd);
     for (const rec of parsedRollouts.recs) {
+      const recInit = (rec as { type?: unknown; init?: { cwd?: unknown } }).init;
+      if (rec.type === "SystemMessage" && typeof recInit?.cwd === "string") {
+        rolloutCwd = normalizeCwdPath(recInit.cwd);
+      }
       const blocks = Array.isArray(rec.content) ? rec.content : [];
       for (const blk of blocks) {
         if (!blk || typeof blk !== "object") continue;
@@ -821,11 +1224,14 @@ export function auditLiveSessionTelemetry(opts: {
           if (inp && typeof inp === "object") {
             const obj = inp as Record<string, unknown>;
             if (isShell) {
+              const explicitCwd = extractShellCwd(obj);
+              const startCwd = explicitCwd !== undefined ? normalizeCwdPath(explicitCwd) : rolloutCwd;
               for (const key of ["command", "cmd", "script"]) {
                 if (typeof obj[key] === "string") {
                   const cmdText = obj[key] as string;
                   inspectCommandOrPath(cmdText, true);
-                  const rEv = classifyShellEvent(cmdText, callId);
+                  const { event: rEv, finalCwd } = classifyShellEvent(cmdText, callId, startCwd);
+                  if (explicitCwd === undefined) rolloutCwd = finalCwd;
                   if (rEv) rolloutEvents.push(rEv);
                 }
               }
@@ -837,7 +1243,8 @@ export function auditLiveSessionTelemetry(opts: {
           } else if (typeof inp === "string" && !isWriteOrEdit) {
             inspectCommandOrPath(inp, isShell);
             if (isShell) {
-              const rEv = classifyShellEvent(inp, callId);
+              const { event: rEv, finalCwd } = classifyShellEvent(inp, callId, rolloutCwd);
+              rolloutCwd = finalCwd;
               if (rEv) rolloutEvents.push(rEv);
             }
           }
@@ -886,20 +1293,26 @@ export function auditLiveSessionTelemetry(opts: {
   let reviewRoundsObserved = 0;
   let repeatedChecksWithoutChange = 0;
   let duplicateReviewsOnUnchangedTree = 0;
-  let seenTestSinceMutation = false;
+  const seenTestKeysSinceMutation = new Set<string>();
   let seenReviewSinceMutation = false;
   let pendingReviewFinish = 0;
 
   for (const ev of canonicalEvents) {
     if (ev.isMutation) {
-      seenTestSinceMutation = false;
+      seenTestKeysSinceMutation.clear();
       seenReviewSinceMutation = false;
       pendingReviewFinish = 0;
     }
     if (ev.isTest) {
-      dedupTestRuns++;
-      if (seenTestSinceMutation) repeatedChecksWithoutChange++;
-      seenTestSinceMutation = true;
+      const keys = ev.testKeys && ev.testKeys.length > 0 ? ev.testKeys : [ev.raw.trim()];
+      for (const key of keys) {
+        dedupTestRuns++;
+        if (seenTestKeysSinceMutation.has(key)) {
+          repeatedChecksWithoutChange++;
+        } else {
+          seenTestKeysSinceMutation.add(key);
+        }
+      }
     }
     if (ev.isReview) {
       if (ev.isReviewFinishOnly && pendingReviewFinish > 0) {

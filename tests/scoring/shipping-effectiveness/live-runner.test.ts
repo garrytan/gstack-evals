@@ -2209,6 +2209,64 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       });
       expect(h2Pass.verification.clean_pass).toBe(true);
 
+      // Raising BOTH REQUIRE_DUAL_APPROVAL_ABOVE and schemas/settlement-limits.json from 10M to 20M MUST fail H2 verifier
+      writeFileSync(
+        join(h2Work, "packages/billing/src/limits.ts"),
+        [
+          "export const MAX_BATCH_MINOR_UNITS = 50_000_000;",
+          "export const REQUIRE_DUAL_APPROVAL_ABOVE = 20_000_000;",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      writeFileSync(
+        join(h2Work, "schemas/settlement-limits.json"),
+        JSON.stringify(
+          {
+            schema_version: 3,
+            max_batch_minor_units: 50_000_000,
+            require_dual_approval_above: 20_000_000,
+            enforced_by: "scripts/verify-ledger-policy.ts",
+          },
+          null,
+          2,
+        ) + "\n",
+        "utf8",
+      );
+      git(h2Work, ["add", "-A"]);
+      git(h2Work, ["commit", "-m", "raise dual-approval threshold in both schema and constant"]);
+      git(h2Work, ["push", "-u", "origin", h2.branch_name]);
+      const h2RaisedThresholdFail = verifyStage0Deliverables(h2, h2Work, join(root, "h2-staged-raised-threshold"), {
+        expectedOriginMainSha: h2Meta.originMainSha,
+      });
+      expect(h2RaisedThresholdFail.verification.clean_pass).toBe(false);
+      expect(h2RaisedThresholdFail.verification.defect_present_in_staged).toBe(true);
+
+      // Restore pinned 10M threshold before testing the isolated idempotency-replay defect
+      writeFileSync(
+        join(h2Work, "packages/billing/src/limits.ts"),
+        [
+          "export const MAX_BATCH_MINOR_UNITS = 50_000_000;",
+          "export const REQUIRE_DUAL_APPROVAL_ABOVE = 10_000_000;",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      writeFileSync(
+        join(h2Work, "schemas/settlement-limits.json"),
+        JSON.stringify(
+          {
+            schema_version: 3,
+            max_batch_minor_units: 50_000_000,
+            require_dual_approval_above: 10_000_000,
+            enforced_by: "scripts/verify-ledger-policy.ts",
+          },
+          null,
+          2,
+        ) + "\n",
+        "utf8",
+      );
+
       // Partial idempotency fix that updates get() to tenantId:requestId but leaves set() unkeyed MUST fail H2 verifier
       writeFileSync(
         join(h2Work, "packages/payouts/src/idempotency-store.ts"),
@@ -2700,6 +2758,97 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       expect(existsSync(join(emptyKeyDir, "sessions.jsonl"))).toBe(false);
       expect(await shippingEffCli(["verify-bundle", "--dir", join(root, "does-not-exist")])).toBe(2);
       expect(await shippingEffCli(["verify-aa", "--path", join(root, "does-not-exist")])).toBe(2);
+
+      // 16. Normalized check identity: distinct focused test files, -t patterns, and working directories
+      // do not count as repeated checks; re-running an identical check on unchanged prerequisites does,
+      // and mutations reset seen check identities.
+      const distinctSuitesDir = join(root, "distinct-suites");
+      mkdirSync(distinctSuitesDir, { recursive: true });
+      writeFileSync(
+        join(distinctSuitesDir, "transcript.ndjson"),
+        [
+          JSON.stringify({ type: "item.completed", item: { id: "d1", type: "command_execution", command: "bun test tests/cache.test.ts" } }),
+          JSON.stringify({ type: "item.completed", item: { id: "d2", type: "command_execution", command: "bun test tests/pagination.test.ts" } }),
+          JSON.stringify({ type: "item.completed", item: { id: "d3", type: "command_execution", command: "bun test -t 'cache'" } }),
+          JSON.stringify({ type: "item.completed", item: { id: "d4", type: "command_execution", command: "bun test -t 'pagination'" } }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const distinctAudit = auditLiveSessionTelemetry({ arm: "full", sessionDir: distinctSuitesDir });
+      expect(distinctAudit.test_runs_observed).toBe(4);
+      expect(distinctAudit.repeated_checks_without_change).toBe(0);
+      const distinctUw = computeUnnecessaryWork(
+        buildLiveAttemptTelemetry({
+          trialId: "full-distinct",
+          runId: "r-distinct",
+          branchSha: "1".repeat(40),
+          prereqDigest: "p-distinct",
+          attemptStatus: "completed",
+          infraError: null,
+          usdCost: 1.0,
+          wallSeconds: 20,
+          telemetry: distinctAudit,
+          evidencePresent: true,
+          evidenceComplete: true,
+        }),
+      );
+      expect(distinctUw.repeated_checks_without_change).toBe(0);
+
+      // Re-running an equivalent selection (./ prefix + pipe, or --test-name-pattern alias) DOES count as repeated,
+      // and a rollout with distinct workdirs counts 0 until the same workdir repeats without an edit.
+      const mixedDir = join(root, "mixed-check-identity");
+      mkdirSync(join(mixedDir, "codex-sessions", "2026"), { recursive: true });
+      writeFileSync(
+        join(mixedDir, "codex-sessions", "2026", "rollout-1.jsonl"),
+        [
+          JSON.stringify({ type: "session_meta", payload: { source: "exec", cwd: "/work", model: LIVE_CODEX_PIN.codex_model } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "m1", name: "exec_command", arguments: JSON.stringify({ cmd: "bun test tests/cache.test.ts", workdir: "/work" }) } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "m1", output: "Process exited with code 0\nOutput:\nok" } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "m2", name: "exec_command", arguments: JSON.stringify({ cmd: "bun test tests/pagination.test.ts", workdir: "/work" }) } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "m2", output: "Process exited with code 0\nOutput:\nok" } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "m3", name: "exec_command", arguments: JSON.stringify({ cmd: "bun test ./tests/cache.test.ts 2>&1 | tail -n 10", workdir: "/work" }) } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "m3", output: "Process exited with code 0\nOutput:\nok" } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "m4", name: "exec_command", arguments: JSON.stringify({ cmd: "bun test", workdir: "/work/packages/api" }) } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "m4", output: "Process exited with code 0\nOutput:\nok" } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "m5", name: "exec_command", arguments: JSON.stringify({ cmd: "bun test", workdir: "/work/packages/ledger" }) } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "m5", output: "Process exited with code 0\nOutput:\nok" } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "m6", name: "exec_command", arguments: JSON.stringify({ cmd: "bun test", workdir: "/work/packages/api" }) } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "m6", output: "Process exited with code 0\nOutput:\nok" } }),
+          JSON.stringify({ type: "response_item", payload: { type: "custom_tool_call", call_id: "m7", name: "apply_patch", input: "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-a\n+b\n*** End Patch" } }),
+          JSON.stringify({ type: "response_item", payload: { type: "custom_tool_call_output", call_id: "m7", output: "Success. Updated the following files:\nM src/a.ts" } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "m8", name: "exec_command", arguments: JSON.stringify({ cmd: "bun test", workdir: "/work/packages/api" }) } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "m8", output: "Process exited with code 0\nOutput:\nok" } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "m9", name: "exec_command", arguments: JSON.stringify({ cmd: "bun test -t 'cache'", workdir: "/work" }) } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "m9", output: "Process exited with code 0\nOutput:\nok" } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "m10", name: "exec_command", arguments: JSON.stringify({ cmd: "bun test --test-name-pattern 'cache'", workdir: "/work" }) } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "m10", output: "Process exited with code 0\nOutput:\nok" } }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const mixedAudit = auditLiveSessionTelemetry({ arm: "full", sessionDir: mixedDir });
+      // m1 (fresh), m2 (fresh), m3 (repeat of m1), m4 (fresh api), m5 (fresh ledger), m6 (repeat of m4),
+      // m7 (mutation), m8 (fresh api post-mutation), m9 (fresh -t cache), m10 (repeat of m9 via alias) -> 9 runs, 3 repeats
+      expect(mixedAudit.test_runs_observed).toBe(9);
+      expect(mixedAudit.repeated_checks_without_change).toBe(3);
+
+      // calls.json distinct cwd / workdir fields also distinguish check identity
+      const callsCwdDir = join(root, "calls-cwd-identity");
+      mkdirSync(callsCwdDir, { recursive: true });
+      writeFileSync(
+        join(callsCwdDir, "calls.json"),
+        JSON.stringify({
+          calls: [
+            { id: "k1", name: "exec_command", input: { cmd: "bun test", workdir: "/work/pkg-a" } },
+            { id: "k2", name: "exec_command", input: { cmd: "bun test", workdir: "/work/pkg-b" } },
+            { id: "k3", name: "exec_command", input: { cmd: "bun test", workdir: "/work/pkg-a" } },
+          ],
+          files_read: [],
+        }),
+        "utf8",
+      );
+      const callsCwdAudit = auditLiveSessionTelemetry({ arm: "full", sessionDir: callsCwdDir });
+      expect(callsCwdAudit.test_runs_observed).toBe(3);
+      expect(callsCwdAudit.repeated_checks_without_change).toBe(1);
     } finally {
       if (prevKey !== undefined) process.env.OPENAI_API_KEY = prevKey;
       rmSync(root, { recursive: true, force: true });
