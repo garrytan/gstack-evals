@@ -1,19 +1,18 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // CLI entry point for the GStack-as-a-Compiler matched 3x5 /review matrix runner.
 
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { REPO_ROOT } from "../../cli.ts";
 import { CODES } from "../../errors/codes.ts";
-import { LocalLedger } from "../../runner/ledger/local.ts";
 import { buildTrialImage, checkImagePin } from "../../trial/image.ts";
 import {
   DEFAULT_PER_SESSION_ALLOWANCE_USD,
   DEFAULT_STAGE0_CONCURRENCY,
   STAGE0_STRICT_HARD_CAP_USD,
   evaluateCompilerStage0Gates,
-  loadAllPersistedSessions,
+  loadPersistedSessionsAudit,
   reconcileExactlyOnceExposure,
   reconcileProxyJournalByMeter,
   runCompilerMatrixStage0,
@@ -191,6 +190,9 @@ export async function main(argv: string[]): Promise<number> {
       const concurrency = parseNum(getOne(parsed.flags, "--concurrency"), DEFAULT_STAGE0_CONCURRENCY, "--concurrency");
       const timeoutRaw = getOne(parsed.flags, "--timeout-s") ?? getOne(parsed.flags, "--timeout-sec");
       const timeoutS = parseNum(timeoutRaw, 300, "--timeout-s");
+      if (!Number.isFinite(timeoutS) || timeoutS <= 0) {
+        return errUsage("--timeout-s must be a positive finite number, got " + String(timeoutS));
+      }
       const onlySessionsRaw = getOne(parsed.flags, "--only-sessions");
       const onlySessions = onlySessionsRaw ? onlySessionsRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
       const gstackSources = parsed.flags.get("--gstack-source") ?? [];
@@ -252,20 +254,23 @@ export async function main(argv: string[]): Promise<number> {
       }
       const tmpDir = mkdtempSync(join(tmpdir(), "cm3x5-reconcile-"));
       const mergedJournal = join(tmpDir, "merged-journal.ndjson");
-      const ledger = LocalLedger.open(ledgerPath);
+      const tmpLedgerPath = join(tmpDir, "ledger.sqlite");
       try {
+        copyFileSync(ledgerPath, tmpLedgerPath);
+        for (const suffix of ["-wal", "-shm"]) {
+          if (existsSync(ledgerPath + suffix)) copyFileSync(ledgerPath + suffix, tmpLedgerPath + suffix);
+        }
         writeFileSync(
           mergedJournal,
           journals.map((j) => readFileSync(j, "utf8").trim()).filter(Boolean).join("\n") + "\n",
           "utf8",
         );
-        const byId = loadAllPersistedSessions(sessionsPath);
-        const sessions: PersistedSessionRecord[] = [...byId.values()];
-        const abortedMeters = new Set<string>();
-        for (const r of sessions) {
-          if (r.trial.declared_verdict === "abstain") abortedMeters.add(r.telemetry.meter_id);
+        const loaded = loadPersistedSessionsAudit(sessionsPath);
+        if (loaded.corruptNonTrailingLines > 0) {
+          throw new Error("E_INTERNAL: sessions.ndjson has " + loaded.corruptNonTrailingLines + " non-trailing corrupt line(s)");
         }
-        const rec = reconcileProxyJournalByMeter(mergedJournal, ledger, abortedMeters);
+        const sessions: PersistedSessionRecord[] = [...loaded.latestById.values()];
+        const rec = reconcileProxyJournalByMeter(mergedJournal, { path: tmpLedgerPath }, loaded.allAbortedMeterIds);
         const exposure = reconcileExactlyOnceExposure(rec.events, budgetMicros);
         const gates = evaluateCompilerStage0Gates({
           cohort: bundle.manifest,
@@ -277,7 +282,6 @@ export async function main(argv: string[]): Promise<number> {
         console.log(JSON.stringify({ exposure, reconciliation: rec, gates }, null, 2));
         return gates.verdict === "STAGE0_PASS_READY_FOR_HAND_CHECK" ? 0 : 1;
       } finally {
-        ledger.close();
         rmSync(tmpDir, { recursive: true, force: true });
       }
     }

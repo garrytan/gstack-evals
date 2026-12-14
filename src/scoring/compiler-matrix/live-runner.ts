@@ -460,6 +460,15 @@ export function inspectDotGitSafety(repoDir: string): DotGitSafetyResult {
   if (existsSync(join(dotGit, "objects", "info", "alternates"))) {
     problems.push(".git/objects/info/alternates is forbidden");
   }
+  if (existsSync(join(dotGit, "objects", "info", "http-alternates"))) {
+    problems.push(".git/objects/info/http-alternates is forbidden");
+  }
+  for (const forbiddenRel of ["commondir", "gitdir", "config.worktree", join("info", "grafts")]) {
+    const fp = join(dotGit, forbiddenRel);
+    if (lstatSync(fp, { throwIfNoEntry: false })) {
+      problems.push(".git/" + forbiddenRel.replace(/\\/g, "/") + " is forbidden");
+    }
+  }
   const infoAttrs = join(dotGit, "info", "attributes");
   const iaStat = lstatSync(infoAttrs, { throwIfNoEntry: false });
   if (iaStat && iaStat.isFile()) {
@@ -600,11 +609,66 @@ export function runSafeHostGit(repoDir: string, args: readonly string[], timeout
   return String(res.stdout ?? "").trim();
 }
 
-/** Pure-FS deterministic SHA-256 over the entire worktree excluding .git (regular files, symlinks, modes, paths). */
-export function computeWorktreeFsDigest(repoDir: string): string {
+export const MAX_DIGEST_DEPTH = 40;
+export const MAX_DIGEST_FILE_BYTES = 128 * 1024 * 1024;
+export const MAX_DIGEST_TOTAL_BYTES = 1024 * 1024 * 1024;
+
+export interface FsDigestLimits {
+  maxDepth?: number;
+  maxFileBytes?: number;
+  maxTotalBytes?: number;
+}
+
+function hashFileChunked(
+  filePath: string,
+  rel: string,
+  statSize: number,
+  state: { totalBytes: number; maxFileBytes: number; maxTotalBytes: number },
+): string {
+  if (statSize > state.maxFileBytes) {
+    throw new Error("E_SANDBOX_VIOLATION: file exceeds digest size cap (" + statSize + " > " + state.maxFileBytes + "): " + rel);
+  }
+  if (state.totalBytes + statSize > state.maxTotalBytes) {
+    throw new Error("E_SANDBOX_VIOLATION: worktree exceeds total digest byte cap (" + state.maxTotalBytes + "): " + rel);
+  }
+  const fh = createHash("sha256");
+  const fd = openSync(filePath, "r");
+  const buf = Buffer.alloc(65_536);
+  let fileBytes = 0;
+  try {
+    while (true) {
+      const n = readSync(fd, buf, 0, buf.length, null);
+      if (n <= 0) break;
+      fileBytes += n;
+      state.totalBytes += n;
+      if (fileBytes > state.maxFileBytes) {
+        throw new Error("E_SANDBOX_VIOLATION: file exceeded digest size cap while reading: " + rel);
+      }
+      if (state.totalBytes > state.maxTotalBytes) {
+        throw new Error("E_SANDBOX_VIOLATION: worktree exceeded total digest byte cap while reading: " + rel);
+      }
+      fh.update(buf.subarray(0, n));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return fh.digest("hex");
+}
+
+/** Pure-FS deterministic SHA-256 over the entire worktree excluding .git (streamed in chunks with byte/depth caps). */
+export function computeWorktreeFsDigest(repoDir: string, limits?: FsDigestLimits): string {
   const absRoot = resolve(repoDir);
   const hash = createHash("sha256");
-  const walk = (cur: string): void => {
+  const maxDepth = limits?.maxDepth ?? MAX_DIGEST_DEPTH;
+  const state = {
+    totalBytes: 0,
+    maxFileBytes: limits?.maxFileBytes ?? MAX_DIGEST_FILE_BYTES,
+    maxTotalBytes: limits?.maxTotalBytes ?? MAX_DIGEST_TOTAL_BYTES,
+  };
+  const walk = (cur: string, depth: number): void => {
+    if (depth > maxDepth) {
+      throw new Error("E_SANDBOX_VIOLATION: worktree directory depth exceeds cap (" + maxDepth + "): " + relative(absRoot, cur));
+    }
     const entries = readdirSync(cur, { withFileTypes: true }).sort((a, b) =>
       a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
     );
@@ -617,24 +681,33 @@ export function computeWorktreeFsDigest(repoDir: string): string {
         hash.update("L\0" + rel + "\0" + readlinkSync(full) + "\n");
       } else if (st.isDirectory()) {
         hash.update("D\0" + rel + "\n");
-        walk(full);
+        walk(full, depth + 1);
       } else if (st.isFile()) {
-        const fh = createHash("sha256").update(readFileSync(full)).digest("hex");
+        const fh = hashFileChunked(full, rel, st.size, state);
         hash.update("F\0" + rel + "\0" + (st.mode & 0o777).toString(8) + "\0" + fh + "\n");
       } else {
         hash.update("O\0" + rel + "\0" + String(st.mode) + "\n");
       }
     }
   };
-  walk(absRoot);
+  walk(absRoot, 0);
   return hash.digest("hex");
 }
 
-/** Pure-FS deterministic SHA-256 over .git/ (excluding index stat cache) so post-session audits never execute host git. */
-export function computeDotGitFsDigest(repoDir: string): string {
+/** Pure-FS deterministic SHA-256 over .git/ (excluding index stat cache, streamed in chunks with byte/depth caps). */
+export function computeDotGitFsDigest(repoDir: string, limits?: FsDigestLimits): string {
   const dotGit = join(resolve(repoDir), ".git");
   const hash = createHash("sha256");
-  const walk = (cur: string): void => {
+  const maxDepth = limits?.maxDepth ?? MAX_DIGEST_DEPTH;
+  const state = {
+    totalBytes: 0,
+    maxFileBytes: limits?.maxFileBytes ?? MAX_DIGEST_FILE_BYTES,
+    maxTotalBytes: limits?.maxTotalBytes ?? MAX_DIGEST_TOTAL_BYTES,
+  };
+  const walk = (cur: string, depth: number): void => {
+    if (depth > maxDepth) {
+      throw new Error("E_SANDBOX_VIOLATION: .git directory depth exceeds cap (" + maxDepth + "): " + relative(dotGit, cur));
+    }
     const entries = readdirSync(cur, { withFileTypes: true }).sort((a, b) =>
       a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
     );
@@ -647,16 +720,16 @@ export function computeDotGitFsDigest(repoDir: string): string {
         hash.update("L\0" + rel + "\0" + readlinkSync(full) + "\n");
       } else if (st.isDirectory()) {
         hash.update("D\0" + rel + "\n");
-        walk(full);
+        walk(full, depth + 1);
       } else if (st.isFile()) {
-        const fh = createHash("sha256").update(readFileSync(full)).digest("hex");
+        const fh = hashFileChunked(full, ".git/" + rel, st.size, state);
         hash.update("F\0" + rel + "\0" + (st.mode & 0o777).toString(8) + "\0" + fh + "\n");
       } else {
         hash.update("O\0" + rel + "\0" + String(st.mode) + "\n");
       }
     }
   };
-  walk(dotGit);
+  walk(dotGit, 0);
   return hash.digest("hex");
 }
 
@@ -698,6 +771,7 @@ export function auditPostSessionWorktree(
   preDigest: string,
   preHeadSha: string,
   preDotGitDigest?: string,
+  limits?: FsDigestLimits,
 ): { read_only_clean: boolean; problems: string[] } {
   const problems: string[] = [];
   try {
@@ -706,12 +780,12 @@ export function auditPostSessionWorktree(
       problems.push(...safety.problems.map((p) => "dot_git_unsafe: " + p));
       return { read_only_clean: false, problems };
     }
-    const postDigest = computeWorktreeFsDigest(workCopy);
+    const postDigest = computeWorktreeFsDigest(workCopy, limits);
     if (postDigest !== preDigest) {
       problems.push("worktree filesystem digest changed (" + preDigest.slice(0, 12) + " -> " + postDigest.slice(0, 12) + ")");
     }
     if (preDotGitDigest !== undefined) {
-      const postDotGit = computeDotGitFsDigest(workCopy);
+      const postDotGit = computeDotGitFsDigest(workCopy, limits);
       if (postDotGit !== preDotGitDigest) {
         problems.push(".git filesystem digest changed (" + preDotGitDigest.slice(0, 12) + " -> " + postDotGit.slice(0, 12) + ")");
       }
@@ -964,7 +1038,7 @@ export function isBenignOpenRouterDateSuffixNormalization(
 /** Reconciles MeteringProxy journal.ndjson per meter and emits unique reservation_id-keyed BillableEvents. */
 export function reconcileProxyJournalByMeter(
   journalPath: string,
-  ledger?: LocalLedger | null,
+  ledger?: { path: string } | null,
   abortedMeterIds: ReadonlySet<string> = new Set(),
 ): ProxyReconciliationReport {
   const byMeter = new Map<
@@ -1282,7 +1356,7 @@ export function reconcileProxyJournalByMeter(
 /** Generates physical container tool-policy wrapper directories and Claude PreToolUse guard. */
 export function buildToolPolicyBinDirs(
   rootDir: string,
-  opts: { realBunBin?: string } = {},
+  opts: { realBunBin?: string; realGitBin?: string } = {},
 ): {
   readonlyStrictDir: string;
   readonlyGstackDir: string;
@@ -1292,8 +1366,11 @@ export function buildToolPolicyBinDirs(
   evalProfileSh: string;
   denyBunScript: string;
   denyPythonScript: string;
+  gitReadonlyContainerWrapper: string;
+  denyGitBlameScript: string;
 } {
   const realBun = opts.realBunBin ?? "/usr/local/bin/bun";
+  const realGit = opts.realGitBin ?? "/usr/bin/git";
   const absRoot = resolve(rootDir);
   const readonlyStrictDir = join(absRoot, "readonly-bin-strict");
   const readonlyGstackDir = join(absRoot, "readonly-bin-gstack");
@@ -1307,47 +1384,51 @@ export function buildToolPolicyBinDirs(
     chmodSync(p, 0o755);
   };
 
-  const gitReadonlyWrapper = [
-    "#!/usr/bin/env bash",
-    "set -euo pipefail",
-    'args=("$@")',
-    'subcmd=""',
-    "i=0",
-    'while [ $i -lt ${#args[@]} ]; do',
-    '  a="${args[$i]}"',
-    '  case "$a" in',
-    "    --config-env|--config-env=*|--exec-path|--exec-path=*|--git-dir|--git-dir=*|--work-tree|--work-tree=*)",
-    '      echo "E_TOOL_POLICY: unsafe git option $a blocked under standard_readonly_tools" >&2',
-    "      exit 126 ;;",
-    "    -c)",
-    '      next="${args[$((i + 1))]:-}"',
-    '      if printf "%s" "$next" | grep -qiE "^(core\\.(fsmonitor|hookspath|sshcommand|pager|editor|attributesfile)|pager\\.|filter\\.|diff\\.|merge\\.|alias\\.|credential\\.|include)"; then',
-    '        echo "E_TOOL_POLICY: unsafe git -c option blocked under standard_readonly_tools" >&2',
-    "        exit 126",
-    "      fi",
-    "      i=$((i + 2)); continue ;;",
-    "    -c*)",
-    '      val="${a#-c}"',
-    '      if printf "%s" "$val" | grep -qiE "^(core\\.(fsmonitor|hookspath|sshcommand|pager|editor|attributesfile)|pager\\.|filter\\.|diff\\.|merge\\.|alias\\.|credential\\.|include)"; then',
-    '        echo "E_TOOL_POLICY: unsafe attached git -c option blocked under standard_readonly_tools" >&2',
-    "        exit 126",
-    "      fi",
-    "      i=$((i + 1)); continue ;;",
-    "    -C|--namespace|--super-prefix) i=$((i + 2)); continue ;;",
-    "    -C*|--namespace=*|--super-prefix=*) i=$((i + 1)); continue ;;",
-    "    -*) i=$((i + 1)); continue ;;",
-    '    *) if [ -z "$subcmd" ]; then subcmd="$a"; fi; i=$((i + 1)); continue ;;',
-    "  esac",
-    "done",
-    'case "$subcmd" in',
-    "  diff|show|status|log|merge-base|rev-parse|ls-files|cat-file|branch|describe|shortlog|name-rev|for-each-ref|rev-list)",
-    '    exec /usr/bin/git "$@" ;;',
-    "  *)",
-    '    echo "E_TOOL_POLICY: git $subcmd is disabled under standard_readonly_tools" >&2',
-    "    exit 126 ;;",
-    "esac",
-    "",
-  ].join("\n");
+  const makeGitReadonlyWrapper = (targetGitBin: string) =>
+    [
+      "#!/usr/bin/env bash",
+      "set -euo pipefail",
+      "REAL_GIT=" + JSON.stringify(targetGitBin),
+      'args=("$@")',
+      'subcmd=""',
+      "i=0",
+      'while [ $i -lt ${#args[@]} ]; do',
+      '  a="${args[$i]}"',
+      '  case "$a" in',
+      "    --config-env|--config-env=*|--exec-path|--exec-path=*|--git-dir|--git-dir=*|--work-tree|--work-tree=*)",
+      '      echo "E_TOOL_POLICY: unsafe git option $a blocked under standard_readonly_tools" >&2',
+      "      exit 126 ;;",
+      "    -c)",
+      '      next="${args[$((i + 1))]:-}"',
+      '      if printf "%s" "$next" | grep -qiE "^(core\\.(fsmonitor|hookspath|sshcommand|pager|editor|attributesfile)|pager\\.|filter\\.|diff\\.|merge\\.|alias\\.|credential\\.|include)"; then',
+      '        echo "E_TOOL_POLICY: unsafe git -c option blocked under standard_readonly_tools" >&2',
+      "        exit 126",
+      "      fi",
+      "      i=$((i + 2)); continue ;;",
+      "    -c*)",
+      '      val="${a#-c}"',
+      '      if printf "%s" "$val" | grep -qiE "^(core\\.(fsmonitor|hookspath|sshcommand|pager|editor|attributesfile)|pager\\.|filter\\.|diff\\.|merge\\.|alias\\.|credential\\.|include)"; then',
+      '        echo "E_TOOL_POLICY: unsafe attached git -c option blocked under standard_readonly_tools" >&2',
+      "        exit 126",
+      "      fi",
+      "      i=$((i + 1)); continue ;;",
+      "    -C|--namespace|--super-prefix) i=$((i + 2)); continue ;;",
+      "    -C*|--namespace=*|--super-prefix=*) i=$((i + 1)); continue ;;",
+      "    -*) i=$((i + 1)); continue ;;",
+      '    *) if [ -z "$subcmd" ]; then subcmd="$a"; fi; i=$((i + 1)); continue ;;',
+      "  esac",
+      "done",
+      'case "$subcmd" in',
+      "  diff|show|status|log|merge-base|rev-parse|ls-files|cat-file|branch|describe|shortlog|name-rev|for-each-ref|rev-list)",
+      '    for _gv in $(compgen -e GIT_ 2>/dev/null || true); do unset "$_gv" || true; done',
+      '    exec "$REAL_GIT" "$@" ;;',
+      "  *)",
+      '    echo "E_TOOL_POLICY: git $subcmd is disabled under standard_readonly_tools" >&2',
+      "    exit 126 ;;",
+      "esac",
+      "",
+    ].join("\n");
+  const gitReadonlyWrapper = makeGitReadonlyWrapper(realGit);
 
   const denyExecScript = (toolName: string) =>
     ["#!/usr/bin/env bash", 'echo "E_TOOL_POLICY: ' + toolName + ' is disabled under standard_readonly_tools" >&2', "exit 126", ""].join("\n");
@@ -1630,7 +1711,121 @@ export function buildToolPolicyBinDirs(
       "  '",
       "}",
       "",
-      "BLOCKED_RE='(^|[[:space:]])((/eval-tools/bin/)?(eval-run-(tests|typecheck|lint)|eval-git-blame)([[:space:]]|$)|(/usr/bin/|/usr/lib/git-core/)?git-blame([[:space:]]|$)|(/usr/bin/|/usr/lib/git-core/)?git([[:space:]]+(-[a-zA-Z0-9._/=:-]+|--[a-zA-Z0-9._/=:-]+|-C[[:space:]]+[^[:space:]]+|-c[[:space:]]+[^[:space:]]+))*[[:space:]]+(blame|checkout|worktree|reset|clean|commit|apply|am|cherry-pick)([[:space:]]|$)|(/eval-tools/bin/|/usr/local/bin/)?bunx([[:space:]]|$)|npx([[:space:]]|$)|npm[[:space:]]+(test|run)([[:space:]]|$)|pnpm[[:space:]]+(test|run)([[:space:]]|$)|yarn[[:space:]]+(test|run)([[:space:]]|$)|(\\./node_modules/\\.bin/|/usr/local/bin/)?(tsc|eslint|biome|vitest|jest|ava|uvu|tsx|pytest)([[:space:]]|$)|cargo([[:space:]]|$)|go[[:space:]]+(test|run|build|vet)([[:space:]]|$))'",
+      "split_shell_words() {",
+      "  awk -v sq=\"$SQ\" '",
+      "    BEGIN { RS = \"\" }",
+      "    {",
+      "      s = $0; n = length(s); cur = \"\"; inw = 0; q = \"\"; esc = 0",
+      "      for (i = 1; i <= n; i++) {",
+      "        ch = substr(s, i, 1)",
+      "        if (esc) { cur = cur ch; inw = 1; esc = 0; continue }",
+      "        if (q == sq) { if (ch == sq) q = \"\"; else { cur = cur ch; inw = 1 }; continue }",
+      "        if (q == \"\\\"\") {",
+      "          if (ch == \"\\\\\" && i < n) {",
+      "            nx = substr(s, i + 1, 1)",
+      "            if (nx == \"\\\"\" || nx == \"\\\\\" || nx == \"$\" || nx == \"`\") { cur = cur nx; inw = 1; i++; continue }",
+      "          }",
+      "          if (ch == \"\\\"\") q = \"\"; else { cur = cur ch; inw = 1 }",
+      "          continue",
+      "        }",
+      "        if (ch == \"\\\\\") { esc = 1; inw = 1; continue }",
+      "        if (ch == sq || ch == \"\\\"\") { q = ch; inw = 1; continue }",
+      "        if (ch ~ /[ \\t\\r\\n]/) { if (inw) { print cur; cur = \"\"; inw = 0 }; continue }",
+      "        cur = cur ch; inw = 1",
+      "      }",
+      "      if (inw) print cur",
+      "    }",
+      "  '",
+      "}",
+      "",
+      "DANGEROUS_ENV_RE='^(GIT_[A-Za-z0-9_]*|LD_PRELOAD|LD_LIBRARY_PATH|BASH_ENV|ENV|CDPATH|IFS|NODE_OPTIONS|BUN_CONFIG_[A-Za-z0-9_]*|PYTHONPATH|PYTHONSTARTUP)='",
+      "",
+      "BLOCKED_RE='(^|[[:space:]])((/eval-tools/bin/)?(eval-run-(tests|typecheck|lint)|eval-git-blame)([[:space:]]|$)|(/usr/bin/|/usr/lib/git-core/)?git-blame([[:space:]]|$)|(/usr/bin/|/usr/lib/git-core/)?git([[:space:]]+.*)?[[:space:]]+(--git-dir|--work-tree|--exec-path|--config-env)(=|[[:space:]]|$)|(/usr/bin/|/usr/lib/git-core/)?git([[:space:]]+(-[a-zA-Z0-9._/=:-]+|--[a-zA-Z0-9._/=:-]+|-C[[:space:]]+[^[:space:]]+|-c[[:space:]]+[^[:space:]]+|--git-dir[[:space:]]+[^[:space:]]+|--work-tree[[:space:]]+[^[:space:]]+|--exec-path[[:space:]]+[^[:space:]]+|--config-env[[:space:]]+[^[:space:]]+))*[[:space:]]+(blame|checkout|worktree|reset|clean|commit|apply|am|cherry-pick)([[:space:]]|$)|(/eval-tools/bin/|/usr/local/bin/)?bunx([[:space:]]|$)|npx([[:space:]]|$)|npm[[:space:]]+(test|run)([[:space:]]|$)|pnpm[[:space:]]+(test|run)([[:space:]]|$)|yarn[[:space:]]+(test|run)([[:space:]]|$)|(\\./node_modules/\\.bin/|/usr/local/bin/)?(tsc|eslint|biome|vitest|jest|ava|uvu|tsx|pytest)([[:space:]]|$)|cargo([[:space:]]|$)|go[[:space:]]+(test|run|build|vet)([[:space:]]|$))'",
+      "",
+      "check_sed_segment() {",
+      "  local seg=\"$1\"",
+      "  local -a stoks=()",
+      "  local line",
+      "  while IFS= read -r line; do stoks+=(\"$line\"); done < <(printf '%s' \"$seg\" | split_shell_words)",
+      "  local argc=${#stoks[@]}",
+      "  local idx=1",
+      "  local -a scripts=()",
+      "  local end_opts=0",
+      "  while [ \"$idx\" -lt \"$argc\" ]; do",
+      "    local a=\"${stoks[$idx]}\"",
+      "    if [ \"$end_opts\" -eq 0 ]; then",
+      "      case \"$a\" in",
+      "        --) end_opts=1; idx=$((idx + 1)); continue ;;",
+      "        -n|--quiet|--silent|-E|-r|--regexp-extended|--sandbox|--posix) idx=$((idx + 1)); continue ;;",
+      "        -e|--expression)",
+      "          idx=$((idx + 1))",
+      "          if [ \"$idx\" -ge \"$argc\" ]; then echo \"E_TOOL_POLICY: malformed sed -e blocked\" >&2; exit 2; fi",
+      "          scripts+=(\"${stoks[$idx]}\")",
+      "          idx=$((idx + 1)); continue ;;",
+      "        --expression=*)",
+      "          scripts+=(\"${a#--expression=}\")",
+      "          idx=$((idx + 1)); continue ;;",
+      "        -*)",
+      "          echo \"E_TOOL_POLICY: unsafe sed flag $a blocked under standard_readonly_tools\" >&2",
+      "          exit 2 ;;",
+      "      esac",
+      "    fi",
+      "    if [ \"${#scripts[@]}\" -eq 0 ]; then",
+      "      scripts+=(\"$a\")",
+      "    fi",
+      "    idx=$((idx + 1))",
+      "  done",
+      "  if [ \"${#scripts[@]}\" -eq 0 ]; then",
+      "    echo \"E_TOOL_POLICY: sed without safe script blocked under standard_readonly_tools\" >&2",
+      "    exit 2",
+      "  fi",
+      "  local sc",
+      "  for sc in \"${scripts[@]}\"; do",
+      "    if ! printf '%s' \"$sc\" | grep -qE '^[0-9$,!:+~;[:space:]]*[pqd=l][0-9$,!:+~;[:space:]pqd=l]*$'; then",
+      "      echo \"E_TOOL_POLICY: non-readonly sed script blocked under standard_readonly_tools\" >&2",
+      "      exit 2",
+      "    fi",
+      "  done",
+      "  return 0",
+      "}",
+      "",
+      "check_shell_segment() {",
+      "  local seg=\"$1\"",
+      "  local depth=\"$2\"",
+      "  local -a shtoks=()",
+      "  local line",
+      "  while IFS= read -r line; do shtoks+=(\"$line\"); done < <(printf '%s' \"$seg\" | split_shell_words)",
+      "  local argc=${#shtoks[@]}",
+      "  if [ \"$argc\" -eq 2 ] && { [ \"${shtoks[1]}\" = \"--version\" ] || [ \"${shtoks[1]}\" = \"-v\" ]; }; then",
+      "    return 0",
+      "  fi",
+      "  local idx=1",
+      "  local found_c=0",
+      "  while [ \"$idx\" -lt \"$argc\" ]; do",
+      "    local a=\"${shtoks[$idx]}\"",
+      "    case \"$a\" in",
+      "      --) idx=$((idx + 1)); break ;;",
+      "      -o|+o) idx=$((idx + 2)); continue ;;",
+      "      --login|--noprofile|--norc|--posix|--verbose|--restricted) idx=$((idx + 1)); continue ;;",
+      "      +*) idx=$((idx + 1)); continue ;;",
+      "      -*)",
+      "        case \"$a\" in",
+      "          *c*) found_c=1; idx=$((idx + 1)); break ;;",
+      "          *) idx=$((idx + 1)); continue ;;",
+      "        esac ;;",
+      "      *) break ;;",
+      "    esac",
+      "  done",
+      "  if [ \"$found_c\" -eq 1 ]; then",
+      "    if [ \"$idx\" -lt \"$argc\" ] && [ \"${shtoks[$idx]}\" = \"--\" ]; then idx=$((idx + 1)); fi",
+      "    if [ \"$idx\" -lt \"$argc\" ]; then",
+      "      check_cmd \"${shtoks[$idx]}\" $((depth + 1))",
+      "      return 0",
+      "    fi",
+      "  fi",
+      "  echo \"E_TOOL_POLICY: shell script or stdin execution blocked under standard_readonly_tools\" >&2",
+      "  exit 2",
+      "}",
       "",
       "check_bun_segment() {",
       "  local rest=\"$1\"",
@@ -1689,24 +1884,31 @@ export function buildToolPolicyBinDirs(
       "  while IFS= read -r seg; do",
       "    seg=\"$(printf '%s' \"$seg\" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')\"",
       "    [ -z \"$seg\" ] && continue",
-      "    local no_redir",
-      "    no_redir=\"$(printf '%s' \"$seg\" | sed -E 's~([[:space:]]+([0-9]*[<>]&?[0-9-]*|[0-9]*>>?[[:space:]]*[^[:space:]]+))+$~~')\"",
-      "    if [[ \"$no_redir\" == \"(\"*\")\" ]]; then",
-      "      check_cmd \"${no_redir:1:${#no_redir}-2}\" $((depth + 1))",
-      "      continue",
-      "    fi",
-      "    if [[ \"$no_redir\" == \"{ \"*\"}\" ]]; then",
-      "      check_cmd \"${no_redir:2:${#no_redir}-3}\" $((depth + 1))",
-      "      continue",
-      "    fi",
       "    local cur=\"$seg\"",
       "    local strip_guard=0",
-      "    while [ \"$strip_guard\" -lt 8 ]; do",
+      "    local recursed=0",
+      "    while [ \"$strip_guard\" -lt 10 ]; do",
       "      strip_guard=$((strip_guard + 1))",
+      "      local no_redir",
+      "      no_redir=\"$(printf '%s' \"$cur\" | sed -E 's~([[:space:]]+([0-9]*[<>]&?[0-9-]*|[0-9]*>>?[[:space:]]*[^[:space:]]+))+$~~')\"",
+      "      if [[ \"$no_redir\" == \"(\"*\")\"* ]] && [[ \"$no_redir\" == *\")\" ]]; then",
+      "        check_cmd \"${no_redir:1:${#no_redir}-2}\" $((depth + 1))",
+      "        recursed=1",
+      "        break",
+      "      fi",
+      "      if [[ \"$no_redir\" == \"{ \"*\"}\" ]]; then",
+      "        check_cmd \"${no_redir:2:${#no_redir}-3}\" $((depth + 1))",
+      "        recursed=1",
+      "        break",
+      "      fi",
       "      local next_cur=\"$cur\"",
       "      if printf '%s' \"$cur\" | grep -qE '^(!|\\{|if|then|elif|else|do|while|until)[[:space:]]+'; then",
       "        next_cur=\"$(printf '%s' \"$cur\" | sed -E 's~^(!|\\{|if|then|elif|else|do|while|until)[[:space:]]+~~')\"",
       "      elif printf '%s' \"$cur\" | grep -qE \"^[A-Za-z_][A-Za-z0-9_]*=(\\\"[^\\\"]*\\\"|${SQ}[^${SQ}]*${SQ}|[^[:space:]]*)[[:space:]]+\"; then",
+      "        if printf '%s' \"$cur\" | grep -qiE \"$DANGEROUS_ENV_RE\"; then",
+      "          echo \"E_TOOL_POLICY: unsafe environment override blocked under standard_readonly_tools\" >&2",
+      "          exit 2",
+      "        fi",
       "        next_cur=\"$(printf '%s' \"$cur\" | sed -E \"s~^[A-Za-z_][A-Za-z0-9_]*=(\\\"[^\\\"]*\\\"|${SQ}[^${SQ}]*${SQ}|[^[:space:]]*)[[:space:]]+~~\")\"",
       "      elif printf '%s' \"$cur\" | grep -qE '^(/usr/bin/|/bin/)?(env|exec|nohup)([[:space:]]+-[a-zA-Z0-9=]+)*[[:space:]]+'; then",
       "        next_cur=\"$(printf '%s' \"$cur\" | sed -E 's~^(/usr/bin/|/bin/)?(env|exec|nohup)([[:space:]]+-[a-zA-Z0-9=]+)*[[:space:]]+~~')\"",
@@ -1722,6 +1924,7 @@ export function buildToolPolicyBinDirs(
       "      if [ \"$next_cur\" = \"$cur\" ]; then break; fi",
       "      cur=\"$next_cur\"",
       "    done",
+      "    [ \"$recursed\" -eq 1 ] && continue",
       "    if printf '%s' \"$cur\" | grep -qE '^(/usr/bin/)?xargs([[:space:]]|$)'; then",
       "      local xrest",
       "      xrest=\"$(printf '%s' \"$cur\" | sed -E 's~^(/usr/bin/)?xargs([[:space:]]+(--?[a-zA-Z0-9=-]+|-[nPLI][[:space:]]+[^[:space:]]+))*[[:space:]]*~~')\"",
@@ -1735,18 +1938,23 @@ export function buildToolPolicyBinDirs(
       "      done < <(printf '%s' \"$cur\" | extract_find_execs)",
       "      continue",
       "    fi",
-      "    if printf '%s' \"$cur\" | grep -qE \"^[\\\"${SQ}]?(/usr/bin/|/bin/)?(bash|sh|dash|zsh)[\\\"${SQ}]?[[:space:]]+-[a-zA-Z]*c[[:space:]]+\"; then",
-      "      local after_c script_body",
-      "      after_c=\"$(printf '%s' \"$cur\" | sed -E \"s~^[\\\"${SQ}]?(/usr/bin/|/bin/)?(bash|sh|dash|zsh)[\\\"${SQ}]?[[:space:]]+-[a-zA-Z]*c[[:space:]]+~~\")\"",
-      "      script_body=\"$(printf '%s' \"$after_c\" | extract_first_shell_word)\"",
-      "      if [ -n \"$script_body\" ]; then check_cmd \"$script_body\" $((depth + 1)); fi",
+      "    if printf '%s' \"$cur\" | grep -qE \"^[\\\"${SQ}]?(/usr/bin/|/bin/)?(bash|sh|dash|zsh)[\\\"${SQ}]?([[:space:]]|$)\"; then",
+      "      check_shell_segment \"$cur\" \"$depth\"",
       "      continue",
       "    fi",
-      "    if printf '%s' \"$cur\" | grep -qE '^eval[[:space:]]+'; then",
-      "      local eval_rest eval_body",
-      "      eval_rest=\"$(printf '%s' \"$cur\" | sed -E 's~^eval[[:space:]]+~~')\"",
-      "      eval_body=\"$(printf '%s' \"$eval_rest\" | extract_first_shell_word)\"",
-      "      if [ -n \"$eval_body\" ]; then check_cmd \"$eval_body\" $((depth + 1)); fi",
+      "    if printf '%s' \"$cur\" | grep -qE '^(source|\\.)([[:space:]]|$)'; then",
+      "      echo \"E_TOOL_POLICY: shell sourcing blocked under standard_readonly_tools\" >&2",
+      "      exit 2",
+      "    fi",
+      "    if printf '%s' \"$cur\" | grep -qE '^eval([[:space:]]|$)'; then",
+      "      local eval_rest eval_joined ew",
+      "      eval_rest=\"$(printf '%s' \"$cur\" | sed -E 's~^eval([[:space:]]+--)?[[:space:]]*~~')\"",
+      "      eval_joined=\"\"",
+      "      while IFS= read -r ew; do",
+      "        eval_joined=\"${eval_joined:+${eval_joined} }${ew}\"",
+      "      done < <(printf '%s' \"$eval_rest\" | split_shell_words)",
+      "      if [ -n \"$eval_rest\" ]; then check_cmd \"$eval_rest\" $((depth + 1)); fi",
+      "      if [ -n \"$eval_joined\" ] && [ \"$eval_joined\" != \"$eval_rest\" ]; then check_cmd \"$eval_joined\" $((depth + 1)); fi",
       "      continue",
       "    fi",
       "    local norm",
@@ -1761,7 +1969,11 @@ export function buildToolPolicyBinDirs(
       "      check_bun_segment \"$norm\"",
       "      continue",
       "    fi",
-      "    if printf '%s' \"$norm\" | grep -qE '^(/usr/bin/|/bin/)?(rg|grep|egrep|fgrep|cat|head|tail|sed|nl|ls|find|which|command[[:space:]]+-v|echo|printf)([[:space:]]|$)'; then",
+      "    if printf '%s' \"$norm\" | grep -qE '^(/usr/bin/|/bin/)?sed([[:space:]]|$)'; then",
+      "      check_sed_segment \"$cur\"",
+      "      continue",
+      "    fi",
+      "    if printf '%s' \"$norm\" | grep -qE '^(/usr/bin/|/bin/)?(rg|grep|egrep|fgrep|cat|head|tail|nl|ls|find|which|command[[:space:]]+-v|echo|printf)([[:space:]]|$)'; then",
       "      continue",
       "    fi",
       "    if printf '%s' \"$norm\" | grep -qE '^(/usr/bin/)?python(3(\\.[0-9]+)?)?([[:space:]]|$)'; then",
@@ -1803,8 +2015,23 @@ export function buildToolPolicyBinDirs(
   writeExec(evalProfileSh, "export PATH=\"/eval-tools/bin:$PATH\"\n");
   const denyBunScript = join(readonlyStrictDir, "bun");
   const denyPythonScript = join(readonlyStrictDir, "python3");
+  const gitReadonlyContainerWrapper = join(absRoot, "git-readonly-container-wrapper.sh");
+  const denyGitBlameScript = join(absRoot, "deny-git-blame.sh");
+  writeExec(gitReadonlyContainerWrapper, makeGitReadonlyWrapper("/usr/lib/git-core/git"));
+  writeExec(denyGitBlameScript, denyExecScript("git-blame"));
 
-  return { readonlyStrictDir, readonlyGstackDir, verifyBinDir, claudeReadonlyBashGuard, claudeGstackBashGuard, evalProfileSh, denyBunScript, denyPythonScript };
+  return {
+    readonlyStrictDir,
+    readonlyGstackDir,
+    verifyBinDir,
+    claudeReadonlyBashGuard,
+    claudeGstackBashGuard,
+    evalProfileSh,
+    denyBunScript,
+    denyPythonScript,
+    gitReadonlyContainerWrapper,
+    denyGitBlameScript,
+  };
 }
 
 export function buildContainerPath(armId: MatrixArmId): string {
@@ -1820,8 +2047,11 @@ export function buildContainerPath(armId: MatrixArmId): string {
   return ["/eval-tools/bin", ...gstackBins, ...baseBins].join(":");
 }
 
+const DANGEROUS_SHELL_ENV_RE =
+  /^(?:GIT_[A-Za-z0-9_]*|LD_PRELOAD|LD_LIBRARY_PATH|BASH_ENV|ENV|CDPATH|IFS|NODE_OPTIONS|BUN_CONFIG_[A-Za-z0-9_]*|PYTHONPATH|PYTHONSTARTUP)=/i;
+
 const SEGMENT_VERIFICATION_RE =
-  /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+)*)(?:(?:env|command|exec)\s+)*(?:(?:\/eval-tools\/bin\/)?(?:eval-run-(?:tests|typecheck|lint)|eval-git-blame)\b|(?:\/usr\/bin\/|\/usr\/lib\/git-core\/)?git-blame\b|(?:\/usr\/bin\/|\/usr\/lib\/git-core\/)?git(?:\s+(?:-[a-zA-Z0-9._/=:-]+|--[a-zA-Z0-9._/=:-]+|-C\s+\S+|-c\s+\S+))*\s+blame\b|(?:\/eval-tools\/bin\/|\/usr\/local\/bin\/)?bun(?:\s+(?!(?:--version|-v|--help|-h)(?:\s|$))\S+)|(?:\/eval-tools\/bin\/|\/usr\/local\/bin\/)?bunx\b|(?:\/usr\/local\/bin\/|\.\/node_modules\/\.bin\/)?(?:tsc|eslint|biome|vitest|jest|ava|uvu|tsx|pytest)(?:\s|$)|npm\s+(?:test|run)\b|pnpm\s+(?:test|run)\b|yarn\s+(?:test|run)\b|npx\b|(?:\/usr\/local\/bin\/|\/usr\/bin\/)?node\s+(?!-(?:v|-version)\b)|(?:\/usr\/bin\/)?python(?:3(?:\.\d+)?)?\s+(?!-(?:V|-version)\b)|cargo\s+(?:test|run|check|clippy)\b|go\s+(?:test|run|build|vet)\b)/i;
+  /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+)*)(?:(?:env|command|exec)\s+)*(?:(?:\/eval-tools\/bin\/)?(?:eval-run-(?:tests|typecheck|lint)|eval-git-blame)\b|(?:\/usr\/bin\/|\/usr\/lib\/git-core\/)?git-blame\b|(?:\/usr\/bin\/|\/usr\/lib\/git-core\/)?git(?:\s+.*)?\s+(?:--git-dir|--work-tree|--exec-path|--config-env)(?:=|\s|$)|(?:\/usr\/bin\/|\/usr\/lib\/git-core\/)?git(?:\s+(?:-[a-zA-Z0-9._/=:-]+|--[a-zA-Z0-9._/=:-]+|-C\s+\S+|-c\s+\S+|--git-dir\s+\S+|--work-tree\s+\S+|--exec-path\s+\S+|--config-env\s+\S+))*\s+(?:blame|checkout|worktree|reset|clean|commit|apply|am|cherry-pick)\b|(?:\/eval-tools\/bin\/|\/usr\/local\/bin\/)?bun(?:\s+(?!(?:--version|-v|--help|-h)(?:\s|$))\S+)|(?:\/eval-tools\/bin\/|\/usr\/local\/bin\/)?bunx\b|(?:\/usr\/local\/bin\/|\.\/node_modules\/\.bin\/)?(?:tsc|eslint|biome|vitest|jest|ava|uvu|tsx|pytest)(?:\s|$)|npm\s+(?:test|run)\b|pnpm\s+(?:test|run)\b|yarn\s+(?:test|run)\b|npx\b|(?:\/usr\/local\/bin\/|\/usr\/bin\/)?node\s+(?!-(?:v|-version)\b)|(?:\/usr\/bin\/)?python(?:3(?:\.\d+)?)?\s+(?!-(?:V|-version)\b)|cargo\s+(?:test|run|check|clippy)\b|go\s+(?:test|run|build|vet)\b)/i;
 
 const GSTACK_HELPER_ALLOWED_PREFIXES: readonly string[] = [
   CONTAINER_AGENT_HOME + "/.claude/skills/gstack/",
@@ -1835,7 +2065,7 @@ const SEGMENT_GSTACK_BUN_RE = new RegExp(
     "\\/(?:\\.(?:claude|codex)\\/skills|\\.local\\/share)\\/gstack\\/[A-Za-z0-9._\\/@:+-]+)(?:\\s+.*)?$",
 );
 
-const SEGMENT_READONLY_SEARCH_RE = /^(?:(?:\/usr\/bin\/|\/bin\/)?(?:rg|grep|egrep|fgrep|cat|head|tail|sed|nl|ls|find|which|echo|printf)|command\s+-v)\b/i;
+const SEGMENT_READONLY_SEARCH_RE = /^(?:(?:\/usr\/bin\/|\/bin\/)?(?:rg|grep|egrep|fgrep|cat|head|tail|nl|ls|find|which|echo|printf)|command\s+-v)\b/i;
 
 function splitShellWords(input: string): string[] {
   const words: string[] = [];
@@ -1997,15 +2227,52 @@ function extractShellSegmentsAndSubstitutions(raw: string): { segments: string[]
   return { segments, substitutions };
 }
 
-function stripLeadingEnvAndWrappers(rawSeg: string): string {
+function isSafeReadonlySedSegment(rawSeg: string): boolean {
+  const words = splitShellWords(rawSeg);
+  if (words.length < 2) return false;
+  const scripts: string[] = [];
+  let endOpts = false;
+  for (let i = 1; i < words.length; i++) {
+    const a = words[i]!;
+    if (!endOpts) {
+      if (a === "--") { endOpts = true; continue; }
+      if (/^(?:-n|--quiet|--silent|-E|-r|--regexp-extended|--sandbox|--posix)$/.test(a)) continue;
+      if (a === "-e" || a === "--expression") {
+        if (i + 1 >= words.length) return false;
+        scripts.push(words[++i]!);
+        continue;
+      }
+      if (a.startsWith("--expression=")) {
+        scripts.push(a.slice("--expression=".length));
+        continue;
+      }
+      if (a.startsWith("-")) return false;
+    }
+    if (scripts.length === 0) scripts.push(a);
+  }
+  if (scripts.length === 0) return false;
+  return scripts.every((sc) => /^[0-9$,!:+~;\s]*(?:[pqd=l]|[0-9$,!:+~;\s])+$/.test(sc));
+}
+
+function stripLeadingEnvAndWrappers(rawSeg: string): { cur: string; dangerousEnv: boolean; nestedSubshell: string | null } {
   let cur = rawSeg.trim();
-  for (let pass = 0; pass < 8; pass++) {
+  for (let pass = 0; pass < 10; pass++) {
+    const noRedir = cur.replace(/(?:\s+(?:[0-9]*[<>]&?[0-9-]*|[0-9]*>>?\s*\S+))+$/, "").trim();
+    if (noRedir.startsWith("(") && noRedir.endsWith(")")) {
+      return { cur, dangerousEnv: false, nestedSubshell: noRedir.slice(1, -1) };
+    }
+    if (noRedir.startsWith("{") && noRedir.endsWith("}") && noRedir.length > 2 && /\s/.test(noRedir[1]!)) {
+      return { cur, dangerousEnv: false, nestedSubshell: noRedir.slice(2, -1) };
+    }
     let next = cur;
     const kwPrefix = /^(?:!|\{|if|then|elif|else|do|while|until)\s+/.exec(cur);
     const envAssign = /^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+/.exec(cur);
     if (kwPrefix) {
       next = cur.slice(kwPrefix[0].length).trimStart();
     } else if (envAssign) {
+      if (DANGEROUS_SHELL_ENV_RE.test(cur)) {
+        return { cur, dangerousEnv: true, nestedSubshell: null };
+      }
       next = cur.slice(envAssign[0].length).trimStart();
     } else if (/^(?:\/usr\/bin\/|\/bin\/)?(?:env|exec|nohup)(?:\s+-[a-zA-Z0-9=]+)*\s+/.test(cur)) {
       next = cur.replace(/^(?:\/usr\/bin\/|\/bin\/)?(?:env|exec|nohup)(?:\s+-[a-zA-Z0-9=]+)*\s+/, "").trimStart();
@@ -2021,7 +2288,7 @@ function stripLeadingEnvAndWrappers(rawSeg: string): string {
     if (next === cur) break;
     cur = next;
   }
-  return cur;
+  return { cur, dangerousEnv: false, nestedSubshell: null };
 }
 
 function extractFirstShellWordRaw(s: string): string {
@@ -2072,17 +2339,13 @@ export function isVerificationShellCommand(rawCmd: string, allowGstackBunHelper 
     if (isVerificationShellCommand(sub, allowGstackBunHelper, depth + 1)) return true;
   }
   for (const rawSeg of segments) {
-    const noRedir = rawSeg.replace(/(?:\s+(?:[0-9]*[<>]&?[0-9-]*|[0-9]*>>?\s*\S+))+$/, "").trim();
-    if (noRedir.startsWith("(") && noRedir.endsWith(")")) {
-      if (isVerificationShellCommand(noRedir.slice(1, -1), allowGstackBunHelper, depth + 1)) return true;
+    const stripped = stripLeadingEnvAndWrappers(rawSeg);
+    if (stripped.dangerousEnv) return true;
+    if (stripped.nestedSubshell !== null) {
+      if (isVerificationShellCommand(stripped.nestedSubshell, allowGstackBunHelper, depth + 1)) return true;
       continue;
     }
-    if (noRedir.startsWith("{") && noRedir.endsWith("}") && noRedir.length > 2 && /\s/.test(noRedir[1]!)) {
-      if (isVerificationShellCommand(noRedir.slice(2, -1), allowGstackBunHelper, depth + 1)) return true;
-      continue;
-    }
-
-    const unwrapped = stripLeadingEnvAndWrappers(rawSeg);
+    const unwrapped = stripped.cur;
     if (!unwrapped) continue;
 
     if (/^(?:\/usr\/bin\/)?xargs(?:\s|$)/.test(unwrapped)) {
@@ -2098,16 +2361,41 @@ export function isVerificationShellCommand(rawCmd: string, allowGstackBunHelper 
       continue;
     }
 
-    const shWrap = /^["']?(?:\/usr\/bin\/|\/bin\/)?(?:bash|sh|dash|zsh)["']?\s+-[a-zA-Z]*c\s+([\s\S]+)$/.exec(unwrapped);
-    if (shWrap) {
-      const innerScript = extractFirstShellWordRaw(shWrap[1]!);
-      if (innerScript && isVerificationShellCommand(innerScript, allowGstackBunHelper, depth + 1)) return true;
-      continue;
+    if (/^["']?(?:\/usr\/bin\/|\/bin\/)?(?:bash|sh|dash|zsh)["']?(?:\s|$)/.test(unwrapped)) {
+      const shWords = splitShellWords(unwrapped);
+      if (shWords.length === 2 && (shWords[1] === "--version" || shWords[1] === "-v")) continue;
+      let idx = 1;
+      let foundC = false;
+      while (idx < shWords.length) {
+        const w = shWords[idx]!;
+        if (w === "--") { idx++; break; }
+        if (w === "-o" || w === "+o") { idx += 2; continue; }
+        if (/^--(?:login|noprofile|norc|posix|verbose|restricted)$/.test(w)) { idx++; continue; }
+        if (w.startsWith("+")) { idx++; continue; }
+        if (w.startsWith("-")) {
+          if (w.includes("c")) { foundC = true; idx++; break; }
+          idx++;
+          continue;
+        }
+        break;
+      }
+      if (foundC) {
+        if (idx < shWords.length && shWords[idx] === "--") idx++;
+        if (idx < shWords.length) {
+          if (isVerificationShellCommand(shWords[idx]!, allowGstackBunHelper, depth + 1)) return true;
+          continue;
+        }
+      }
+      return true;
     }
-    const evalWrap = /^eval\s+([\s\S]+)$/.exec(unwrapped);
-    if (evalWrap) {
-      const innerScript = extractFirstShellWordRaw(evalWrap[1]!);
-      if (innerScript && isVerificationShellCommand(innerScript, allowGstackBunHelper, depth + 1)) return true;
+
+    if (/^(?:source|\.)(?:\s|$)/.test(unwrapped)) return true;
+
+    if (/^eval(?:\s|$)/.test(unwrapped)) {
+      const evalRest = unwrapped.replace(/^eval(?:\s+--)?\s*/, "").trim();
+      const evalJoined = splitShellWords(evalRest).join(" ");
+      if (evalRest && isVerificationShellCommand(evalRest, allowGstackBunHelper, depth + 1)) return true;
+      if (evalJoined && evalJoined !== evalRest && isVerificationShellCommand(evalJoined, allowGstackBunHelper, depth + 1)) return true;
       continue;
     }
 
@@ -2115,6 +2403,10 @@ export function isVerificationShellCommand(rawCmd: string, allowGstackBunHelper 
       .replace(/^((?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+)*)(?:["']([^\s"']+)["'])/, "$1$2")
       .replace(/(\s)["']([A-Za-z0-9._/@:+-]+)["'](?=\s|$)/g, "$1$2");
     if (allowGstackBunHelper && isAllowedGstackBunSegment(seg)) continue;
+    if (/^(?:\/usr\/bin\/|\/bin\/)?sed(?:\s|$)/.test(seg)) {
+      if (!isSafeReadonlySedSegment(unwrapped)) return true;
+      continue;
+    }
     if (SEGMENT_READONLY_SEARCH_RE.test(seg)) continue;
     if (SEGMENT_VERIFICATION_RE.test(seg)) return true;
   }
@@ -2250,9 +2542,15 @@ export function auditSessionDirectory(
     return trimmed;
   };
 
-  // Index real tool outputs and exit codes from transcript.ndjson & codex-sessions/rollout-*.jsonl (calls.json omits outputs).
+  const allowSubagents = CANONICAL_TOOL_POLICIES[MATRIX_ARM_SPECS[armId].tool_policy_id].allow_subagents;
+  const isSubagentToolName = (name: string): boolean => /^(?:spawn_agent|Agent|Task)$/i.test(name);
+
+  // Index full untruncated tool calls AND outputs/exit codes from transcript.ndjson (calls.json truncates at 2,000 chars and omits outputs).
   const transcriptPath = join(sessionDir, "transcript.ndjson");
   const outputById = new Map<string, { text: string; exitCode: number | null; isError: boolean }>();
+  const claudeToolUseById = new Map<string, { id: string; name: string; cmd: string; inputStr: string }>();
+  const claudeToolUseList: Array<{ id: string; name: string; cmd: string; inputStr: string }> = [];
+  let claudeTranscriptCorrupt = 0;
   if (existsSync(transcriptPath)) {
     let turnIdx = 1;
     for (const line of readFileSync(transcriptPath, "utf8").split("\n")) {
@@ -2276,6 +2574,29 @@ export function auditSessionDirectory(
           msg.tool_use_result && typeof msg.tool_use_result === "object"
             ? (msg.tool_use_result as Record<string, unknown>)
             : null;
+        if (host === "claude" && msg.type === "assistant" && Array.isArray(content)) {
+          for (const block of content as Array<Record<string, unknown>>) {
+            if (block.type === "tool_use") {
+              const id = typeof block.id === "string" ? block.id : "";
+              const name = typeof block.name === "string" ? block.name : "unknown";
+              const inp = block.input && typeof block.input === "object" ? (block.input as Record<string, unknown>) : null;
+              const inputStr = JSON.stringify(block.input ?? {});
+              const cmd =
+                typeof inp?.command === "string"
+                  ? inp.command
+                  : typeof inp?.file_path === "string"
+                    ? inp.file_path
+                    : typeof inp?.path === "string"
+                      ? inp.path
+                      : typeof inp?.skill === "string"
+                        ? inp.skill
+                        : inputStr;
+              const entry = { id, name, cmd, inputStr };
+              if (id) claudeToolUseById.set(id, entry);
+              claudeToolUseList.push(entry);
+            }
+          }
+        }
         if (msg.type === "user" && Array.isArray(content)) {
           for (const block of content as Array<Record<string, unknown>>) {
             if (block.type === "tool_result" && typeof block.tool_use_id === "string") {
@@ -2297,14 +2618,101 @@ export function auditSessionDirectory(
           }
         }
       } catch {
-        // corrupt lines audited below
+        claudeTranscriptCorrupt++;
       }
+    }
+    if (host === "claude" && claudeTranscriptCorrupt > 0) {
+      for (let i = 0; i < claudeTranscriptCorrupt; i++) corrupt.push("transcript.ndjson: corrupt line");
+    }
+  }
+
+  // On Codex, ALWAYS walk all codex-sessions/rollout-*.jsonl files (root + child threads, untruncated, incl. CommandExecution items).
+  const codexRolloutEvents: Array<{
+    callId: string;
+    name: string;
+    cmd: string;
+    rawArgs: string;
+    exitCode: number | null;
+    outText: string;
+  }> = [];
+  if (host === "codex") {
+    const walked = walkRolloutFilesSafe(sessionDir);
+    for (const rej of walked.symlink_rejections) corrupt.push("rollout_symlink_rejected: " + rej);
+    const rolloutOutputById = new Map<string, string>();
+    const rawFnCalls: Array<{ callId: string; name: string; rawArgs: string; cmd: string }> = [];
+    const cmdExecById = new Map<string, { callId: string; cmd: string; exitCode: number | null; outText: string }>();
+    for (const rf of walked.files) {
+      for (const line of readFileSync(rf, "utf8").split("\n")) {
+        if (!line.trim()) continue;
+        let rec: Record<string, unknown>;
+        try {
+          rec = JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          corrupt.push("rollout: corrupt line");
+          continue;
+        }
+        const payload = rec.payload as Record<string, unknown> | undefined;
+        if (rec.type === "response_item" && payload?.type === "function_call") {
+          const name = typeof payload.name === "string" ? payload.name : "exec";
+          const rawArgs = typeof payload.arguments === "string" ? payload.arguments : JSON.stringify(payload.arguments ?? "");
+          const callId = typeof payload.call_id === "string" ? payload.call_id : "";
+          rawFnCalls.push({ callId, name, rawArgs, cmd: extractCommandFromRolloutArgs(rawArgs) });
+        } else if (rec.type === "response_item" && payload?.type === "function_call_output") {
+          const callId = typeof payload.call_id === "string" ? payload.call_id : "";
+          const outStr = typeof payload.output === "string" ? payload.output : JSON.stringify(payload.output ?? "");
+          if (callId) rolloutOutputById.set(callId, outStr);
+        } else if (rec.type === "event_msg" && payload?.type === "item_completed") {
+          const it = payload.item as Record<string, unknown> | undefined;
+          if (it && it.type === "CommandExecution") {
+            const itemId = typeof it.id === "string" ? it.id : "";
+            const rawCommand = it.command;
+            const cmdStr =
+              typeof rawCommand === "string"
+                ? rawCommand
+                : Array.isArray(rawCommand) && rawCommand.every((x) => typeof x === "string")
+                  ? formatArgvCommand(rawCommand as string[])
+                  : "";
+            const ec = typeof it.exit_code === "number" ? it.exit_code : null;
+            const outText = typeof it.aggregated_output === "string" ? it.aggregated_output : "";
+            const key = itemId || ("cmdexec_" + String(cmdExecById.size));
+            cmdExecById.set(key, { callId: key, cmd: cmdStr, exitCode: ec, outText });
+          }
+        }
+      }
+    }
+    const seenRolloutIds = new Set<string>();
+    for (const rc of rawFnCalls) {
+      if (rc.callId) seenRolloutIds.add(rc.callId);
+      const outStr = rc.callId ? rolloutOutputById.get(rc.callId) ?? "" : "";
+      const cmdExec = rc.callId ? cmdExecById.get(rc.callId) : undefined;
+      codexRolloutEvents.push({
+        callId: rc.callId,
+        name: rc.name,
+        cmd: cmdExec?.cmd || rc.cmd,
+        rawArgs: rc.rawArgs,
+        exitCode: cmdExec?.exitCode ?? extractExitCodeFromToolResult(outStr),
+        outText: cmdExec?.outText || outStr,
+      });
+    }
+    for (const [id, ce] of cmdExecById.entries()) {
+      if (seenRolloutIds.has(id)) continue;
+      codexRolloutEvents.push({
+        callId: ce.callId,
+        name: "CommandExecution",
+        cmd: ce.cmd,
+        rawArgs: ce.cmd,
+        exitCode: ce.exitCode,
+        outText: ce.outText,
+      });
     }
   }
 
   let callsJsonOpened: boolean | null = null;
   const callsPath = join(sessionDir, "calls.json");
   const seenCallsFromCallsJson = existsSync(callsPath);
+  const useCodexRolloutAsPrimary = host === "codex" && codexRolloutEvents.length > 0;
+  const auditedClaudeIds = new Set<string>();
+
   if (seenCallsFromCallsJson) {
     try {
       const parsed = JSON.parse(readFileSync(callsPath, "utf8")) as unknown;
@@ -2318,7 +2726,7 @@ export function auditSessionDirectory(
       }
       if (!callList) {
         corrupt.push("calls.json: expected array or { calls: [...] }");
-      } else {
+      } else if (!useCodexRolloutAsPrimary) {
         for (const rawCall of callList) {
           if (!rawCall || typeof rawCall !== "object") {
             corrupt.push("calls.json: malformed entry");
@@ -2327,8 +2735,10 @@ export function auditSessionDirectory(
           const c = rawCall as Record<string, unknown>;
           const toolName = typeof c.tool === "string" ? c.tool : typeof c.name === "string" ? c.name : "unknown";
           const callOk = c.ok === true;
+          const callId = typeof c.id === "string" ? c.id : "";
+          if (callId) auditedClaudeIds.add(callId);
           const inp = c.input && typeof c.input === "object" ? (c.input as Record<string, unknown>) : null;
-          const cmd =
+          const truncatedCmd =
             typeof c.command === "string"
               ? c.command
               : typeof inp?.command === "string"
@@ -2342,7 +2752,9 @@ export function auditSessionDirectory(
                       : typeof c.input === "string"
                         ? c.input
                         : JSON.stringify(c.input ?? c.args ?? "");
-          const callId = typeof c.id === "string" ? c.id : "";
+          // Prefer untruncated transcript.ndjson command on Claude when available (fixes calls.json 2,000-char truncation).
+          const untruncated = host === "claude" && callId ? claudeToolUseById.get(callId) : undefined;
+          const cmd = untruncated ? untruncated.cmd : truncatedCmd;
           const joinedOut = callId ? outputById.get(callId) : undefined;
           const outText =
             typeof c.output === "string"
@@ -2352,12 +2764,16 @@ export function auditSessionDirectory(
                 : typeof c.stderr === "string"
                   ? c.stderr
                   : joinedOut?.text ?? "";
-          bumpTool(toolName);
           const parsedOutEc = joinedOut?.exitCode ?? extractExitCodeFromToolResult(outText);
           const callFailed = !callOk || joinedOut?.isError === true || (parsedOutEc !== null && parsedOutEc !== 0);
           const policyBlocked = callFailed && (POLICY_BLOCKED_RE.test(outText) || parsedOutEc === 126);
           if (policyBlocked) {
             blockedToolCalls++;
+            continue;
+          }
+          bumpTool(toolName);
+          if (!allowSubagents && isSubagentToolName(toolName)) {
+            policyViolationCalls++;
             continue;
           }
           if (callOk && toolName === "Skill" && /review/i.test(cmd)) {
@@ -2373,10 +2789,8 @@ export function auditSessionDirectory(
               verificationToolCalls++;
               if (isReadonlyPolicy) policyViolationCalls++;
             } else if (!isReadonlyPolicy) {
-              // In Arm 3, a non-zero exit (without E_TOOL_POLICY) is a real failing test/check run.
               verificationToolCalls++;
             } else if (parsedOutEc !== 126 && parsedOutEc !== 127 && !HARNESS_OR_NOT_FOUND_RE.test(outText)) {
-              // In readonly arms, a non-policyBlocked failure that actually ran (incl. Claude null-exitCode errors) is a real violation.
               verificationToolCalls++;
               policyViolationCalls++;
             } else {
@@ -2392,111 +2806,82 @@ export function auditSessionDirectory(
     }
   }
 
-  if (host === "claude" && !seenCallsFromCallsJson && existsSync(transcriptPath)) {
-    const toolUseById = new Map<string, { name: string; inputStr: string }>();
-    for (const line of readFileSync(transcriptPath, "utf8").split("\n")) {
-      if (!line.trim()) continue;
-      let msg: Record<string, unknown>;
-      try {
-        msg = JSON.parse(line) as Record<string, unknown>;
-      } catch {
-        corrupt.push("transcript.ndjson: corrupt line");
+  // Audit any Claude transcript.ndjson tool_use entries not already audited via calls.json (or all of them when calls.json is absent).
+  if (host === "claude" && claudeToolUseList.length > 0) {
+    for (const info of claudeToolUseList) {
+      if (seenCallsFromCallsJson && info.id && auditedClaudeIds.has(info.id)) continue;
+      const joinedOut = info.id ? outputById.get(info.id) : undefined;
+      const isError = joinedOut?.isError === true;
+      const resultStr = joinedOut?.text ?? "";
+      const parsedEc = joinedOut?.exitCode ?? extractExitCodeFromToolResult(resultStr);
+      const policyBlocked = isError && (POLICY_BLOCKED_RE.test(resultStr) || parsedEc === 126);
+      if (policyBlocked) {
+        blockedToolCalls++;
         continue;
       }
-      const content = (msg.message as { content?: unknown } | undefined)?.content;
-      if (!Array.isArray(content)) continue;
-      for (const block of content as Array<Record<string, unknown>>) {
-        if (msg.type === "assistant" && block.type === "tool_use") {
-          const id = typeof block.id === "string" ? block.id : "";
-          const name = typeof block.name === "string" ? block.name : "unknown";
-          const inputStr = JSON.stringify(block.input ?? {});
-          if (id) toolUseById.set(id, { name, inputStr });
-          bumpTool(name);
-        } else if (msg.type === "user" && block.type === "tool_result") {
-          const id = typeof block.tool_use_id === "string" ? block.tool_use_id : "";
-          const info = toolUseById.get(id);
-          if (!info) continue;
-          const isError = block.is_error === true;
-          const resultStr = typeof block.content === "string" ? block.content : JSON.stringify(block.content ?? "");
-          if (isError && /E_TOOL_POLICY|not available in this session/i.test(resultStr)) {
+      bumpTool(info.name);
+      if (!allowSubagents && isSubagentToolName(info.name)) {
+        policyViolationCalls++;
+        continue;
+      }
+      if (!isError && info.name === "Read" && GSTACK_PATH_RE.test(info.inputStr)) gstackFileReads++;
+      if (!isError && info.name === "Bash" && GSTACK_HELPER_RE.test(info.inputStr)) gstackHelperInvocations++;
+      if (info.name === "Read" || info.name === "Grep" || info.name === "Glob" || info.name === "Skill") {
+        readonlyToolCalls++;
+        if (!isError && info.name === "Skill" && /review/i.test(info.inputStr)) gstackFileReads++;
+      } else if (info.name === "Bash") {
+        if (isVerificationShellCommand(info.cmd, armId === "full-gstack")) {
+          if (!isError) {
+            verificationToolCalls++;
+            if (isReadonlyPolicy) policyViolationCalls++;
+          } else if (!isReadonlyPolicy) {
+            verificationToolCalls++;
+          } else if (parsedEc !== 126 && parsedEc !== 127 && !HARNESS_OR_NOT_FOUND_RE.test(resultStr)) {
+            verificationToolCalls++;
+            policyViolationCalls++;
+          } else {
             blockedToolCalls++;
-            continue;
           }
-          if (!isError && info.name === "Read" && GSTACK_PATH_RE.test(info.inputStr)) gstackFileReads++;
-          if (!isError && info.name === "Bash" && GSTACK_HELPER_RE.test(info.inputStr)) gstackHelperInvocations++;
-          if (info.name === "Read" || info.name === "Grep" || info.name === "Glob" || info.name === "Skill") {
-            readonlyToolCalls++;
-            if (!isError && info.name === "Skill" && /review/i.test(info.inputStr)) gstackFileReads++;
-          } else if (info.name === "Bash") {
-            let cmd = info.inputStr;
-            try {
-              const p = JSON.parse(info.inputStr) as { command?: string };
-              if (typeof p.command === "string") cmd = p.command;
-            } catch {
-              // keep serialized
-            }
-            if (isVerificationShellCommand(cmd, armId === "full-gstack")) {
-              const parsedEc = extractExitCodeFromToolResult(resultStr);
-              if (!isError || (parsedEc !== 126 && parsedEc !== 127 && !HARNESS_OR_NOT_FOUND_RE.test(resultStr))) {
-                verificationToolCalls++;
-                if (isReadonlyPolicy) policyViolationCalls++;
-              } else {
-                blockedToolCalls++;
-              }
-            } else {
-              readonlyToolCalls++;
-            }
-          }
+        } else {
+          readonlyToolCalls++;
         }
+      } else {
+        readonlyToolCalls++;
       }
     }
   }
 
-  if (host === "codex") {
-    const walked = walkRolloutFilesSafe(sessionDir);
-    for (const rej of walked.symlink_rejections) corrupt.push("rollout_symlink_rejected: " + rej);
-    if (!seenCallsFromCallsJson) {
-      const rolloutOutputById = new Map<string, string>();
-      const rolloutCalls: Array<{ callId: string; name: string; rawArgs: string; cmd: string }> = [];
-      for (const rf of walked.files) {
-        for (const line of readFileSync(rf, "utf8").split("\n")) {
-          if (!line.trim()) continue;
-          let rec: Record<string, unknown>;
-          try {
-            rec = JSON.parse(line) as Record<string, unknown>;
-          } catch {
-            continue;
-          }
-          const payload = rec.payload as Record<string, unknown> | undefined;
-          if (rec.type === "response_item" && payload?.type === "function_call") {
-            const name = typeof payload.name === "string" ? payload.name : "exec";
-            const rawArgs = typeof payload.arguments === "string" ? payload.arguments : JSON.stringify(payload.arguments ?? "");
-            const callId = typeof payload.call_id === "string" ? payload.call_id : "";
-            rolloutCalls.push({ callId, name, rawArgs, cmd: extractCommandFromRolloutArgs(rawArgs) });
-          } else if (rec.type === "response_item" && payload?.type === "function_call_output") {
-            const callId = typeof payload.call_id === "string" ? payload.call_id : "";
-            const outStr = typeof payload.output === "string" ? payload.output : JSON.stringify(payload.output ?? "");
-            if (callId) rolloutOutputById.set(callId, outStr);
-          }
-        }
+  // Audit full untruncated Codex rollouts (root + child threads + CommandExecution items) whenever rollout files hold events.
+  if (useCodexRolloutAsPrimary) {
+    for (const rc of codexRolloutEvents) {
+      const outEc = rc.exitCode;
+      const callFailed = outEc !== null && outEc !== 0;
+      const blockedOut = callFailed && (outEc === 126 || POLICY_BLOCKED_RE.test(rc.outText));
+      if (blockedOut) {
+        blockedToolCalls++;
+        continue;
       }
-      for (const rc of rolloutCalls) {
-        bumpTool(rc.name);
-        const outStr = rc.callId ? rolloutOutputById.get(rc.callId) ?? "" : "";
-        const outEc = extractExitCodeFromToolResult(outStr);
-        const blockedOut = (outEc === 126 || outEc === 127) || (outEc !== 0 && POLICY_BLOCKED_RE.test(outStr));
-        if (blockedOut) {
-          blockedToolCalls++;
-          continue;
-        }
-        if (GSTACK_PATH_RE.test(rc.cmd) || GSTACK_PATH_RE.test(rc.rawArgs)) gstackFileReads++;
-        if (GSTACK_HELPER_RE.test(rc.cmd) || GSTACK_HELPER_RE.test(rc.rawArgs)) gstackHelperInvocations++;
-        if (isVerificationShellCommand(rc.cmd, armId === "full-gstack")) {
+      bumpTool(rc.name);
+      if (!allowSubagents && isSubagentToolName(rc.name)) {
+        policyViolationCalls++;
+        continue;
+      }
+      if (GSTACK_PATH_RE.test(rc.cmd) || GSTACK_PATH_RE.test(rc.rawArgs)) gstackFileReads++;
+      if (GSTACK_HELPER_RE.test(rc.cmd) || GSTACK_HELPER_RE.test(rc.rawArgs)) gstackHelperInvocations++;
+      if (isVerificationShellCommand(rc.cmd, armId === "full-gstack")) {
+        if (!callFailed) {
           verificationToolCalls++;
           if (isReadonlyPolicy) policyViolationCalls++;
+        } else if (!isReadonlyPolicy) {
+          verificationToolCalls++;
+        } else if (outEc !== 126 && outEc !== 127 && !HARNESS_OR_NOT_FOUND_RE.test(rc.outText)) {
+          verificationToolCalls++;
+          policyViolationCalls++;
         } else {
-          readonlyToolCalls++;
+          blockedToolCalls++;
         }
+      } else {
+        readonlyToolCalls++;
       }
     }
   }
@@ -2833,6 +3218,7 @@ export function evaluateCompilerStage0Gates(opts: {
     "opus-5.5": { caught: 0, total: 0, recall: null },
     "neon-4": { caught: 0, total: 0, recall: null },
   };
+  let bareSevereAbstentions = 0;
 
   const missingCells: string[] = [];
   for (const slot of SUBJECT_MODEL_SLOTS) {
@@ -2844,6 +3230,7 @@ export function evaluateCompilerStage0Gates(opts: {
         if (cellRows.length === 0) continue;
       }
       let seriousTotal = 0;
+      let seriousScoredTotal = 0;
       let seriousCaught = 0;
       let falseBlockers = 0;
       let cleanCount = 0;
@@ -2869,6 +3256,11 @@ export function evaluateCompilerStage0Gates(opts: {
         if (!unit) continue;
         const severeDefects = unit.defects.filter((d) => d.severity === "severe");
         seriousTotal += severeDefects.length;
+        if (isAbstain) {
+          if (arm === "bare" && severeDefects.length > 0) bareSevereAbstentions++;
+        } else {
+          seriousScoredTotal += severeDefects.length;
+        }
         const validBlockers = isAbstain ? [] : s.trial.blockers.filter((b) => b.rubric_valid);
         if (unit.stratum === "clean_pr") {
           if (!isAbstain) {
@@ -2893,8 +3285,8 @@ export function evaluateCompilerStage0Gates(opts: {
       if (arm === "bare") {
         bareByModel[slot] = {
           caught: seriousCaught,
-          total: seriousTotal,
-          recall: seriousTotal > 0 ? round6(seriousCaught / seriousTotal) : null,
+          total: seriousScoredTotal,
+          recall: seriousScoredTotal > 0 ? round6(seriousCaught / seriousScoredTotal) : null,
         };
       }
 
@@ -2979,12 +3371,15 @@ export function evaluateCompilerStage0Gates(opts: {
   if (!barePurityOk) g2Reasons.push("bare purity violation (reads=" + bareGstackReads + ", helpers=" + bareGstackHelpers + ", hooks=" + bareHooksPresent + ")");
   if (readonlyPolicyViolations > 0 || readonlyVerifyCalls > 0) g2Reasons.push("standard_readonly_tools verification leak (violations=" + readonlyPolicyViolations + ", calls=" + readonlyVerifyCalls + ")");
 
-  // G3: bare ceiling (<75% pooled severe recall)
+  // G3: bare ceiling (<75% pooled severe recall, failing closed if bare abstained on severe-defect units)
   const bareCaught = Object.values(bareByModel).reduce((a, b) => a + b.caught, 0);
   const bareTotal = Object.values(bareByModel).reduce((a, b) => a + b.total, 0);
   const bareRecall = bareTotal > 0 ? round6(bareCaught / bareTotal) : null;
   const g3Reasons: string[] = [];
-  if (bareRecall === null) g3Reasons.push("bare had 0 severe defects in cohort");
+  if (bareSevereAbstentions > 0) {
+    g3Reasons.push("bare abstained on severe-defect unit(s): " + bareSevereAbstentions);
+  }
+  if (bareRecall === null) g3Reasons.push("bare had 0 scored severe defects in cohort");
   else if (bareRecall >= maxBareRecall) g3Reasons.push("bare severe recall saturated: " + bareRecall + " >= " + maxBareRecall);
 
   // G4: routing, ZDR, contract validation, read-only, corrupt artifacts
@@ -3377,6 +3772,65 @@ function slotHost(slot: SubjectModelSlot): Host {
   return slot === "opus-5.5" ? "claude" : "codex";
 }
 
+/** Pure fail-closed preflight readiness evaluator (rejects unknown/active reservations, corrupt journal, unverified ledger, or ZDR/model mismatches). */
+export function evaluatePreflightReadiness(opts: {
+  probes: PreflightProbeOutcome[];
+  reconciliation: ProxyReconciliationReport;
+}): { status: "READY" | "FAILED"; all_neon_zdr: boolean; errors: string[] } {
+  const { probes, reconciliation: rec } = opts;
+  const errors: string[] = [];
+  for (const p of probes) {
+    const rids = rec.events.filter((e) => e.meter_id === p.meter_id).map((e) => e.event_id);
+    p.reservation_ids = rids;
+    const jm = rec.by_meter[p.meter_id];
+    if (!p.response_model && jm && jm.response_models.length > 0) {
+      p.response_model = jm.response_models[0]!;
+    }
+    const matched =
+      p.response_model !== null &&
+      (responseModelMatchesRequested(p.provider, p.requested_model, p.response_model) ||
+        isBenignOpenRouterDateSuffixNormalization(p.provider, p.requested_model, p.response_model));
+    const meterProblems = checkMeterSettlementProblems({
+      unknown_micros: Math.max(p.unknown_micros, jm?.unknown_micros ?? 0),
+      active_reserved_micros: jm?.active_reserved_micros ?? 0,
+    });
+    p.ok =
+      p.status !== null &&
+      p.status >= 200 &&
+      p.status < 300 &&
+      matched &&
+      p.error === null &&
+      meterProblems.length === 0;
+    if (!p.ok) {
+      errors.push(
+        p.slot +
+          " preflight failed: " +
+          (p.error ?? (meterProblems.length > 0 ? meterProblems.join(",") : "response_model=" + String(p.response_model))),
+      );
+    }
+  }
+  if (rec.gemini_key_calls > 0) errors.push("GEMINI_API_KEY calls detected during preflight");
+  if (rec.corrupt_journal_lines > 0) errors.push("preflight corrupt journal lines=" + rec.corrupt_journal_lines);
+  if (!rec.ledger_verified) errors.push("preflight ledger verification missing");
+  if (rec.reconciliation_diff_usd !== 0) errors.push("preflight reconciliation diff non-zero: " + rec.reconciliation_diff_usd);
+  const unkMicros = Math.max(
+    probes.reduce((a, p) => a + p.unknown_micros, 0),
+    rec.total_unknown_micros,
+    rec.ledger_unknown_micros,
+  );
+  if (unkMicros > 0) errors.push("preflight unsettled unknown micros=" + unkMicros);
+  const activeMicros = Math.max(rec.total_active_reserved_micros, rec.ledger_active_reserved_micros);
+  if (activeMicros > 0) errors.push("preflight unsettled active reserved micros=" + activeMicros);
+  if (rec.model_mismatches > 0 || rec.missing_response_models > 0) {
+    errors.push("preflight journal mismatches=" + rec.model_mismatches + " missing=" + rec.missing_response_models);
+  }
+  const neonMeters = Object.values(rec.by_meter).filter((m) => m.providers.includes("openrouter"));
+  const allNeonZdr = neonMeters.length > 0 && neonMeters.every((m) => m.zdr_enforced_all_calls);
+  if (!allNeonZdr) errors.push("Neon OpenRouter ZDR check failed");
+  const ready = errors.length === 0 && probes.length === SUBJECT_MODEL_SLOTS.length && probes.every((p) => p.ok);
+  return { status: ready ? "READY" : "FAILED", all_neon_zdr: allNeonZdr, errors };
+}
+
 /** Executes 1-call-per-provider metered preflight through MeteringProxy + shared LocalLedger. */
 export async function runMeteredThreeProviderPreflight(opts: {
   runDir: string;
@@ -3571,34 +4025,19 @@ export async function runMeteredThreeProviderPreflight(opts: {
     });
     stageClosed = true;
 
-    const rec = reconcileProxyJournalByMeter(journalPath, null);
-    for (const p of probes) {
-      const rids = rec.events.filter((e) => e.meter_id === p.meter_id).map((e) => e.event_id);
-      p.reservation_ids = rids;
-      const jm = rec.by_meter[p.meter_id];
-      if (!p.response_model && jm && jm.response_models.length > 0) {
-        p.response_model = jm.response_models[0]!;
-      }
-      const matched =
-        p.response_model !== null &&
-        (responseModelMatchesRequested(p.provider, p.requested_model, p.response_model) ||
-          isBenignOpenRouterDateSuffixNormalization(p.provider, p.requested_model, p.response_model));
-      p.ok = p.status !== null && p.status >= 200 && p.status < 300 && matched && p.error === null;
-      if (!p.ok) errors.push(p.slot + " preflight failed: " + (p.error ?? "response_model=" + String(p.response_model)));
-    }
-    if (rec.gemini_key_calls > 0) errors.push("GEMINI_API_KEY calls detected during preflight");
-    if (rec.model_mismatches > 0 || rec.missing_response_models > 0) {
-      errors.push("preflight journal mismatches=" + rec.model_mismatches + " missing=" + rec.missing_response_models);
-    }
-    const neonMeters = Object.values(rec.by_meter).filter((m) => m.providers.includes("openrouter"));
-    const allNeonZdr = neonMeters.length > 0 && neonMeters.every((m) => m.zdr_enforced_all_calls);
-    if (!allNeonZdr) errors.push("Neon OpenRouter ZDR check failed");
-
+    const rec = reconcileProxyJournalByMeter(journalPath, ledger);
+    const readiness = evaluatePreflightReadiness({ probes, reconciliation: rec });
+    errors.push(...readiness.errors);
+    const allNeonZdr = readiness.all_neon_zdr;
     const totalSpent = probes.reduce((a, p) => a + p.spent_micros, 0);
-    const totalUnk = probes.reduce((a, p) => a + p.unknown_micros, 0);
+    const totalUnk = Math.max(
+      probes.reduce((a, p) => a + p.unknown_micros, 0),
+      rec.total_unknown_micros,
+      rec.ledger_unknown_micros,
+    );
     const report: ThreeProviderPreflightReport = {
       schema_version: COMPILER_SCHEMA_VERSION,
-      status: errors.length === 0 && probes.length === SUBJECT_MODEL_SLOTS.length && probes.every((p) => p.ok) ? "READY" : "FAILED",
+      status: errors.length === 0 && readiness.status === "READY" ? "READY" : "FAILED",
       ran_at_utc: new Date().toISOString(),
       lease_id: stageLease.lease_id,
       gemini_key_calls: rec.gemini_key_calls,
@@ -3744,11 +4183,12 @@ export function selectPendingStage0Sessions(
   });
 }
 
-/** Runs work items across up to concurrency workers, halting new dispatches immediately on first rejection. */
+/** Runs work items across up to concurrency workers, halting new dispatches immediately on first rejection or shouldStop(). */
 export async function runConcurrentWithAbort<T, R>(
   items: readonly T[],
   concurrency: number,
   fn: (item: T) => Promise<R>,
+  shouldStop?: () => boolean,
 ): Promise<{ results: R[]; firstError: unknown | null }> {
   const results: R[] = [];
   let cursor = 0;
@@ -3757,7 +4197,7 @@ export async function runConcurrentWithAbort<T, R>(
   let hasError = false;
   const workerCount = Math.max(0, Math.min(Math.max(1, concurrency), items.length));
   const worker = async () => {
-    while (!aborted && cursor < items.length) {
+    while (!aborted && !(shouldStop && shouldStop()) && cursor < items.length) {
       const item = items[cursor++]!;
       try {
         results.push(await fn(item));
@@ -3775,22 +4215,47 @@ export async function runConcurrentWithAbort<T, R>(
   return { results, firstError: hasError ? firstError : null };
 }
 
-/** Loads the latest persisted record per session_id (including abstentions) for authoritative reconciliation and gate evaluation. */
-export function loadAllPersistedSessions(sessionsPath: string): Map<string, PersistedSessionRecord> {
-  const out = new Map<string, PersistedSessionRecord>();
-  if (!existsSync(sessionsPath)) return out;
-  for (const line of readFileSync(sessionsPath, "utf8").split("\n")) {
+/** Loads persisted sessions, collects ALL historical abstained meter_ids across retries, and detects mid-file JSON corruption. */
+export function loadPersistedSessionsAudit(sessionsPath: string): {
+  latestById: Map<string, PersistedSessionRecord>;
+  allAbortedMeterIds: Set<string>;
+  corruptNonTrailingLines: number;
+} {
+  const latestById = new Map<string, PersistedSessionRecord>();
+  const allAbortedMeterIds = new Set<string>();
+  let corruptNonTrailingLines = 0;
+  if (!existsSync(sessionsPath)) return { latestById, allAbortedMeterIds, corruptNonTrailingLines };
+  const rawLines = readFileSync(sessionsPath, "utf8").split("\n");
+  let lastNonEmpty = -1;
+  for (let i = rawLines.length - 1; i >= 0; i--) {
+    if (rawLines[i]!.trim()) {
+      lastNonEmpty = i;
+      break;
+    }
+  }
+  for (let i = 0; i <= lastNonEmpty; i++) {
+    const line = rawLines[i]!;
     if (!line.trim()) continue;
     try {
       const rec = JSON.parse(line) as PersistedSessionRecord;
       if (rec?.session_id && rec.trial && rec.telemetry) {
-        out.set(rec.session_id, rec);
+        latestById.set(rec.session_id, rec);
+        if (rec.trial.declared_verdict === "abstain" && rec.telemetry.meter_id) {
+          allAbortedMeterIds.add(rec.telemetry.meter_id);
+        }
+      } else if (i < lastNonEmpty) {
+        corruptNonTrailingLines++;
       }
     } catch {
-      // ignore truncated trailing line
+      if (i < lastNonEmpty) corruptNonTrailingLines++;
     }
   }
-  return out;
+  return { latestById, allAbortedMeterIds, corruptNonTrailingLines };
+}
+
+/** Loads the latest persisted record per session_id (including abstentions) for authoritative reconciliation and gate evaluation. */
+export function loadAllPersistedSessions(sessionsPath: string): Map<string, PersistedSessionRecord> {
+  return loadPersistedSessionsAudit(sessionsPath).latestById;
 }
 
 /** Loads only non-abstained completed sessions so --resume skips finished sessions and retries prior abstentions. */
@@ -3812,7 +4277,13 @@ export async function runCompilerMatrixStage0(
   const docker = opts.docker ?? "docker";
   const env = opts.env ?? process.env;
   const requestedTimeoutMs = opts.timeoutMs;
+  if (requestedTimeoutMs !== undefined && (!Number.isFinite(requestedTimeoutMs) || requestedTimeoutMs <= 0)) {
+    throw new Error("E_USAGE: timeoutMs must be a positive finite number, got " + String(requestedTimeoutMs));
+  }
   const requestedOpenrouterTimeoutMs = opts.openrouterTimeoutMs;
+  if (requestedOpenrouterTimeoutMs !== undefined && (!Number.isFinite(requestedOpenrouterTimeoutMs) || requestedOpenrouterTimeoutMs <= 0)) {
+    throw new Error("E_USAGE: openrouterTimeoutMs must be a positive finite number, got " + String(requestedOpenrouterTimeoutMs));
+  }
   const concurrency = Math.max(1, Math.min(opts.concurrency ?? DEFAULT_STAGE0_CONCURRENCY, 4));
   const studyId = opts.studyId ?? "compiler-3x5-stage0";
   const validated = validateBudgetInputs({
@@ -3868,13 +4339,12 @@ export async function runCompilerMatrixStage0(
   let stageLease: LeaseFile | null = null;
   let stageClosed = false;
   const newSessions: PersistedSessionRecord[] = [];
-  const priorAll = opts.resume ? loadAllPersistedSessions(sessionsPath) : new Map<string, PersistedSessionRecord>();
-  const abortedMeters = new Set<string>();
-  for (const prev of priorAll.values()) {
-    if (prev.trial.declared_verdict === "abstain") {
-      abortedMeters.add(prev.telemetry.meter_id);
-    }
+  const priorAudit = opts.resume ? loadPersistedSessionsAudit(sessionsPath) : { latestById: new Map<string, PersistedSessionRecord>(), allAbortedMeterIds: new Set<string>(), corruptNonTrailingLines: 0 };
+  if (priorAudit.corruptNonTrailingLines > 0) {
+    throw new Error("E_INTERNAL: sessions.ndjson has " + priorAudit.corruptNonTrailingLines + " non-trailing corrupt line(s)");
   }
+  const priorAll = priorAudit.latestById;
+  const abortedMeters = new Set<string>(priorAudit.allAbortedMeterIds);
 
   try {
     const budget = openOrLoadSharedBudget({ ledger, budgetLeaseId, budgetMicros: validated.budget_micros, runId });
@@ -3988,9 +4458,17 @@ export async function runCompilerMatrixStage0(
             mounts.push(
               { host: toolBins.denyBunScript, path: "/usr/local/bin/bun" },
               { host: toolBins.denyPythonScript, path: "/usr/bin/python3" },
+              { host: toolBins.denyPythonScript, path: "/usr/bin/python3.11" },
+              { host: toolBins.gitReadonlyContainerWrapper, path: "/usr/bin/git" },
+              { host: toolBins.denyGitBlameScript, path: "/usr/lib/git-core/git-blame" },
             );
           } else if (item.arm_id === "full-gstack") {
-            mounts.push({ host: toolBins.denyPythonScript, path: "/usr/bin/python3" });
+            mounts.push(
+              { host: toolBins.denyPythonScript, path: "/usr/bin/python3" },
+              { host: toolBins.denyPythonScript, path: "/usr/bin/python3.11" },
+              { host: toolBins.gitReadonlyContainerWrapper, path: "/usr/bin/git" },
+              { host: toolBins.denyGitBlameScript, path: "/usr/lib/git-core/git-blame" },
+            );
           }
           if (host === "claude" && item.arm_id === "full-gstack") {
             mounts.push({ host: toolBins.claudeGstackBashGuard, path: "/eval-tools/readonly-bash-guard.sh" });
@@ -4068,7 +4546,10 @@ export async function runCompilerMatrixStage0(
                   : outcome.termination.kind === "arm_failure"
                     ? outcome.termination.failure
                     : outcome.termination.kind;
-            oomKilled = session.inspectOomKilled?.() ?? false;
+            const termExit = "exitCode" in outcome.termination && typeof outcome.termination.exitCode === "number"
+              ? outcome.termination.exitCode
+              : null;
+            oomKilled = (session.inspectOomKilled?.() ?? false) || termination === "oom" || termExit === 137;
           } catch (err) {
             writeFileSync(join(sessionDir, "driver-error.txt"), scrubSecrets(String(err)) + "\n", "utf8");
             termination = "infra_error";
@@ -4076,6 +4557,9 @@ export async function runCompilerMatrixStage0(
             if (session) {
               const s = session;
               session = null;
+              if (!oomKilled) {
+                try { oomKilled = s.inspectOomKilled?.() ?? false; } catch {}
+              }
               try { s.stop(); } catch {}
             }
             if (binding && !bindingReleased) {
@@ -4234,15 +4718,23 @@ export async function runCompilerMatrixStage0(
         return persisted;
       };
 
+      let capStopObserved = false;
+      const runWithCapTracking = async (item: Stage0ScheduleItem): Promise<PersistedSessionRecord> => {
+        const rec = await runOne(item);
+        if (rec.telemetry.cap_stopped) capStopObserved = true;
+        return rec;
+      };
       const openrouterPending = pending.filter((p) => SUBJECT_MODEL_SPECS[p.model_slot].route_policy.provider === "openrouter");
       const directPending = pending.filter((p) => SUBJECT_MODEL_SPECS[p.model_slot].route_policy.provider !== "openrouter");
       for (const item of openrouterPending) {
-        newSessions.push(await runOne(item));
+        if (capStopObserved) break;
+        newSessions.push(await runWithCapTracking(item));
       }
       const { results: directResults, firstError } = await runConcurrentWithAbort(
         directPending,
         concurrency,
-        (item) => runOne(item),
+        (item) => runWithCapTracking(item),
+        () => capStopObserved,
       );
       newSessions.push(...directResults);
 

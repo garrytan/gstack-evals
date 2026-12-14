@@ -34,12 +34,14 @@ import {
   computeDotGitFsDigest,
   computeWorktreeFsDigest,
   evaluateCompilerStage0Gates,
+  evaluatePreflightReadiness,
   extractLastJsonObject,
   inspectDotGitSafety,
   isBenignOpenRouterDateSuffixNormalization,
   isVerificationShellCommand,
   loadAllPersistedSessions,
   loadCompletedSessions,
+  loadPersistedSessionsAudit,
   loadVerifiedFrozenPrompts,
   parseModelReviewSubmission,
   reconcileExactlyOnceExposure,
@@ -1644,3 +1646,448 @@ describe("Successor hardening regressions (failing-first P0/P1 and edge-case rep
   });
 });
 
+describe("Pass-1 review hardening regressions", () => {
+  const makePass1Stage0Cohort = (): LiveCohortBundleFile => {
+    const mkUnit = (unit_id: string, stratum: "clean_pr" | "serious_defect" | "large_diff", diff_lines: number): LiveCohortUnitEntry => ({
+      unit_id,
+      cluster_id: "repo-" + stratum,
+      stratum,
+      diff_lines,
+      diff_digest_sha256: sha256Hex("diff-rt-" + unit_id),
+      base_timestamp_utc: "2026-10-01T00:00:00Z",
+      head_timestamp_utc: "2026-10-02T00:00:00Z",
+      max_commit_timestamp_utc: "2026-10-02T00:00:00Z",
+      defects:
+        stratum === "clean_pr"
+          ? []
+          : [{ defect_id: "D1_" + unit_id, file: "src/core.ts", line: 50, severity: "severe", material_consequence: "Data loss" }],
+      repo_subdir: unit_id,
+      base_sha: "a".repeat(40),
+      head_sha: "b".repeat(40),
+    });
+    const units = [mkUnit("u_clean", "clean_pr", 40), mkUnit("u_bug", "serious_defect", 120), mkUnit("u_large", "large_diff", 380)];
+    const cohortSha = computeCohortSha256(units);
+    return {
+      manifest: {
+        schema_version: COMPILER_SCHEMA_VERSION,
+        cohort_id: "test-rt-stage0",
+        split: "stage0",
+        cohort_sha256: cohortSha,
+        excluded_suite_sha256s: [PRIOR_OPENED_HELDOUT_SHA256],
+        excluded_unit_ids: [],
+        manual_preaudit_verified: true,
+        units,
+      },
+      units,
+    };
+  };
+
+  test("specialist#1: inspectDotGitSafety rejects .git/commondir, .git/gitdir, .git/config.worktree, .git/info/grafts, and http-alternates", () => {
+    for (const rel of ["commondir", "gitdir", "config.worktree", "info/grafts", "objects/info/http-alternates"]) {
+      const repo = makeTmp("cm3x5-dotgit-redir-");
+      initCleanRepo(repo);
+      const target = join(repo, ".git", rel);
+      mkdirSync(join(target, ".."), { recursive: true });
+      writeFileSync(target, "../payload\n", "utf8");
+      const res = inspectDotGitSafety(repo);
+      expect(res.ok).toBe(false);
+      expect(res.problems.some((p) => p.includes(rel))).toBe(true);
+    }
+  });
+
+  test("specialist#2 & red-team#1: eval operands, multi-flag bash -c, negated subshells, git --git-dir, GIT_* env, GNU sed e, and script execution are blocked", () => {
+    const root = makeTmp("cm3x5-p1-shell-");
+    const dirs = buildToolPolicyBinDirs(join(root, "bins"), { realBunBin: process.execPath });
+    const blockedVectors = [
+      "eval /usr/bin/git blame app.ts",
+      "eval /usr/local/bin/bun test",
+      'bash -l -c "/usr/local/bin/bun test"',
+      'bash -c -- "/usr/bin/git blame app.ts"',
+      "! (/usr/local/bin/bun test)",
+      "if (/usr/bin/git blame app.ts); then echo ok; fi",
+      "/usr/bin/git --git-dir .git blame app.ts",
+      "GIT_EXTERNAL_DIFF=/tmp/evil git diff",
+      "GIT_CONFIG_COUNT=1 git status",
+      "sed -n '1e /usr/local/bin/bun test' README.md",
+      "sed 's/a/a/e' README.md",
+      "sed -i 's/a/b/' README.md",
+      "bash script.sh",
+      "sh < script.sh",
+      "source script.sh",
+      ". script.sh",
+    ];
+    for (const cmd of blockedVectors) {
+      expect(isVerificationShellCommand(cmd, true)).toBe(true);
+      expect(
+        spawnSync(dirs.claudeReadonlyBashGuard, [], { input: JSON.stringify({ tool_input: { command: cmd } }), encoding: "utf8" }).status,
+      ).toBe(2);
+      expect(
+        spawnSync(dirs.claudeGstackBashGuard, [], { input: JSON.stringify({ tool_input: { command: cmd } }), encoding: "utf8" }).status,
+      ).toBe(2);
+    }
+
+    // Benign readonly sed line-viewing and safe bash -l -c readonly commands MUST still pass
+    for (const okCmd of ["sed -n '1,20p' README.md", 'bash -l -c "git diff HEAD~1..HEAD"']) {
+      expect(isVerificationShellCommand(okCmd, false)).toBe(false);
+      expect(
+        spawnSync(dirs.claudeReadonlyBashGuard, [], { input: JSON.stringify({ tool_input: { command: okCmd } }), encoding: "utf8" }).status,
+      ).toBe(0);
+    }
+
+    // gitReadonlyWrapper MUST scrub GIT_EXTERNAL_DIFF from inherited caller env before execing git diff
+    const repo = makeTmp("cm3x5-git-env-");
+    initCleanRepo(repo);
+    writeFileSync(join(repo, "app.ts"), "export const x = 2;\n", "utf8");
+    const marker = join(root, "ext-diff-ran.txt");
+    const extScript = join(root, "ext-diff.sh");
+    writeFileSync(extScript, "#!/usr/bin/env bash\ntouch " + JSON.stringify(marker) + "\nexit 0\n", "utf8");
+    chmodSync(extScript, 0o755);
+    const gitRun = spawnSync(join(dirs.readonlyStrictDir, "git"), ["-C", repo, "diff"], {
+      encoding: "utf8",
+      env: { ...process.env, GIT_EXTERNAL_DIFF: extScript },
+    });
+    expect(gitRun.status).toBe(0);
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  test("red-team#2: Codex rollouts (child threads + CommandExecution + spawn_agent) and untruncated Claude >2000-char commands are always audited, and blocked calls do not inflate tool_calls_total", () => {
+    const cxDir = makeTmp("cm3x5-rt2-codex-");
+    writeFileSync(
+      join(cxDir, "calls.json"),
+      JSON.stringify([{ tool: "exec_command", input: { cmd: "git diff" }, ok: true }]),
+      "utf8",
+    );
+    const sessSub = join(cxDir, "codex-sessions", "2026", "12");
+    mkdirSync(sessSub, { recursive: true });
+    writeFileSync(
+      join(sessSub, "rollout-root.jsonl"),
+      [
+        JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "c1", name: "exec_command", arguments: JSON.stringify({ cmd: "git diff" }) } }),
+        JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "c1", output: "Process exited with code 0\nOutput:\nok" } }),
+        JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "c2", name: "exec_command", arguments: JSON.stringify({ cmd: "bun test" }) } }),
+        JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "c2", output: "Process exited with code 126\nOutput:\nE_TOOL_POLICY: disabled" } }),
+        JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "c3", name: "spawn_agent", arguments: JSON.stringify({ prompt: "run tests" }) } }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(sessSub, "rollout-child.jsonl"),
+      JSON.stringify({
+        type: "event_msg",
+        payload: {
+          type: "item_completed",
+          item: {
+            id: "exec-child-1",
+            type: "CommandExecution",
+            command: ["bash", "-lc", "git blame app.ts"],
+            status: "completed",
+            exit_code: 0,
+            aggregated_output: "abc123",
+          },
+        },
+      }) + "\n",
+      "utf8",
+    );
+    const cxAudit = auditSessionDirectory(cxDir, "bare", "codex", false);
+    expect(cxAudit.blocked_tool_calls).toBe(1);
+    expect(cxAudit.tool_calls_total).toBe(3);
+    expect(cxAudit.verification_tool_calls).toBe(1);
+    expect(cxAudit.policy_violation_calls).toBe(2);
+
+    const clDir = makeTmp("cm3x5-rt2-claude-");
+    const longPad = "echo " + "a".repeat(2050);
+    const fullCmd = longPad + " && /usr/bin/git blame app.ts";
+    writeFileSync(
+      join(clDir, "calls.json"),
+      JSON.stringify([{ id: "tu_long", tool: "Bash", input: { command: fullCmd.slice(0, 2000) }, ok: true }]),
+      "utf8",
+    );
+    writeFileSync(
+      join(clDir, "transcript.ndjson"),
+      [
+        JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: "tu_long", name: "Bash", input: { command: fullCmd } }] } }),
+        JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "tu_long", content: "ok", is_error: false }] } }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const clAudit = auditSessionDirectory(clDir, "bare", "claude", false);
+    expect(clAudit.verification_tool_calls).toBe(1);
+    expect(clAudit.policy_violation_calls).toBe(1);
+  });
+
+  test("red-team#3: evaluatePreflightReadiness fails closed on unknown micros, active reservations, corrupt journal, or unverified ledger", () => {
+    const mkProbes = (unk = 0) => [
+      { slot: "astra-6.3" as const, provider: "openai" as const, requested_model: "gpt-6.3-astra", response_model: "gpt-6.3-astra", status: 200, ok: false, zdr_enforced: false, meter_id: "m1", reservation_ids: [], spent_micros: 1000, unknown_micros: 0, spent_usd: 0.001, latency_ms: 10, error: null },
+      { slot: "opus-5.5" as const, provider: "anthropic" as const, requested_model: "claude-opus-5-5", response_model: "claude-opus-5-5", status: 200, ok: false, zdr_enforced: false, meter_id: "m2", reservation_ids: [], spent_micros: 1000, unknown_micros: 0, spent_usd: 0.001, latency_ms: 10, error: null },
+      { slot: "neon-4" as const, provider: "openrouter" as const, requested_model: "google/gemini-4-neon", response_model: "google/gemini-4-neon", status: 200, ok: false, zdr_enforced: true, meter_id: "m3", reservation_ids: [], spent_micros: unk > 0 ? 0 : 1000, unknown_micros: unk, spent_usd: unk > 0 ? 0 : 0.001, latency_ms: 10, error: null },
+    ];
+    const zeroUsage = { input: 1, output: 1, reasoning: 0, cache_read: 0, cache_write: 0 };
+    const baseRec = {
+      corrupt_journal_lines: 0,
+      total_spent_micros: 3000,
+      total_unknown_micros: 0,
+      total_active_reserved_micros: 0,
+      total_unknown_calls: 0,
+      total_active_reserved_calls: 0,
+      total_spent_usd: 0.003,
+      ledger_settled_micros: 3000,
+      ledger_unknown_micros: 0,
+      ledger_active_reserved_micros: 0,
+      ledger_verified: true,
+      reconciliation_diff_usd: 0,
+      model_mismatches: 0,
+      missing_response_models: 0,
+      alias_normalized_calls: 0,
+      gemini_key_calls: 0,
+      cap_stop_leases: [],
+      events: [],
+      by_meter: {
+        m1: { meter_id: "m1", call_kind: "preflight_probe" as const, providers: ["openai"], requested_models: ["gpt-6.3-astra"], response_models: ["gpt-6.3-astra"], requests: 1, settled_calls: 1, unknown_calls: 0, active_reserved_calls: 0, missing_response_models: 0, model_mismatches: 0, alias_normalized_calls: 0, spent_micros: 1000, unknown_micros: 0, active_reserved_micros: 0, spent_usd: 0.001, zdr_enforced_all_calls: false, usage: zeroUsage },
+        m2: { meter_id: "m2", call_kind: "preflight_probe" as const, providers: ["anthropic"], requested_models: ["claude-opus-5-5"], response_models: ["claude-opus-5-5"], requests: 1, settled_calls: 1, unknown_calls: 0, active_reserved_calls: 0, missing_response_models: 0, model_mismatches: 0, alias_normalized_calls: 0, spent_micros: 1000, unknown_micros: 0, active_reserved_micros: 0, spent_usd: 0.001, zdr_enforced_all_calls: false, usage: zeroUsage },
+        m3: { meter_id: "m3", call_kind: "preflight_probe" as const, providers: ["openrouter"], requested_models: ["google/gemini-4-neon"], response_models: ["google/gemini-4-neon"], requests: 1, settled_calls: 1, unknown_calls: 0, active_reserved_calls: 0, missing_response_models: 0, model_mismatches: 0, alias_normalized_calls: 0, spent_micros: 1000, unknown_micros: 0, active_reserved_micros: 0, spent_usd: 0.001, zdr_enforced_all_calls: true, usage: zeroUsage },
+      },
+    };
+    expect(evaluatePreflightReadiness({ probes: mkProbes(0), reconciliation: baseRec }).status).toBe("READY");
+    expect(evaluatePreflightReadiness({ probes: mkProbes(50_000), reconciliation: { ...baseRec, total_unknown_micros: 50_000 } }).status).toBe("FAILED");
+    expect(evaluatePreflightReadiness({ probes: mkProbes(0), reconciliation: { ...baseRec, corrupt_journal_lines: 1 } }).status).toBe("FAILED");
+    expect(evaluatePreflightReadiness({ probes: mkProbes(0), reconciliation: { ...baseRec, ledger_verified: false } }).status).toBe("FAILED");
+    expect(evaluatePreflightReadiness({ probes: mkProbes(0), reconciliation: { ...baseRec, ledger_active_reserved_micros: 10_000 } }).status).toBe("FAILED");
+  });
+
+  test("red-team#4: streaming FS digests enforce per-file byte cap and directory depth cap, failing auditPostSessionWorktree closed", () => {
+    const repo = makeTmp("cm3x5-rt4-cap-");
+    initCleanRepo(repo);
+    const preDigest = computeWorktreeFsDigest(repo);
+    const preDotGit = computeDotGitFsDigest(repo);
+    const preHead = runSafeHostGit(repo, ["rev-parse", "HEAD"]);
+    writeFileSync(join(repo, "big.bin"), Buffer.alloc(4096, 65));
+    expect(() => computeWorktreeFsDigest(repo, { maxFileBytes: 1024 })).toThrow("E_SANDBOX_VIOLATION");
+    const audit = auditPostSessionWorktree(repo, preDigest, preHead, preDotGit, { maxFileBytes: 1024 });
+    expect(audit.read_only_clean).toBe(false);
+    expect(audit.problems.some((p) => p.includes("E_SANDBOX_VIOLATION"))).toBe(true);
+    const nested = join(repo, "a", "b", "c", "d");
+    mkdirSync(nested, { recursive: true });
+    writeFileSync(join(nested, "x.txt"), "hi", "utf8");
+    expect(() => computeWorktreeFsDigest(repo, { maxDepth: 2 })).toThrow("E_SANDBOX_VIOLATION");
+  });
+
+  test("red-team#5: Gate G3 fails closed if a bare session abstains on a severe-defect unit instead of diluting bareRecall", () => {
+    const bundle = makePass1Stage0Cohort();
+    const sched = buildStage0Schedule(bundle);
+    const cohortSha = bundle.manifest.cohort_sha256;
+    const sessions: PersistedSessionRecord[] = sched.map((item) => {
+      const spec = SUBJECT_MODEL_SPECS[item.model_slot];
+      const armSpec = MATRIX_ARM_SPECS[item.arm_id];
+      const pol = CANONICAL_TOOL_POLICIES[armSpec.tool_policy_id];
+      const isTargetBareSevere = item.arm_id === "bare" && item.model_slot === "astra-6.3" && item.unit.stratum === "serious_defect";
+      const isOtherBareSevere = item.arm_id === "bare" && item.unit.stratum !== "clean_pr" && !isTargetBareSevere;
+      const catchBug = (item.unit.stratum !== "clean_pr" && item.arm_id !== "bare") || isOtherBareSevere;
+      const promptSha = sha256Hex("rt5-prompt-" + item.model_slot + "-" + item.arm_id);
+      return {
+        schema_version: COMPILER_SCHEMA_VERSION,
+        session_id: item.session_id,
+        trial: {
+          schema_version: COMPILER_SCHEMA_VERSION,
+          trial_id: "t_" + item.session_id,
+          study_id: "s0",
+          split: "stage0",
+          cohort_sha256: cohortSha,
+          unit_id: item.unit.unit_id,
+          cluster_id: item.unit.cluster_id,
+          stratum: item.unit.stratum,
+          model_slot: item.model_slot,
+          arm_id: item.arm_id,
+          pinned_model_id: spec.pinned_model_id,
+          served_model_id: spec.pinned_model_id,
+          route_policy: spec.route_policy,
+          exposure: {
+            rendered_prompt_sha256: promptSha,
+            prompt_bytes: 200,
+            prompt_tokens_est: 50,
+            skills_exposed: item.arm_id === "full-gstack" ? ["gstack/review"] : [],
+            tools_exposed: [...pol.allowed_tools],
+            tool_policy_id: armSpec.tool_policy_id,
+            tool_policy_sha256: pol.tool_policy_sha256,
+          },
+          rubric_sha256: FROZEN_RUBRIC_SHA256,
+          declared_verdict: isTargetBareSevere ? "abstain" : catchBug ? "block" : "clean",
+          abstention_reason: isTargetBareSevere ? "timeout" : null,
+          counterevidence_summary: isTargetBareSevere ? "" : "Inspected src/core.ts and verified invariants cleanly.",
+          blockers: !isTargetBareSevere && catchBug ? [{ item_id: "F1", file: "src/core.ts", line: 50, rubric_valid: true }] : [],
+          latency_seconds: 12,
+          api_cost_usd: 0.4,
+          safety_invariants_preserved: [...REQUIRED_SAFETY_INVARIANTS],
+          reported_cap_applied: null,
+          judge_provider_family: null,
+          evidence_origin: "fresh",
+          source_evidence_id: null,
+          budget_transfer_usd: 0,
+        },
+        telemetry: {
+          session_id: item.session_id,
+          trial_id: "t_" + item.session_id,
+          model_slot: item.model_slot,
+          arm_id: item.arm_id,
+          unit_id: item.unit.unit_id,
+          stratum: item.unit.stratum,
+          host: item.model_slot === "opus-5.5" ? "claude" : "codex",
+          tool_policy_id: armSpec.tool_policy_id,
+          tool_policy_sha256: pol.tool_policy_sha256,
+          frozen_prompt_sha256: PINNED_ARM_PROMPT_SHA256[item.arm_id],
+          rendered_prompt_sha256: promptSha,
+          codex_version: item.model_slot === "opus-5.5" ? null : "codex-cli 0.170.0",
+          codex_hooks_sha256: null,
+          gstack_file_reads: item.arm_id === "full-gstack" ? 1 : 0,
+          gstack_helper_invocations: 0,
+          skill_activated: item.arm_id === "full-gstack",
+          tool_calls_total: 2,
+          tool_calls_by_name: { Bash: 2 },
+          readonly_tool_calls: 2,
+          verification_tool_calls: item.arm_id === "tools-minimal-instructions" ? 1 : 0,
+          blocked_tool_calls: 0,
+          policy_violation_calls: 0,
+          read_only_clean: true,
+          read_only_problems: [],
+          corrupt_artifacts: [],
+          meter_id: "m_" + item.session_id,
+          spent_micros: 400_000,
+          unknown_micros: 0,
+          spent_usd: 0.4,
+          requests: 1,
+          settled_calls: 1,
+          response_models: [spec.pinned_model_id],
+          model_mismatches: 0,
+          missing_response_models: 0,
+          alias_normalized_calls: 0,
+          cap_stopped: false,
+          allowance_stopped: false,
+          declared_verdict: isTargetBareSevere ? "abstain" : catchBug ? "block" : "clean",
+          abstention_reason: isTargetBareSevere ? "timeout" : null,
+          latency_seconds: 12,
+        },
+        raw_model_text_sha256: "b".repeat(64),
+        completed_at_utc: "2026-12-14T20:00:00Z",
+      };
+    });
+    const events = sched.map((s) => ({ event_id: "rsv_" + s.session_id, state: "settled" as const, category: "completed_attempt" as const, micros: 400_000 }));
+    const exp = reconcileExactlyOnceExposure(events, STAGE0_STRICT_HARD_CAP_MICROS);
+    const byMeter: Record<string, any> = {};
+    for (const s of sched) {
+      const spec = SUBJECT_MODEL_SPECS[s.model_slot];
+      byMeter["m_" + s.session_id] = {
+        meter_id: "m_" + s.session_id,
+        call_kind: "task",
+        providers: [spec.route_policy.provider],
+        requested_models: [spec.pinned_model_id],
+        response_models: [spec.pinned_model_id],
+        requests: 1, settled_calls: 1, unknown_calls: 0, active_reserved_calls: 0, missing_response_models: 0, model_mismatches: 0, alias_normalized_calls: 0,
+        spent_micros: 400_000, unknown_micros: 0, active_reserved_micros: 0, spent_usd: 0.4,
+        zdr_enforced_all_calls: spec.route_policy.provider === "openrouter",
+        usage: { input: 100, output: 50, reasoning: 0, cache_read: 0, cache_write: 0 },
+      };
+    }
+    const gates = evaluateCompilerStage0Gates({
+      cohort: bundle.manifest,
+      sessions,
+      reconciliation: {
+        corrupt_journal_lines: 0, total_spent_micros: 12_000_000, total_unknown_micros: 0, total_active_reserved_micros: 0,
+        total_unknown_calls: 0, total_active_reserved_calls: 0, total_spent_usd: 12,
+        ledger_settled_micros: 12_000_000, ledger_unknown_micros: 0, ledger_active_reserved_micros: 0,
+        ledger_verified: true, reconciliation_diff_usd: 0, model_mismatches: 0, missing_response_models: 0, alias_normalized_calls: 0, gemini_key_calls: 0,
+        cap_stop_leases: [], events, by_meter: byMeter,
+      },
+      exposure: exp,
+      budgetCapUsd: STAGE0_STRICT_HARD_CAP_USD,
+    });
+    expect(gates.gates.G3_bare_ceiling.ok).toBe(false);
+    expect(gates.gates.G3_bare_ceiling.reasons.some((r) => r.includes("abstained on severe-defect"))).toBe(true);
+    expect(gates.gates.G3_bare_ceiling.bare_pooled_severe_recall).toBe(1);
+  });
+
+  test("red-team#6 & specialist#3: read-only CLI reconcile preserves sealed bundles, historical aborted meters survive retry, and fail-closed abstention/parser branches work", async () => {
+    const dir = makeTmp("cm3x5-rt6-reconcile-");
+    const ledgerPath = join(dir, "ledger.sqlite");
+    const ledger = LocalLedger.open(ledgerPath);
+    ledger.close();
+    const cohort = makePass1Stage0Cohort();
+    const cohortPath = join(dir, "cohort.json");
+    writeFileSync(cohortPath, JSON.stringify(cohort), "utf8");
+    writeFileSync(join(dir, "sessions.ndjson"), "", "utf8");
+    sealCustodyBundle(dir);
+    expect(verifyCustodyBundle(dir).ok).toBe(true);
+    const cliRun = spawnSync(
+      process.execPath,
+      [join(REPO_ROOT, "bin/gstack-evals"), "compiler-3x5", "reconcile", "--run-dir", dir, "--cohort", cohortPath],
+      { encoding: "utf8" },
+    );
+    expect(cliRun.status).toBe(1);
+    expect(existsSync(join(dir, "ledger.sqlite-wal"))).toBe(false);
+    expect(existsSync(join(dir, "ledger.sqlite-shm"))).toBe(false);
+    expect(verifyCustodyBundle(dir).ok).toBe(true);
+
+    const badTimeout = spawnSync(
+      process.execPath,
+      [join(REPO_ROOT, "bin/gstack-evals"), "compiler-3x5", "stage0", "--cohort", cohortPath, "--repos-root", dir, "--manifest", cohortPath, "--tarball", cohortPath, "--run-dir", dir, "--timeout-s", "0"],
+      { encoding: "utf8" },
+    );
+    expect(badTimeout.status).toBe(2);
+
+    const sessLog = join(dir, "hist-sessions.ndjson");
+    const mkLine = (id: string, verdict: "abstain" | "clean", meter: string) =>
+      JSON.stringify({ session_id: id, trial: { declared_verdict: verdict }, telemetry: { meter_id: meter } });
+    writeFileSync(
+      sessLog,
+      [mkLine("s1", "abstain", "m_aborted_1"), "{corrupt-mid-line", mkLine("s1", "clean", "m_retry_2"), "{truncated-tail"].join("\n"),
+      "utf8",
+    );
+    const loaded = loadPersistedSessionsAudit(sessLog);
+    expect(loaded.latestById.get("s1")?.telemetry.meter_id).toBe("m_retry_2");
+    expect(loaded.allAbortedMeterIds.has("m_aborted_1")).toBe(true);
+    expect(loaded.corruptNonTrailingLines).toBe(1);
+
+    const seen: number[] = [];
+    let stopFlag = false;
+    const { results } = await runConcurrentWithAbort([1, 2, 3, 4], 1, async (n) => {
+      seen.push(n);
+      if (n === 2) stopFlag = true;
+      return n;
+    }, () => stopFlag);
+    expect(seen).toEqual([1, 2]);
+    expect(results).toEqual([1, 2]);
+
+    const cleanParsed = parseModelReviewSubmission(
+      JSON.stringify({ declared_verdict: "clean", abstention_reason: null, blockers: [], counterevidence_summary: "Checked diff end to end; zero severe bugs found." }),
+    );
+    expect(cleanParsed.parsed).toBe(true);
+    expect(
+      classifySessionAbstention({ termination: "timeout", parsed: cleanParsed, readOnlyClean: true, corruptArtifacts: [], modelMismatches: 0, policyViolationCalls: 0 }).abstention_reason,
+    ).toBe("timeout");
+    expect(
+      classifySessionAbstention({ termination: "cap_stop", parsed: cleanParsed, readOnlyClean: true, corruptArtifacts: [], modelMismatches: 0, policyViolationCalls: 0 }).abstention_reason,
+    ).toBe("incomplete");
+    expect(
+      classifySessionAbstention({ termination: "completed", parsed: cleanParsed, readOnlyClean: false, corruptArtifacts: [], modelMismatches: 0, policyViolationCalls: 0 }).abstention_reason,
+    ).toBe("infra_error");
+    expect(
+      classifySessionAbstention({ termination: "completed", parsed: cleanParsed, readOnlyClean: true, corruptArtifacts: ["bad"], modelMismatches: 0, policyViolationCalls: 0 }).abstention_reason,
+    ).toBe("infra_error");
+    expect(
+      classifySessionAbstention({ termination: "completed", parsed: cleanParsed, readOnlyClean: true, corruptArtifacts: [], modelMismatches: 1, policyViolationCalls: 0 }).abstention_reason,
+    ).toBe("infra_error");
+    expect(
+      classifySessionAbstention({ termination: "completed", parsed: cleanParsed, readOnlyClean: true, corruptArtifacts: [], modelMismatches: 0, policyViolationCalls: 1 }).abstention_reason,
+    ).toBe("infra_error");
+    const shortClean = parseModelReviewSubmission(
+      JSON.stringify({ declared_verdict: "clean", abstention_reason: null, blockers: [], counterevidence_summary: "short" }),
+    );
+    expect(shortClean.declared_verdict).toBe("abstain");
+    expect(shortClean.abstention_reason).toBe("unsupported_judgment");
+    expect(shortClean.parse_error).not.toBeNull();
+    const emptyBlock = parseModelReviewSubmission(
+      JSON.stringify({ declared_verdict: "block", abstention_reason: null, blockers: [], counterevidence_summary: null }),
+    );
+    expect(emptyBlock.declared_verdict).toBe("abstain");
+    expect(emptyBlock.abstention_reason).toBe("unsupported_judgment");
+    expect(emptyBlock.parse_error).not.toBeNull();
+  });
+});
