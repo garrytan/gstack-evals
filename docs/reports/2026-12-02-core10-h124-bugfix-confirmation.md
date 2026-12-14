@@ -2,7 +2,7 @@
 study_id: "gstack-evals-2026-12-core10-h124-bugfix-confirmation"
 repo: "garrytan/gstack-evals"
 status: "verified"
-preregistration: "wiki/plans/2026-12-02-core10-h124-bugfix-confirmation-prereg/README.md (commit 072f8f40fcb88a6980d2ec55bc278adc221a39cd)"
+preregistration: "wiki/plans/2026-12-02-core10-h124-bugfix-confirmation-prereg/README.md (commit 2c8a423549b4af451d32ee42021718d09c2ffe6e)"
 frozen_evidence_ref: "072f8f40fcb88a6980d2ec55bc278adc221a39cd"
 prose_writer_model: "openai/gpt-6.3-astra"
 non_author_verifier: "google/gemini-4-neon"
@@ -26,7 +26,7 @@ The hook scored 77/120 (64.2%) against 83/120 (69.2%) plain: **-5.00 percentage 
 
 **Decision: ship `core10-main` only, drop the hook.** API spend was $104.84 across 360 sessions, or $0.449, $0.435 and $0.417 per clean fix for the hook, Core-10 alone and plain Claude Code, respectively. The decision does not establish equivalence between the two controls.
 
-[Preregistration, 2026-12-02](https://github.com/garrytan/gstack-evals/blob/072f8f40fcb88a6980d2ec55bc278adc221a39cd/wiki/plans/2026-12-02-core10-h124-bugfix-confirmation-prereg/README.md) · [Frozen results and data, completed 2026-12-03 05:16:35 UTC](https://github.com/garrytan/gstack-evals/blob/072f8f40fcb88a6980d2ec55bc278adc221a39cd/wiki/board/2026-12-02-core10-h124-bugfix-confirmation-results/README.md)
+[Preregistration, 2026-12-02](https://github.com/garrytan/gstack-evals/blob/2c8a423549b4af451d32ee42021718d09c2ffe6e/wiki/plans/2026-12-02-core10-h124-bugfix-confirmation-prereg/README.md) · [Frozen results and data, completed 2026-12-03 05:16:35 UTC](https://github.com/garrytan/gstack-evals/blob/072f8f40fcb88a6980d2ec55bc278adc221a39cd/wiki/board/2026-12-02-core10-h124-bugfix-confirmation-results/README.md)
 
 ## 2. Related Work
 
@@ -56,7 +56,7 @@ The hook scored 77/120 (64.2%) against 83/120 (69.2%) plain: **-5.00 percentage 
 
 ### Preregistered design and arms
 
-The [plan](https://github.com/garrytan/gstack-evals/blob/072f8f40fcb88a6980d2ec55bc278adc221a39cd/wiki/plans/2026-12-02-core10-h124-bugfix-confirmation-prereg/README.md) froze one paired comparison per bug, with one fresh session per arm (120 bugs, 360 sessions). All sessions used `anthropic/claude-opus-5-5` in Claude Code `2.1.325`. Model escalation was off. The frozen pins do not specify a separate reasoning-effort setting. Execution order and arm order were seeded and balanced. The primary comparison was **hook minus plain**. The prespecified descriptive **hook minus Core-10** comparison also determined whether to retain the hook.
+The [plan](https://github.com/garrytan/gstack-evals/blob/2c8a423549b4af451d32ee42021718d09c2ffe6e/wiki/plans/2026-12-02-core10-h124-bugfix-confirmation-prereg/README.md) froze one paired comparison per bug, with one fresh session per arm (120 bugs, 360 sessions). All sessions used `anthropic/claude-opus-5-5` in Claude Code `2.1.325`. Model escalation was off. The frozen pins do not specify a separate reasoning-effort setting. Execution order and arm order were seeded and balanced. The primary comparison was **hook minus plain**. The prespecified descriptive **hook minus Core-10** comparison also determined whether to retain the hook.
 
 | Arm | Installed surface | SHA-256 of home tree |
 |---|---|---|
@@ -234,7 +234,7 @@ Garry Tan / `garrytan/gstack-evals` is responsible for the study. See [Disclosur
 
 ### Tier 1: offline verification ($0 API)
 
-Use the repository root at `garrytan/gstack-evals@6f24b9b2f5d125ad78b54bafe1bb95af14c538b9` for the statistics modules. Its five inputs below match the [preregistration](https://github.com/garrytan/gstack-evals/blob/072f8f40fcb88a6980d2ec55bc278adc221a39cd/wiki/plans/2026-12-02-core10-h124-bugfix-confirmation-prereg/README.md) and [results bundle](https://github.com/garrytan/gstack-evals/blob/072f8f40fcb88a6980d2ec55bc278adc221a39cd/wiki/board/2026-12-02-core10-h124-bugfix-confirmation-results/README.md) frozen at `072f8f40fcb88a6980d2ec55bc278adc221a39cd`. With Bun 1.4.4 and `sha256sum` available, the command needs no keys, containers or network. It took less than one second locally.
+Use the repository root at `garrytan/gstack-evals@6f24b9b2f5d125ad78b54bafe1bb95af14c538b9` for the statistics modules. Its five inputs below match the [preregistration](https://github.com/garrytan/gstack-evals/blob/2c8a423549b4af451d32ee42021718d09c2ffe6e/wiki/plans/2026-12-02-core10-h124-bugfix-confirmation-prereg/README.md) and [results bundle](https://github.com/garrytan/gstack-evals/blob/072f8f40fcb88a6980d2ec55bc278adc221a39cd/wiki/board/2026-12-02-core10-h124-bugfix-confirmation-results/README.md) at their respective commits. Each of `frame.json` and `prereg.json` has the same SHA-256 digest at the pre-run commit `2c8a423549b4af451d32ee42021718d09c2ffe6e` and the results commit `072f8f40fcb88a6980d2ec55bc278adc221a39cd`. With Bun 1.4.4 and `sha256sum` available, the command needs no keys, containers or network. It took less than one second locally.
 
 The calculation runs only if **all five** SHA-256 checks return `OK`. A failed digest stops the command before Bun starts. The calculation rebuilds headline statistics from public rows, checks selected values against `analysis.json` and evaluates the Rule 2 deficit on both samples. It does not execute the hidden tests or regrade patches.
 
@@ -359,7 +359,7 @@ console.log(JSON.stringify({
 
 ### Tier 2: live rerun (paid API)
 
-An exact live replay needs the archived runner and private inputs in Tier 3. The repository does **not** contain a standalone invocation that recreates them. To repeat the design on a fresh public pool, follow the [frozen protocol](https://github.com/garrytan/gstack-evals/blob/072f8f40fcb88a6980d2ec55bc278adc221a39cd/wiki/plans/2026-12-02-core10-h124-bugfix-confirmation-prereg/README.md) and record a new manifest. This would be a new experiment, not verification of the original arithmetic.
+An exact live replay needs the archived runner and private inputs in Tier 3. The repository does **not** contain a standalone invocation that recreates them. To repeat the design on a fresh public pool, follow the [frozen protocol](https://github.com/garrytan/gstack-evals/blob/2c8a423549b4af451d32ee42021718d09c2ffe6e/wiki/plans/2026-12-02-core10-h124-bugfix-confirmation-prereg/README.md) and record a new manifest. This would be a new experiment, not verification of the original arithmetic.
 
 1. Use run harness `garrytan/gstack-evals@404ae24ffa8d131f80dd81b6fa9f333a3cc5d549`, not the later offline-analysis pin. Restore the Section 3 home trees from `garrytan/gstack@f1f0a08be9bb9911e3483150b62b8f4f1150cba9` and `garrytan/gstack@b304bc8cf54b40916d04e13151721a0253f82105`, plus the empty home.
 2. Pin `anthropic/claude-opus-5-5`, Claude Code `2.1.325`, Harbor `0.25.0` (`f3a5a923f6d722472c9e797af836ae4425fb215f`), `claude-agent-sdk` `0.2.174` and runtime volume `h2h-runtimes-705a2f6fa2888b8c`. Credentials by name only: `ANTHROPIC_API_KEY` and, for Ubicloud provisioning, `UBICLOUD_API_KEY`.
