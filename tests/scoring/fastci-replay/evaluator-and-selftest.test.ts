@@ -791,4 +791,147 @@ describe("fastci-replay evaluator behavior", () => {
     expect(repBadTargets.targets.missed_real_failures_max).toBe(0);
     expect(repBadTargets.targets.bypassed_isolation_sentinels_max).toBe(0);
   });
+
+  test("fails closed when partial job rows omit a skipped isolation sentinel and recomputes failure latency when earliest failing job is skipped", () => {
+    // Partial job rows on an isolation sentinel: rec.jobs holds only an ordinary co-failing job while gt.failed_jobs also names the sentinel job
+    const dsPartialSent = buildMultiStratumDataset();
+    const sent = dsPartialSent.records.find((r) => r.record_id === "fixture-anchor-home-sentinel")!;
+    sent.ground_truth.failed_jobs = ["free-suite (5)", "free-suite (1)"];
+    sent.jobs = [
+      {
+        name: "free-suite (1)",
+        role: "shard",
+        os: "linux",
+        conclusion: "failure",
+        queued_s: 10,
+        setup_s: 35,
+        test_run_s: 120,
+        duration_s: 155,
+        failed_steps: ["Run free suite"],
+        is_sentinel_job: false,
+        retry_attempt: 1,
+      },
+    ];
+    const skipMissingSentinel = evaluateReplayPolicy(
+      dsPartialSent,
+      buildPolicy({
+        fast_lane: {
+          enabled: true,
+          intercepted_categories: [],
+          fast_lane_wall_seconds: 15,
+          fast_lane_runner_minutes: 0.3,
+          skips_full_suite_jobs: ["free-suite (5)"],
+        },
+      })
+    );
+    expect(skipMissingSentinel.verdict).toBe("FAIL");
+    expect(skipMissingSentinel.gates.zero_bypassed_isolation_sentinels).toBe(false);
+    expect(skipMissingSentinel.fail_closed_reasons.some((r) => r.code === "ISOLATION_SENTINEL_BYPASSED")).toBe(true);
+
+    const shadowSkipMissingSentinel = evaluateReplayPolicy(
+      dsPartialSent,
+      buildPolicy({
+        shadow_tier: {
+          enabled: true,
+          mode: "shadow_only",
+          tier_name: "partial-sentinel-skip",
+          default_action: "run",
+          decisions: {
+            "fixture-anchor-home-sentinel": { action: "skip", skipped_jobs: ["free-suite (5)"] },
+          },
+        },
+      })
+    );
+    expect(shadowSkipMissingSentinel.verdict).toBe("FAIL");
+    expect(shadowSkipMissingSentinel.shadow_tier_report?.safe_to_enforce).toBe(false);
+    expect(shadowSkipMissingSentinel.fail_closed_reasons.some((r) => r.code === "SHADOW_TIER_REAL_MISS")).toBe(true);
+
+    // Skipping the earliest failing job must NOT preserve its stale 20s first-failure timestamp
+    const dsDualLat = buildMultiStratumDataset();
+    for (const r of dsDualLat.records) {
+      if (r.stratum === "held_out_real_failure") {
+        r.timing.first_actionable_failure_seconds = 20;
+      }
+    }
+    const dual = dsDualLat.records.find((r) => r.record_id === "fixture-real-suite")!;
+    dual.ground_truth.failed_jobs = ["fast-fail-job", "slow-fail-job"];
+    dual.jobs = [
+      {
+        name: "fast-fail-job",
+        role: "quick",
+        os: "linux",
+        conclusion: "failure",
+        queued_s: 0,
+        setup_s: 5,
+        test_run_s: 15,
+        duration_s: 20,
+        failed_steps: ["Quick check"],
+        is_sentinel_job: false,
+        retry_attempt: 1,
+      },
+      {
+        name: "slow-fail-job",
+        role: "shard",
+        os: "linux",
+        conclusion: "failure",
+        queued_s: 10,
+        setup_s: 40,
+        test_run_s: 250,
+        duration_s: 290,
+        failed_steps: ["Full suite"],
+        is_sentinel_job: false,
+        retry_attempt: 1,
+      },
+    ];
+    const skipFastFail = evaluateReplayPolicy(
+      dsDualLat,
+      buildPolicy({
+        fast_lane: {
+          enabled: true,
+          intercepted_categories: [],
+          fast_lane_wall_seconds: 15,
+          fast_lane_runner_minutes: 0.2,
+          skips_full_suite_jobs: ["fast-fail-job"],
+        },
+      })
+    );
+    expect(skipFastFail.verdict).toBe("PASS");
+    const dualOut = skipFastFail.per_record.find((r) => r.record_id === "fixture-real-suite")!;
+    expect(dualOut.caught).toBe(true);
+    expect(dualOut.candidate_first_failure_s).toBe(300);
+
+    // Same handling under enforced shadow_tier skip, and null fail-closed when surviving job lacks duration_s
+    const skipFastShadow = evaluateReplayPolicy(
+      dsDualLat,
+      buildPolicy({
+        shadow_tier: {
+          enabled: true,
+          mode: "enforce",
+          tier_name: "skip-fast-fail",
+          default_action: "run",
+          decisions: {
+            "fixture-real-suite": { action: "skip", skipped_jobs: ["fast-fail-job"] },
+          },
+        },
+      })
+    );
+    expect(skipFastShadow.per_record.find((r) => r.record_id === "fixture-real-suite")!.candidate_first_failure_s).toBe(300);
+
+    dual.jobs[1]!.duration_s = null;
+    const unmeasuredSurviving = evaluateReplayPolicy(
+      dsDualLat,
+      buildPolicy({
+        fast_lane: {
+          enabled: true,
+          intercepted_categories: [],
+          fast_lane_wall_seconds: 15,
+          fast_lane_runner_minutes: 0.2,
+          skips_full_suite_jobs: ["fast-fail-job"],
+        },
+      })
+    );
+    expect(unmeasuredSurviving.per_record.find((r) => r.record_id === "fixture-real-suite")!.candidate_first_failure_s).toBeNull();
+    expect(unmeasuredSurviving.failure_latency.candidate_first_failure_p50_s).toBeNull();
+    expect(unmeasuredSurviving.failure_latency.meets_30s_first_failure_p50_target).toBeNull();
+  });
 });

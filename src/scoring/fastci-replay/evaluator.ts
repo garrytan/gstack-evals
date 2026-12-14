@@ -458,11 +458,22 @@ export function evaluateReplayPolicy(
     }
 
     // Evaluate skip coverage across individual tracks AND their active union (prevents cross-track split-skip bypasses)
+    const aggregateJobNames = new Set(
+      rec.jobs.filter((j) => j.role === "aggregate").map((j) => j.name)
+    );
     const failedJobs = rec.jobs.filter(
       (j) => isFailingJobConclusion(j.conclusion) && j.role !== "aggregate"
     );
-    const failedJobNames = failedJobs.length > 0 ? failedJobs.map((j) => j.name) : gt.failed_jobs;
+    const failedJobNames = [
+      ...new Set([
+        ...failedJobs.map((j) => j.name),
+        ...gt.failed_jobs.filter((name) => !aggregateJobNames.has(name)),
+      ]),
+    ];
     const sentinelJobs = rec.jobs.filter((j) => j.is_sentinel_job === true);
+    const unrepresentedGtFailedJobs = gt.failed_jobs.filter(
+      (name) => !aggregateJobNames.has(name) && !rec.jobs.some((j) => j.name === name)
+    );
 
     const hasFastSkipSpecs = fastSkips.length > 0;
     const fastSkipsAllJobs = fastSkips.includes("*");
@@ -524,14 +535,20 @@ export function evaluateReplayPolicy(
       shadowSkipsRecord &&
       (shadowSkipsAllJobs ||
         allFailedJobsSkippedByShadow ||
-        sentinelJobs.some((j) => jobSkippedByShadow(j.name)));
+        sentinelJobs.some((j) => jobSkippedByShadow(j.name)) ||
+        (sentinelJobs.length === 0
+          ? failedJobNames.some(jobSkippedByShadow)
+          : unrepresentedGtFailedJobs.some(jobSkippedByShadow)));
 
     const combinedSkipsAnySentinelJob =
       gt.is_isolation_sentinel &&
       (fastSkipsAllJobs ||
         (enforcedShadowSkipsRecord && shadowSkipsAllJobs) ||
         allFailedJobsSkippedCombined ||
-        sentinelJobs.some((j) => jobSkippedByCombined(j.name)));
+        sentinelJobs.some((j) => jobSkippedByCombined(j.name)) ||
+        (sentinelJobs.length === 0
+          ? failedJobNames.some(jobSkippedByCombined)
+          : unrepresentedGtFailedJobs.some(jobSkippedByCombined)));
 
     // Record shadow tier projections cleanly before enforcement adjustments
     if (shadow) {
@@ -719,29 +736,55 @@ export function evaluateReplayPolicy(
       }
     }
 
+    // Recompute surviving full-suite first failure latency when any failing job is skipped
+    const anyFailedJobSkippedCombined = failedJobNames.some(jobSkippedByCombined);
+    let survivingSuiteFirstFailureS: number | null = t.first_actionable_failure_seconds;
+    if (gt.is_real_failure && caught && anyFailedJobSkippedCombined) {
+      const survivingFailedNames = failedJobNames.filter((name) => !jobSkippedByCombined(name));
+      if (survivingFailedNames.length === 0) {
+        survivingSuiteFirstFailureS = null;
+      } else {
+        let earliestSurviving: number | null = null;
+        let allMeasured = true;
+        for (const name of survivingFailedNames) {
+          const row = rec.jobs.find((j) => j.name === name);
+          if (!row || row.queued_s === null || row.duration_s === null) {
+            allMeasured = false;
+            break;
+          }
+          const tFail = round1(row.queued_s + row.duration_s);
+          if (earliestSurviving === null || tFail < earliestSurviving) {
+            earliestSurviving = tFail;
+          }
+        }
+        survivingSuiteFirstFailureS = allMeasured ? earliestSurviving : null;
+      }
+    }
+
     // Track 1: Fast lane capacity cost & failure-detection acceleration (only when failure is genuinely caught!)
-    let candFirstFailureS = t.first_actionable_failure_seconds;
+    let candFirstFailureS: number | null = missedReal ? null : survivingSuiteFirstFailureS;
     if (fastLane) {
       const preFastRunnerMin = candRunnerMin;
       candRunnerMin += fastLane.fast_lane_runner_minutes;
       if (fastLaneCatches && gt.is_real_failure && caught) {
         const initialQueueCapS = Math.min(candQueuedS, 5);
         const fastDetectS = round1(fastLane.fast_lane_wall_seconds + initialQueueCapS);
-        if (t.first_actionable_failure_seconds === null || fastDetectS < t.first_actionable_failure_seconds) {
-          candFirstFailureS = fastDetectS;
-          if (t.first_actionable_failure_seconds !== null && fastDetectS < t.first_actionable_failure_seconds) {
-            fasterFailureDetections++;
-          }
+        const candidateLatency =
+          survivingSuiteFirstFailureS === null
+            ? fastDetectS
+            : Math.min(fastDetectS, survivingSuiteFirstFailureS);
+        candFirstFailureS = candidateLatency;
+        if (
+          t.first_actionable_failure_seconds !== null &&
+          candidateLatency < t.first_actionable_failure_seconds
+        ) {
+          fasterFailureDetections++;
         }
         if (fastLane.fail_fast_cancels_remaining_shards && t.workflow_wall_seconds > 0) {
           const runFrac = Math.min(1, Math.max(0.1, fastDetectS / t.workflow_wall_seconds));
           candRunnerMin = round2(fastLane.fast_lane_runner_minutes + preFastRunnerMin * runFrac);
         }
-      } else if (missedReal) {
-        candFirstFailureS = null;
       }
-    } else if (missedReal) {
-      candFirstFailureS = null;
     }
 
     const useDynamicQueueScale = Boolean(
@@ -994,10 +1037,15 @@ export function evaluateReplayPolicy(
   const candFailLat = heldOutFailRecords
     .map((r) => r.candidate_first_failure_s)
     .filter((v): v is number => v !== null);
+  const hasIncompleteCandLatency =
+    missedRealIds.length > 0 ||
+    heldOutFailRecords.some(
+      (r) => r.caught && r.baseline_first_failure_s !== null && r.candidate_first_failure_s === null
+    );
   const baseFailP50 = quantileOrNull(baseFailLat, 0.5);
-  const candFailP50 = missedRealIds.length === 0 ? quantileOrNull(candFailLat, 0.5) : null;
+  const candFailP50 = !hasIncompleteCandLatency ? quantileOrNull(candFailLat, 0.5) : null;
   const baseFailP95 = quantileOrNull(baseFailLat, 0.95);
-  const candFailP95 = missedRealIds.length === 0 ? quantileOrNull(candFailLat, 0.95) : null;
+  const candFailP95 = !hasIncompleteCandLatency ? quantileOrNull(candFailLat, 0.95) : null;
 
   const failureLatency: FailureLatencySummary = {
     held_out_real_failures_n: heldOutFailRecords.length,
@@ -1006,7 +1054,7 @@ export function evaluateReplayPolicy(
     delta_first_failure_p50_s:
       baseFailP50 !== null && candFailP50 !== null ? round1(candFailP50 - baseFailP50) : null,
     meets_30s_first_failure_p50_target:
-      candFailP50 !== null && missedRealIds.length === 0
+      candFailP50 !== null && !hasIncompleteCandLatency
         ? candFailP50 <= targets.first_actionable_failure_target_s
         : null,
     baseline_first_failure_p95_s: baseFailP95,
@@ -1014,17 +1062,17 @@ export function evaluateReplayPolicy(
     delta_first_failure_p95_s:
       baseFailP95 !== null && candFailP95 !== null ? round1(candFailP95 - baseFailP95) : null,
     meets_90s_feedback_p95_target:
-      candFailP95 !== null && missedRealIds.length === 0
+      candFailP95 !== null && !hasIncompleteCandLatency
         ? candFailP95 <= targets.fast_feedback_target_s
         : null,
     baseline_pct_within_30s: pctWithinOrNull(baseFailLat, targets.first_actionable_failure_target_s),
     candidate_pct_within_30s:
-      missedRealIds.length === 0
+      !hasIncompleteCandLatency
         ? pctWithinOrNull(candFailLat, targets.first_actionable_failure_target_s)
         : null,
     baseline_pct_within_90s: pctWithinOrNull(baseFailLat, targets.fast_feedback_target_s),
     candidate_pct_within_90s:
-      missedRealIds.length === 0
+      !hasIncompleteCandLatency
         ? pctWithinOrNull(candFailLat, targets.fast_feedback_target_s)
         : null,
   };
