@@ -385,9 +385,12 @@ export async function main(argv: string[]): Promise<number> {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.startsWith("E_USAGE")) return errUsage(msg);
+    const structured = (err as { code?: unknown } | null)?.code;
     const m = /^([A-Z][A-Z0-9_]+)(?::|\s|$)/.exec(msg);
-    const code = m && Object.prototype.hasOwnProperty.call(CODES, m[1]!) ? (m[1]! as ReasonCode) : null;
-    console.error(code ? msg : "E_INTERNAL: " + msg);
+    const prefixed = m && Object.prototype.hasOwnProperty.call(CODES, m[1]!) ? (m[1]! as ReasonCode) : null;
+    const fromField = typeof structured === "string" && Object.prototype.hasOwnProperty.call(CODES, structured) ? (structured as ReasonCode) : null;
+    const code = prefixed ?? fromField;
+    console.error(prefixed ? msg : code ? code + ": " + msg : "E_INTERNAL: " + msg);
     const rawExit = code ? CODES[code].exit : 1;
     return typeof rawExit === "number" && VALID_CLI_EXITS.has(rawExit) ? rawExit : 1;
   }

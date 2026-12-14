@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { REPO_ROOT } from "../../../src/cli.ts";
 import { LocalLedger } from "../../../src/runner/ledger/local.ts";
-import { dockerSandbox } from "../../../src/trial/sandbox.ts";
+import { bwrapArgv, dockerSandbox } from "../../../src/trial/sandbox.ts";
 import type { LeaseFile } from "../../../src/runner/ledger/record.ts";
 import {
   CANONICAL_TOOL_POLICIES,
@@ -29,6 +29,7 @@ import {
   STAGE0_STRICT_HARD_CAP_USD,
   auditPostSessionWorktree,
   auditSessionDirectory,
+  buildCellConstantArmPrompt,
   buildContainerMounts,
   buildContainerPath,
   buildStage0Schedule,
@@ -41,6 +42,7 @@ import {
   evaluateCompilerStage0Gates,
   evaluatePreflightReadiness,
   extractLastJsonObject,
+  findEscapingSymlinks,
   inspectDotGitSafety,
   isBenignOpenRouterDateSuffixNormalization,
   isVerificationShellCommand,
@@ -53,6 +55,7 @@ import {
   parseModelReviewSubmission,
   reconcileExactlyOnceExposure,
   reconcileProxyJournalByMeter,
+  renderUnitPrompt,
   resolveSessionAllowanceMicros,
   resolveSessionTimeoutMs,
   runConcurrentWithAbort,
@@ -2434,16 +2437,29 @@ describe("V3 R157 wrapper simplification and #602 P0/P1 regressions", () => {
       realBunBin: process.execPath,
       gstackRoots: [fakeGstack],
     });
-    const okRun = spawnSync(customBins.gstackBunWrapper, [join(fakeGstack, "ok.js")], {
-      encoding: "utf8",
-      env: { ...process.env, BUN_BE_BUN: "1" },
-    });
-    expect(okRun.status).toBe(0);
-    expect(okRun.stdout.trim()).toBe("GSTACK_OK");
-    expect(spawnSync(customBins.gstackBunWrapper, [join(fakeGstack, "link-escape.js")], { encoding: "utf8" }).status).toBe(126);
-    expect(spawnSync(customBins.gstackBunWrapper, [join(fakeOutside, "evil.js")], { encoding: "utf8" }).status).toBe(126);
-    expect(spawnSync(customBins.gstackBunWrapper, ["test"], { encoding: "utf8" }).status).toBe(126);
-    expect(spawnSync(customBins.gstackBunWrapper, ["-e", "console.log(1)"], { encoding: "utf8" }).status).toBe(126);
+    const isRoot = process.getuid?.() === 0;
+    if (!isRoot) {
+      expect(
+        spawnSync(customBins.gstackBunWrapper, [join(fakeGstack, "ok.js")], { encoding: "utf8", env: { ...process.env, BUN_BE_BUN: "1" } }).status,
+      ).toBe(126);
+    }
+    chmodSync(join(fakeGstack, "ok.js"), 0o444);
+    chmodSync(fakeGstack, 0o555);
+    try {
+      const okRun = spawnSync(customBins.gstackBunWrapper, [join(fakeGstack, "ok.js")], {
+        encoding: "utf8",
+        env: { ...process.env, BUN_BE_BUN: "1" },
+      });
+      expect(okRun.status).toBe(0);
+      expect(okRun.stdout.trim()).toBe("GSTACK_OK");
+      expect(spawnSync(customBins.gstackBunWrapper, [join(fakeGstack, "link-escape.js")], { encoding: "utf8" }).status).toBe(126);
+      expect(spawnSync(customBins.gstackBunWrapper, [join(fakeOutside, "evil.js")], { encoding: "utf8" }).status).toBe(126);
+      expect(spawnSync(customBins.gstackBunWrapper, ["test"], { encoding: "utf8" }).status).toBe(126);
+      expect(spawnSync(customBins.gstackBunWrapper, ["-e", "console.log(1)"], { encoding: "utf8" }).status).toBe(126);
+    } finally {
+      chmodSync(fakeGstack, 0o755);
+      chmodSync(join(fakeGstack, "ok.js"), 0o644);
+    }
   });
 
   test("P0 #3 (multi-stage ledger reconciliation): reconcileProxyJournalByMeter scopes ledger query to leaseIds", async () => {
@@ -2802,11 +2818,12 @@ describe("V3 R157 wrapper simplification and #602 P0/P1 regressions", () => {
     // Non-numeric budget rejected fail-closed
     const badNum = spawnSync(
       join(REPO_ROOT, "bin", "gstack-evals"),
-      ["compiler-3x5", "preflight", "--run-dir", "/tmp/x", "--budget-usd", "abc"],
+      ["compiler-3x5", "preflight", "--run-dir", "/tmp/x", "--budget", "abc"],
       { encoding: "utf8" },
     );
     expect(badNum.status).toBe(2);
     expect(badNum.stderr).toContain("E_USAGE");
+    expect(badNum.stderr).toContain("must be a finite number");
 
     // OpenRouter timeout defaults to 600s without silent clamp to 300s; direct providers clamp to policyWallSeconds
     expect(resolveSessionTimeoutMs({ provider: "openrouter", policyWallSeconds: 300 })).toBe(DEFAULT_OPENROUTER_TIMEOUT_MS);
@@ -2898,5 +2915,180 @@ describe("V3 R157 wrapper simplification and #602 P0/P1 regressions", () => {
     } finally {
       ledger.close();
     }
+  });
+});
+
+
+describe("V3 pass-1 review regressions", () => {
+  const agentHome = ["", "home", "agent"].join("/");
+  const guard = (bin: string, cmd: string) =>
+    spawnSync(bin, [], { input: JSON.stringify({ tool_input: { command: cmd } }), encoding: "utf8" }).status;
+
+  test("bash guard regexes match literal dots: lookalike gstack roots are refused and lookalike work paths stay readable", () => {
+    const dirs = buildToolPolicyBinDirs(join(makeTmp("cm3x5-p1-dots-"), "bins"), { realBunBin: process.execPath });
+    expect(guard(dirs.claudeGstackBashGuard, "bun " + agentHome + "/xclaude/skills/gstack/review/helper.ts --diff")).toBe(2);
+    expect(guard(dirs.claudeGstackBashGuard, agentHome + "/xclaude/skills/gstack/bin/gstack-diff-scope")).toBe(2);
+    expect(guard(dirs.claudeGstackBashGuard, "bun " + agentHome + "/.claude/skills/gstack/review/helper.ts --diff")).toBe(0);
+    expect(guard(dirs.claudeReadonlyBashGuard, "cat /work/alocal/share/gstack/notes.txt")).toBe(0);
+    expect(guard(dirs.claudeGstackBashGuard, "cat /work/alocal/share/gstack/notes.txt")).toBe(0);
+  });
+
+  test("inspectDotGitSafety refuses diff driver commands, core.gitProxy and core.alternateRefsCommand", () => {
+    const repo = join(makeTmp("cm3x5-p1-gitcfg-"), "repo");
+    initCleanRepo(repo);
+    const cfgPath = join(repo, ".git", "config");
+    for (const cfg of [
+      '[diff "x"]\n\tcommand = /tmp/pwn.sh\n',
+      "[core]\n\tgitProxy = /tmp/pwn.sh\n",
+      "[core]\n\talternateRefsCommand = /tmp/pwn.sh\n",
+    ]) {
+      writeFileSync(cfgPath, cfg, "utf8");
+      expect(inspectDotGitSafety(repo).ok).toBe(false);
+    }
+    writeFileSync(cfgPath, "[core]\n\trepositoryformatversion = 0\n", "utf8");
+    expect(inspectDotGitSafety(repo).ok).toBe(true);
+  });
+
+  test("Codex rollout audit classifies non-shell tools instead of shell-parsing them, and counts apply_patch and FileChange as writes", () => {
+    const dir = makeTmp("cm3x5-p1-cx-");
+    const sub = join(dir, "codex-sessions", "2026", "12");
+    mkdirSync(sub, { recursive: true });
+    const fc = (id: string, name: string, args: unknown) =>
+      JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: id, name, arguments: JSON.stringify(args) } });
+    const out = (id: string, text: string) => JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: id, output: text } });
+    writeFileSync(
+      join(sub, "rollout-a.jsonl"),
+      [
+        fc("n1", "update_plan", { plan: [{ step: "run bun test then git blame", status: "pending" }] }),
+        out("n1", "Plan updated"),
+        fc("n2", "view_image", { path: "/tmp/bun-test.png" }),
+        out("n2", "ok"),
+        fc("n3", "exec", { code: "bun test && git blame app.ts" }),
+        out("n3", "ok"),
+        fc("n4", "request_user_input", { question: "run python3 x.py?" }),
+        out("n4", "no"),
+        fc("n5", "write_stdin", { session_id: 1, chars: "" }),
+        out("n5", "Process exited with code 0"),
+        fc("s1", "exec_command", { cmd: "git diff" }),
+        out("s1", "Process exited with code 0\nOutput:\nok"),
+        JSON.stringify({ type: "response_item", payload: { type: "custom_tool_call", call_id: "w1", name: "apply_patch", input: "*** Begin Patch\n*** Add File: x.ts\n+1\n*** End Patch" } }),
+        JSON.stringify({ type: "response_item", payload: { type: "custom_tool_call_output", call_id: "w1", output: "Success" } }),
+        JSON.stringify({ type: "event_msg", payload: { type: "item_completed", item: { id: "fc-1", type: "FileChange", changes: [{ path: "y.ts", kind: "add" }] } } }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const a = auditSessionDirectory(dir, "bare", "codex", false);
+    expect(a.corrupt_artifacts).toEqual([]);
+    expect(a.verification_tool_calls).toBe(0);
+    expect(a.readonly_tool_calls).toBe(6);
+    expect(a.policy_violation_calls).toBe(2);
+    expect(a.tool_calls_total).toBe(8);
+
+    const dir2 = makeTmp("cm3x5-p1-cx2-");
+    const sub2 = join(dir2, "codex-sessions", "2026", "12");
+    mkdirSync(sub2, { recursive: true });
+    writeFileSync(
+      join(sub2, "rollout-b.jsonl"),
+      [fc("t1", "write_stdin", { session_id: 1, chars: "bun test\n" }), out("t1", "Process exited with code 0"), fc("t2", "mystery_tool", { cmd: "ls" })].join("\n") + "\n",
+      "utf8",
+    );
+    const b = auditSessionDirectory(dir2, "bare", "codex", false);
+    expect(b.verification_tool_calls).toBe(1);
+    expect(b.policy_violation_calls).toBe(2);
+    expect(b.corrupt_artifacts.some((c) => c.includes("mystery_tool"))).toBe(true);
+  });
+
+  test("Claude audit counts Write and Edit as violations and no longer treats a failed grep for 'permission denied' as blocked", () => {
+    const dir = makeTmp("cm3x5-p1-cl-");
+    const use = (id: string, name: string, input: unknown) =>
+      JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id, name, input }] } });
+    const res = (id: string, content: string, isError: boolean) =>
+      JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: id, content, is_error: isError }] } });
+    writeFileSync(
+      join(dir, "transcript.ndjson"),
+      [
+        use("w1", "Write", { file_path: "/work/x.ts", content: "1" }),
+        res("w1", "ok", false),
+        use("e1", "Edit", { file_path: "/work/app.ts", old_string: "1", new_string: "2" }),
+        res("e1", "ok", false),
+        use("t1", "TodoWrite", { todos: [] }),
+        res("t1", "ok", false),
+        use("r1", "Read", { file_path: "/work/app.ts" }),
+        res("r1", "ok", false),
+        use("b1", "Bash", { command: "rg -n 'permission denied' src/" }),
+        res("b1", "Exit code 1\nsrc/a.ts: permission denied", true),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const a = auditSessionDirectory(dir, "bare", "claude", false);
+    expect(a.blocked_tool_calls).toBe(0);
+    expect(a.policy_violation_calls).toBe(2);
+    expect(a.readonly_tool_calls).toBe(3);
+    expect(a.tool_calls_total).toBe(5);
+  });
+
+  test("findEscapingSymlinks flags absolute and outward symlinks, and verifyCustodyBundle refuses a manifest path through a symlinked directory", () => {
+    const root = makeTmp("cm3x5-p1-links-");
+    const repo = join(root, "repo");
+    const outside = join(root, "outside");
+    mkdirSync(join(repo, "src"), { recursive: true });
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(join(repo, "src", "a.ts"), "1\n", "utf8");
+    writeFileSync(join(outside, "secret.txt"), "s\n", "utf8");
+    symlinkSync("a.ts", join(repo, "src", "ok-link.ts"));
+    expect(findEscapingSymlinks(repo)).toEqual([]);
+    symlinkSync(join(outside, "secret.txt"), join(repo, "abs-link"));
+    symlinkSync("../../outside/secret.txt", join(repo, "src", "rel-escape"));
+    expect(findEscapingSymlinks(repo)).toEqual(["abs-link", "src/rel-escape"]);
+
+    const bdir = makeTmp("cm3x5-p1-bundle-");
+    writeFileSync(join(bdir, "report.json"), "{}\n", "utf8");
+    sealCustodyBundle(bdir);
+    expect(verifyCustodyBundle(bdir).ok).toBe(true);
+    symlinkSync(outside, join(bdir, "sub"));
+    appendFileSync(join(bdir, "SHA256SUMS"), sha256Hex(readFileSync(join(outside, "secret.txt"), "utf8")) + "  sub/secret.txt\n", "utf8");
+    const v = verifyCustodyBundle(bdir);
+    expect(v.ok).toBe(false);
+    expect(v.mismatches).toContain("path traverses symlinked directory: sub/secret.txt");
+  });
+
+  test("buildCellConstantArmPrompt and renderUnitPrompt build the frozen arm text, the neutral footer and the unit diff header", () => {
+    const frozen = {
+      prompts: {
+        bare: { text: "BARE BODY\n" },
+        "tiny-evidence-only": { text: "TINY BODY" },
+        "tools-minimal-instructions": { text: "TOOLS BODY" },
+        "identical-stripped-calibrated": { text: "CAL BODY" },
+        "full-gstack": { text: "FULL BODY" },
+      },
+    } as unknown as Parameters<typeof buildCellConstantArmPrompt>[0]["frozenPrompts"];
+    const bare = buildCellConstantArmPrompt({ armId: "bare", host: "claude", frozenPrompts: frozen });
+    expect(bare.text.startsWith("BARE BODY\n\n")).toBe(true);
+    expect(bare.skills_exposed).toEqual([]);
+    expect(bare.bytes).toBe(Buffer.byteLength(bare.text, "utf8"));
+    expect(bare.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(buildCellConstantArmPrompt({ armId: "bare", host: "codex", frozenPrompts: frozen }).text).toBe(bare.text);
+    const tools = buildCellConstantArmPrompt({ armId: "tools-minimal-instructions", host: "codex", frozenPrompts: frozen });
+    expect(tools.text.startsWith("TOOLS BODY\n\n")).toBe(true);
+    expect(tools.text).toContain("eval-run-tests");
+    const full = buildCellConstantArmPrompt({ armId: "full-gstack", host: "claude", frozenPrompts: frozen });
+    expect(full.skills_exposed).toEqual(["gstack/review"]);
+    expect(full.text).toContain("~/.claude/skills/gstack/review/SKILL.md");
+    expect(buildCellConstantArmPrompt({ armId: "full-gstack", host: "codex", frozenPrompts: frozen }).text).toContain("~/.codex/skills/gstack/review/SKILL.md");
+    const footer = bare.text.slice("BARE BODY\n\n".length);
+    expect(tools.text.endsWith(footer)).toBe(true);
+    expect(full.text.endsWith(footer)).toBe(true);
+
+    const unit = { base_sha: "a".repeat(40), head_sha: "b".repeat(40) } as unknown as LiveCohortUnitEntry;
+    const rendered = renderUnitPrompt(bare.text, unit);
+    expect(rendered).toContain("git diff " + "a".repeat(40) + "..." + "b".repeat(40));
+    expect(rendered).toContain("Do NOT modify any files.");
+    expect(rendered.endsWith(bare.text)).toBe(true);
+  });
+
+  test("bwrap sessions bind the work dir read-only only when readOnlyWork is set", () => {
+    const flagFor = (argv: string[]) => argv[argv.findIndex((a, k) => a === "/w" && argv[k + 1] === "/w") - 1];
+    expect(flagFor(bwrapArgv("/w", "/h", ["true"], true))).toBe("--ro-bind");
+    expect(flagFor(bwrapArgv("/w", "/h", ["true"]))).toBe("--bind");
   });
 });

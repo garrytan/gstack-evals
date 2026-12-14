@@ -20,12 +20,13 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, posix, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
 import { claudeCodeDriver } from "../../adapters/claude-code/driver.ts";
 import {
   codexDriver,
@@ -431,7 +432,7 @@ export interface PersistedSessionRecord {
 }
 
 const UNSAFE_GIT_CONFIG_KEY_RE =
-  /^(?:core\.(?:fsmonitor|fsmonitorhookversion|hookspath|sshcommand|pager|editor|attributesfile|excludesfile|askpass)|filter\..+\.(?:clean|smudge|process)|diff\..+\.textconv|diff\.external|merge\..+\.(?:driver|recursive)|gpg(?:\..+)?\.program|pager\..+|sequence\.editor|include\.path|includeif\..+\.path|extensions\.worktreeconfig|http\..*\.extraheader|remote\..+\.(?:uploadpack|receivepack))$/i;
+  /^(?:core\.(?:fsmonitor|fsmonitorhookversion|hookspath|sshcommand|pager|editor|attributesfile|excludesfile|askpass)|filter\..+\.(?:clean|smudge|process)|diff\..+\.(?:textconv|command)|diff\.external|core\.gitproxy|core\.alternaterefscommand|merge\..+\.(?:driver|recursive)|gpg(?:\..+)?\.program|pager\..+|sequence\.editor|include\.path|includeif\..+\.path|extensions\.worktreeconfig|http\..*\.extraheader|remote\..+\.(?:uploadpack|receivepack))$/i;
 
 /**
  * Pure-filesystem pre-git audit of repoDir/.git (ZERO host git execution).
@@ -1520,7 +1521,7 @@ export function buildToolPolicyBinDirs(
     "    for _root in " + gstackRoots.map((r) => JSON.stringify(r)).join(" ") + "; do",
     '      if [ -d "$_root" ]; then',
     '        real_root="$(realpath -e "$_root" 2>/dev/null || true)"',
-    '        if [ -n "$real_root" ] && [[ "$real_root" != "/work"* ]] && [[ "$real_target" == "$real_root/"* ]]; then',
+    '        if [ -n "$real_root" ] && [[ "$real_root" != "/work"* ]] && [[ "$real_target" == "$real_root/"* ]] && { [ "$EUID" -eq 0 ] || { [ ! -w "$real_root" ] && [ ! -w "$real_target" ] && [ ! -w "$(dirname "$real_target")" ]; }; }; then',
     '          exec "$REAL_BUN" "$@"',
     "        fi",
     "      fi",
@@ -1686,7 +1687,7 @@ export function buildToolPolicyBinDirs(
       '  [[ "$cmd0" =~ ^[A-Za-z0-9._/~+-]+$ ]] || { echo "E_TOOL_POLICY: invalid command word $cmd0" >&2; exit 2; }',
       "else",
       '  [[ "$cmd0" =~ ^[A-Za-z0-9._/+-]+$ ]] || { echo "E_TOOL_POLICY: invalid command word $cmd0" >&2; exit 2; }',
-      "  _gstack_re='(^|/)(\.(claude|codex)/skills/gstack/|\.local/share/gstack/|gstack-[a-z0-9_-]+)'",
+      "  _gstack_re='(^|/)(\\.(claude|codex)/skills/gstack/|\\.local/share/gstack/|gstack-[a-z0-9_-]+)'",
       '  for _w in "${words[@]}"; do',
       '    if [[ "$_w" =~ $_gstack_re ]]; then',
       '      echo "E_TOOL_POLICY: gstack helper blocked under non-gstack arm" >&2',
@@ -1778,7 +1779,7 @@ export function buildToolPolicyBinDirs(
       '        *) target="$a"; break ;;',
       "      esac",
       "    done",
-      '    _bun_re="^${AGENT_HOME}/(\.(claude|codex)/skills|\.local/share)/gstack/[A-Za-z0-9._/@:+-]+$"',
+      '    _bun_re="^${AGENT_HOME}/(\\.(claude|codex)/skills|\\.local/share)/gstack/[A-Za-z0-9._/@:+-]+$"',
       '    if [ -n "$target" ] && [[ "$target" != *".."* ]] && [[ "$target" =~ $_bun_re ]]; then',
       "      exit 0",
       "    fi",
@@ -1787,7 +1788,7 @@ export function buildToolPolicyBinDirs(
       "  *)",
       '    if [ "$ALLOW_GSTACK" = "1" ]; then',
       '      _gs_short_re="^gstack-[a-z0-9-]+$"',
-      '      _gs_path_re="^(${AGENT_HOME}|~)/(\.(claude|codex)/skills|\.local/share)/gstack/bin/gstack-[a-z0-9-]+$"',
+      '      _gs_path_re="^(${AGENT_HOME}|~)/(\\.(claude|codex)/skills|\\.local/share)/gstack/bin/gstack-[a-z0-9-]+$"',
       '      if [[ "$cmd0" =~ $_gs_short_re ]] || [[ "$cmd0" =~ $_gs_path_re ]]; then',
       "        exit 0",
       "      fi",
@@ -2185,9 +2186,39 @@ export function auditSessionDirectory(
     }
   }
 
-  const POLICY_BLOCKED_RE = /E_TOOL_POLICY|not available in this session|is not allowed|permission denied|PreToolUse:.*hook|blocked by (?:hook|policy)/i;
+  const POLICY_BLOCKED_RE =
+    /E_TOOL_POLICY|not available in this session|No such tool available|permission to use .{0,120}(?:denied|not granted)|requested permissions to use|haven't granted it|PreToolUse:.*hook|blocked by (?:hook|policy)/i;
   const HARNESS_OR_NOT_FOUND_RE =
-    /(?:E_TOOL_POLICY|not available in this session|is not allowed|permission to use .* denied|PreToolUse:.*hook|blocked by (?:hook|policy)|command not found|:\s*not found\b|cannot execute binary file|cannot execute:\s*permission denied)/i;
+    /(?:E_TOOL_POLICY|not available in this session|No such tool available|permission to use .{0,120}(?:denied|not granted)|requested permissions to use|haven't granted it|PreToolUse:.*hook|blocked by (?:hook|policy)|command not found|:\s*not found\b|cannot execute binary file|cannot execute:\s*permission denied)/i;
+  const CLAUDE_READONLY_TOOLS = new Set(["Read", "Grep", "Glob", "Skill", "LS"]);
+  const isWriteToolName = (name: string): boolean => /^(?:Write|Edit|MultiEdit|NotebookEdit|apply_patch|FileChange)$/.test(name);
+  const CODEX_SHELL_TOOLS = new Set(["exec_command", "shell", "local_shell", "container.exec", "CommandExecution"]);
+  const CLAUDE_NO_EFFECT_TOOLS = new Set(["TodoWrite", "ToolSearch", "BashOutput", "KillShell", "KillBash", "ExitPlanMode"]);
+  const CODEX_NO_EFFECT_TOOLS = new Set([
+    "exec", "update_plan", "view_image", "request_user_input", "request_user_input_async",
+    "wait_agent", "send_input", "close_agent", "resume_agent", "list_agents", "send_message", "followup_task", "interrupt_agent",
+  ]);
+  const writeStdinChars = (rawArgs: string): string => {
+    try {
+      const parsed = JSON.parse(rawArgs) as { chars?: unknown };
+      return typeof parsed?.chars === "string" ? parsed.chars : "";
+    } catch {
+      return "";
+    }
+  };
+  type ToolClass = { kind: "readonly" | "shell" | "write" | "no_effect" | "unknown"; cmd: string };
+  const classifyTool = (name: string, cmd: string, rawArgs: string): ToolClass => {
+    if (isSubagentToolName(name)) return { kind: "no_effect", cmd };
+    if (isWriteToolName(name)) return { kind: "write", cmd };
+    if (CLAUDE_READONLY_TOOLS.has(name)) return { kind: "readonly", cmd };
+    if (name === "Bash" || CODEX_SHELL_TOOLS.has(name)) return { kind: "shell", cmd };
+    if (name === "write_stdin") {
+      const chars = writeStdinChars(rawArgs).trim();
+      return chars ? { kind: "shell", cmd: chars } : { kind: "no_effect", cmd };
+    }
+    if (CLAUDE_NO_EFFECT_TOOLS.has(name) || CODEX_NO_EFFECT_TOOLS.has(name)) return { kind: "no_effect", cmd };
+    return { kind: "unknown", cmd };
+  };
   const extractExitCodeFromToolResult = (txt: string): number | null => {
     const m = /(?:^|\n)\s*(?:Exit code|Command exited with (?:non-zero )?(?:status )?code|Process exited with code)[:\s]+(\d+)\b/i.exec(txt);
     if (!m) return null;
@@ -2358,6 +2389,7 @@ export function auditSessionDirectory(
     const rolloutOutputById = new Map<string, string>();
     const rawFnCalls: Array<{ callId: string; name: string; rawArgs: string; cmd: string }> = [];
     const cmdExecById = new Map<string, { callId: string; cmd: string; exitCode: number | null; outText: string }>();
+    const fileChangeById = new Map<string, string>();
     for (const rf of walked.files) {
       for (const line of readFileSync(rf, "utf8").split("\n")) {
         if (!line.trim()) continue;
@@ -2369,8 +2401,17 @@ export function auditSessionDirectory(
           continue;
         }
         const payload = rec.payload as Record<string, unknown> | undefined;
-        if (rec.type === "response_item" && payload?.type === "function_call") {
-          const name = typeof payload.name === "string" ? payload.name : "exec";
+        if (rec.type === "response_item" && payload?.type === "custom_tool_call") {
+          const name = typeof payload.name === "string" ? payload.name : "unknown";
+          const rawArgs = typeof payload.input === "string" ? payload.input : JSON.stringify(payload.input ?? "");
+          const callId = typeof payload.call_id === "string" ? payload.call_id : "";
+          rawFnCalls.push({ callId, name, rawArgs, cmd: rawArgs });
+        } else if (rec.type === "response_item" && payload?.type === "custom_tool_call_output") {
+          const callId = typeof payload.call_id === "string" ? payload.call_id : "";
+          const outStr = typeof payload.output === "string" ? payload.output : JSON.stringify(payload.output ?? "");
+          if (callId) rolloutOutputById.set(callId, outStr);
+        } else if (rec.type === "response_item" && payload?.type === "function_call") {
+          const name = typeof payload.name === "string" ? payload.name : "unknown";
           const rawArgs = typeof payload.arguments === "string" ? payload.arguments : JSON.stringify(payload.arguments ?? "");
           const callId = typeof payload.call_id === "string" ? payload.call_id : "";
           rawFnCalls.push({ callId, name, rawArgs, cmd: extractCommandFromRolloutArgs(rawArgs) });
@@ -2380,7 +2421,11 @@ export function auditSessionDirectory(
           if (callId) rolloutOutputById.set(callId, outStr);
         } else if (rec.type === "event_msg" && payload?.type === "item_completed") {
           const it = payload.item as Record<string, unknown> | undefined;
-          if (it && it.type === "CommandExecution") {
+          if (it && it.type === "FileChange") {
+            const itemId = typeof it.id === "string" ? it.id : "";
+            const key = itemId || ("filechange_" + String(fileChangeById.size));
+            fileChangeById.set(key, JSON.stringify(it.changes ?? ""));
+          } else if (it && it.type === "CommandExecution") {
             const itemId = typeof it.id === "string" ? it.id : "";
             const rawCommand = it.command;
             const cmdStr =
@@ -2421,6 +2466,10 @@ export function auditSessionDirectory(
         exitCode: ce.exitCode,
         outText: ce.outText,
       });
+    }
+    for (const [id, changes] of fileChangeById.entries()) {
+      if (seenRolloutIds.has(id)) continue;
+      codexRolloutEvents.push({ callId: id, name: "FileChange", cmd: changes, rawArgs: changes, exitCode: null, outText: "" });
     }
   }
 
@@ -2486,8 +2535,9 @@ export function auditSessionDirectory(
           const parsedOutEc =
             joinedOut?.exitCode ?? (hasFailureSignal ? extractExitCodeFromToolResult(outText) : null);
           const callFailed = hasFailureSignal || (parsedOutEc !== null && parsedOutEc !== 0);
-          const isNativeReadonly = toolName === "Read" || toolName === "Grep" || toolName === "Glob" || toolName === "Skill";
-          const isVerifCmd = !isNativeReadonly && isVerificationShellCommand(cmd, armId === "full-gstack");
+          const cls = classifyTool(toolName, cmd, typeof c.input === "string" ? c.input : JSON.stringify(c.input ?? c.args ?? ""));
+          const isNativeReadonly = cls.kind === "readonly";
+          const isVerifCmd = cls.kind === "shell" && isVerificationShellCommand(cls.cmd, armId === "full-gstack");
           const isNotFoundOrBlockedExit =
             callFailed &&
             (parsedOutEc === 126 ||
@@ -2504,6 +2554,11 @@ export function auditSessionDirectory(
           }
           bumpTool(toolName);
           if (!allowSubagents && isSubagentToolName(toolName)) {
+            policyViolationCalls++;
+            continue;
+          }
+          if (cls.kind === "write" || cls.kind === "unknown") {
+            if (host === "codex" && cls.kind === "unknown") corrupt.push("calls.json: unknown tool " + JSON.stringify(toolName));
             policyViolationCalls++;
             continue;
           }
@@ -2537,7 +2592,8 @@ export function auditSessionDirectory(
       const isError = joinedOut?.isError === true || /E_TOOL_POLICY/.test(resultStr);
       const parsedEc =
         joinedOut?.exitCode ?? (isError ? extractExitCodeFromToolResult(resultStr) : null);
-      const isVerifCmd = info.name === "Bash" && isVerificationShellCommand(info.cmd, armId === "full-gstack");
+      const cls = classifyTool(info.name, info.cmd, info.inputStr);
+      const isVerifCmd = cls.kind === "shell" && isVerificationShellCommand(cls.cmd, armId === "full-gstack");
       if (isError && (POLICY_BLOCKED_RE.test(resultStr) || parsedEc === 126)) {
         blockedToolCalls++;
         continue;
@@ -2555,12 +2611,16 @@ export function auditSessionDirectory(
         policyViolationCalls++;
         continue;
       }
+      if (cls.kind === "write" || cls.kind === "unknown") {
+        policyViolationCalls++;
+        continue;
+      }
       if (!isError && info.name === "Read" && GSTACK_PATH_RE.test(info.inputStr)) gstackFileReads++;
       if (!isError && info.name === "Bash" && GSTACK_HELPER_RE.test(info.inputStr)) gstackHelperInvocations++;
-      if (info.name === "Read" || info.name === "Grep" || info.name === "Glob" || info.name === "Skill") {
+      if (cls.kind === "readonly") {
         readonlyToolCalls++;
         if (!isError && info.name === "Skill" && /review/i.test(info.inputStr)) gstackFileReads++;
-      } else if (info.name === "Bash") {
+      } else if (cls.kind === "shell") {
         if (isVerifCmd) {
           verificationToolCalls++;
           if (isReadonlyPolicy) policyViolationCalls++;
@@ -2576,11 +2636,12 @@ export function auditSessionDirectory(
   // Audit full untruncated Codex rollouts (root + child threads + CommandExecution items) whenever rollout files hold events.
   if (useCodexRolloutAsPrimary) {
     for (const rc of codexRolloutEvents) {
-      const cmd = unwrapCodexShellLauncher(rc.cmd);
+      const isSubagent = isSubagentToolName(rc.name);
+      const cls = classifyTool(rc.name, rc.cmd, rc.rawArgs);
+      const cmd = unwrapCodexShellLauncher(cls.cmd);
       const outEc = rc.exitCode;
       const callFailed = (outEc !== null && outEc !== 0) || /E_TOOL_POLICY/.test(rc.outText);
-      const isSubagent = isSubagentToolName(rc.name);
-      const isVerifCmd = !isSubagent && isVerificationShellCommand(cmd, armId === "full-gstack");
+      const isVerifCmd = !isSubagent && cls.kind === "shell" && isVerificationShellCommand(cmd, armId === "full-gstack");
       const blockedOut =
         callFailed &&
         (outEc === 126 ||
@@ -2597,6 +2658,11 @@ export function auditSessionDirectory(
       }
       bumpTool(rc.name);
       if (!allowSubagents && isSubagent) {
+        policyViolationCalls++;
+        continue;
+      }
+      if (cls.kind === "write" || cls.kind === "unknown") {
+        if (cls.kind === "unknown") corrupt.push("rollout: unknown tool " + JSON.stringify(rc.name));
         policyViolationCalls++;
         continue;
       }
@@ -3646,13 +3712,6 @@ export async function runMeteredThreeProviderPreflight(opts: {
     if (activeProbeContainer) {
       try { spawnSync(docker, ["rm", "-f", activeProbeContainer], { encoding: "utf8", timeout: 5_000 }); } catch {}
     }
-    try { proxy?.stop(); } catch {}
-    if (stageLease && !stageClosed) {
-      try { ledger.stageClose(stageLease.lease_id); stageClosed = true; } catch {}
-    }
-    if (net) {
-      try { removeTrialNetwork(net, docker); net = null; } catch {}
-    }
     process.exitCode = sig === "SIGINT" ? 130 : 143;
   };
   process.on("SIGINT", onSignal);
@@ -3687,6 +3746,10 @@ export async function runMeteredThreeProviderPreflight(opts: {
     const ctrl = new ProxyControl(proxy.socket, mgmtToken);
 
     for (const slot of SUBJECT_MODEL_SLOTS) {
+      if (interrupted) {
+        errors.push("interrupted before probe " + slot);
+        break;
+      }
       const spec = SUBJECT_MODEL_SPECS[slot];
       const provider = spec.route_policy.provider;
       const modelSlug = slotModelSlug(slot);
@@ -4244,13 +4307,6 @@ export async function runCompilerMatrixStage0(
       try { s.stop(); } catch {}
     }
     activeSessions.clear();
-    try { proxy?.stop(); } catch {}
-    if (stageLease && !stageClosed) {
-      try { ledger.stageClose(stageLease.lease_id); stageClosed = true; } catch {}
-    }
-    if (net) {
-      try { removeTrialNetwork(net, docker); net = null; } catch {}
-    }
     process.exitCode = sig === "SIGINT" ? 130 : 143;
   };
   process.on("SIGINT", onStageSignal);
@@ -4296,6 +4352,15 @@ export async function runCompilerMatrixStage0(
           throw new Error("E_SANDBOX_VIOLATION: repo_subdir escapes reposRoot: " + item.unit.repo_subdir);
         }
         if (!existsSync(srcRepo)) throw new Error("E_COHORT_SCHEMA: missing prepared repo " + srcRepo);
+        const realReposRoot = realpathSync(absReposRoot);
+        const realSrcRepo = realpathSync(srcRepo);
+        if (realSrcRepo !== realReposRoot && !realSrcRepo.startsWith(realReposRoot + "/")) {
+          throw new Error("E_SANDBOX_VIOLATION: repo_subdir resolves outside reposRoot: " + item.unit.repo_subdir);
+        }
+        const escapingLinks = findEscapingSymlinks(srcRepo);
+        if (escapingLinks.length > 0) {
+          throw new Error("E_SANDBOX_VIOLATION: source repo has symlinks that escape it: " + escapingLinks.slice(0, 5).join(", "));
+        }
         const preSafety = inspectDotGitSafety(srcRepo);
         if (!preSafety.ok) throw new Error("E_SANDBOX_VIOLATION: source repo .git unsafe: " + preSafety.problems.join("; "));
         const preAudit = auditSandboxRepo(srcRepo, { cutoffIso: item.unit.head_timestamp_utc });
@@ -4777,6 +4842,26 @@ export function sealCustodyBundle(bundleDir: string): CustodySealResult {
 }
 
 /** Verifies every entry in a sealed custody bundle SHA256SUMS manifest and rejects traversal, symlinks, or extra files. */
+/** Symlinks under root (relative paths) whose target is absolute or resolves outside root. */
+export function findEscapingSymlinks(root: string): string[] {
+  const absRoot = resolve(root);
+  const out: string[] = [];
+  const walk = (dir: string): void => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, e.name);
+      if (e.isSymbolicLink()) {
+        const target = readlinkSync(full);
+        const resolved = resolve(dir, target);
+        if (isAbsolute(target) || (resolved !== absRoot && !resolved.startsWith(absRoot + "/"))) out.push(relative(absRoot, full));
+      } else if (e.isDirectory()) {
+        walk(full);
+      }
+    }
+  };
+  walk(absRoot);
+  return out.sort();
+}
+
 export function verifyCustodyBundle(bundleDir: string): { ok: boolean; checked: number; mismatches: string[] } {
   const absDir = resolve(bundleDir);
   const shaPath = join(absDir, "SHA256SUMS");
@@ -4806,6 +4891,14 @@ export function verifyCustodyBundle(bundleDir: string): { ok: boolean; checked: 
       continue;
     }
     listed.add(canonicalRel);
+    const parts = canonicalRel.split("/");
+    let viaLink = "";
+    for (let i = 1; i < parts.length; i++) {
+      const prefix = join(absDir, ...parts.slice(0, i));
+      const pst = lstatSync(prefix, { throwIfNoEntry: false });
+      if (pst?.isSymbolicLink()) { viaLink = parts.slice(0, i).join("/"); break; }
+    }
+    if (viaLink) { mismatches.push("path traverses symlinked directory: " + relEntry); continue; }
     if (!existsSync(full)) { mismatches.push("missing file: " + relEntry); continue; }
     const st = lstatSync(full);
     if (st.isSymbolicLink() || !st.isFile()) {
