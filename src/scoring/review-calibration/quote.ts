@@ -1,11 +1,19 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
-// Exact observational marginal USD quote calculator anchored to src/runner/pricing/prices.ts.
+// Exact observational marginal USD quote calculator anchored to src/runner/pricing/prices.ts
+// and real measured prompt token sizes from isolated candidate manifest commit 8446b70b56be.
 // Contains zero hardcoded per-million-token price literals (passes bun run prices:check).
 
-import { priceAt, type TokenPrices } from "../../runner/pricing/prices.ts";
+import { priceAt, type ChatPrice, type TokenPrices } from "../../runner/pricing/prices.ts";
 import { exactMcNemarMddPp, wilsonCi95 } from "./stats.ts";
 
 export const QUOTE_PRICE_AS_OF_UTC = "2026-12-14T06:00:00Z";
+
+/** Pinned isolated candidate commit and manifest digest whose measured prompt token counts weight this quote. */
+export const CANDIDATE_PROMPT_MANIFEST_PIN = {
+  commit: "8446b70b56bec9af96d615ac587b8ed5b030050a",
+  manifest_sha256: "e2e655f9e69e701a8d5cb73c2869539f089fd9d7ae548057098362b6c029f107",
+  tarball_sha256: "b8e492ecc676d93a93d219d74e2d9506a8bc26fa4932e5ab3d329c8411448ff3",
+} as const;
 
 export type QuoteModelKey =
   | "openai:gpt-6.3-astra"
@@ -13,6 +21,10 @@ export type QuoteModelKey =
   | "openrouter:google/gemini-4-neon-20261118";
 
 export interface TokenVolume {
+  /** Measured candidate prompt token size (0 for fixed API probes). */
+  prompt_tokens?: number;
+  /** Optional peak single-turn input tokens; triggers long-context pricing tier when above row.long.above_input_tokens. */
+  peak_turn_input_tokens?: number;
   uncached_input: number;
   cache_read: number;
   cache_write: number;
@@ -21,6 +33,7 @@ export interface TokenVolume {
 
 export interface ArmUnitSpec {
   id: string;
+  candidate_variant_id: string | null;
   label: string;
   model: QuoteModelKey;
   tokens: TokenVolume;
@@ -34,140 +47,166 @@ export interface ArmUnitSpec {
 }
 
 /**
- * Per-PR token volumes calibrated to prior 9-PR held-out settled sessions:
- * - openai:gpt-6.3-astra current-full reproduces $1.880/PR (95% cache hit rate).
- * - anthropic:claude-opus-5-5 discovery+adjudication reproduces ~$0.596/PR (~$0.56 full single-pass).
- * - google/gemini-4-neon-20261118 routed via OpenRouter ZDR (google-vertex/global).
+ * Per-PR token volumes weighted by measured candidate prompt sizes (commit 8446b70b56be:
+ * v0-bare 387, v1-tiny-evidence 539, v2-current-full 40911, v3a 38569, v3b 28012, v3c 28223,
+ * v3d 30003, v3-stripped-all 1861, v4-single-pass-calibrated 2399, v5-two-stage 1454) and
+ * anchored to prior 9-PR held-out settled sessions ($1.88/PR on current-full Astra, ~$0.56/PR Opus).
  */
 export const ARM_TOKEN_PROFILES: Readonly<Record<string, ArmUnitSpec>> = {
   preflight_probe_astra: {
     id: "preflight_probe_astra",
+    candidate_variant_id: null,
     label: "1-call OpenAI Astra API preflight probe",
     model: "openai:gpt-6.3-astra",
-    tokens: { uncached_input: 200, cache_read: 0, cache_write: 0, output_tokens: 120 },
+    tokens: { prompt_tokens: 0, uncached_input: 200, cache_read: 0, cache_write: 0, output_tokens: 120 },
   },
   preflight_probe_opus: {
     id: "preflight_probe_opus",
+    candidate_variant_id: null,
     label: "1-call Anthropic Opus 5.5 API preflight probe",
     model: "anthropic:claude-opus-5-5",
-    tokens: { uncached_input: 200, cache_read: 0, cache_write: 0, output_tokens: 120 },
+    tokens: { prompt_tokens: 0, uncached_input: 200, cache_read: 0, cache_write: 0, output_tokens: 120 },
   },
   preflight_probe_neon: {
     id: "preflight_probe_neon",
+    candidate_variant_id: null,
     label: "1-call OpenRouter ZDR Neon API preflight probe",
     model: "openrouter:google/gemini-4-neon-20261118",
-    tokens: { uncached_input: 200, cache_read: 0, cache_write: 0, output_tokens: 120 },
+    tokens: { prompt_tokens: 0, uncached_input: 200, cache_read: 0, cache_write: 0, output_tokens: 120 },
   },
   bare: {
     id: "bare",
-    label: "Plain no-gstack Astra 6.3 baseline",
+    candidate_variant_id: "v0-bare",
+    label: "V0 bare plain no-gstack Astra 6.3 (387 prompt tok)",
     model: "openai:gpt-6.3-astra",
-    tokens: { uncached_input: 20000, cache_read: 180000, cache_write: 18000, output_tokens: 12000 },
+    tokens: { prompt_tokens: 387, uncached_input: 18000, cache_read: 120000, cache_write: 10000, output_tokens: 11500 },
   },
   "tiny-evidence-only": {
     id: "tiny-evidence-only",
-    label: "Minimal single-pass evidence-only Astra 6.3",
+    candidate_variant_id: "v1-tiny-evidence",
+    label: "V1 tiny evidence-only single-pass Astra 6.3 (539 prompt tok)",
     model: "openai:gpt-6.3-astra",
-    tokens: { uncached_input: 22000, cache_read: 200000, cache_write: 20000, output_tokens: 13500 },
+    tokens: { prompt_tokens: 539, uncached_input: 19000, cache_read: 130000, cache_write: 11000, output_tokens: 12500 },
   },
   "current-full": {
     id: "current-full",
-    label: "Current v1.111.1.0 full /review Astra 6.3",
+    candidate_variant_id: "v2-current-full",
+    label: "V2 current full /review Astra 6.3 (40,911 prompt tok)",
     model: "openai:gpt-6.3-astra",
-    tokens: { uncached_input: 35000, cache_read: 450000, cache_write: 40000, output_tokens: 25500 },
+    tokens: { prompt_tokens: 40911, uncached_input: 35000, cache_read: 450000, cache_write: 40000, output_tokens: 25500 },
   },
   "strip-severity": {
     id: "strip-severity",
-    label: "Whole-bundle strip: remove severity language",
+    candidate_variant_id: "v3a-no-severity-escalation",
+    label: "V3a strip severity language Astra 6.3 (38,569 prompt tok)",
     model: "openai:gpt-6.3-astra",
-    tokens: { uncached_input: 32000, cache_read: 400000, cache_write: 36000, output_tokens: 21000 },
+    tokens: { prompt_tokens: 38569, uncached_input: 33000, cache_read: 425000, cache_write: 38500, output_tokens: 22000 },
   },
   "strip-checklists": {
     id: "strip-checklists",
-    label: "Whole-bundle strip: remove mandatory checklists",
+    candidate_variant_id: "v3b-no-checklists",
+    label: "V3b strip mandatory checklists Astra 6.3 (28,012 prompt tok)",
     model: "openai:gpt-6.3-astra",
-    tokens: { uncached_input: 25000, cache_read: 280000, cache_write: 24000, output_tokens: 17000 },
+    tokens: { prompt_tokens: 28012, uncached_input: 27000, cache_read: 320000, cache_write: 28000, output_tokens: 18000 },
   },
   "strip-extra-reviewers": {
     id: "strip-extra-reviewers",
-    label: "Whole-bundle strip: remove extra reviewers",
+    candidate_variant_id: "v3c-no-extra-reviewers",
+    label: "V3c strip extra reviewers Astra 6.3 (28,223 prompt tok)",
     model: "openai:gpt-6.3-astra",
-    tokens: { uncached_input: 26000, cache_read: 300000, cache_write: 26000, output_tokens: 16000 },
+    tokens: { prompt_tokens: 28223, uncached_input: 27000, cache_read: 310000, cache_write: 28000, output_tokens: 16500 },
   },
   "strip-repeat-passes": {
     id: "strip-repeat-passes",
-    label: "Whole-bundle strip: remove repeated passes",
+    candidate_variant_id: "v3d-no-repeated-passes",
+    label: "V3d strip repeated passes Astra 6.3 (30,003 prompt tok)",
     model: "openai:gpt-6.3-astra",
-    tokens: { uncached_input: 28000, cache_read: 310000, cache_write: 28000, output_tokens: 17500 },
+    tokens: { prompt_tokens: 30003, uncached_input: 28000, cache_read: 330000, cache_write: 30000, output_tokens: 17500 },
   },
   "strip-all-four": {
     id: "strip-all-four",
-    label: "Subtract all four bundles (safety floor intact)",
+    candidate_variant_id: "v3-stripped-all",
+    label: "V3 stripped all four bundles Astra 6.3 (1,861 prompt tok)",
     model: "openai:gpt-6.3-astra",
-    tokens: { uncached_input: 21000, cache_read: 190000, cache_write: 19000, output_tokens: 12500 },
+    tokens: { prompt_tokens: 1861, uncached_input: 19500, cache_read: 150000, cache_write: 13000, output_tokens: 12500 },
+  },
+  "v4-single-pass-calibrated": {
+    id: "v4-single-pass-calibrated",
+    candidate_variant_id: "v4-single-pass-calibrated",
+    label: "V4 calibrated single-pass Astra 6.3 (2,399 prompt tok)",
+    model: "openai:gpt-6.3-astra",
+    tokens: { prompt_tokens: 2399, uncached_input: 21000, cache_read: 165000, cache_write: 15000, output_tokens: 14000 },
   },
   "rebuilt-single-pass": {
     id: "rebuilt-single-pass",
-    label: "Add-back winner (demonstrated wins only)",
+    candidate_variant_id: "v3-custom",
+    label: "V3-custom add-back single-pass winner (demonstrated wins only)",
     model: "openai:gpt-6.3-astra",
-    tokens: { uncached_input: 25000, cache_read: 260000, cache_write: 24000, output_tokens: 16000 },
+    tokens: { prompt_tokens: 3000, uncached_input: 22000, cache_read: 180000, cache_write: 16000, output_tokens: 14500 },
   },
   "astra-discovery-shared": {
     id: "astra-discovery-shared",
-    label: "Stage 1 Astra 6.3 Discovery (generated ONCE per PR, blinded and reused)",
+    candidate_variant_id: "v5-two-stage:stage1",
+    label: "V5 Stage 1 Astra 6.3 Discovery (generated ONCE per PR, blinded and reused)",
     model: "openai:gpt-6.3-astra",
-    tokens: { uncached_input: 24000, cache_read: 240000, cache_write: 22000, output_tokens: 14500 },
+    tokens: { prompt_tokens: 727, uncached_input: 21000, cache_read: 170000, cache_write: 15000, output_tokens: 13500 },
   },
   "astra-to-astra-adj": {
     id: "astra-to-astra-adj",
-    label: "Stage 2 Adjudication: calibrated Astra 6.3 on shared blinded packet",
+    candidate_variant_id: "v5-two-stage:stage2-astra",
+    label: "V5 Stage 2 Adjudication: calibrated Astra 6.3 on shared blinded packet",
     model: "openai:gpt-6.3-astra",
-    tokens: { uncached_input: 18000, cache_read: 0, cache_write: 0, output_tokens: 4500 },
+    tokens: { prompt_tokens: 727, uncached_input: 18000, cache_read: 0, cache_write: 0, output_tokens: 4500 },
     reuses_shared_discovery: "astra_discovery",
   },
   "astra-to-opus-adj": {
     id: "astra-to-opus-adj",
-    label: "Stage 2 Adjudication: Opus 5.5 on shared blinded packet",
+    candidate_variant_id: "v5-two-stage:stage2-opus",
+    label: "V5 Stage 2 Adjudication: Opus 5.5 on shared blinded packet",
     model: "anthropic:claude-opus-5-5",
-    tokens: { uncached_input: 18000, cache_read: 0, cache_write: 0, output_tokens: 4500 },
+    tokens: { prompt_tokens: 727, uncached_input: 18000, cache_read: 0, cache_write: 0, output_tokens: 4500 },
     reuses_shared_discovery: "astra_discovery",
   },
   "astra-to-neon-adj": {
     id: "astra-to-neon-adj",
-    label: "Stage 2 Adjudication: Neon OpenRouter ZDR on shared blinded packet",
+    candidate_variant_id: "v5-two-stage:stage2-neon",
+    label: "V5 Stage 2 Adjudication: Neon OpenRouter ZDR on shared blinded packet",
     model: "openrouter:google/gemini-4-neon-20261118",
-    tokens: { uncached_input: 18000, cache_read: 0, cache_write: 0, output_tokens: 4500 },
+    tokens: { prompt_tokens: 727, uncached_input: 18000, cache_read: 0, cache_write: 0, output_tokens: 4500 },
     reuses_shared_discovery: "astra_discovery",
   },
   "opus-to-opus": {
     id: "opus-to-opus",
-    label: "Two-stage Opus 5.5 Discovery -> Opus 5.5 Adjudication",
+    candidate_variant_id: "v5-two-stage:opus-to-opus",
+    label: "V5 Two-stage Opus 5.5 Discovery -> Opus 5.5 Adjudication",
     model: "anthropic:claude-opus-5-5",
-    tokens: { uncached_input: 20000, cache_read: 220000, cache_write: 22000, output_tokens: 10000 },
+    tokens: { prompt_tokens: 727, uncached_input: 18000, cache_read: 160000, cache_write: 15000, output_tokens: 9500 },
     stage2: {
       model: "anthropic:claude-opus-5-5",
-      tokens: { uncached_input: 18000, cache_read: 0, cache_write: 0, output_tokens: 4500 },
+      tokens: { prompt_tokens: 727, uncached_input: 18000, cache_read: 0, cache_write: 0, output_tokens: 4500 },
     },
   },
   "neon-to-neon": {
     id: "neon-to-neon",
-    label: "Two-stage Neon ZDR Discovery -> Neon ZDR Adjudication",
+    candidate_variant_id: "v5-two-stage:neon-to-neon",
+    label: "V5 Two-stage Neon ZDR Discovery -> Neon ZDR Adjudication",
     model: "openrouter:google/gemini-4-neon-20261118",
-    tokens: { uncached_input: 24000, cache_read: 240000, cache_write: 22000, output_tokens: 14500 },
+    tokens: { prompt_tokens: 727, uncached_input: 21000, cache_read: 170000, cache_write: 15000, output_tokens: 13500 },
     stage2: {
       model: "openrouter:google/gemini-4-neon-20261118",
-      tokens: { uncached_input: 18000, cache_read: 0, cache_write: 0, output_tokens: 4500 },
+      tokens: { prompt_tokens: 727, uncached_input: 18000, cache_read: 0, cache_write: 0, output_tokens: 4500 },
     },
   },
   "neon-current-full": {
     id: "neon-current-full",
-    label: "Current Neon ZDR full /review control",
+    candidate_variant_id: "v2-current-full:neon",
+    label: "Current Neon ZDR full /review control (40,911 prompt tok)",
     model: "openrouter:google/gemini-4-neon-20261118",
-    tokens: { uncached_input: 35000, cache_read: 450000, cache_write: 40000, output_tokens: 25500 },
+    tokens: { prompt_tokens: 40911, uncached_input: 35000, cache_read: 450000, cache_write: 40000, output_tokens: 25500 },
   },
 };
 
-export function resolveModelPricing(model: QuoteModelKey, asOfUtc = QUOTE_PRICE_AS_OF_UTC): TokenPrices {
+export function resolveModelPricing(model: QuoteModelKey, asOfUtc = QUOTE_PRICE_AS_OF_UTC): ChatPrice {
   const row = priceAt(model, asOfUtc, "standard");
   if (!row) throw new Error("E_MISSING_PRICE: model not found in src/runner/pricing/prices.ts: " + model);
   return row;
@@ -179,13 +218,18 @@ export function priceTokensUsd(
   asOfUtc = QUOTE_PRICE_AS_OF_UTC,
 ): number {
   const row = resolveModelPricing(model, asOfUtc);
-  const cacheRead = row.cache_read ?? row.input;
-  const cacheWrite = row.cache_write ?? row.input;
+  const useLong =
+    row.long !== undefined &&
+    tokens.peak_turn_input_tokens !== undefined &&
+    tokens.peak_turn_input_tokens > row.long.above_input_tokens;
+  const active: TokenPrices = useLong ? row.long! : row;
+  const cacheRead = active.cache_read ?? active.input;
+  const cacheWrite = active.cache_write ?? active.input;
   return (
-    (tokens.uncached_input * row.input +
+    (tokens.uncached_input * active.input +
       tokens.cache_read * cacheRead +
       tokens.cache_write * cacheWrite +
-      tokens.output_tokens * row.output) /
+      tokens.output_tokens * active.output) /
     1_000_000
   );
 }
@@ -198,6 +242,7 @@ export function armPerUnitUsd(spec: ArmUnitSpec, asOfUtc = QUOTE_PRICE_AS_OF_UTC
 
 export interface WaveLineItem {
   id: string;
+  candidate_variant_id: string | null;
   label: string;
   model: string;
   units: number;
@@ -221,6 +266,7 @@ export interface WaveQuote {
 
 export interface FullMarginalQuote {
   price_table_as_of_utc: string;
+  candidate_manifest_pin: typeof CANDIDATE_PROMPT_MANIFEST_PIN;
   ubicloud_vm_usd: 0;
   llm_eval_judge_usd: 0;
   waves: {
@@ -271,6 +317,7 @@ function buildWaveQuote(
     expected += sub;
     items.push({
       id: spec.id,
+      candidate_variant_id: spec.candidate_variant_id,
       label: spec.label,
       model: spec.stage2 ? spec.model + " -> " + spec.stage2.model : spec.model,
       units: e.units,
@@ -299,7 +346,8 @@ function buildWaveQuote(
 
 /**
  * Computes the complete itemized observational marginal USD quote across Stage-0 (<$25),
- * disjoint calibration ablation (N=18), and fresh unseen confirmation (N=36).
+ * disjoint calibration ablation (N=18), and fresh unseen confirmation (N=36), weighted by
+ * real measured candidate prompt sizes from manifest commit 8446b70b56be.
  */
 export function computeMarginalUsdQuote(asOfUtc = QUOTE_PRICE_AS_OF_UTC): FullMarginalQuote {
   const stage0 = buildWaveQuote(
@@ -322,13 +370,13 @@ export function computeMarginalUsdQuote(asOfUtc = QUOTE_PRICE_AS_OF_UTC): FullMa
       { spec_id: "opus-to-opus", units: 3 },
       { spec_id: "neon-to-neon", units: 3 },
     ],
-    1.1,
+    1.2,
     asOfUtc,
   );
 
   const calibration = buildWaveQuote(
     "calibration_ablation",
-    "Wave 1: Disjoint Calibration Ablation (Subtract-First + Two-Stage Matrix)",
+    "Wave 1: Disjoint Calibration Ablation (Subtract-First + V4 + Two-Stage Matrix)",
     18,
     { clean_pr: 6, large_diff: 6, serious_defect: 6 },
     [
@@ -340,6 +388,7 @@ export function computeMarginalUsdQuote(asOfUtc = QUOTE_PRICE_AS_OF_UTC): FullMa
       { spec_id: "strip-extra-reviewers", units: 18 },
       { spec_id: "strip-repeat-passes", units: 18 },
       { spec_id: "strip-all-four", units: 18 },
+      { spec_id: "v4-single-pass-calibrated", units: 18 },
       { spec_id: "rebuilt-single-pass", units: 18 },
       { spec_id: "astra-discovery-shared", units: 18 },
       { spec_id: "astra-to-astra-adj", units: 18 },
@@ -362,6 +411,7 @@ export function computeMarginalUsdQuote(asOfUtc = QUOTE_PRICE_AS_OF_UTC): FullMa
       { spec_id: "bare", units: 36 },
       { spec_id: "tiny-evidence-only", units: 36 },
       { spec_id: "current-full", units: 36 },
+      { spec_id: "v4-single-pass-calibrated", units: 36 },
       { spec_id: "rebuilt-single-pass", units: 36 },
       { spec_id: "neon-current-full", units: 36 },
       { spec_id: "astra-discovery-shared", units: 36 },
@@ -389,6 +439,7 @@ export function computeMarginalUsdQuote(asOfUtc = QUOTE_PRICE_AS_OF_UTC): FullMa
 
   return {
     price_table_as_of_utc: asOfUtc,
+    candidate_manifest_pin: CANDIDATE_PROMPT_MANIFEST_PIN,
     ubicloud_vm_usd: 0,
     llm_eval_judge_usd: 0,
     waves: {

@@ -5,6 +5,7 @@ import {
   CONTRACT_SCHEMA_VERSION,
   FROZEN_ADJUDICATION_RUBRIC,
   FROZEN_RUBRIC_SHA256,
+  PINNED_NEON_ZDR_MODEL_ID,
   PRIOR_OPENED_HELDOUT_SHA256,
   REQUIRED_SAFETY_INVARIANTS,
   buildCandidateInterfaceContract,
@@ -30,6 +31,7 @@ describe("review-calibration candidate interface contract", () => {
     expect(rebuilt.scope.zero_family_wide_generalization).toBe(true);
     expect(rebuilt.scope.neon_route_policy.provider).toBe("openrouter");
     expect(rebuilt.scope.neon_route_policy.zdr).toBe(true);
+    expect(rebuilt.scope.neon_route_policy.pinned_model_id).toBe(PINNED_NEON_ZDR_MODEL_ID);
     expect(rebuilt.scope.neon_route_policy.forbid_env_keys).toContain("GEMINI_API_KEY");
     expect(rebuilt.disjoint_cohort_guard.excluded_prior_suite_sha256).toBe(
       PRIOR_OPENED_HELDOUT_SHA256,
@@ -60,7 +62,7 @@ describe("stripDiscoveryProvenance and packet blinding", () => {
     return out;
   };
 
-  test("strips provenance metadata, severity labels, blocking phrases, and normalizes paths", () => {
+  test("strips provenance metadata, unbracketed/multiline severity labels, blocking phrases, and normalizes paths", () => {
     const audit = stripDiscoveryProvenance({
       unit_id: "unit-auth-01",
       diff_digest_sha256: sha256Hex("auth-diff"),
@@ -70,12 +72,12 @@ describe("stripDiscoveryProvenance and packet blinding", () => {
       findings: [
         {
           finding_id: "raw-f1",
-          file: "/work/unit-auth-01/src/auth/verify.ts",
+          file: "/work/unit-auth-01/b/src/auth/verify.ts",
           line: 88,
           end_line: 92,
           observation:
-            "[CRITICAL] (9/10) gpt-6.3-astra on current-full found a merge blocker: token expiry check skipped",
-          evidence_quote: "severity: P0; if (exp === 0) return true;",
+            "[CRITICAL] (9/10) gpt-6.3-astra on current-full via gstack (v3-stripped-all) found a merge blocker\nHIGH: P0 critical bug skipping token expiry",
+          evidence_quote: "severity: P0; if (exp === 0) return true; // openrouter codex",
           hunk_snippet: "+ if (exp === 0) return true; // Pre-Landing Review",
           severity: "CRITICAL",
           confidence: 9,
@@ -99,8 +101,8 @@ describe("stripDiscoveryProvenance and packet blinding", () => {
     const f = audit.packet.findings[0]!;
     expect(f.file).toBe("src/auth/verify.ts");
     expect(f.line).toBe(88);
-    expect(f.observation).not.toMatch(/CRITICAL|9\/10|gpt-6\.3-astra|current-full|merge blocker/i);
-    expect(f.evidence_quote).not.toMatch(/severity:s*P0/i);
+    expect(f.observation).not.toMatch(/CRITICAL|9\/10|gpt-6\.3-astra|current-full|merge blocker|gstack|v3-stripped-all|\bP0\b|^HIGH:/im);
+    expect(f.evidence_quote).not.toMatch(/severity:\s*P0|openrouter|codex/i);
     expect(validatePacketShape(audit.packet).ok).toBe(true);
     expect(detectPacketLeaks(audit.packet)).toEqual([]);
     expect(audit.packet.content_sha256).toBe(
@@ -112,7 +114,7 @@ describe("stripDiscoveryProvenance and packet blinding", () => {
     );
   });
 
-  test("detectPacketLeaks fails closed on tampered hash, model leak, or severity leak", () => {
+  test("detectPacketLeaks fails closed on tampered hash, model leak, or unbracketed severity leak without crashing on non-array findings", () => {
     const audit = stripDiscoveryProvenance({
       unit_id: "unit-02",
       diff_digest_sha256: sha256Hex("diff-02"),
@@ -131,7 +133,7 @@ describe("stripDiscoveryProvenance and packet blinding", () => {
       findings: [
         {
           ...audit.packet.findings[0]!,
-          observation: "claude-opus-5-5 flagged [P0] blocking issue in transaction",
+          observation: "claude-opus-5-5 flagged P0 critical bug\nHIGH: blocker in transaction",
         },
       ],
     };
@@ -140,64 +142,119 @@ describe("stripDiscoveryProvenance and packet blinding", () => {
     expect(hits).toContain("digest:packet_sha256_mismatch");
     expect(hits.some((h) => h.includes("claude-opus-5-5"))).toBe(true);
     expect(hits.some((h) => h.startsWith("severity_leak:"))).toBe(true);
+
+    // Non-array findings should fail closed cleanly without throwing TypeError
+    const malformedHits = detectPacketLeaks({ ...audit.packet, findings: null as unknown as [] });
+    expect(malformedHits).toContain("shape:findings must be an array");
   });
 
-  test("verifyIdenticalDiscoveryPackets accepts identical SHA-256 across 3 judges and rejects mismatch", () => {
+  test("verifyIdenticalDiscoveryPackets accepts identical SHA-256 across 3 judges and rejects mismatch, non-hex digest, missing unit, or content tamper", () => {
+    const diffSha = sha256Hex("diff-u1");
+    const disc = [
+      {
+        item_id: "f-1",
+        file: "src/a.ts",
+        line: 10,
+        end_line: 10,
+        observation: "Null pointer dereference on empty response",
+        evidence_quote: "return res.body.id;",
+        hunk_snippet: null,
+      },
+    ];
+    const cntSha = hashBlindedDiscoveryContent("u1", diffSha, disc);
     const pktSha = sha256Hex("pkt-shared");
-    const cntSha = sha256Hex("cnt-shared");
-    const ok = verifyIdenticalDiscoveryPackets([
-      { arm_id: "astra-to-astra", unit_id: "u1", discovery_packet_sha256: pktSha, discovery_content_sha256: cntSha },
-      { arm_id: "astra-to-opus", unit_id: "u1", discovery_packet_sha256: pktSha, discovery_content_sha256: cntSha },
-      { arm_id: "astra-to-neon", unit_id: "u1", discovery_packet_sha256: pktSha, discovery_content_sha256: cntSha },
-    ]);
+    const ok = verifyIdenticalDiscoveryPackets(
+      [
+        { arm_id: "astra-to-astra", unit_id: "u1", discovery_packet_sha256: pktSha, discovery_content_sha256: cntSha, discovery_findings: disc },
+        { arm_id: "astra-to-opus", unit_id: "u1", discovery_packet_sha256: pktSha, discovery_content_sha256: cntSha, discovery_findings: disc },
+        { arm_id: "astra-to-neon", unit_id: "u1", discovery_packet_sha256: pktSha, discovery_content_sha256: cntSha, discovery_findings: disc },
+      ],
+      { expected_unit_ids: ["u1"], diff_digest_by_unit: new Map([["u1", diffSha]]) },
+    );
     expect(ok.ok).toBe(true);
 
-    const bad = verifyIdenticalDiscoveryPackets([
+    const badHash = verifyIdenticalDiscoveryPackets([
       { arm_id: "astra-to-astra", unit_id: "u1", discovery_packet_sha256: pktSha, discovery_content_sha256: cntSha },
       { arm_id: "astra-to-neon", unit_id: "u1", discovery_packet_sha256: sha256Hex("other"), discovery_content_sha256: cntSha },
     ]);
-    expect(bad.ok).toBe(false);
-    expect(bad.mismatched_units).toEqual(["u1"]);
+    expect(badHash.ok).toBe(false);
+    expect(badHash.mismatched_units).toEqual(["u1"]);
+
+    const badFormat = verifyIdenticalDiscoveryPackets([
+      { arm_id: "astra-to-astra", unit_id: "u1", discovery_packet_sha256: "not-a-sha", discovery_content_sha256: cntSha },
+      { arm_id: "astra-to-neon", unit_id: "u1", discovery_packet_sha256: "not-a-sha", discovery_content_sha256: cntSha },
+    ]);
+    expect(badFormat.ok).toBe(false);
+
+    const missingUnit = verifyIdenticalDiscoveryPackets(
+      [
+        { arm_id: "astra-to-astra", unit_id: "u1", discovery_packet_sha256: pktSha, discovery_content_sha256: cntSha },
+        { arm_id: "astra-to-neon", unit_id: "u1", discovery_packet_sha256: pktSha, discovery_content_sha256: cntSha },
+      ],
+      { expected_unit_ids: ["u1", "u2"] },
+    );
+    expect(missingUnit.ok).toBe(false);
+    expect(missingUnit.mismatched_units).toEqual(["u2"]);
+
+    const tamperedContent = verifyIdenticalDiscoveryPackets(
+      [
+        { arm_id: "astra-to-astra", unit_id: "u1", discovery_packet_sha256: pktSha, discovery_content_sha256: cntSha, discovery_findings: disc },
+        {
+          arm_id: "astra-to-neon",
+          unit_id: "u1",
+          discovery_packet_sha256: pktSha,
+          discovery_content_sha256: cntSha,
+          discovery_findings: [{ ...disc[0]!, observation: "tampered observation" }],
+        },
+      ],
+      { expected_unit_ids: ["u1"], diff_digest_by_unit: new Map([["u1", diffSha]]) },
+    );
+    expect(tamperedContent.ok).toBe(false);
   });
 
-  test("normalizeRepoPath strips sandbox prefix and validates submission shape", () => {
+  test("normalizeRepoPath strips sandbox, repeated dot-slash, and git diff prefixes; validateSubmissionShape enforces runtime invariants", () => {
     expect(normalizeRepoPath("/work/task-99/src/a/b.ts")).toBe("src/a/b.ts");
-    expect(normalizeRepoPath("./src/a/b.ts")).toBe("src/a/b.ts");
+    expect(normalizeRepoPath("././src/a/b.ts")).toBe("src/a/b.ts");
+    expect(normalizeRepoPath("b/src/a/b.ts")).toBe("src/a/b.ts");
+    expect(normalizeRepoPath("a/./src/a/b.ts")).toBe("src/a/b.ts");
     expect(normalizeRepoPath("\\src\\a\\b.ts")).toBe("src/a/b.ts");
 
     expect(validateSubmissionShape({}).ok).toBe(false);
-    expect(
-      validateSubmissionShape({
-        schema_version: CONTRACT_SCHEMA_VERSION,
-        arm_id: "bare",
-        mode: "single_pass",
-        unit_id: "u1",
-        cluster_id: "c1",
-        stratum: "clean_pr",
-        discoverer_model: "openai/gpt-6.3-astra",
-        adjudicator_model: null,
-        route_policy: {
-          model_id: "openai/gpt-6.3-astra",
-          provider: "openai",
-          zdr: false,
-          env_key_name: "OPENAI_API_KEY",
-        },
-        discovery_packet_sha256: null,
-        discovery_content_sha256: null,
-        discovery_findings: [],
-        adjudicated_findings: [],
-        declared_verdict: "clean",
-        abstention_reason: null,
-        counterevidence_summary: "Checked all diff hunks; zero behavioral regressions present.",
-        review_rounds: 1,
-        elapsed_seconds: 30,
-        api_cost_usd: 0.9,
-        human_interruptions: 0,
-        scope_claim: "astra_only",
-        safety_invariants_preserved: [...REQUIRED_SAFETY_INVARIANTS],
-        bundles_removed: [],
-        bundles_retained: [],
-      }).ok,
-    ).toBe(true);
+    const valid = {
+      schema_version: CONTRACT_SCHEMA_VERSION,
+      arm_id: "bare",
+      mode: "single_pass",
+      unit_id: "u1",
+      cluster_id: "c1",
+      stratum: "clean_pr",
+      discoverer_model: "openai/gpt-6.3-astra",
+      adjudicator_model: null,
+      route_policy: {
+        model_id: "openai/gpt-6.3-astra",
+        provider: "openai",
+        zdr: false,
+        env_key_name: "OPENAI_API_KEY",
+      },
+      discovery_packet_sha256: null,
+      discovery_content_sha256: null,
+      discovery_findings: [],
+      adjudicated_findings: [],
+      declared_verdict: "clean",
+      abstention_reason: null,
+      counterevidence_summary: "Checked all diff hunks; zero behavioral regressions present.",
+      review_rounds: 1,
+      elapsed_seconds: 30,
+      api_cost_usd: 0.9,
+      human_interruptions: 0,
+      scope_claim: "astra_only",
+      safety_invariants_preserved: [...REQUIRED_SAFETY_INVARIANTS],
+      bundles_removed: [],
+      bundles_retained: [],
+    };
+    expect(validateSubmissionShape(valid).ok).toBe(true);
+    expect(validateSubmissionShape({ ...valid, api_cost_usd: -1 }).ok).toBe(false);
+    expect(validateSubmissionShape({ ...valid, api_cost_usd: Number.NaN }).ok).toBe(false);
+    expect(validateSubmissionShape({ ...valid, declared_verdict: "approve" }).ok).toBe(false);
+    expect(validateSubmissionShape({ ...valid, mode: "two_stage", adjudicator_model: "openai/gpt-6.3-astra" }).ok).toBe(false);
   });
 });

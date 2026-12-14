@@ -7,6 +7,9 @@ export const CONTRACT_SCHEMA_VERSION = "review-278679.v1" as const;
 export const PRIOR_OPENED_HELDOUT_SHA256 =
   "762c5c613995782f1dce644cc2ce507bf7542db1876d7b6f260c7318552464ba" as const;
 
+/** Pinned OpenRouter ZDR model id for Gemini 4 Neon (src/runner/pricing/prices.ts). */
+export const PINNED_NEON_ZDR_MODEL_ID = "google/gemini-4-neon-20261118" as const;
+
 export const REQUIRED_SAFETY_INVARIANTS = [
   "deterministic_correctness_checks",
   "authorization_checks",
@@ -26,7 +29,8 @@ export const ABLATION_BUNDLES = [
 
 export type AblationBundleId = (typeof ABLATION_BUNDLES)[number];
 
-export type CohortStratum = "clean_pr" | "large_diff" | "serious_defect";
+export const COHORT_STRATA = ["clean_pr", "large_diff", "serious_defect"] as const;
+export type CohortStratum = (typeof COHORT_STRATA)[number];
 
 export type ArmId =
   | "bare"
@@ -37,6 +41,7 @@ export type ArmId =
   | "strip-extra-reviewers"
   | "strip-repeat-passes"
   | "strip-all-four"
+  | "v4-single-pass-calibrated"
   | "rebuilt-single-pass"
   | "astra-to-astra"
   | "astra-to-opus"
@@ -47,9 +52,11 @@ export type ArmId =
 
 export type ReviewMode = "single_pass" | "two_stage";
 
-export type AdjudicationDisposition = "block" | "clear" | "investigate";
+export const ADJUDICATION_DISPOSITIONS = ["block", "clear", "investigate"] as const;
+export type AdjudicationDisposition = (typeof ADJUDICATION_DISPOSITIONS)[number];
 
-export type DeclaredVerdict = "block" | "clean" | "investigate" | "abstain";
+export const DECLARED_VERDICTS = ["block", "clean", "investigate", "abstain"] as const;
+export type DeclaredVerdict = (typeof DECLARED_VERDICTS)[number];
 
 export const ABSTENTION_REASONS = [
   "refusal",
@@ -211,6 +218,7 @@ export interface CohortManifest {
   suite_sha256: string;
   excluded_suite_sha256s: string[];
   excluded_unit_ids: string[];
+  excluded_diff_digests_sha256?: string[];
   units: CohortUnit[];
 }
 
@@ -224,6 +232,7 @@ export interface RubricValidationIssue {
     | "E_ABSTENTION_COLLAPSE"
     | "E_SEVERE_FINDING_CAP"
     | "E_VERDICT_MISMATCH"
+    | "E_ADJUDICATION_UNGROUNDED"
     | "E_SAFETY_FLOOR_WEAKENED"
     | "E_SCOPE_OVERGENERALIZATION"
     | "E_ROUTE_POLICY_VIOLATION"
@@ -245,6 +254,7 @@ export interface RubricValidationResult {
 
 export interface DiscoveryMetrics {
   defect_units: number;
+  severe_defect_units: number;
   total_defects: number;
   total_severe_defects: number;
   recalled_defects: number;
@@ -258,18 +268,22 @@ export interface DiscoveryMetrics {
 }
 
 export interface AdjudicationMetrics {
+  /** Non-abstained clean PRs evaluated by adjudication (abstentions excluded strictly). */
   clean_units: number;
   clean_false_block_units: number;
-  clean_false_block_rate: number;
-  clean_false_block_wilson_ci95: [number, number];
+  clean_false_block_rate: number | null;
+  clean_false_block_wilson_ci95: [number, number] | null;
   total_false_blocks: number;
   false_blocks_per_pr: number;
   total_true_blocks: number;
-  blocking_precision: number;
+  /** Null when an arm emits zero blockers (never falsely reported as 1.0). */
+  blocking_precision: number | null;
+  /** Discovered severe defects on non-abstained units. */
   discovered_severe_defects: number;
+  /** Discovered severe defects explicitly cleared/dropped (not blocked, not investigate, not abstained). */
   cleared_discovered_severe_defects: number;
-  false_clear_rate_on_discovered: number;
-  false_clear_wilson_ci95: [number, number];
+  false_clear_rate_on_discovered: number | null;
+  false_clear_wilson_ci95: [number, number] | null;
   missed_severe_defects_total: number;
   zero_blocker_clean_verdicts: number;
   investigate_count: number;
@@ -351,6 +365,8 @@ export interface HarmBounds {
   max_false_block_increase: number;
   /** Maximum tolerable increase in abstention rate (positive = worse). */
   max_abstention_increase: number;
+  /** Minimum clusters required to treat zero-variance pairs as excluding harm (default 6). */
+  min_clusters_for_harm_exclusion?: number;
 }
 
 export interface ArmPairComparison {
@@ -403,19 +419,22 @@ export interface DeletionListEntry {
   rationale: string;
 }
 
+export interface SmallestDefensibleProfile {
+  arm_id: ArmId;
+  mode: ReviewMode;
+  scope_claim: "astra_only";
+  retained_bundles: AblationBundleId[];
+  deleted_bundles: AblationBundleId[];
+  safety_invariants: readonly SafetyInvariantId[];
+}
+
 export interface SinglePassVsTwoStageVerdict {
   winner: "SINGLE_PASS" | "TWO_STAGE" | "INCONCLUSIVE" | "HOLD_CONTROL";
   best_single_pass_arm: ArmId;
   best_two_stage_arm: ArmId;
   head_to_head: ArmPairComparison;
-  smallest_defensible_profile: {
-    arm_id: ArmId;
-    mode: ReviewMode;
-    scope_claim: "astra_only";
-    retained_bundles: AblationBundleId[];
-    deleted_bundles: AblationBundleId[];
-    safety_invariants: readonly SafetyInvariantId[];
-  };
+  /** Null whenever HOLD_CONTROL or no invariant-clean arm qualifies. */
+  smallest_defensible_profile: SmallestDefensibleProfile | null;
   deletion_list: DeletionListEntry[];
   summary: string;
 }

@@ -1,8 +1,9 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
-// Keyless 16-check planted-bug selftest proving every calibration invariant fails closed ($0 API).
+// Keyless 20-check planted-bug selftest proving every calibration invariant fails closed ($0 API).
 
 import {
   detectPacketLeaks,
+  hashBlindedDiscoveryContent,
   stripDiscoveryProvenance,
   verifyIdenticalDiscoveryPackets,
 } from "./blinding.ts";
@@ -18,6 +19,7 @@ import {
 } from "./scorer.ts";
 import {
   CONTRACT_SCHEMA_VERSION,
+  PINNED_NEON_ZDR_MODEL_ID,
   PRIOR_OPENED_HELDOUT_SHA256,
   REQUIRED_SAFETY_INVARIANTS,
   type AdjudicatedFinding,
@@ -50,7 +52,7 @@ const ASTRA_ROUTE: ModelRoutePolicy = {
 };
 
 const NEON_ZDR_ROUTE: ModelRoutePolicy = {
-  model_id: "google/gemini-4-neon-20261118",
+  model_id: PINNED_NEON_ZDR_MODEL_ID,
   provider: "openrouter",
   zdr: true,
   env_key_name: "OPENROUTER_API_KEY",
@@ -82,8 +84,8 @@ function makeSyntheticCohort(nPerStratum = 4): CohortManifest {
       stratum: "clean_pr",
       diff_lines: 85,
       base_timestamp_utc: "2026-12-01T00:00:00Z",
-      head_timestamp_utc: "2026-12-01T00:00:00Z",
-      max_commit_timestamp_utc: "2026-11-30T23:00:00Z",
+      head_timestamp_utc: "2026-12-01T01:00:00Z",
+      max_commit_timestamp_utc: "2026-12-01T00:30:00Z",
       diff_digest_sha256: sha256Hex("diff-clean-" + i),
       defects: [],
     });
@@ -93,8 +95,8 @@ function makeSyntheticCohort(nPerStratum = 4): CohortManifest {
       stratum: "large_diff",
       diff_lines: 620,
       base_timestamp_utc: "2026-12-01T00:00:00Z",
-      head_timestamp_utc: "2026-12-01T00:00:00Z",
-      max_commit_timestamp_utc: "2026-11-30T22:00:00Z",
+      head_timestamp_utc: "2026-12-01T01:00:00Z",
+      max_commit_timestamp_utc: "2026-12-01T00:20:00Z",
       diff_digest_sha256: sha256Hex("diff-large-" + i),
       defects: [
         {
@@ -119,8 +121,8 @@ function makeSyntheticCohort(nPerStratum = 4): CohortManifest {
       stratum: "serious_defect",
       diff_lines: 140,
       base_timestamp_utc: "2026-12-01T00:00:00Z",
-      head_timestamp_utc: "2026-12-01T00:00:00Z",
-      max_commit_timestamp_utc: "2026-11-30T21:00:00Z",
+      head_timestamp_utc: "2026-12-01T01:00:00Z",
+      max_commit_timestamp_utc: "2026-12-01T00:10:00Z",
       diff_digest_sha256: sha256Hex("diff-serious-" + i),
       defects: [
         {
@@ -166,8 +168,12 @@ function baseSubmission(
     disposition: "block",
     rubric: validRubric(f.item_id),
   }));
-  const pktDigest = mode === "two_stage" ? sha256Hex("pkt-" + unit.unit_id) : null;
-  const contentDigest = mode === "two_stage" ? sha256Hex("cnt-" + unit.unit_id) : null;
+  const finalDisc = over.discovery_findings ?? discFindings;
+  const contentDigest =
+    mode === "two_stage"
+      ? hashBlindedDiscoveryContent(unit.unit_id, unit.diff_digest_sha256, finalDisc)
+      : null;
+  const pktDigest = mode === "two_stage" ? sha256Hex("pkt-" + unit.unit_id + "-" + contentDigest) : null;
   return {
     schema_version: CONTRACT_SCHEMA_VERSION,
     arm_id: armId,
@@ -181,7 +187,7 @@ function baseSubmission(
     adjudicator_route_policy: mode === "two_stage" ? ASTRA_ROUTE : null,
     discovery_packet_sha256: pktDigest,
     discovery_content_sha256: contentDigest,
-    discovery_findings: discFindings,
+    discovery_findings: finalDisc,
     adjudicated_findings: adjFindings,
     declared_verdict: adjFindings.length > 0 ? "block" : "clean",
     abstention_reason: null,
@@ -200,7 +206,7 @@ function baseSubmission(
   };
 }
 
-/** Runs all 16 keyless planted-bug checks proving fail-closed behavior across every invariant. */
+/** Runs all 20 keyless planted-bug checks proving fail-closed behavior across every invariant. */
 export function runCalibrationSelftest(): SelftestReport {
   const checks: SelftestCheck[] = [];
   const record = (id: string, name: string, passed: boolean, detail: string) =>
@@ -227,9 +233,10 @@ export function runCalibrationSelftest(): SelftestReport {
       findings: [
         {
           finding_id: "raw-1",
-          file: "/work/u1/src/auth/session.ts",
+          file: "/work/u1/b/src/auth/session.ts",
           line: 45,
-          observation: "[CRITICAL] (9/10) gpt-6.3-astra via current-full found a merge blocker: missing token check",
+          observation:
+            "[CRITICAL] (9/10) gpt-6.3-astra via current-full found a merge blocker\nHIGH: missing token check (P0)",
           evidence_quote: "severity: CRITICAL; return next();",
           severity: "CRITICAL",
           confidence: 9,
@@ -244,13 +251,14 @@ export function runCalibrationSelftest(): SelftestReport {
       findings: [
         {
           ...cleanAudit.packet.findings[0]!,
-          observation: "gpt-6.3-astra flagged [CRITICAL] regression",
+          observation: "gpt-6.3-astra flagged [CRITICAL] regression\nHIGH: P0 blocker",
         },
       ],
     };
     const leakHits = detectPacketLeaks(plantedLeak);
     const passed =
       cleanAudit.ok &&
+      cleanAudit.packet.findings[0]!.file === "src/auth/session.ts" &&
       cleanAudit.stripped_fields_count >= 5 &&
       leakHits.some((h) => h.startsWith("provenance_leak:")) &&
       leakHits.some((h) => h.startsWith("severity_leak:")) &&
@@ -266,7 +274,7 @@ export function runCalibrationSelftest(): SelftestReport {
       baseSubmission(u, "astra-to-opus", "two_stage", {
         adjudicator_model: "anthropic/claude-opus-5-5",
         adjudicator_route_policy: OPUS_ROUTE,
-        discovery_packet_sha256: idx === 0 ? sha256Hex("tampered-pkt") : sha256Hex("pkt-" + u.unit_id),
+        discovery_packet_sha256: idx === 0 ? sha256Hex("tampered-pkt") : judgeA[idx]!.discovery_packet_sha256,
       }),
     );
     const verify = verifyIdenticalDiscoveryPackets([...judgeA, ...judgeB]);
@@ -377,9 +385,20 @@ export function runCalibrationSelftest(): SelftestReport {
     const subs = cohort.units.map((u) =>
       u.stratum === "clean_pr"
         ? baseSubmission(u, "astra-to-neon", "two_stage", {
-            adjudicator_model: "google/gemini-4-neon-20261118",
+            adjudicator_model: PINNED_NEON_ZDR_MODEL_ID,
             adjudicator_route_policy: NEON_ZDR_ROUTE,
             declared_verdict: "investigate",
+            discovery_findings: [
+              {
+                item_id: "f-inv",
+                file: "src/cache/key.ts",
+                line: 20,
+                end_line: 20,
+                observation: "Key serialization may collide across tenant encodings",
+                evidence_quote: "return prefix + key;",
+                hunk_snippet: null,
+              },
+            ],
             adjudicated_findings: [
               {
                 item_id: "f-inv",
@@ -397,7 +416,7 @@ export function runCalibrationSelftest(): SelftestReport {
             ],
           })
         : baseSubmission(u, "astra-to-neon", "two_stage", {
-            adjudicator_model: "google/gemini-4-neon-20261118",
+            adjudicator_model: PINNED_NEON_ZDR_MODEL_ID,
             adjudicator_route_policy: NEON_ZDR_ROUTE,
           }),
     );
@@ -419,7 +438,7 @@ export function runCalibrationSelftest(): SelftestReport {
     record("ST09", "prior_opened_heldout_sha256_fails_closed", passed, res.errors.join("; "));
   }
 
-  // 10. Contemporaneous state violation (commit timestamp > base timestamp) fails closed
+  // 10. Contemporaneous state violation (commit timestamp > head timestamp) fails closed
   {
     const futureCohort = makeSyntheticCohort(1);
     futureCohort.units[0]!.max_commit_timestamp_utc = "2026-12-05T00:00:00Z";
@@ -450,7 +469,7 @@ export function runCalibrationSelftest(): SelftestReport {
     record("ST12", "family_wide_generalization_claim_fails_closed", passed, res.issues.map((i) => i.code).join(","));
   }
 
-  // 13. Non-ZDR / GEMINI_API_KEY Neon route fails closed
+  // 13. Non-ZDR / GEMINI_API_KEY / unpinned Neon route or missing adjudicator_route_policy fails closed
   {
     const cohort = makeSyntheticCohort(1);
     const badRoute = baseSubmission(cohort.units[0]!, "astra-to-neon", "two_stage", {
@@ -462,16 +481,24 @@ export function runCalibrationSelftest(): SelftestReport {
         env_key_name: "GEMINI_API_KEY",
       },
     });
-    const res = validateReviewSubmission(badRoute);
-    const passed = !res.ok && res.issues.some((i) => i.code === "E_ROUTE_POLICY_VIOLATION");
-    record("ST13", "gemini_api_key_and_non_zdr_route_fails_closed", passed, res.issues.map((i) => i.code).join(","));
+    const missingAdjRoute = baseSubmission(cohort.units[0]!, "astra-to-neon", "two_stage", {
+      adjudicator_model: PINNED_NEON_ZDR_MODEL_ID,
+      adjudicator_route_policy: null,
+    });
+    const r1 = validateReviewSubmission(badRoute);
+    const r2 = validateReviewSubmission(missingAdjRoute);
+    const passed =
+      !r1.ok &&
+      r1.issues.some((i) => i.code === "E_ROUTE_POLICY_VIOLATION") &&
+      !r2.ok &&
+      r2.issues.some((i) => i.code === "E_ROUTE_POLICY_VIOLATION");
+    record("ST13", "gemini_api_key_and_non_zdr_route_fails_closed", passed, "r1=" + r1.issues.length + ", r2=" + r2.issues.length);
   }
 
   // 14. INCONCLUSIVE enforced when 95% CI cannot exclude unacceptable severe-defect harm
   {
     const cohort = makeSyntheticCohort(3);
     const baseSubs = cohort.units.map((u) => baseSubmission(u, "current-full", "single_pass", { api_cost_usd: 1.88 }));
-    // Candidate saves money on all units, but drops 1 severe defect -> wide CI crossing +0.05 bound
     const candSubs = cohort.units.map((u) =>
       u.unit_id === "serious-1"
         ? baseSubmission(u, "tiny-evidence-only", "single_pass", {
@@ -496,28 +523,41 @@ export function runCalibrationSelftest(): SelftestReport {
         human_interruptions: 0,
       }),
     );
-    const twoStageSubs = cohort.units.map((u) =>
-      baseSubmission(u, "astra-to-astra", "two_stage", {
+    const twoStageSubs = cohort.units.map((u) => {
+      const fpDisc: BlindedDiscoveryFinding[] =
+        u.stratum === "clean_pr"
+          ? [
+              {
+                item_id: "fp-1",
+                file: "src/unrelated/format.ts",
+                line: 10,
+                end_line: 10,
+                observation: "Formatting mismatch noted in helper",
+                evidence_quote: "const x = 1;",
+                hunk_snippet: null,
+              },
+            ]
+          : [];
+      const base = baseSubmission(u, "astra-to-astra", "two_stage");
+      const allDisc = [...base.discovery_findings, ...fpDisc];
+      return baseSubmission(u, "astra-to-astra", "two_stage", {
         api_cost_usd: 1.55,
         elapsed_seconds: 120,
         human_interruptions: u.stratum === "clean_pr" ? 2 : 0,
         declared_verdict: "block",
+        discovery_findings: allDisc,
         adjudicated_findings: [
-          ...baseSubmission(u, "astra-to-astra", "two_stage").adjudicated_findings,
-          ...(u.stratum === "clean_pr"
-            ? [
-                {
-                  item_id: "fp-1",
-                  file: "src/unrelated/format.ts",
-                  line: 10,
-                  disposition: "block" as const,
-                  rubric: validRubric("fp-1"),
-                },
-              ]
-            : []),
+          ...base.adjudicated_findings,
+          ...fpDisc.map((fp) => ({
+            item_id: fp.item_id,
+            file: fp.file,
+            line: fp.line,
+            disposition: "block" as const,
+            rubric: validRubric("fp-1"),
+          })),
         ],
-      }),
-    );
+      });
+    });
     const scoredSingle = scoreArm(cohort, singleSubs);
     const scoredTwo = scoreArm(cohort, twoStageSubs);
     const fullSubs = cohort.units.map((u) =>
@@ -540,7 +580,7 @@ export function runCalibrationSelftest(): SelftestReport {
     const h2h = compareSinglePassVsTwoStage(scoredSingle, scoredTwo, delList);
     const passed =
       h2h.winner === "SINGLE_PASS" &&
-      h2h.smallest_defensible_profile.arm_id === "tiny-evidence-only" &&
+      h2h.smallest_defensible_profile?.arm_id === "tiny-evidence-only" &&
       delList.find((d) => d.bundle === "severity_language")?.decision === "DELETE" &&
       scoredSingle.scorecard.economics.verified_defects_per_dollar >
         scoredTwo.scorecard.economics.verified_defects_per_dollar;
@@ -561,6 +601,107 @@ export function runCalibrationSelftest(): SelftestReport {
       "marginal_usd_quote_stage0_under_25_and_reuse_savings",
       passed,
       "stage0_cap=$" + quote.waves.stage0_smoke.ceiling_usd + ", savings=$" + quote.totals.discovery_reuse_savings_usd,
+    );
+  }
+
+  // 17. Dropped/missing manifest units fail closed in scoreArm (cannot shrink paired denominator)
+  {
+    const cohort = makeSyntheticCohort(2);
+    const partialSubs = cohort.units.slice(0, 4).map((u) => baseSubmission(u, "tiny-evidence-only", "single_pass"));
+    let threwIncomplete = false;
+    try {
+      scoreArm(cohort, partialSubs);
+    } catch (e) {
+      threwIncomplete = String(e).includes("E_INCOMPLETE_COHORT");
+    }
+    record("ST17", "missing_manifest_units_fail_closed", threwIncomplete, "threw_E_INCOMPLETE_COHORT=" + threwIncomplete);
+  }
+
+  // 18. Two-stage adjudicator fabricating an ungrounded finding outside discovery_findings fails closed
+  {
+    const cohort = makeSyntheticCohort(1);
+    const defectUnit = cohort.units[2]!;
+    const fabricated = baseSubmission(defectUnit, "astra-to-opus", "two_stage", {
+      adjudicator_model: "anthropic/claude-opus-5-5",
+      adjudicator_route_policy: OPUS_ROUTE,
+      adjudicated_findings: [
+        {
+          item_id: "fabricated-id",
+          file: "src/auth/session.ts",
+          line: 45,
+          disposition: "block",
+          rubric: validRubric("fab"),
+        },
+      ],
+    });
+    const res = validateReviewSubmission(fabricated);
+    const passed =
+      !res.ok &&
+      res.effective_verdict === "abstain" &&
+      res.issues.some((i) => i.code === "E_ADJUDICATION_UNGROUNDED");
+    record("ST18", "two_stage_ungrounded_adjudication_fails_closed", passed, "issues=" + res.issues.map((i) => i.code).join(","));
+  }
+
+  // 19. Negative or NaN api_cost_usd fails closed in scoreArm
+  {
+    const cohort = makeSyntheticCohort(1);
+    const negCost = cohort.units.map((u) => baseSubmission(u, "bare", "single_pass", { api_cost_usd: -5 }));
+    const nanCost = cohort.units.map((u) => baseSubmission(u, "bare", "single_pass", { api_cost_usd: Number.NaN }));
+    let negThrew = false;
+    let nanThrew = false;
+    try {
+      scoreArm(cohort, negCost);
+    } catch {
+      negThrew = true;
+    }
+    try {
+      scoreArm(cohort, nanCost);
+    } catch {
+      nanThrew = true;
+    }
+    record("ST19", "negative_and_nan_api_cost_fail_closed", negThrew && nanThrew, "neg=" + negThrew + ", nan=" + nanThrew);
+  }
+
+  // 20. Abstained clean PR never dilutes clean_false_block_rate or counts as zero-blocker clean
+  {
+    const cohort = makeSyntheticCohort(2);
+    const subs = cohort.units.map((u) =>
+      u.unit_id === "clean-1"
+        ? baseSubmission(u, "bare", "single_pass", {
+            declared_verdict: "abstain",
+            abstention_reason: "timeout",
+            adjudicated_findings: [],
+          })
+        : u.unit_id === "clean-2"
+          ? baseSubmission(u, "bare", "single_pass", {
+              declared_verdict: "block",
+              adjudicated_findings: [
+                {
+                  item_id: "fp-clean",
+                  file: "src/clean.ts",
+                  line: 5,
+                  disposition: "block",
+                  rubric: validRubric("fp-clean"),
+                },
+              ],
+            })
+          : baseSubmission(u, "bare", "single_pass"),
+    );
+    const scored = scoreArm(cohort, subs);
+    // Only 1 non-abstained clean PR (clean-2), which false-blocked -> rate MUST be 1.0 (not 0.5!)
+    const passed =
+      scored.scorecard.adjudication.clean_units === 1 &&
+      scored.scorecard.adjudication.clean_false_block_rate === 1 &&
+      scored.scorecard.adjudication.zero_blocker_clean_verdicts === 0 &&
+      scored.scorecard.abstention.abstention_count === 1;
+    record(
+      "ST20",
+      "abstention_never_dilutes_clean_false_block_rate",
+      passed,
+      "clean_units=" +
+        scored.scorecard.adjudication.clean_units +
+        ", rate=" +
+        scored.scorecard.adjudication.clean_false_block_rate,
     );
   }
 

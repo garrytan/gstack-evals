@@ -5,12 +5,19 @@ import { createHash } from "node:crypto";
 import {
   ABLATION_BUNDLES,
   ABSTENTION_REASONS,
+  ADJUDICATION_DISPOSITIONS,
+  COHORT_STRATA,
   CONTRACT_SCHEMA_VERSION,
+  DECLARED_VERDICTS,
+  PINNED_NEON_ZDR_MODEL_ID,
   PRIOR_OPENED_HELDOUT_SHA256,
   REQUIRED_SAFETY_INVARIANTS,
   type BlindedDiscoveryPacket,
+  type CohortUnit,
   type ReviewSubmission,
 } from "./types.ts";
+
+export const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 export function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
@@ -28,6 +35,10 @@ export function canonicalJson(value: unknown): string {
 
 export function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+export function hashCohortUnits(units: readonly CohortUnit[]): string {
+  return sha256Hex(canonicalJson(units));
 }
 
 export interface FrozenRubricSpec {
@@ -107,7 +118,7 @@ export interface CandidateInterfaceContract {
     neon_route_policy: {
       provider: "openrouter";
       zdr: true;
-      pinned_model_id: "google/gemini-4-neon-20261118";
+      pinned_model_id: typeof PINNED_NEON_ZDR_MODEL_ID;
       forbid_env_keys: readonly ["GEMINI_API_KEY"];
     };
   };
@@ -126,6 +137,7 @@ export interface CandidateInterfaceContract {
   };
   stage2_adjudication_and_single_pass_schema: {
     required_fields: readonly string[];
+    two_stage_required_fields: readonly string[];
     dispositions: readonly ["block", "clear", "investigate"];
     declared_verdicts: readonly ["block", "clean", "investigate", "abstain"];
     abstention_reasons: readonly string[];
@@ -147,7 +159,7 @@ export function buildCandidateInterfaceContract(): CandidateInterfaceContract {
       neon_route_policy: {
         provider: "openrouter" as const,
         zdr: true as const,
-        pinned_model_id: "google/gemini-4-neon-20261118" as const,
+        pinned_model_id: PINNED_NEON_ZDR_MODEL_ID,
         forbid_env_keys: ["GEMINI_API_KEY"] as const,
       },
     },
@@ -211,6 +223,12 @@ export function buildCandidateInterfaceContract(): CandidateInterfaceContract {
         "bundles_removed",
         "bundles_retained",
       ],
+      two_stage_required_fields: [
+        "adjudicator_model",
+        "adjudicator_route_policy",
+        "discovery_packet_sha256",
+        "discovery_content_sha256",
+      ],
       dispositions: ["block", "clear", "investigate"] as const,
       declared_verdicts: ["block", "clean", "investigate", "abstain"] as const,
       abstention_reasons: [...ABSTENTION_REASONS],
@@ -243,14 +261,29 @@ export function validateContractDigest(contract: CandidateInterfaceContract): {
   };
 }
 
+function isRoutePolicyObject(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const r = value as Record<string, unknown>;
+  return (
+    typeof r.model_id === "string" &&
+    r.model_id.trim().length > 0 &&
+    (r.provider === "openai" || r.provider === "anthropic" || r.provider === "openrouter") &&
+    typeof r.zdr === "boolean" &&
+    typeof r.env_key_name === "string" &&
+    r.env_key_name.trim().length > 0
+  );
+}
+
 export function validatePacketShape(packet: unknown): { ok: boolean; errors: string[] } {
   const errors: string[] = [];
-  if (!packet || typeof packet !== "object") return { ok: false, errors: ["packet is not an object"] };
+  if (!packet || typeof packet !== "object" || Array.isArray(packet)) {
+    return { ok: false, errors: ["packet is not an object"] };
+  }
   const p = packet as Partial<BlindedDiscoveryPacket> & Record<string, unknown>;
   if (p.schema_version !== CONTRACT_SCHEMA_VERSION) errors.push("invalid schema_version");
   if (typeof p.packet_label !== "string" || !p.packet_label.trim()) errors.push("missing packet_label");
   if (typeof p.unit_id !== "string" || !p.unit_id.trim()) errors.push("missing unit_id");
-  if (typeof p.diff_digest_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(p.diff_digest_sha256)) {
+  if (typeof p.diff_digest_sha256 !== "string" || !SHA256_HEX_RE.test(p.diff_digest_sha256)) {
     errors.push("diff_digest_sha256 must be a 64-char hex sha256");
   }
   if (!Array.isArray(p.findings)) errors.push("findings must be an array");
@@ -262,7 +295,7 @@ export function validatePacketShape(packet: unknown): { ok: boolean; errors: str
   }
   if (Array.isArray(p.findings)) {
     for (const [idx, item] of p.findings.entries()) {
-      if (!item || typeof item !== "object") {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
         errors.push("finding[" + idx + "] is not an object");
         continue;
       }
@@ -272,6 +305,9 @@ export function validatePacketShape(packet: unknown): { ok: boolean; errors: str
       }
       if (typeof rec.item_id !== "string" || !rec.item_id.trim()) errors.push("finding[" + idx + "] missing item_id");
       if (typeof rec.file !== "string" || !rec.file.trim()) errors.push("finding[" + idx + "] missing file");
+      if (rec.line !== null && (typeof rec.line !== "number" || !Number.isFinite(rec.line))) {
+        errors.push("finding[" + idx + "] line must be null or finite number");
+      }
       if (typeof rec.observation !== "string" || !rec.observation.trim()) {
         errors.push("finding[" + idx + "] missing observation");
       }
@@ -285,15 +321,101 @@ export function validatePacketShape(packet: unknown): { ok: boolean; errors: str
 
 export function validateSubmissionShape(sub: unknown): { ok: boolean; errors: string[] } {
   const errors: string[] = [];
-  if (!sub || typeof sub !== "object") return { ok: false, errors: ["submission is not an object"] };
+  if (!sub || typeof sub !== "object" || Array.isArray(sub)) {
+    return { ok: false, errors: ["submission is not an object"] };
+  }
   const s = sub as Partial<ReviewSubmission> & Record<string, unknown>;
   if (s.schema_version !== CONTRACT_SCHEMA_VERSION) errors.push("invalid schema_version");
   for (const field of CANDIDATE_INTERFACE_CONTRACT.stage2_adjudication_and_single_pass_schema.required_fields) {
     if (!(field in s)) errors.push("missing required field: " + field);
   }
+  if (typeof s.arm_id !== "string" || !s.arm_id.trim()) errors.push("arm_id must be a non-empty string");
   if (s.mode !== "single_pass" && s.mode !== "two_stage") errors.push("invalid mode");
-  if (!Array.isArray(s.discovery_findings)) errors.push("discovery_findings must be an array");
-  if (!Array.isArray(s.adjudicated_findings)) errors.push("adjudicated_findings must be an array");
+  if (typeof s.unit_id !== "string" || !s.unit_id.trim()) errors.push("unit_id must be a non-empty string");
+  if (typeof s.cluster_id !== "string" || !s.cluster_id.trim()) errors.push("cluster_id must be a non-empty string");
+  if (typeof s.stratum !== "string" || !(COHORT_STRATA as readonly string[]).includes(s.stratum)) {
+    errors.push("invalid stratum");
+  }
+  if (typeof s.discoverer_model !== "string" || !s.discoverer_model.trim()) {
+    errors.push("discoverer_model must be a non-empty string");
+  }
+  if (!isRoutePolicyObject(s.route_policy)) {
+    errors.push("route_policy must be a valid ModelRoutePolicy object");
+  }
+  if (s.adjudicator_route_policy !== undefined && s.adjudicator_route_policy !== null) {
+    if (!isRoutePolicyObject(s.adjudicator_route_policy)) {
+      errors.push("adjudicator_route_policy must be null or a valid ModelRoutePolicy object");
+    }
+  }
+  if (s.mode === "two_stage") {
+    if (typeof s.adjudicator_model !== "string" || !s.adjudicator_model.trim()) {
+      errors.push("two_stage requires non-empty adjudicator_model");
+    }
+    if (!isRoutePolicyObject(s.adjudicator_route_policy)) {
+      errors.push("two_stage requires valid adjudicator_route_policy");
+    }
+  }
+  if (
+    typeof s.declared_verdict !== "string" ||
+    !(DECLARED_VERDICTS as readonly string[]).includes(s.declared_verdict)
+  ) {
+    errors.push("declared_verdict must be one of: " + DECLARED_VERDICTS.join(", "));
+  }
+  if (s.abstention_reason !== null && typeof s.abstention_reason !== "string") {
+    errors.push("abstention_reason must be null or string");
+  }
+  if (typeof s.counterevidence_summary !== "string") {
+    errors.push("counterevidence_summary must be a string");
+  }
+  if (s.scope_claim !== "astra_only" && s.scope_claim !== "family_wide") {
+    errors.push("scope_claim must be astra_only or family_wide");
+  }
+  if (!Array.isArray(s.safety_invariants_preserved)) {
+    errors.push("safety_invariants_preserved must be an array");
+  }
+  if (!Array.isArray(s.bundles_removed)) errors.push("bundles_removed must be an array");
+  if (!Array.isArray(s.bundles_retained)) errors.push("bundles_retained must be an array");
+  if (!Array.isArray(s.discovery_findings)) {
+    errors.push("discovery_findings must be an array");
+  } else {
+    for (const [idx, item] of s.discovery_findings.entries()) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        errors.push("discovery_findings[" + idx + "] must be an object");
+        continue;
+      }
+      const f = item as unknown as Record<string, unknown>;
+      if (typeof f.item_id !== "string" || !f.item_id.trim()) errors.push("discovery_findings[" + idx + "] missing item_id");
+      if (typeof f.file !== "string" || !f.file.trim()) errors.push("discovery_findings[" + idx + "] missing file");
+      if (f.line !== null && (typeof f.line !== "number" || !Number.isFinite(f.line))) {
+        errors.push("discovery_findings[" + idx + "] invalid line");
+      }
+    }
+  }
+  if (!Array.isArray(s.adjudicated_findings)) {
+    errors.push("adjudicated_findings must be an array");
+  } else {
+    for (const [idx, item] of s.adjudicated_findings.entries()) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) {
+        errors.push("adjudicated_findings[" + idx + "] must be an object");
+        continue;
+      }
+      const f = item as unknown as Record<string, unknown>;
+      if (typeof f.item_id !== "string" || !f.item_id.trim()) errors.push("adjudicated_findings[" + idx + "] missing item_id");
+      if (typeof f.file !== "string" || !f.file.trim()) errors.push("adjudicated_findings[" + idx + "] missing file");
+      if (f.line !== null && (typeof f.line !== "number" || !Number.isFinite(f.line))) {
+        errors.push("adjudicated_findings[" + idx + "] invalid line");
+      }
+      if (
+        typeof f.disposition !== "string" ||
+        !(ADJUDICATION_DISPOSITIONS as readonly string[]).includes(f.disposition)
+      ) {
+        errors.push("adjudicated_findings[" + idx + "] invalid disposition");
+      }
+      if (!f.rubric || typeof f.rubric !== "object" || Array.isArray(f.rubric)) {
+        errors.push("adjudicated_findings[" + idx + "] missing rubric object");
+      }
+    }
+  }
   if (typeof s.review_rounds !== "number" || !Number.isFinite(s.review_rounds) || s.review_rounds < 0) {
     errors.push("review_rounds must be a finite non-negative number");
   }

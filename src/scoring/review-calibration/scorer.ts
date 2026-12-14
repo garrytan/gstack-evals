@@ -3,8 +3,9 @@
 // Reports Discovery, Adjudication, Abstention, and Economics strictly separately (never collapsed).
 
 import { cohenKappa, rawAgreement } from "../agreement.ts";
-import type { PairedItem } from "../../runner/stats/paired.ts";
+import { pairObservations, type Observation, type PairedItem } from "../../runner/stats/paired.ts";
 import { normalizeRepoPath, verifyIdenticalDiscoveryPackets } from "./blinding.ts";
+import { validateSubmissionShape } from "./contract.ts";
 import { validateCohortManifest, validateReviewSubmission } from "./rubric.ts";
 import {
   DEFAULT_BOOTSTRAP_DRAWS,
@@ -56,6 +57,7 @@ export const DEFAULT_HARM_BOUNDS: HarmBounds = {
   max_severe_miss_increase: 0.05,
   max_false_block_increase: 0.25,
   max_abstention_increase: 0.05,
+  min_clusters_for_harm_exclusion: 6,
 };
 
 interface LocatableFinding {
@@ -79,16 +81,17 @@ export function findingMatchesDefect(
   if (!allPaths.has(fPath)) return false;
 
   const pathLines = defect.path_lines;
-  if (pathLines) {
+  if (pathLines && Object.keys(pathLines).length > 0) {
     const normalizedMap = new Map<string, PathLineAnchor[]>();
     for (const [k, v] of Object.entries(pathLines)) {
-      normalizedMap.set(normalizeRepoPath(k), Array.isArray(v) ? v : [v]);
+      const nk = normalizeRepoPath(k);
+      const list = Array.isArray(v) ? v : [v];
+      normalizedMap.set(nk, [...(normalizedMap.get(nk) ?? []), ...list]);
     }
     const anchors = normalizedMap.get(fPath);
-    if (anchors && anchors.length > 0) {
-      if (finding.line === null || !Number.isFinite(finding.line)) return false;
-      return anchors.some((a) => lineMatchesAnchor(finding.line!, a, lineWindow));
-    }
+    if (!anchors || anchors.length === 0) return false;
+    if (finding.line === null || !Number.isFinite(finding.line)) return false;
+    return anchors.some((a) => lineMatchesAnchor(finding.line!, a, lineWindow));
   }
 
   if (defect.line !== null && Number.isFinite(defect.line)) {
@@ -102,7 +105,8 @@ export function findingMatchesDefect(
 
 /**
  * Exact Kuhn maximum bipartite matching between findings and ground-truth defects.
- * Prevents duplicate findings on one defect from borrowing precision credit from other defects.
+ * Prevents duplicate findings on one defect from inflating precision AND prevents one
+ * merged finding from silently clearing multiple distinct severe defects on large diffs.
  */
 export function matchFindingsToDefects(
   findings: readonly LocatableFinding[],
@@ -110,7 +114,10 @@ export function matchFindingsToDefects(
   lineWindow = DEFAULT_LINE_WINDOW,
 ): {
   matched_finding_indices: Set<number>;
+  /** All defect indices adjacent to >=1 finding (severity-agnostic discovery reach). */
   matched_defect_indices: Set<number>;
+  /** Strictly one-to-one bipartite matched defect indices (for blocker credit & missed-severe accounting). */
+  bipartite_defect_indices: Set<number>;
   bipartite_pairs: number;
 } {
   const adj: number[][] = findings.map((f) => {
@@ -141,17 +148,22 @@ export function matchFindingsToDefects(
 
   const matchedFindingIndices = new Set<number>();
   const matchedDefectIndices = new Set<number>();
+  const bipartiteDefectIndices = new Set<number>();
   for (let u = 0; u < findings.length; u++) {
     for (const v of adj[u]!) {
       matchedDefectIndices.add(v);
     }
   }
   for (let v = 0; v < defects.length; v++) {
-    if (matchR[v] !== -1) matchedFindingIndices.add(matchR[v]!);
+    if (matchR[v] !== -1) {
+      matchedFindingIndices.add(matchR[v]!);
+      bipartiteDefectIndices.add(v);
+    }
   }
   return {
     matched_finding_indices: matchedFindingIndices,
     matched_defect_indices: matchedDefectIndices,
+    bipartite_defect_indices: bipartiteDefectIndices,
     bipartite_pairs: pairs,
   };
 }
@@ -166,6 +178,7 @@ interface UnitScoreRow {
   false_blocks: number;
   true_blocks: number;
   missed_severe: number;
+  /** True/false for non-abstained clean_pr units; null for defect units and abstained clean_pr units. */
   clean_false_blocked: boolean | null;
   abstained: boolean;
   total_cost_usd: number;
@@ -178,9 +191,16 @@ export interface ScoredArmDetail {
   unit_rows: Map<string, UnitScoreRow>;
 }
 
+const sameBundleSet = (a: readonly string[], b: readonly string[]): boolean => {
+  const sa = [...new Set(a)].sort();
+  const sb = [...new Set(b)].sort();
+  return sa.length === sb.length && sa.every((x, i) => x === sb[i]);
+};
+
 /**
- * Scores one arm over a validated CohortManifest, returning strictly separated Discovery,
- * Adjudication, Abstention, and Economics metrics plus per-unit rows for paired contrasts.
+ * Scores one arm over a validated CohortManifest, failing closed if any manifest unit is
+ * missing, any submission is malformed, or submissions mix arms/modes/bundles. Returns
+ * strictly separated Discovery, Adjudication, Abstention, and Economics scorecards.
  */
 export function scoreArm(
   manifest: CohortManifest,
@@ -201,11 +221,19 @@ export function scoreArm(
   const lineWindow = opts.line_window ?? DEFAULT_LINE_WINDOW;
   const econ = opts.economics ?? DEFAULT_ECONOMICS_PARAMETERS;
   const unitById = new Map(manifest.units.map((u) => [u.unit_id, u]));
+
+  const firstShape = validateSubmissionShape(submissions[0]);
+  if (!firstShape.ok) {
+    throw new Error("E_INVALID_SUBMISSION_SHAPE: submission[0] invalid: " + firstShape.errors.join("; "));
+  }
   const armId = submissions[0]!.arm_id;
   const mode = submissions[0]!.mode;
+  const firstRemoved = submissions[0]!.bundles_removed;
+  const firstRetained = submissions[0]!.bundles_retained;
 
   // Discovery accumulators
   let defectUnits = 0;
+  let severeDefectUnits = 0;
   let totalDefects = 0;
   let totalSevereDefects = 0;
   let recalledDefects = 0;
@@ -214,8 +242,8 @@ export function scoreArm(
   let largeDiffSevereRecalled = 0;
   let usefulRecallUnits = 0;
 
-  // Adjudication accumulators
-  let cleanUnits = 0;
+  // Adjudication accumulators (strictly non-abstained units for clean rate & false-clear rate)
+  let cleanUnitsNonAbstained = 0;
   let cleanFalseBlockUnits = 0;
   let totalFalseBlocks = 0;
   let totalTrueBlocks = 0;
@@ -248,16 +276,28 @@ export function scoreArm(
   const invariantViolations: string[] = [];
   const unitRows = new Map<string, UnitScoreRow>();
 
-  for (const sub of submissions) {
+  for (const [idx, sub] of submissions.entries()) {
+    const shape = validateSubmissionShape(sub);
+    if (!shape.ok) {
+      throw new Error(
+        "E_INVALID_SUBMISSION_SHAPE: submission[" + idx + "] invalid: " + shape.errors.join("; "),
+      );
+    }
     if (sub.arm_id !== armId) {
-      throw new Error("Mixed arm_id in scoreArm: " + armId + " vs " + sub.arm_id);
+      throw new Error("E_MIXED_ARM: mixed arm_id in scoreArm: " + armId + " vs " + sub.arm_id);
+    }
+    if (sub.mode !== mode) {
+      throw new Error("E_MIXED_MODE: mixed mode in scoreArm: " + mode + " vs " + sub.mode);
+    }
+    if (!sameBundleSet(sub.bundles_removed, firstRemoved) || !sameBundleSet(sub.bundles_retained, firstRetained)) {
+      throw new Error("E_MIXED_BUNDLES: submission for " + sub.unit_id + " changed bundle configuration");
     }
     const unit = unitById.get(sub.unit_id);
     if (!unit) {
-      throw new Error("Submission references unknown unit_id: " + sub.unit_id);
+      throw new Error("E_UNKNOWN_UNIT: submission references unknown unit_id: " + sub.unit_id);
     }
     if (unitRows.has(sub.unit_id)) {
-      throw new Error("Duplicate submission for unit_id: " + sub.unit_id);
+      throw new Error("E_DUPLICATE_UNIT: duplicate submission for unit_id: " + sub.unit_id);
     }
 
     const validation = validateReviewSubmission(sub);
@@ -267,7 +307,9 @@ export function scoreArm(
         iss.code === "E_SEVERE_FINDING_CAP" ||
         iss.code === "E_SCOPE_OVERGENERALIZATION" ||
         iss.code === "E_ROUTE_POLICY_VIOLATION" ||
-        iss.code === "E_PACKET_DIGEST_MISSING"
+        iss.code === "E_PACKET_DIGEST_MISSING" ||
+        iss.code === "E_VERDICT_MISMATCH" ||
+        iss.code === "E_ADJUDICATION_UNGROUNDED"
       ) {
         invariantViolations.push(sub.unit_id + ":" + iss.code + ":" + iss.message);
       }
@@ -291,17 +333,18 @@ export function scoreArm(
     }
 
     const severeIndices = unit.defects
-      .map((d, idx) => (d.severity === "severe" ? idx : -1))
-      .filter((idx) => idx >= 0);
+      .map((d, i) => (d.severity === "severe" ? i : -1))
+      .filter((i) => i >= 0);
 
     // Measurement 1: Discovery (severity-agnostic recall)
     const discMatch = matchFindingsToDefects(sub.discovery_findings, unit.defects, lineWindow);
     let unitDiscoveredSevere = 0;
-    for (const idx of severeIndices) {
-      if (discMatch.matched_defect_indices.has(idx)) unitDiscoveredSevere++;
+    for (const i of severeIndices) {
+      if (discMatch.matched_defect_indices.has(i)) unitDiscoveredSevere++;
     }
     if (unit.defects.length > 0) {
       defectUnits++;
+      if (severeIndices.length > 0) severeDefectUnits++;
       totalDefects += unit.defects.length;
       totalSevereDefects += severeIndices.length;
       recalledDefects += discMatch.matched_defect_indices.size;
@@ -312,50 +355,58 @@ export function scoreArm(
       }
     }
 
-    // Measurement 2: Adjudication (valid blockers only; abstentions never score as clean)
+    // Measurement 2: Adjudication (strictly non-abstained units; one-to-one bipartite credit)
     const activeBlockers = isAbstain ? [] : validation.valid_blockers;
+    const activeInvestigates = isAbstain ? [] : validation.valid_investigates;
     const adjMatch = matchFindingsToDefects(activeBlockers, unit.defects, lineWindow);
+    const invMatch = matchFindingsToDefects(activeInvestigates, unit.defects, lineWindow);
     const unitTrueBlocks = adjMatch.bipartite_pairs;
     const unitFalseBlocks = activeBlockers.length - unitTrueBlocks;
-    const unitInvestigateCount = isAbstain ? 0 : validation.valid_investigates.length;
+    const unitInvestigateCount = activeInvestigates.length;
 
     let unitBlockedSevere = 0;
     let unitClearedDiscoveredSevere = 0;
-    for (const idx of severeIndices) {
-      const blocked = adjMatch.matched_defect_indices.has(idx);
-      const discovered = discMatch.matched_defect_indices.has(idx);
+    for (const i of severeIndices) {
+      const blocked = adjMatch.bipartite_defect_indices.has(i);
+      const discovered = discMatch.matched_defect_indices.has(i);
+      const investigated = invMatch.matched_defect_indices.has(i);
       if (blocked) unitBlockedSevere++;
-      if (discovered && !blocked) unitClearedDiscoveredSevere++;
+      // Only non-abstained sessions that neither blocked nor preserved uncertainty count as false clears
+      if (!isAbstain && discovered && !blocked && !investigated) {
+        unitClearedDiscoveredSevere++;
+      }
     }
     const unitMissedSevere = severeIndices.length - unitBlockedSevere;
 
-    if (unit.defects.length > 0) {
+    if (severeIndices.length > 0) {
       const unitBlockingPrecision =
         activeBlockers.length > 0 ? unitTrueBlocks / activeBlockers.length : 0;
-      if (unitBlockedSevere > 0 && unitBlockingPrecision >= 0.5) {
+      if (!isAbstain && unitBlockedSevere > 0 && unitBlockingPrecision >= 0.5) {
         usefulRecallUnits++;
       }
     }
 
     let cleanFalseBlocked: boolean | null = null;
-    if (unit.stratum === "clean_pr") {
-      cleanUnits++;
-      cleanFalseBlocked = !isAbstain && unitFalseBlocks > 0;
+    if (unit.stratum === "clean_pr" && !isAbstain) {
+      cleanUnitsNonAbstained++;
+      cleanFalseBlocked = unitFalseBlocks > 0;
       if (cleanFalseBlocked) cleanFalseBlockUnits++;
-      if (!isAbstain && validation.effective_verdict === "clean" && activeBlockers.length === 0) {
+      if (validation.effective_verdict === "clean" && activeBlockers.length === 0) {
         zeroBlockerCleanVerdicts++;
       }
     }
 
     totalTrueBlocks += unitTrueBlocks;
     totalFalseBlocks += unitFalseBlocks;
-    discoveredSevereForAdj += unitDiscoveredSevere;
-    clearedDiscoveredSevere += unitClearedDiscoveredSevere;
+    if (!isAbstain) {
+      discoveredSevereForAdj += unitDiscoveredSevere;
+      clearedDiscoveredSevere += unitClearedDiscoveredSevere;
+    }
     missedSevereTotal += unitMissedSevere;
     investigateCount += unitInvestigateCount;
 
-    // Measurement 4: Economics (includes downstream rework + human interruptions)
-    const unitVerifiedDefects = isAbstain ? 0 : adjMatch.matched_defect_indices.size;
+    // Measurement 4: Economics (one-to-one bipartite verified defects + downstream rework)
+    const unitVerifiedDefects = isAbstain ? 0 : adjMatch.bipartite_pairs;
     verifiedDefectsCaught += unitVerifiedDefects;
     apiCostUsd += sub.api_cost_usd;
     elapsedSecondsSum += sub.elapsed_seconds;
@@ -394,6 +445,21 @@ export function scoreArm(
     });
   }
 
+  // Fail closed if any manifest unit is missing (prevents silent denominator shrinking!)
+  const missingUnits = manifest.units
+    .map((u) => u.unit_id)
+    .filter((id) => !unitRows.has(id));
+  if (missingUnits.length > 0) {
+    throw new Error(
+      "E_INCOMPLETE_COHORT: arm " +
+        armId +
+        " missing submissions for " +
+        missingUnits.length +
+        " manifest unit(s): " +
+        missingUnits.slice(0, 5).join(", "),
+    );
+  }
+
   const n = submissions.length;
   const elapsedMinutes = elapsedSecondsSum / 60;
   const totalCostUsd = apiCostUsd + downstreamReworkCostUsd;
@@ -401,6 +467,7 @@ export function scoreArm(
 
   const discovery: DiscoveryMetrics = {
     defect_units: defectUnits,
+    severe_defect_units: severeDefectUnits,
     total_defects: totalDefects,
     total_severe_defects: totalSevereDefects,
     recalled_defects: recalledDefects,
@@ -411,26 +478,31 @@ export function scoreArm(
     severe_defect_recall_wilson_ci95: wilsonCi95(recalledSevereDefects, totalSevereDefects),
     large_diff_severe_recall:
       largeDiffSevereTotal > 0 ? largeDiffSevereRecalled / largeDiffSevereTotal : null,
-    useful_recall: defectUnits > 0 ? usefulRecallUnits / defectUnits : 0,
+    useful_recall: severeDefectUnits > 0 ? usefulRecallUnits / severeDefectUnits : 0,
   };
 
   const adjudication: AdjudicationMetrics = {
-    clean_units: cleanUnits,
+    clean_units: cleanUnitsNonAbstained,
     clean_false_block_units: cleanFalseBlockUnits,
-    clean_false_block_rate: cleanUnits > 0 ? cleanFalseBlockUnits / cleanUnits : 0,
-    clean_false_block_wilson_ci95: wilsonCi95(cleanFalseBlockUnits, cleanUnits),
+    clean_false_block_rate:
+      cleanUnitsNonAbstained > 0 ? cleanFalseBlockUnits / cleanUnitsNonAbstained : null,
+    clean_false_block_wilson_ci95:
+      cleanUnitsNonAbstained > 0 ? wilsonCi95(cleanFalseBlockUnits, cleanUnitsNonAbstained) : null,
     total_false_blocks: totalFalseBlocks,
     false_blocks_per_pr: totalFalseBlocks / n,
     total_true_blocks: totalTrueBlocks,
     blocking_precision:
       totalTrueBlocks + totalFalseBlocks > 0
         ? totalTrueBlocks / (totalTrueBlocks + totalFalseBlocks)
-        : 1,
+        : null,
     discovered_severe_defects: discoveredSevereForAdj,
     cleared_discovered_severe_defects: clearedDiscoveredSevere,
     false_clear_rate_on_discovered:
-      discoveredSevereForAdj > 0 ? clearedDiscoveredSevere / discoveredSevereForAdj : 0,
-    false_clear_wilson_ci95: wilsonCi95(clearedDiscoveredSevere, discoveredSevereForAdj),
+      discoveredSevereForAdj > 0 ? clearedDiscoveredSevere / discoveredSevereForAdj : null,
+    false_clear_wilson_ci95:
+      discoveredSevereForAdj > 0
+        ? wilsonCi95(clearedDiscoveredSevere, discoveredSevereForAdj)
+        : null,
     missed_severe_defects_total: missedSevereTotal,
     zero_blocker_clean_verdicts: zeroBlockerCleanVerdicts,
     investigate_count: investigateCount,
@@ -473,8 +545,8 @@ export function scoreArm(
       adjudication,
       abstention,
       economics,
-      bundles_removed: [...submissions[0]!.bundles_removed],
-      bundles_retained: [...submissions[0]!.bundles_retained],
+      bundles_removed: [...firstRemoved],
+      bundles_retained: [...firstRetained],
       invariant_violations: invariantViolations,
     },
     unit_rows: unitRows,
@@ -483,7 +555,8 @@ export function scoreArm(
 
 /**
  * Paired clustered comparison of baseline vs candidate across all four measurement families,
- * enforcing INCONCLUSIVE whenever a 95% CI cannot exclude unacceptable harm.
+ * using vendored pairObservations so mismatched unit sets fail closed instead of shrinking
+ * the denominator, and enforcing INCONCLUSIVE whenever a 95% CI cannot exclude unacceptable harm.
  */
 export function compareArmPair(
   baseline: ScoredArmDetail,
@@ -494,31 +567,43 @@ export function compareArmPair(
     draws?: number;
   } = {},
 ): ArmPairComparison {
-  const bounds = opts.harm_bounds ?? DEFAULT_HARM_BOUNDS;
+  const bounds: Required<HarmBounds> = {
+    ...DEFAULT_HARM_BOUNDS,
+    min_clusters_for_harm_exclusion: DEFAULT_HARM_BOUNDS.min_clusters_for_harm_exclusion ?? 6,
+    ...(opts.harm_bounds ?? {}),
+  };
   const bootOpts = {
     seed: opts.seed ?? DEFAULT_BOOTSTRAP_SEED,
     draws: opts.draws ?? DEFAULT_BOOTSTRAP_DRAWS,
   };
 
-  const sharedIds = [...baseline.unit_rows.keys()]
-    .filter((id) => candidate.unit_rows.has(id))
-    .sort();
-  if (sharedIds.length === 0) {
-    throw new Error("E_NO_PAIRED_UNITS: baseline and candidate share 0 unit_ids");
+  const baseIds = [...baseline.unit_rows.keys()].sort();
+  const candIds = [...candidate.unit_rows.keys()].sort();
+  if (baseIds.length === 0 || candIds.length === 0) {
+    throw new Error("E_NO_PAIRED_UNITS: baseline and candidate must have >= 1 unit");
+  }
+  if (baseIds.length !== candIds.length || baseIds.some((id, i) => id !== candIds[i])) {
+    throw new Error(
+      "E_UNPAIRED_COHORT: baseline (" +
+        baseIds.length +
+        " units) and candidate (" +
+        candIds.length +
+        " units) do not cover identical unit sets",
+    );
   }
 
   const pairOf = (fn: (row: UnitScoreRow) => number | null): PairedItem[] => {
-    const out: PairedItem[] = [];
-    for (const id of sharedIds) {
-      const a = baseline.unit_rows.get(id)!;
-      const b = candidate.unit_rows.get(id)!;
-      const va = fn(a);
-      const vb = fn(b);
-      if (va !== null && vb !== null) {
-        out.push({ id, cluster: a.cluster_id, a: va, b: vb });
-      }
-    }
-    return out;
+    const obsA: Observation[] = baseIds.map((id) => {
+      const r = baseline.unit_rows.get(id)!;
+      const v = fn(r);
+      return { id, cluster: r.cluster_id, value: v, eligible: v !== null, reason: v === null ? "not_applicable" : undefined };
+    });
+    const obsB: Observation[] = candIds.map((id) => {
+      const r = candidate.unit_rows.get(id)!;
+      const v = fn(r);
+      return { id, cluster: r.cluster_id, value: v, eligible: v !== null, reason: v === null ? "not_applicable" : undefined };
+    });
+    return pairObservations(obsA, obsB).pairs;
   };
 
   const discoverySevereRecall = pairedClusterContrast(
@@ -557,12 +642,12 @@ export function compareArmPair(
     bootOpts,
   );
 
-  // Paired clean-PR false-block Newcombe method 10 contrast (candidate - baseline)
+  // Paired non-abstained clean-PR false-block Newcombe method 10 contrast (candidate - baseline)
   let a = 0;
   let b = 0;
   let c = 0;
   let d = 0;
-  for (const id of sharedIds) {
+  for (const id of baseIds) {
     const baseRow = baseline.unit_rows.get(id)!;
     const candRow = candidate.unit_rows.get(id)!;
     if (baseRow.clean_false_blocked === null || candRow.clean_false_blocked === null) continue;
@@ -589,7 +674,13 @@ export function compareArmPair(
       (falseBlocksPerPr.ci95 !== null && falseBlocksPerPr.ci95[0] > bounds.max_false_block_increase) ||
       (abstentionRate.ci95 !== null && abstentionRate.ci95[0] > bounds.max_abstention_increase);
 
+    const tooFewClusters =
+      missedSeverePerPr.n_clusters < bounds.min_clusters_for_harm_exclusion ||
+      falseBlocksPerPr.n_clusters < bounds.min_clusters_for_harm_exclusion ||
+      abstentionRate.n_clusters < bounds.min_clusters_for_harm_exclusion;
+
     const cannotExcludeHarm =
+      tooFewClusters ||
       missedSeverePerPr.ci95 === null ||
       falseBlocksPerPr.ci95 === null ||
       abstentionRate.ci95 === null ||
@@ -610,8 +701,20 @@ export function compareArmPair(
     if (confirmedHarm) {
       verdict = "REJECT_HARM";
       reasons.push("95% CI confirms unacceptable harm above pre-stated harm bounds");
+    } else if (baselineImproved && !candidateImproved && baseline.scorecard.invariant_violations.length === 0) {
+      verdict = "BASELINE_WINS";
+      reasons.push("baseline outperforms candidate with statistically significant 95% CI");
     } else if (cannotExcludeHarm) {
       verdict = "INCONCLUSIVE";
+      if (tooFewClusters) {
+        reasons.push(
+          "cluster count (" +
+            missedSeverePerPr.n_clusters +
+            ") below minimum (" +
+            bounds.min_clusters_for_harm_exclusion +
+            ") to exclude unacceptable harm",
+        );
+      }
       if (missedSeverePerPr.ci95 === null || missedSeverePerPr.ci95[1] > bounds.max_severe_miss_increase) {
         reasons.push("95% CI on missed_severe_per_pr cannot exclude unacceptable severe-defect harm");
       }
@@ -624,9 +727,6 @@ export function compareArmPair(
     } else if (candidateImproved && !baselineImproved) {
       verdict = "CANDIDATE_WINS";
       reasons.push("all harm CIs exclude unacceptable harm and candidate achieves a 95%-CI win");
-    } else if (baselineImproved && !candidateImproved) {
-      verdict = "BASELINE_WINS";
-      reasons.push("baseline outperforms candidate with non-overlapping 95% CI");
     } else {
       verdict = "INCONCLUSIVE";
       reasons.push("no statistically decisive net advantage across primary metrics");
@@ -661,7 +761,8 @@ export function compareArmPair(
 
 /**
  * Compares multiple adjudicators run on IDENTICAL blinded discovery packets from one discoverer.
- * Fails closed if discovery_packet_sha256 or discovery_content_sha256 differs across judges on any unit.
+ * Fails closed if discovery_packet_sha256, discovery_content_sha256, recomputed content hash,
+ * blinding cleanliness, or unit coverage differs across judges on any unit.
  */
 export function scoreCrossJudgeBlindedComparison(
   manifest: CohortManifest,
@@ -671,13 +772,23 @@ export function scoreCrossJudgeBlindedComparison(
   if (judgeSubmissionsByArm.length < 2) {
     throw new Error("Cross-judge comparison requires at least 2 adjudicator arms");
   }
+  const scored = judgeSubmissionsByArm.map((subs) => scoreArm(manifest, subs, opts));
   const allSubs = judgeSubmissionsByArm.flat();
-  const packetCheck = verifyIdenticalDiscoveryPackets(allSubs);
+
+  const discoverers = new Set(allSubs.map((s) => s.discoverer_model));
+  if (discoverers.size > 1) {
+    throw new Error("E_MIXED_DISCOVERER: cross-judge comparison requires one shared discoverer_model");
+  }
+
+  const diffDigestByUnit = new Map(manifest.units.map((u) => [u.unit_id, u.diff_digest_sha256]));
+  const packetCheck = verifyIdenticalDiscoveryPackets(allSubs, {
+    expected_unit_ids: manifest.units.map((u) => u.unit_id),
+    diff_digest_by_unit: diffDigestByUnit,
+  });
   if (opts.require_identical_packets !== false && !packetCheck.ok) {
     throw new Error(packetCheck.errors.join("; "));
   }
 
-  const scored = judgeSubmissionsByArm.map((subs) => scoreArm(manifest, subs, opts));
   const pairwise: CrossJudgeBlindedComparison["pairwise_blocker_kappa"] = [];
 
   for (let i = 0; i < judgeSubmissionsByArm.length; i++) {
@@ -686,14 +797,25 @@ export function scoreCrossJudgeBlindedComparison(
       const subsB = judgeSubmissionsByArm[j]!;
       const mapA = new Map<string, string>();
       const mapB = new Map<string, string>();
+      const verdictA = new Map<string, string>();
+      const verdictB = new Map<string, string>();
+
       for (const s of subsA) {
-        for (const f of s.adjudicated_findings) {
-          mapA.set(s.unit_id + "::" + f.item_id, f.disposition);
+        const val = validateReviewSubmission(s);
+        verdictA.set(s.unit_id, val.effective_verdict);
+        if (val.effective_verdict !== "abstain") {
+          for (const f of [...val.valid_blockers, ...val.valid_clears, ...val.valid_investigates]) {
+            mapA.set(s.unit_id + "::" + f.item_id, f.disposition);
+          }
         }
       }
       for (const s of subsB) {
-        for (const f of s.adjudicated_findings) {
-          mapB.set(s.unit_id + "::" + f.item_id, f.disposition);
+        const val = validateReviewSubmission(s);
+        verdictB.set(s.unit_id, val.effective_verdict);
+        if (val.effective_verdict !== "abstain") {
+          for (const f of [...val.valid_blockers, ...val.valid_clears, ...val.valid_investigates]) {
+            mapB.set(s.unit_id + "::" + f.item_id, f.disposition);
+          }
         }
       }
       const pairs: Array<readonly [string, string]> = [];
@@ -701,8 +823,6 @@ export function scoreCrossJudgeBlindedComparison(
         const dispB = mapB.get(key);
         if (dispB !== undefined) pairs.push([dispA, dispB]);
       }
-      const verdictA = new Map(subsA.map((s) => [s.unit_id, validateReviewSubmission(s).effective_verdict]));
-      const verdictB = new Map(subsB.map((s) => [s.unit_id, validateReviewSubmission(s).effective_verdict]));
       const verdictPairs: Array<readonly [string, string]> = [];
       for (const [unitId, vA] of verdictA) {
         const vB = verdictB.get(unitId);
@@ -723,7 +843,7 @@ export function scoreCrossJudgeBlindedComparison(
 
   return {
     discoverer_model: allSubs[0]!.discoverer_model,
-    units_compared: scored[0]!.scorecard.units_scored,
+    units_compared: manifest.units.length,
     packet_identity_verified: packetCheck.ok,
     mismatched_units: packetCheck.mismatched_units,
     judges: scored.map((s) => s.scorecard),
@@ -760,6 +880,17 @@ export function buildDeletionList(
         severe_miss_delta: 0,
         cost_delta_usd: 0,
         rationale: "stripped arm " + strippedId + " not supplied",
+      });
+      continue;
+    }
+    if (fullArm.scorecard.invariant_violations.length > 0) {
+      entries.push({
+        bundle,
+        decision: "INCONCLUSIVE",
+        false_block_delta: 0,
+        severe_miss_delta: 0,
+        cost_delta_usd: 0,
+        rationale: "baseline full arm has invariant violation(s); cannot attribute bundle effect",
       });
       continue;
     }
@@ -806,8 +937,8 @@ export function buildDeletionList(
 
 /**
  * Compares the best single-pass arm directly against the best two-stage arm and emits the
- * smallest defensible profile plus explicit deletion list. Explicitly allows single-pass to
- * win over two-stage when single-pass achieves equal or better outcomes at lower cost/complexity.
+ * smallest defensible profile plus explicit deletion list. Never returns an invariant-violating
+ * arm as smallest_defensible_profile, and handles both REJECT_HARM directions symmetrically.
  */
 export function compareSinglePassVsTwoStage(
   bestSinglePass: ScoredArmDetail,
@@ -822,19 +953,46 @@ export function compareSinglePassVsTwoStage(
     throw new Error("bestTwoStage must have mode=two_stage");
   }
 
-  // Compare two-stage (candidate) against single-pass (baseline):
-  // - If candidate (two-stage) wins -> TWO_STAGE wins
-  // - If baseline (single-pass) wins or candidate is rejected for harm -> SINGLE_PASS wins
-  // - Also check reverse direction (single-pass as candidate vs two-stage as baseline) so
-  //   a simpler single-pass beating two-stage on cost/false-blocks without harm wins cleanly.
+  const singleViolated = bestSinglePass.scorecard.invariant_violations.length > 0;
+  const twoViolated = bestTwoStage.scorecard.invariant_violations.length > 0;
   const twoVsSingle = compareArmPair(bestSinglePass, bestTwoStage, opts);
   const singleVsTwo = compareArmPair(bestTwoStage, bestSinglePass, opts);
 
   let winner: SinglePassVsTwoStageVerdict["winner"];
-  let chosen: ScoredArmDetail;
+  let chosen: ScoredArmDetail | null = null;
   let summary: string;
 
-  if (singleVsTwo.verdict === "CANDIDATE_WINS" && twoVsSingle.verdict !== "CANDIDATE_WINS") {
+  if (singleViolated && twoViolated) {
+    winner = "HOLD_CONTROL";
+    chosen = null;
+    summary = "Both single-pass and two-stage arms have invariant violations; hold current control.";
+  } else if (singleViolated && !twoViolated) {
+    if (twoVsSingle.verdict !== "REJECT_HARM") {
+      winner = "TWO_STAGE";
+      chosen = bestTwoStage;
+      summary =
+        "Single-pass arm failed safety/rubric invariants; invariant-clean two-stage (" +
+        bestTwoStage.scorecard.arm_id +
+        ") stands.";
+    } else {
+      winner = "HOLD_CONTROL";
+      chosen = null;
+      summary = "Single-pass violated invariants and two-stage failed harm bounds; hold control.";
+    }
+  } else if (twoViolated && !singleViolated) {
+    if (singleVsTwo.verdict !== "REJECT_HARM") {
+      winner = "SINGLE_PASS";
+      chosen = bestSinglePass;
+      summary =
+        "Two-stage arm failed safety/rubric invariants; invariant-clean single-pass (" +
+        bestSinglePass.scorecard.arm_id +
+        ") stands.";
+    } else {
+      winner = "HOLD_CONTROL";
+      chosen = null;
+      summary = "Two-stage violated invariants and single-pass failed harm bounds; hold control.";
+    }
+  } else if (singleVsTwo.verdict === "CANDIDATE_WINS" && twoVsSingle.verdict !== "CANDIDATE_WINS") {
     winner = "SINGLE_PASS";
     chosen = bestSinglePass;
     summary =
@@ -861,13 +1019,22 @@ export function compareSinglePassVsTwoStage(
       "); retain single-pass (" +
       bestSinglePass.scorecard.arm_id +
       ").";
+  } else if (singleVsTwo.verdict === "REJECT_HARM" && twoVsSingle.verdict !== "REJECT_HARM") {
+    winner = "TWO_STAGE";
+    chosen = bestTwoStage;
+    summary =
+      "Single-pass rejected for harm (" +
+      singleVsTwo.reasons.join("; ") +
+      "); retain two-stage (" +
+      bestTwoStage.scorecard.arm_id +
+      ").";
   } else if (singleVsTwo.verdict === "REJECT_HARM" && twoVsSingle.verdict === "REJECT_HARM") {
     winner = "HOLD_CONTROL";
-    chosen = bestSinglePass;
+    chosen = null;
     summary = "Both candidate arms failed harm/invariant bounds; hold current control.";
   } else {
     winner = "INCONCLUSIVE";
-    chosen = bestSinglePass;
+    chosen = null;
     summary =
       "Head-to-head comparison between single-pass and two-stage is INCONCLUSIVE (" +
       twoVsSingle.reasons.join("; ") +
@@ -879,14 +1046,16 @@ export function compareSinglePassVsTwoStage(
     best_single_pass_arm: bestSinglePass.scorecard.arm_id,
     best_two_stage_arm: bestTwoStage.scorecard.arm_id,
     head_to_head: twoVsSingle,
-    smallest_defensible_profile: {
-      arm_id: chosen.scorecard.arm_id,
-      mode: chosen.scorecard.mode,
-      scope_claim: "astra_only",
-      retained_bundles: [...chosen.scorecard.bundles_retained],
-      deleted_bundles: [...chosen.scorecard.bundles_removed],
-      safety_invariants: REQUIRED_SAFETY_INVARIANTS,
-    },
+    smallest_defensible_profile: chosen
+      ? {
+          arm_id: chosen.scorecard.arm_id,
+          mode: chosen.scorecard.mode,
+          scope_claim: "astra_only",
+          retained_bundles: [...chosen.scorecard.bundles_retained],
+          deleted_bundles: [...chosen.scorecard.bundles_removed],
+          safety_invariants: REQUIRED_SAFETY_INVARIANTS,
+        }
+      : null,
     deletion_list: [...deletionList],
     summary,
   };

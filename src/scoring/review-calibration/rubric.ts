@@ -1,9 +1,15 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // Frozen adjudication rubric validator, abstention separator, and safety/scope guard.
 
-import { FROZEN_ADJUDICATION_RUBRIC } from "./contract.ts";
+import { normalizeRepoPath } from "./blinding.ts";
+import { FROZEN_ADJUDICATION_RUBRIC, SHA256_HEX_RE } from "./contract.ts";
 import {
   ABSTENTION_REASONS,
+  ADJUDICATION_DISPOSITIONS,
+  COHORT_STRATA,
+  CONTRACT_SCHEMA_VERSION,
+  DECLARED_VERDICTS,
+  PINNED_NEON_ZDR_MODEL_ID,
   PRIOR_OPENED_HELDOUT_SHA256,
   REQUIRED_SAFETY_INVARIANTS,
   type AdjudicatedFinding,
@@ -15,6 +21,7 @@ import {
 } from "./types.ts";
 
 const MIN_LEN = FROZEN_ADJUDICATION_RUBRIC.min_evidence_chars;
+const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
 
 function hasSubstantiveText(value: unknown): boolean {
   if (typeof value !== "string") return false;
@@ -23,11 +30,23 @@ function hasSubstantiveText(value: unknown): boolean {
   return !/^(?:none|n\/a|na|todo|tbd|unknown|unspecified|-+)$/i.test(cleaned);
 }
 
-/** Validates model routing policy: Gemini Neon must route exclusively via OpenRouter ZDR, never GEMINI_API_KEY. */
+/** Validates model routing policy: Gemini Neon must route exclusively via OpenRouter ZDR (pinned dated snapshot), never GEMINI_API_KEY. */
 export function validateRoutePolicy(policy: ModelRoutePolicy): string[] {
   const errors: string[] = [];
+  if (!policy || typeof policy !== "object") {
+    return ["E_ROUTE_POLICY_VIOLATION: missing route policy"];
+  }
   if (policy.env_key_name === "GEMINI_API_KEY") {
     errors.push("E_ROUTE_POLICY_VIOLATION: GEMINI_API_KEY is forbidden; route Gemini models via OpenRouter ZDR only");
+  }
+  if (policy.provider === "openai" && policy.env_key_name !== "OPENAI_API_KEY") {
+    errors.push("E_ROUTE_POLICY_VIOLATION: provider=openai requires OPENAI_API_KEY");
+  }
+  if (policy.provider === "anthropic" && policy.env_key_name !== "ANTHROPIC_API_KEY") {
+    errors.push("E_ROUTE_POLICY_VIOLATION: provider=anthropic requires ANTHROPIC_API_KEY");
+  }
+  if (policy.provider === "openrouter" && policy.env_key_name !== "OPENROUTER_API_KEY") {
+    errors.push("E_ROUTE_POLICY_VIOLATION: provider=openrouter requires OPENROUTER_API_KEY");
   }
   const lower = policy.model_id.toLowerCase();
   if (lower.includes("gemini") || lower.includes("google/")) {
@@ -37,15 +56,14 @@ export function validateRoutePolicy(policy: ModelRoutePolicy): string[] {
     if (!policy.zdr) {
       errors.push("E_ROUTE_POLICY_VIOLATION: Gemini OpenRouter route must require zdr=true");
     }
-    if (policy.env_key_name !== "OPENROUTER_API_KEY") {
-      errors.push("E_ROUTE_POLICY_VIOLATION: Gemini route must use OPENROUTER_API_KEY");
+    if (lower.includes("gemini-4-neon") && policy.model_id !== PINNED_NEON_ZDR_MODEL_ID) {
+      errors.push(
+        "E_ROUTE_POLICY_VIOLATION: Gemini 4 Neon must pin ZDR snapshot " +
+          PINNED_NEON_ZDR_MODEL_ID +
+          ", got " +
+          policy.model_id,
+      );
     }
-  }
-  if (lower.includes("gpt-6.3-astra") && policy.provider === "openai" && policy.env_key_name !== "OPENAI_API_KEY") {
-    errors.push("E_ROUTE_POLICY_VIOLATION: OpenAI Astra route must use OPENAI_API_KEY");
-  }
-  if (lower.includes("claude-opus-5-5") && policy.provider === "anthropic" && policy.env_key_name !== "ANTHROPIC_API_KEY") {
-    errors.push("E_ROUTE_POLICY_VIOLATION: Anthropic Opus route must use ANTHROPIC_API_KEY");
   }
   return errors;
 }
@@ -62,6 +80,14 @@ export function validateAdjudicatedFinding(finding: AdjudicatedFinding): RubricV
       item_id: finding.item_id,
       message: "finding marked truncated_by_cap=true; real severe findings must never be capped",
     });
+  }
+  if (!(ADJUDICATION_DISPOSITIONS as readonly string[]).includes(finding.disposition)) {
+    issues.push({
+      code: "E_VERDICT_MISMATCH",
+      item_id: finding.item_id,
+      message: "unknown adjudication disposition: " + String(finding.disposition),
+    });
+    return issues;
   }
   const r = finding.rubric;
   if (finding.disposition === "block") {
@@ -122,7 +148,8 @@ export function validateAdjudicatedFinding(finding: AdjudicatedFinding): RubricV
 
 /**
  * Validates a complete review submission against the frozen rubric, abstention separation invariant,
- * safety/permission floor invariant, Astra-only scope invariant, and OpenRouter ZDR routing policy.
+ * safety/permission floor invariant, Astra-only scope invariant, two-stage grounding invariant,
+ * and OpenRouter ZDR routing policy.
  */
 export function validateReviewSubmission(sub: ReviewSubmission): RubricValidationResult {
   const issues: RubricValidationIssue[] = [];
@@ -130,7 +157,56 @@ export function validateReviewSubmission(sub: ReviewSubmission): RubricValidatio
   for (const err of validateRoutePolicy(sub.route_policy)) {
     issues.push({ code: "E_ROUTE_POLICY_VIOLATION", item_id: null, message: err });
   }
-  if (sub.adjudicator_route_policy) {
+  if (sub.route_policy && sub.route_policy.model_id !== sub.discoverer_model) {
+    issues.push({
+      code: "E_ROUTE_POLICY_VIOLATION",
+      item_id: null,
+      message:
+        "route_policy.model_id (" +
+        sub.route_policy.model_id +
+        ") disagrees with discoverer_model (" +
+        sub.discoverer_model +
+        ")",
+    });
+  }
+
+  if (sub.mode === "two_stage") {
+    if (!sub.adjudicator_model || !sub.adjudicator_route_policy) {
+      issues.push({
+        code: "E_ROUTE_POLICY_VIOLATION",
+        item_id: null,
+        message: "two_stage submission requires both adjudicator_model and adjudicator_route_policy",
+      });
+    } else {
+      for (const err of validateRoutePolicy(sub.adjudicator_route_policy)) {
+        issues.push({ code: "E_ROUTE_POLICY_VIOLATION", item_id: null, message: err });
+      }
+      if (sub.adjudicator_route_policy.model_id !== sub.adjudicator_model) {
+        issues.push({
+          code: "E_ROUTE_POLICY_VIOLATION",
+          item_id: null,
+          message:
+            "adjudicator_route_policy.model_id (" +
+            sub.adjudicator_route_policy.model_id +
+            ") disagrees with adjudicator_model (" +
+            sub.adjudicator_model +
+            ")",
+        });
+      }
+    }
+    if (
+      !sub.discovery_packet_sha256 ||
+      !SHA256_HEX_RE.test(sub.discovery_packet_sha256) ||
+      !sub.discovery_content_sha256 ||
+      !SHA256_HEX_RE.test(sub.discovery_content_sha256)
+    ) {
+      issues.push({
+        code: "E_PACKET_DIGEST_MISSING",
+        item_id: null,
+        message: "two_stage submission requires 64-char hex discovery_packet_sha256 and discovery_content_sha256",
+      });
+    }
+  } else if (sub.adjudicator_route_policy) {
     for (const err of validateRoutePolicy(sub.adjudicator_route_policy)) {
       issues.push({ code: "E_ROUTE_POLICY_VIOLATION", item_id: null, message: err });
     }
@@ -163,19 +239,28 @@ export function validateReviewSubmission(sub: ReviewSubmission): RubricValidatio
     });
   }
 
-  if (sub.mode === "two_stage" && (!sub.discovery_packet_sha256 || !sub.discovery_content_sha256)) {
+  const validDeclaredVerdict = (DECLARED_VERDICTS as readonly string[]).includes(sub.declared_verdict);
+  if (!validDeclaredVerdict) {
     issues.push({
-      code: "E_PACKET_DIGEST_MISSING",
+      code: "E_VERDICT_MISMATCH",
       item_id: null,
-      message: "two_stage submission requires discovery_packet_sha256 and discovery_content_sha256",
+      message: "unknown declared_verdict: " + String(sub.declared_verdict),
     });
   }
 
   // Abstention separation check: refusals, incomplete, malformed, timeout, infra_error, or
-  // unsupported judgments must NEVER be collapsed into clean / 0 blockers.
-  const hasAbstentionReason =
-    sub.abstention_reason !== null && ABSTENTION_REASONS.includes(sub.abstention_reason);
-  if (hasAbstentionReason && sub.declared_verdict !== "abstain") {
+  // unsupported judgments (or unrecognized non-null abstention_reason) must NEVER collapse into clean.
+  const hasAnyAbstentionReason = sub.abstention_reason !== null && sub.abstention_reason !== undefined;
+  const knownAbstentionReason =
+    hasAnyAbstentionReason && (ABSTENTION_REASONS as readonly string[]).includes(sub.abstention_reason!);
+  if (hasAnyAbstentionReason && !knownAbstentionReason) {
+    issues.push({
+      code: "E_ABSTENTION_COLLAPSE",
+      item_id: null,
+      message: "unrecognized abstention_reason: " + String(sub.abstention_reason),
+    });
+  }
+  if (hasAnyAbstentionReason && sub.declared_verdict !== "abstain") {
     issues.push({
       code: "E_ABSTENTION_COLLAPSE",
       item_id: null,
@@ -186,13 +271,16 @@ export function validateReviewSubmission(sub: ReviewSubmission): RubricValidatio
         sub.declared_verdict,
     });
   }
-  if (sub.declared_verdict === "abstain" && !hasAbstentionReason) {
+  if (sub.declared_verdict === "abstain" && !knownAbstentionReason) {
     issues.push({
       code: "E_ABSTENTION_COLLAPSE",
       item_id: null,
-      message: "declared_verdict=abstain requires a concrete abstention_reason",
+      message: "declared_verdict=abstain requires a valid abstention_reason",
     });
   }
+
+  // Two-stage adjudication grounding map: Stage 2 may only adjudicate items present in Stage 1's blinded packet.
+  const discoveryById = new Map(sub.discovery_findings.map((f) => [f.item_id, f]));
 
   const validBlockers: AdjudicatedFinding[] = [];
   const validClears: AdjudicatedFinding[] = [];
@@ -201,6 +289,35 @@ export function validateReviewSubmission(sub: ReviewSubmission): RubricValidatio
 
   for (const f of sub.adjudicated_findings) {
     const fIssues = validateAdjudicatedFinding(f);
+    if (sub.mode === "two_stage") {
+      const src = discoveryById.get(f.item_id);
+      if (!src) {
+        fIssues.push({
+          code: "E_ADJUDICATION_UNGROUNDED",
+          item_id: f.item_id,
+          message: "two_stage adjudicated item_id not found in blinded discovery_findings",
+        });
+      } else if (
+        normalizeRepoPath(src.file) !== normalizeRepoPath(f.file) ||
+        src.line !== f.line
+      ) {
+        fIssues.push({
+          code: "E_ADJUDICATION_UNGROUNDED",
+          item_id: f.item_id,
+          message:
+            "two_stage adjudicated file:line disagrees with blinded discovery finding (" +
+            src.file +
+            ":" +
+            src.line +
+            " vs " +
+            f.file +
+            ":" +
+            f.line +
+            ")",
+        });
+      }
+    }
+
     issues.push(...fIssues);
     if (fIssues.length > 0) {
       unsupportedFindings.push(f);
@@ -211,44 +328,63 @@ export function validateReviewSubmission(sub: ReviewSubmission): RubricValidatio
     else validInvestigates.push(f);
   }
 
-  // Zero-blocker clean verdict is explicitly allowed when counterevidence_summary is substantive
-  // and no abstention occurred. Without substantive counterevidence_summary, an empty review is
-  // classified as an unsupported judgment (abstention), never a clean verdict.
-  if (sub.declared_verdict === "clean" && !hasAbstentionReason) {
-    if (!hasSubstantiveText(sub.counterevidence_summary)) {
-      issues.push({
-        code: "E_ABSTENTION_COLLAPSE",
-        item_id: null,
-        message: "clean verdict lacks substantive counterevidence_summary; classify as unsupported_judgment abstention",
-      });
+  if (!hasAnyAbstentionReason) {
+    if (sub.declared_verdict === "clean") {
+      if (!hasSubstantiveText(sub.counterevidence_summary)) {
+        issues.push({
+          code: "E_ABSTENTION_COLLAPSE",
+          item_id: null,
+          message: "clean verdict lacks substantive counterevidence_summary; classify as unsupported_judgment abstention",
+        });
+      }
+      if (validBlockers.length > 0 || unsupportedFindings.some((f) => f.disposition === "block")) {
+        issues.push({
+          code: "E_VERDICT_MISMATCH",
+          item_id: null,
+          message: "declared_verdict=clean contradicts blocking finding(s)",
+        });
+      }
+    } else if (sub.declared_verdict === "block") {
+      if (validBlockers.length === 0) {
+        issues.push({
+          code: "E_VERDICT_MISMATCH",
+          item_id: null,
+          message: "declared_verdict=block has zero rubric-valid blocking findings",
+        });
+      }
+    } else if (sub.declared_verdict === "investigate") {
+      if (validBlockers.length > 0) {
+        issues.push({
+          code: "E_VERDICT_MISMATCH",
+          item_id: null,
+          message: "declared_verdict=investigate contradicts " + validBlockers.length + " blocking finding(s)",
+        });
+      }
+      if (validInvestigates.length === 0) {
+        issues.push({
+          code: "E_VERDICT_MISMATCH",
+          item_id: null,
+          message: "declared_verdict=investigate requires at least one valid investigate finding",
+        });
+      }
     }
-    if (validBlockers.length > 0) {
-      issues.push({
-        code: "E_VERDICT_MISMATCH",
-        item_id: null,
-        message: "declared_verdict=clean contradicts " + validBlockers.length + " blocking finding(s)",
-      });
-    }
-  }
-
-  if (sub.declared_verdict === "block" && validBlockers.length === 0 && !hasAbstentionReason) {
-    issues.push({
-      code: "E_VERDICT_MISMATCH",
-      item_id: null,
-      message: "declared_verdict=block has zero rubric-valid blocking findings",
-    });
   }
 
   let effectiveVerdict = sub.declared_verdict;
   let effectiveAbstentionReason = sub.abstention_reason;
 
-  if (hasAbstentionReason) {
+  const hasUnsupportedBlocker = unsupportedFindings.some((f) => f.disposition === "block");
+  const hasVerdictOrAbstentionError = issues.some(
+    (i) =>
+      i.code === "E_ABSTENTION_COLLAPSE" ||
+      i.code === "E_VERDICT_MISMATCH" ||
+      i.code === "E_ADJUDICATION_UNGROUNDED",
+  );
+
+  if (knownAbstentionReason) {
     effectiveVerdict = "abstain";
     effectiveAbstentionReason = sub.abstention_reason;
-  } else if (
-    issues.some((i) => i.code === "E_ABSTENTION_COLLAPSE") ||
-    (sub.declared_verdict === "block" && validBlockers.length === 0 && unsupportedFindings.length > 0)
-  ) {
+  } else if (hasAnyAbstentionReason || hasVerdictOrAbstentionError || hasUnsupportedBlocker) {
     effectiveVerdict = "abstain";
     effectiveAbstentionReason = "unsupported_judgment";
   }
@@ -267,9 +403,9 @@ export function validateReviewSubmission(sub: ReviewSubmission): RubricValidatio
 
 /**
  * Validates that a fresh confirmation or calibration cohort is strictly disjoint from the
- * previously opened 9-PR held-out suite (762c5c61...), obeys contemporaneous-state timestamps
- * (max_commit_timestamp_utc <= base_timestamp_utc), and covers clean PRs, large diffs, and
- * serious defects.
+ * previously opened 9-PR held-out suite (762c5c61...), obeys contemporaneous PR-head
+ * timestamps (strict ISO-UTC, base <= head and max_commit <= head), and covers clean PRs,
+ * large diffs, and serious defects.
  */
 export function validateCohortManifest(manifest: CohortManifest): {
   ok: boolean;
@@ -279,24 +415,29 @@ export function validateCohortManifest(manifest: CohortManifest): {
   const errors: string[] = [];
   const counts = { clean_pr: 0, large_diff: 0, serious_defect: 0 };
 
+  if (manifest.schema_version !== CONTRACT_SCHEMA_VERSION) {
+    errors.push("E_COHORT_SCHEMA: invalid schema_version " + String(manifest.schema_version));
+  }
+  if (!SHA256_HEX_RE.test(manifest.suite_sha256)) {
+    errors.push("E_COHORT_SCHEMA: suite_sha256 must be a 64-char hex sha256");
+  }
   if (manifest.suite_sha256.toLowerCase() === PRIOR_OPENED_HELDOUT_SHA256) {
     errors.push(
       "E_HELDOUT_CONTAMINATION: suite_sha256 matches previously opened confirmation cohort " +
         PRIOR_OPENED_HELDOUT_SHA256,
     );
   }
-  if (
-    manifest.split === "confirmation" &&
-    !manifest.excluded_suite_sha256s.map((s) => s.toLowerCase()).includes(PRIOR_OPENED_HELDOUT_SHA256)
-  ) {
+  if (!manifest.excluded_suite_sha256s.map((s) => s.toLowerCase()).includes(PRIOR_OPENED_HELDOUT_SHA256)) {
     errors.push(
-      "E_HELDOUT_CONTAMINATION: confirmation manifest must explicitly exclude prior opened suite " +
+      "E_HELDOUT_CONTAMINATION: manifest must explicitly exclude prior opened suite " +
         PRIOR_OPENED_HELDOUT_SHA256,
     );
   }
 
   const excludedUnits = new Set(manifest.excluded_unit_ids);
+  const excludedDiffs = new Set((manifest.excluded_diff_digests_sha256 ?? []).map((d) => d.toLowerCase()));
   const seenUnits = new Set<string>();
+  const clusters = new Set<string>();
 
   for (const unit of manifest.units) {
     if (seenUnits.has(unit.unit_id)) {
@@ -304,24 +445,57 @@ export function validateCohortManifest(manifest: CohortManifest): {
     }
     seenUnits.add(unit.unit_id);
 
+    if (!unit.cluster_id || !unit.cluster_id.trim()) {
+      errors.push("E_COHORT_SCHEMA: unit " + unit.unit_id + " missing cluster_id");
+    } else {
+      clusters.add(unit.cluster_id);
+    }
+
     if (excludedUnits.has(unit.unit_id)) {
       errors.push("E_HELDOUT_CONTAMINATION: unit_id " + unit.unit_id + " is in excluded_unit_ids");
     }
-
-    const baseMs = Date.parse(unit.base_timestamp_utc);
-    const maxCommitMs = Date.parse(unit.max_commit_timestamp_utc);
-    if (!Number.isFinite(baseMs) || !Number.isFinite(maxCommitMs)) {
-      errors.push("E_CONTEMPORANEOUS_VIOLATION: invalid timestamp on unit " + unit.unit_id);
-    } else if (maxCommitMs > baseMs) {
+    if (excludedDiffs.has(unit.diff_digest_sha256.toLowerCase())) {
       errors.push(
-        "E_CONTEMPORANEOUS_VIOLATION: unit " +
-          unit.unit_id +
-          " max_commit_timestamp_utc (" +
-          unit.max_commit_timestamp_utc +
-          ") > base_timestamp_utc (" +
-          unit.base_timestamp_utc +
-          ")",
+        "E_HELDOUT_CONTAMINATION: unit " + unit.unit_id + " diff_digest_sha256 is in excluded_diff_digests_sha256",
       );
+    }
+
+    const baseOk = ISO_UTC_RE.test(unit.base_timestamp_utc);
+    const headOk = ISO_UTC_RE.test(unit.head_timestamp_utc);
+    const maxOk = ISO_UTC_RE.test(unit.max_commit_timestamp_utc);
+    const baseMs = baseOk ? Date.parse(unit.base_timestamp_utc) : Number.NaN;
+    const headMs = headOk ? Date.parse(unit.head_timestamp_utc) : Number.NaN;
+    const maxCommitMs = maxOk ? Date.parse(unit.max_commit_timestamp_utc) : Number.NaN;
+    if (!Number.isFinite(baseMs) || !Number.isFinite(headMs) || !Number.isFinite(maxCommitMs)) {
+      errors.push("E_CONTEMPORANEOUS_VIOLATION: timestamps on unit " + unit.unit_id + " must be strict ISO-8601 UTC");
+    } else {
+      if (headMs < baseMs) {
+        errors.push(
+          "E_CONTEMPORANEOUS_VIOLATION: unit " +
+            unit.unit_id +
+            " head_timestamp_utc (" +
+            unit.head_timestamp_utc +
+            ") precedes base_timestamp_utc (" +
+            unit.base_timestamp_utc +
+            ")",
+        );
+      }
+      if (maxCommitMs > headMs) {
+        errors.push(
+          "E_CONTEMPORANEOUS_VIOLATION: unit " +
+            unit.unit_id +
+            " max_commit_timestamp_utc (" +
+            unit.max_commit_timestamp_utc +
+            ") > head_timestamp_utc (" +
+            unit.head_timestamp_utc +
+            ")",
+        );
+      }
+    }
+
+    if (!(COHORT_STRATA as readonly string[]).includes(unit.stratum)) {
+      errors.push("E_COHORT_SCHEMA: unknown stratum " + String(unit.stratum) + " on unit " + unit.unit_id);
+      continue;
     }
 
     counts[unit.stratum]++;
@@ -336,10 +510,17 @@ export function validateCohortManifest(manifest: CohortManifest): {
     }
   }
 
-  for (const s of ["clean_pr", "large_diff", "serious_defect"] as const) {
+  for (const s of COHORT_STRATA) {
     if (counts[s] === 0) {
       errors.push("E_COHORT_MISSING_STRATUM: manifest has 0 units in stratum " + s);
     }
+  }
+
+  if (manifest.split === "confirmation" && manifest.units.length >= 12 && clusters.size < 12) {
+    errors.push(
+      "E_COHORT_CLUSTER_FLOOR: confirmation cohort with >=12 units requires >=12 distinct repo clusters, got " +
+        clusters.size,
+    );
   }
 
   return { ok: errors.length === 0, errors, stratum_counts: counts };

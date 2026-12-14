@@ -8,6 +8,7 @@ import type { PairedMetricContrast } from "./types.ts";
 export const Z975 = 1.959963984540054;
 export const DEFAULT_BOOTSTRAP_SEED = 20261214;
 export const DEFAULT_BOOTSTRAP_DRAWS = 4000;
+const MAX_EXACT_MCNEMAR_N = 2000;
 
 /** Wilson score 95% confidence interval for k successes out of n trials. */
 export function wilsonCi95(k: number, n: number, z = Z975): [number, number] {
@@ -110,14 +111,27 @@ function mcnemarCritTable(n: number): (number | null)[] {
     }
     table.push(need);
   }
-  MCNEMAR_CRIT.set(n, table);
+  if (MCNEMAR_CRIT.size < 64) MCNEMAR_CRIT.set(n, table);
   return table;
 }
 
-/** Exact two-sided McNemar power at alpha = 0.05 given n pairs, discordant share disc, and effect diff. */
+/** Exact two-sided McNemar power at alpha = 0.05 given integer n pairs, 0 < disc <= 1, and effect diff. */
 export function exactMcNemarPower(n: number, disc: number, diff: number): number {
-  if (diff <= 0 || diff > disc || n <= 0) return 0;
-  const pg = (disc + diff) / (2 * disc);
+  if (
+    !Number.isInteger(n) ||
+    n < 1 ||
+    n > MAX_EXACT_MCNEMAR_N ||
+    !Number.isFinite(disc) ||
+    disc <= 0 ||
+    disc > 1 ||
+    !Number.isFinite(diff) ||
+    diff <= 0 ||
+    diff > disc + 1e-12
+  ) {
+    return 0;
+  }
+  const boundedDiff = Math.min(diff, disc);
+  const pg = (disc + boundedDiff) / (2 * disc);
   const table = mcnemarCritTable(n);
   let power = 0;
   for (let D = 0; D <= n; D++) {
@@ -133,10 +147,25 @@ export function exactMcNemarPower(n: number, disc: number, diff: number): number
 
 /** Minimum detectable paired proportion difference (in percentage points) at 80% power, alpha = 0.05. */
 export function exactMcNemarMddPp(n: number, disc: number, targetPower = 0.8): number | null {
-  for (let d = 0.005; d <= disc + 1e-9; d += 0.005) {
+  if (
+    !Number.isInteger(n) ||
+    n < 1 ||
+    n > MAX_EXACT_MCNEMAR_N ||
+    !Number.isFinite(disc) ||
+    disc <= 0 ||
+    disc > 1
+  ) {
+    return null;
+  }
+  const maxStep = Math.floor(disc / 0.005 + 1e-9);
+  for (let step = 1; step <= maxStep; step++) {
+    const d = Math.min(disc, step * 0.005);
     if (exactMcNemarPower(n, disc, d) >= targetPower) {
       return Math.round(d * 1000) / 10;
     }
+  }
+  if (exactMcNemarPower(n, disc, disc) >= targetPower) {
+    return Math.round(disc * 1000) / 10;
   }
   return null;
 }

@@ -2,7 +2,7 @@
 // Deterministic blinding sanitizer and SHA-256 discovery-packet identity verification.
 
 import { leaks, mintLabel, shuffled, type RandomBytes } from "../blind.ts";
-import { canonicalJson, sha256Hex, validatePacketShape } from "./contract.ts";
+import { SHA256_HEX_RE, canonicalJson, sha256Hex, validatePacketShape } from "./contract.ts";
 import {
   CONTRACT_SCHEMA_VERSION,
   type BlindedDiscoveryFinding,
@@ -11,7 +11,7 @@ import {
   type RawDiscoveryFinding,
 } from "./types.ts";
 
-/** Exact tokens that must never appear in blinded discovery packets sent to adjudicators. */
+/** Exact tokens that must never appear in blinded discovery text or labels sent to adjudicators. */
 export const DEFAULT_FORBIDDEN_PROVENANCE_TOKENS: readonly string[] = [
   "gpt-6.3-astra",
   "gpt-6.2-astra",
@@ -38,6 +38,16 @@ export const DEFAULT_FORBIDDEN_PROVENANCE_TOKENS: readonly string[] = [
   "strip-repeat-passes",
   "strip-all-four",
   "rebuilt-single-pass",
+  "v0-bare",
+  "v1-tiny-evidence",
+  "v2-current-full",
+  "v3-stripped-all",
+  "v3a-no-severity-escalation",
+  "v3b-no-checklists",
+  "v3c-no-extra-reviewers",
+  "v3d-no-repeated-passes",
+  "v4-single-pass-calibrated",
+  "v5-two-stage",
   "astra-to-astra",
   "astra-to-opus",
   "astra-to-neon",
@@ -48,22 +58,33 @@ export const DEFAULT_FORBIDDEN_PROVENANCE_TOKENS: readonly string[] = [
   "edge-case-audit",
   "outside-voice",
   "gstack-review-precision",
+  "pre-landing review",
+  "gate edits",
 ];
 
 /** Severity, blocking-verdict, and confidence patterns stripped from discovery text before adjudication. */
 const SEVERITY_AND_VERDICT_PATTERNS: ReadonlyArray<{ name: string; regex: RegExp }> = [
   { name: "bracket_severity", regex: /\[(?:CRITICAL|HIGH|MEDIUM|LOW|INFO|INFORMATIONAL|BLOCKER|BLOCKING|P0|P1|P2|P3)\]/gi },
+  { name: "emphasis_severity", regex: /\*{1,2}(?:CRITICAL|HIGH|MEDIUM|LOW|INFO|INFORMATIONAL|BLOCKER|BLOCKING|P[0-3])\*{1,2}/gi },
   { name: "confidence_score", regex: /\(\s*\d{1,2}\s*\/\s*10\s*\)|\bconfidence\s*[:=]\s*\d+(?:\.\d+)?(?:\s*\/\s*10)?/gi },
-  { name: "severity_kv", regex: /\b(?:severity|priority|verdict|blocking)\s*[:=]\s*(?:critical|high|medium|low|info|informational|blocker|blocking|non-blocking|p0|p1|p2|p3|true|false|yes|no)\b/gi },
-  { name: "leading_severity_word", regex: /^\s*(?:CRITICAL|HIGH|MEDIUM|LOW|INFO|INFORMATIONAL|BLOCKER|BLOCKING|P0|P1|P2|P3)\s*[:\-]\s*/i },
-  { name: "blocking_phrase", regex: /\b(?:must\s+block\s+(?:merge|pr|release)|merge\s+blocker|blocking\s+issue|blocking\s+finding|release\s+blocker)\b/gi },
+  { name: "severity_kv", regex: /\b(?:severity|priority|verdict|blocking|blocks)\s*[:=]\s*(?:critical|high|medium|low|info|informational|blocker|blocking|non-blocking|p0|p1|p2|p3|true|false|yes|no)\b/gi },
+  { name: "leading_severity_word", regex: /^\s*(?:CRITICAL|HIGH|MEDIUM|LOW|INFO|INFORMATIONAL|BLOCKER|BLOCKING|P0|P1|P2|P3)\s*[:\-]\s*/gim },
+  { name: "unbracketed_p_level", regex: /\bP[0-3]\b/g },
+  { name: "severity_phrase", regex: /\b(?:critical|high|medium|low)\s+(?:severity|bug|issue|finding|defect)\b/gi },
+  { name: "blocking_phrase", regex: /\b(?:must\s+block\s+(?:merge|pr|release)|merge\s+blocker|release\s+blocker|blocking\s+(?:issue|finding|bug)|non-blocking\s+nit|\bblocker\b)/gi },
 ];
 
-const PROVENANCE_LINE_PATTERNS: ReadonlyArray<{ name: string; regex: RegExp }> = [
-  { name: "model_tag", regex: /\b(?:openai\/|anthropic\/|google\/)?(?:gpt-6\.[123]-(?:astra|sol)|claude-(?:opus|fable|sonnet|haiku)-5-[125]|gemini-4-(?:neon|carbon)(?:-\d{8})?|particle-ai\/particle-1)\b/gi },
-  { name: "tool_banner", regex: /\b(?:Pre-Landing Review|Gate edits|gstack-review-precision|gstack-review-log|review-army|edge-case-audit|outside-voice|Codex CLI|Claude Code)\b/gi },
-  { name: "arm_tag", regex: /\b(?:current-full|tiny-evidence-only|strip-(?:severity|checklists|extra-reviewers|repeat-passes|all-four)|rebuilt-single-pass|track-(?:a|b\d+)|astra-to-(?:astra|opus|neon)|opus-to-opus|neon-to-neon|neon-current-full)\b/gi },
-];
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+const DEFAULT_TOKEN_REGEXES: ReadonlyArray<{ token: string; regex: RegExp }> =
+  [...DEFAULT_FORBIDDEN_PROVENANCE_TOKENS]
+    .sort((a, b) => b.length - a.length)
+    .map((token) => ({
+      token,
+      regex: new RegExp(escapeRegExp(token), "gi"),
+    }));
 
 function scrubDiscoveryText(
   raw: string,
@@ -80,10 +101,10 @@ function scrubDiscoveryText(
       text = text.replace(regex, "");
     }
   }
-  for (const { name, regex } of PROVENANCE_LINE_PATTERNS) {
+  for (const { token, regex } of DEFAULT_TOKEN_REGEXES) {
     regex.lastIndex = 0;
     if (regex.test(text)) {
-      hits.push(name);
+      hits.push("provenance:" + token);
       regex.lastIndex = 0;
       text = text.replace(regex, "[REDACTED]");
     }
@@ -91,8 +112,7 @@ function scrubDiscoveryText(
   for (const token of extraForbidden) {
     const trimmed = token.trim();
     if (!trimmed) continue;
-    const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const re = new RegExp(escaped, "gi");
+    const re = new RegExp(escapeRegExp(trimmed), "gi");
     if (re.test(text)) {
       hits.push("extra:" + trimmed.toLowerCase());
       text = text.replace(re, "[REDACTED]");
@@ -102,13 +122,15 @@ function scrubDiscoveryText(
   return { text, hits };
 }
 
+/** Normalizes repo paths matching review-units-grader-v2 (handles /work/<task>/, repeated ./, and git a/ b/ prefixes). */
 export function normalizeRepoPath(path: string): string {
-  return path
-    .trim()
-    .replaceAll("\\", "/")
-    .replace(/^\/work\/[^/]+\//, "")
-    .replace(/^\/+/, "")
-    .replace(/^\.\//, "");
+  let out = path.trim().replaceAll("\\", "/");
+  out = out.replace(/^\/work\/[^/]+\//, "");
+  out = out.replace(/^\/+/, "");
+  while (out.startsWith("./")) out = out.slice(2);
+  if (/^[ab]\//.test(out)) out = out.slice(2);
+  while (out.startsWith("./")) out = out.slice(2);
+  return out;
 }
 
 export function hashBlindedDiscoveryContent(
@@ -239,6 +261,31 @@ export function stripDiscoveryProvenance(opts: StripProvenanceOptions): Blinding
   };
 }
 
+/** Scans blinded discovery findings text (excluding repo file paths) for provenance or severity leaks. */
+export function scanBlindedFindingsText(
+  findings: readonly BlindedDiscoveryFinding[],
+  extraForbidden: readonly string[] = [],
+): string[] {
+  const problems: string[] = [];
+  const forbidden = [...DEFAULT_FORBIDDEN_PROVENANCE_TOKENS, ...extraForbidden];
+
+  for (const finding of findings) {
+    const fields = [finding.observation, finding.evidence_quote, finding.hunk_snippet ?? ""];
+    for (const hit of leaks(fields.join("\n"), forbidden)) {
+      problems.push("provenance_leak:" + hit);
+    }
+    for (const fieldText of fields) {
+      for (const { name, regex } of SEVERITY_AND_VERDICT_PATTERNS) {
+        regex.lastIndex = 0;
+        if (regex.test(fieldText)) {
+          problems.push("severity_leak:" + name + ":" + finding.item_id);
+        }
+      }
+    }
+  }
+  return [...new Set(problems)];
+}
+
 /**
  * Outbound blinding gate run on every blinded discovery packet before adjudication.
  * Fails closed on any schema violation, digest mismatch, residual provenance token,
@@ -251,6 +298,17 @@ export function detectPacketLeaks(
   const problems: string[] = [];
   const shape = validatePacketShape(packet);
   if (!shape.ok) problems.push(...shape.errors.map((e) => "shape:" + e));
+
+  if (!packet || typeof packet !== "object" || !Array.isArray(packet.findings)) {
+    return [...new Set(problems)];
+  }
+
+  const forbidden = [...DEFAULT_FORBIDDEN_PROVENANCE_TOKENS, ...extraForbidden];
+  if (typeof packet.packet_label === "string") {
+    for (const hit of leaks(packet.packet_label, forbidden)) {
+      problems.push("provenance_leak:label:" + hit);
+    }
+  }
 
   const expectedContent = hashBlindedDiscoveryContent(
     packet.unit_id,
@@ -266,27 +324,15 @@ export function detectPacketLeaks(
     problems.push("digest:packet_sha256_mismatch");
   }
 
-  const forbidden = [...DEFAULT_FORBIDDEN_PROVENANCE_TOKENS, ...extraForbidden];
-  const serialized = JSON.stringify(packet.findings);
-  for (const hit of leaks(serialized, forbidden)) {
-    problems.push("provenance_leak:" + hit);
-  }
-
-  for (const finding of packet.findings) {
-    const combined = [finding.observation, finding.evidence_quote, finding.hunk_snippet ?? ""].join(" ");
-    for (const { name, regex } of SEVERITY_AND_VERDICT_PATTERNS) {
-      regex.lastIndex = 0;
-      if (regex.test(combined)) {
-        problems.push("severity_leak:" + name + ":" + finding.item_id);
-      }
-    }
-  }
+  problems.push(...scanBlindedFindingsText(packet.findings, extraForbidden));
   return [...new Set(problems)];
 }
 
 /**
  * Verifies that every adjudicator run in a cross-judge comparison operated on the EXACT
- * same blinded discovery packet (matching both content_sha256 and packet_sha256).
+ * same blinded discovery packet across the exact same complete set of units, with valid
+ * 64-char hex SHA-256 digests matching recomputed discovery_findings content when unit
+ * diff digests are provided.
  */
 export function verifyIdenticalDiscoveryPackets(
   runs: ReadonlyArray<{
@@ -294,37 +340,81 @@ export function verifyIdenticalDiscoveryPackets(
     unit_id: string;
     discovery_packet_sha256: string | null;
     discovery_content_sha256: string | null;
+    discovery_findings?: readonly BlindedDiscoveryFinding[];
   }>,
+  opts: {
+    expected_unit_ids?: readonly string[];
+    diff_digest_by_unit?: ReadonlyMap<string, string>;
+  } = {},
 ): { ok: boolean; mismatched_units: string[]; errors: string[] } {
-  const byUnit = new Map<
-    string,
-    Array<{ arm_id: string; packet: string | null; content: string | null }>
-  >();
-  for (const r of runs) {
-    const arr = byUnit.get(r.unit_id) ?? [];
-    arr.push({
-      arm_id: r.arm_id,
-      packet: r.discovery_packet_sha256,
-      content: r.discovery_content_sha256,
-    });
-    byUnit.set(r.unit_id, arr);
+  if (runs.length === 0) {
+    return { ok: false, mismatched_units: [], errors: ["E_PACKET_DIGEST_MISMATCH empty runs"] };
   }
+
+  const arms = [...new Set(runs.map((r) => r.arm_id))].sort();
+  const expectedUnits = opts.expected_unit_ids
+    ? [...new Set(opts.expected_unit_ids)].sort()
+    : [...new Set(runs.map((r) => r.unit_id))].sort();
+
+  const byArmUnit = new Map<string, (typeof runs)[number]>();
   const mismatched = new Set<string>();
   const errors: string[] = [];
-  for (const [unitId, list] of [...byUnit.entries()].sort(([a], [b]) => a.localeCompare(b))) {
-    const missing = list.filter((x) => !x.packet || !x.content);
-    if (missing.length > 0) {
-      mismatched.add(unitId);
-      errors.push(
-        "E_PACKET_DIGEST_MISMATCH unit=" +
-          unitId +
-          " missing digest on arms=" +
-          missing.map((m) => m.arm_id).join(","),
-      );
-      continue;
+
+  for (const r of runs) {
+    const key = r.arm_id + "::" + r.unit_id;
+    if (byArmUnit.has(key)) {
+      mismatched.add(r.unit_id);
+      errors.push("E_PACKET_DIGEST_MISMATCH duplicate run for " + key);
     }
-    const packetSet = new Set(list.map((x) => x.packet));
-    const contentSet = new Set(list.map((x) => x.content));
+    byArmUnit.set(key, r);
+  }
+
+  for (const unitId of expectedUnits) {
+    const packetSet = new Set<string>();
+    const contentSet = new Set<string>();
+    for (const arm of arms) {
+      const r = byArmUnit.get(arm + "::" + unitId);
+      if (!r) {
+        mismatched.add(unitId);
+        errors.push("E_PACKET_DIGEST_MISMATCH unit=" + unitId + " missing on arm=" + arm);
+        continue;
+      }
+      if (!r.discovery_packet_sha256 || !SHA256_HEX_RE.test(r.discovery_packet_sha256)) {
+        mismatched.add(unitId);
+        errors.push("E_PACKET_DIGEST_MISMATCH unit=" + unitId + " invalid packet sha256 on arm=" + arm);
+        continue;
+      }
+      if (!r.discovery_content_sha256 || !SHA256_HEX_RE.test(r.discovery_content_sha256)) {
+        mismatched.add(unitId);
+        errors.push("E_PACKET_DIGEST_MISMATCH unit=" + unitId + " invalid content sha256 on arm=" + arm);
+        continue;
+      }
+      if (opts.diff_digest_by_unit && r.discovery_findings) {
+        const diffSha = opts.diff_digest_by_unit.get(unitId);
+        if (diffSha) {
+          const recomputed = hashBlindedDiscoveryContent(unitId, diffSha, r.discovery_findings);
+          if (recomputed !== r.discovery_content_sha256) {
+            mismatched.add(unitId);
+            errors.push(
+              "E_PACKET_DIGEST_MISMATCH unit=" +
+                unitId +
+                " arm=" +
+                arm +
+                " recomputed content_sha256 disagrees with declared digest",
+            );
+          }
+        }
+        const leakHits = scanBlindedFindingsText(r.discovery_findings);
+        if (leakHits.length > 0) {
+          mismatched.add(unitId);
+          errors.push(
+            "E_PACKET_BLINDING_LEAK unit=" + unitId + " arm=" + arm + " leaks=" + leakHits.join(","),
+          );
+        }
+      }
+      packetSet.add(r.discovery_packet_sha256);
+      contentSet.add(r.discovery_content_sha256);
+    }
     if (packetSet.size > 1 || contentSet.size > 1) {
       mismatched.add(unitId);
       errors.push(
@@ -337,8 +427,9 @@ export function verifyIdenticalDiscoveryPackets(
       );
     }
   }
+
   return {
-    ok: mismatched.size === 0,
+    ok: mismatched.size === 0 && errors.length === 0,
     mismatched_units: [...mismatched].sort(),
     errors,
   };
