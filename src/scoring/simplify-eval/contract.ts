@@ -697,23 +697,25 @@ export function validateModelRoute(
       message: "GEMINI_API_KEY is strictly forbidden; route Neon through OpenRouter ZDR only",
     });
   }
+  if (expected.pinned_providers && expected.pinned_providers.length > 0) {
+    const actualPins = Array.isArray(r.pinned_providers) ? r.pinned_providers : [];
+    const pinMatches =
+      actualPins.length === expected.pinned_providers.length &&
+      expected.pinned_providers.every((p, idx) => actualPins[idx] === p);
+    if (!pinMatches) {
+      issues.push({
+        code: modelSlot === "neon-zdr" ? "NEON_PROVIDER_PIN_REQUIRED" : "PROVIDER_PIN_REQUIRED",
+        field: "route_policy.pinned_providers",
+        message: modelSlot + " must pin providers to [" + expected.pinned_providers.join(", ") + "]",
+      });
+    }
+  }
   if (modelSlot === "neon-zdr") {
     if (r.zdr !== true) {
       issues.push({
         code: "NEON_ZDR_REQUIRED",
         field: "route_policy.zdr",
         message: "Neon must enforce zdr: true on OpenRouter",
-      });
-    }
-    if (
-      !Array.isArray(r.pinned_providers) ||
-      r.pinned_providers.length !== 1 ||
-      r.pinned_providers[0] !== "google-vertex/global"
-    ) {
-      issues.push({
-        code: "NEON_PROVIDER_PIN_REQUIRED",
-        field: "route_policy.pinned_providers",
-        message: "Neon must pin providers to [google-vertex/global]",
       });
     }
     if (typeof r.max_output_tokens !== "number" || !Number.isFinite(r.max_output_tokens) || r.max_output_tokens <= 0 || r.max_output_tokens > 32768) {
@@ -724,11 +726,15 @@ export function validateModelRoute(
       });
     }
   }
-  if (!servedLower || !servedLower.includes(expected.pinned_model_id.toLowerCase())) {
+  const allowedServed = new Set<string>([
+    expected.pinned_model_id.toLowerCase(),
+    expected.pricing_model_id.toLowerCase(),
+  ]);
+  if (!servedLower || !allowedServed.has(servedLower)) {
     issues.push({
       code: "SERVED_MODEL_DRIFT",
       field: "served_model_id",
-      message: "served_model_id must match pinned model " + expected.pinned_model_id,
+      message: "served_model_id must strictly match pinned model " + expected.pinned_model_id,
     });
   }
   return { ok: issues.length === 0, issues };
@@ -766,15 +772,29 @@ export function validateCohortManifest(input: unknown): ValidationResult {
       message: "cohort_sha256 matches excluded prior held-out suite digest",
     });
   }
-  if (
-    !Array.isArray(c.excluded_prior_suite_sha256s) ||
-    !c.excluded_prior_suite_sha256s.includes(PRIOR_OPENED_HELDOUT_SHA256)
-  ) {
+  if (!Array.isArray(c.excluded_prior_suite_sha256s)) {
     issues.push({
       code: "PRIOR_SUITE_EXCLUSION_MISSING",
       field: "excluded_prior_suite_sha256s",
-      message: "excluded_prior_suite_sha256s must explicitly exclude " + PRIOR_OPENED_HELDOUT_SHA256,
+      message: "excluded_prior_suite_sha256s must list all excluded prior suite SHA-256 digests",
     });
+  } else {
+    for (const reqExcl of EXCLUDED_PRIOR_SUITE_SHA256S) {
+      if (!c.excluded_prior_suite_sha256s.includes(reqExcl)) {
+        issues.push({
+          code: "PRIOR_SUITE_EXCLUSION_MISSING",
+          field: "excluded_prior_suite_sha256s",
+          message: "excluded_prior_suite_sha256s must explicitly exclude " + reqExcl,
+        });
+      }
+    }
+    if (typeof c.cohort_sha256 === "string" && c.excluded_prior_suite_sha256s.includes(c.cohort_sha256)) {
+      issues.push({
+        code: "EXCLUDED_PRIOR_SUITE_REUSED",
+        field: "cohort_sha256",
+        message: "cohort_sha256 cannot appear inside its own excluded_prior_suite_sha256s list",
+      });
+    }
   }
   if (c.sealed_bodies_committed_to_public_repo !== false) {
     issues.push({
@@ -789,8 +809,8 @@ export function validateCohortManifest(input: unknown): ValidationResult {
   }
 
   const seenIds = new Set<string>();
-  const strataSeen = new Set<string>();
-  const langsSeen = new Set<string>();
+  const strataCounts = new Map<string, number>();
+  const langCounts = new Map<string, number>();
   const clustersSeen = new Set<string>();
   const validTasks: SimplifyCohortTaskMetadata[] = [];
 
@@ -820,12 +840,12 @@ export function validateCohortManifest(input: unknown): ValidationResult {
     if (typeof t.language !== "string" || !(SUPPORTED_LANGUAGES as readonly string[]).includes(t.language)) {
       issues.push({ code: "LANGUAGE_INVALID", field: prefix + ".language", message: "unsupported language: " + String(t.language) });
     } else {
-      langsSeen.add(t.language);
+      langCounts.set(t.language, (langCounts.get(t.language) ?? 0) + 1);
     }
     if (typeof t.stratum !== "string" || !(TASK_STRATA as readonly string[]).includes(t.stratum)) {
       issues.push({ code: "STRATUM_INVALID", field: prefix + ".stratum", message: "invalid stratum: " + String(t.stratum) });
     } else {
-      strataSeen.add(t.stratum);
+      strataCounts.set(t.stratum, (strataCounts.get(t.stratum) ?? 0) + 1);
     }
     if (typeof t.base_commit_sha !== "string" || !GIT_SHA_RE.test(t.base_commit_sha)) {
       issues.push({ code: "COMMIT_SHA_INVALID", field: prefix + ".base_commit_sha", message: "base_commit_sha must be valid git hex" });
@@ -862,17 +882,38 @@ export function validateCohortManifest(input: unknown): ValidationResult {
   }
 
   for (const s of TASK_STRATA) {
-    if (!strataSeen.has(s)) {
+    const count = strataCounts.get(s) ?? 0;
+    if (count === 0) {
       issues.push({ code: "STRATUM_COVERAGE_MISSING", field: "tasks", message: "cohort is missing stratum: " + s });
+    } else if (c.split === "confirmation" && count < SIMPLIFY_THRESHOLDS.min_confirmation_tasks_per_stratum) {
+      issues.push({
+        code: "CONFIRMATION_STRATUM_SIZE_LOW",
+        field: "tasks",
+        message:
+          "confirmation cohort requires >= " +
+          SIMPLIFY_THRESHOLDS.min_confirmation_tasks_per_stratum +
+          " tasks in stratum " +
+          s +
+          " (got " +
+          count +
+          ")",
+      });
     }
   }
   if (c.split === "calibration" || c.split === "confirmation") {
     for (const lang of SUPPORTED_LANGUAGES) {
-      if (!langsSeen.has(lang)) {
+      const count = langCounts.get(lang) ?? 0;
+      if (count === 0) {
         issues.push({
           code: "LANGUAGE_COVERAGE_MISSING",
           field: "tasks",
           message: c.split + " cohort must cover all 4 languages; missing " + lang,
+        });
+      } else if (c.split === "confirmation" && count < 4) {
+        issues.push({
+          code: "CONFIRMATION_LANGUAGE_SIZE_LOW",
+          field: "tasks",
+          message: "confirmation cohort requires >= 4 tasks for language " + lang + " (got " + count + ")",
         });
       }
     }

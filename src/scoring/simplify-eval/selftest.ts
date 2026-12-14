@@ -33,6 +33,7 @@ import {
 } from "./scorer.ts";
 import {
   ENV_VAR_GEMINI_FORBIDDEN,
+  EXCLUDED_PRIOR_SUITE_SHA256S,
   PAIRED_CONDITIONS,
   PRIOR_OPENED_HELDOUT_SHA256,
   SIMPLIFY_MODEL_SLOTS,
@@ -260,14 +261,14 @@ function buildTrial(input: {
 }
 
 /**
- * Generates a full 24-task x 5-condition clean dataset (8 per stratum, 6 per language, 24 clusters)
+ * Generates a full 36-task x 5-condition clean confirmation dataset (12 per stratum, 9 per language, 36 clusters)
  * where simplify-3-role genuinely deletes duplication and beats untouched-original, controls, and single-pass cleanly.
  */
 function buildCleanPassingDataset(modelSlot: SimplifyModelSlot = "opus-5-5"): SimplifyTrialRecord[] {
   const trials: SimplifyTrialRecord[] = [];
   const langs: readonly EvalLanguage[] = SUPPORTED_LANGUAGES;
   const strata: readonly TaskStratum[] = TASK_STRATA;
-  for (let i = 0; i < 24; i++) {
+  for (let i = 0; i < 36; i++) {
     const stratum = strata[i % 3]!;
     const language = langs[i % 4]!;
     const jitter = (i % 5) * 0.005;
@@ -951,7 +952,7 @@ export function runSimplifyEvalSelftest(): SimplifySelftestReport {
       split: "stage0",
       cohort_id: "reused-prior",
       cohort_sha256: PRIOR_OPENED_HELDOUT_SHA256,
-      excluded_prior_suite_sha256s: [PRIOR_OPENED_HELDOUT_SHA256],
+      excluded_prior_suite_sha256s: [...EXCLUDED_PRIOR_SUITE_SHA256S],
       sealed_bodies_committed_to_public_repo: false,
       tasks: [taskMeta],
     };
@@ -967,7 +968,7 @@ export function runSimplifyEvalSelftest(): SimplifySelftestReport {
       split: "stage0",
       cohort_id: "fresh-stage0",
       cohort_sha256: computeCohortSha256(goodTasks),
-      excluded_prior_suite_sha256s: [PRIOR_OPENED_HELDOUT_SHA256],
+      excluded_prior_suite_sha256s: [...EXCLUDED_PRIOR_SUITE_SHA256S],
       sealed_bodies_committed_to_public_repo: false,
       tasks: goodTasks,
     });
@@ -1110,14 +1111,9 @@ export function runSimplifyEvalSelftest(): SimplifySelftestReport {
       expectedRevisionSha256: VALID_REVISION_SHA,
       draws: 1000,
     });
-    const singleStratumTrials = buildCleanPassingDataset().map((t) => ({
-      ...t,
-      stratum: "real-simplification-with-followup" as const,
-      upfront_outcome:
-        t.condition_id === "untouched-original"
-          ? ("skipped_untouched_reference" as const)
-          : ("applied_simplification" as const),
-    }));
+    const singleStratumTrials = buildCleanPassingDataset().filter(
+      (t) => t.stratum === "real-simplification-with-followup",
+    );
     const singleStratumRep = evaluateModelStudy("opus-5-5", singleStratumTrials, {
       expectedRevisionSha256: VALID_REVISION_SHA,
       draws: 1000,
@@ -1139,7 +1135,8 @@ export function runSimplifyEvalSelftest(): SimplifySelftestReport {
     const trials = buildCleanPassingDataset().map((t) => {
       // Equalize follow-up cost and wall between simplify-3-role and simplify-single-pass so only abstention differs
       if (t.condition_id === "simplify-single-pass") {
-        const isOneBlip = t.stratum === "no-edit-is-right" && t.task_id === "task-03";
+        const isOneBlip =
+          t.stratum === "no-edit-is-right" && (t.task_id === "task-03" || t.task_id === "task-06");
         const idx0 = Number(t.task_id.slice(-2)) - 1;
         return {
           ...t,

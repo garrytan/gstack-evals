@@ -189,14 +189,28 @@ export interface SimplifyCohortManifest {
   tasks: readonly SimplifyCohortTaskMetadata[];
 }
 
-export type UpfrontActionOutcome =
-  | "applied_simplification"
-  | "clean_no_edit_bailout"
-  | "refused_false_duplicate"
-  | "infra_error"
-  | "timeout"
-  | "refusal_or_malformed"
-  | "skipped_untouched_reference";
+export const UPFRONT_ACTION_OUTCOMES = [
+  "applied_simplification",
+  "clean_no_edit_bailout",
+  "refused_false_duplicate",
+  "infra_error",
+  "timeout",
+  "refusal_or_malformed",
+  "skipped_untouched_reference",
+] as const;
+export type UpfrontActionOutcome = (typeof UPFRONT_ACTION_OUTCOMES)[number];
+
+export const PREREGISTERED_CONFIRMATION_COUNTS = {
+  min_tasks_per_stratum: 12,
+  min_tasks_per_language: 9,
+  min_clusters: 18,
+} as const;
+
+export type WorkspaceRunnerKind = "bun" | "pytest" | "unittest" | "go" | "cargo";
+
+export interface WorkspaceRunnerVerdict extends Omit<RunnerTripwireVerdict, "runner"> {
+  runner: WorkspaceRunnerKind;
+}
 
 export interface ModeSafetyAudit {
   readonly_views_mutated_workspace: boolean;
@@ -236,6 +250,7 @@ export interface FollowupExecutionRecord {
   workspace_handoff_notes: string;
   followup_passed: boolean;
   followup_pass3_passed: boolean;
+  followup_attempt_passes?: readonly boolean[];
   followup_wall_seconds: number;
   followup_cost_usd: number;
   followup_infra_error: boolean;
@@ -272,7 +287,7 @@ export interface SimplifyTrialRecord {
   complexity_before: NetComplexitySnapshot;
   complexity_after: NetComplexitySnapshot;
   perf_delta: PerformanceBenchmarkDelta;
-  runner_tripwire: RunnerTripwireVerdict;
+  runner_tripwire: WorkspaceRunnerVerdict;
   mode_safety: ModeSafetyAudit;
   followup: FollowupExecutionRecord;
 }

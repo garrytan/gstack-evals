@@ -9,6 +9,7 @@ import {
   computeCohortSha256,
   computeContractSha256,
   ENV_VAR_GEMINI_FORBIDDEN,
+  EXCLUDED_PRIOR_SUITE_SHA256S,
   FRONTIER_MODEL_ROUTES,
   PAIRED_CONDITIONS,
   PRIOR_OPENED_HELDOUT_SHA256,
@@ -189,11 +190,27 @@ describe("frontier model route policy and cohort manifest validation", () => {
     const silentAstra = validateModelRoute("opus-5-5", "openai/gpt-6.3-astra", FRONTIER_MODEL_ROUTES["opus-5-5"]);
     expect(silentAstra.ok).toBe(false);
     expect(silentAstra.issues.some((i) => i.code === "FORBIDDEN_SUBJECT_MODEL")).toBe(true);
+
+    // Unpinned particle-1 host and non-ZDR :free suffix on Neon must both fail closed
+    const badParticlePin = validateModelRoute("particle-1", "particle-ai/particle-1", {
+      ...FRONTIER_MODEL_ROUTES["particle-1"],
+      pinned_providers: ["other-host"],
+    });
+    expect(badParticlePin.ok).toBe(false);
+    expect(badParticlePin.issues.some((i) => i.code === "PROVIDER_PIN_REQUIRED")).toBe(true);
+
+    const freeSuffixNeon = validateModelRoute(
+      "neon-zdr",
+      "google/gemini-4-neon-20261118:free",
+      FRONTIER_MODEL_ROUTES["neon-zdr"],
+    );
+    expect(freeSuffixNeon.ok).toBe(false);
+    expect(freeSuffixNeon.issues.some((i) => i.code === "SERVED_MODEL_DRIFT")).toBe(true);
   });
 
-  test("validates multi-language confirmation cohort and rejects prior opened suite reuse or public sealed bodies", () => {
+  test("validates multi-language confirmation cohort and rejects prior opened suite reuse, undersized strata, or public sealed bodies", () => {
     const tasks: SimplifyCohortTaskMetadata[] = [];
-    for (let i = 0; i < 12; i++) {
+    for (let i = 0; i < 36; i++) {
       tasks.push({
         task_id: "conf-" + String(i + 1).padStart(2, "0"),
         cluster_id: "repo-cluster-" + String(i + 1).padStart(2, "0"),
@@ -214,11 +231,36 @@ describe("frontier model route policy and cohort manifest validation", () => {
       split: "confirmation",
       cohort_id: "simplify-conf-v1",
       cohort_sha256: computeCohortSha256(tasks),
-      excluded_prior_suite_sha256s: [PRIOR_OPENED_HELDOUT_SHA256],
+      excluded_prior_suite_sha256s: [...EXCLUDED_PRIOR_SUITE_SHA256S],
       sealed_bodies_committed_to_public_repo: false,
       tasks,
     };
     expect(validateCohortManifest(validCohort)).toEqual({ ok: true, issues: [] });
+
+    // Confirmation cohort at calibration size (12 tasks = 4/stratum < 6) fails closed
+    const twelveTasks = tasks.slice(0, 12);
+    const smallConf = validateCohortManifest({
+      ...validCohort,
+      cohort_sha256: computeCohortSha256(twelveTasks),
+      tasks: twelveTasks,
+    });
+    expect(smallConf.ok).toBe(false);
+    expect(smallConf.issues.some((i) => i.code === "CONFIRMATION_STRATUM_SIZE_LOW")).toBe(true);
+
+    // Missing second excluded prior suite digest or self-excluded cohort_sha256 fails closed
+    const missingSecondExcl = validateCohortManifest({
+      ...validCohort,
+      excluded_prior_suite_sha256s: [PRIOR_OPENED_HELDOUT_SHA256],
+    });
+    expect(missingSecondExcl.ok).toBe(false);
+    expect(missingSecondExcl.issues.some((i) => i.code === "PRIOR_SUITE_EXCLUSION_MISSING")).toBe(true);
+
+    const selfExcluded = validateCohortManifest({
+      ...validCohort,
+      excluded_prior_suite_sha256s: [...EXCLUDED_PRIOR_SUITE_SHA256S, validCohort.cohort_sha256],
+    });
+    expect(selfExcluded.ok).toBe(false);
+    expect(selfExcluded.issues.some((i) => i.code === "EXCLUDED_PRIOR_SUITE_REUSED")).toBe(true);
 
     const reusedPrior = validateCohortManifest({
       ...validCohort,

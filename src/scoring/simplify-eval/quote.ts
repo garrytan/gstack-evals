@@ -127,6 +127,7 @@ export interface WaveQuoteRow {
   pricing_model_id: SimplifyPricingModelKey;
   condition_id: PairedConditionId;
   tasks: number;
+  followup_attempts_per_task: number;
   upfront_sessions: number;
   followup_sessions: number;
   upfront_expected_usd: number;
@@ -138,6 +139,7 @@ export interface SimplifyWaveQuote {
   wave_id: "stage0_smoke" | "calibration_paired" | "sealed_confirmation_paired";
   name: string;
   tasks_in_cohort: number;
+  followup_attempts_per_task: number;
   strata: {
     "real-simplification-with-followup": number;
     "tempting-false-duplicate": number;
@@ -231,6 +233,7 @@ function buildWaveQuote(input: {
   wave_id: SimplifyWaveQuote["wave_id"];
   name: string;
   tasks_in_cohort: number;
+  followup_attempts_per_task: number;
   strata: SimplifyWaveQuote["strata"];
   languages_covered: readonly string[];
   execution_backend: SimplifyWaveQuote["execution_backend"];
@@ -263,9 +266,9 @@ function buildWaveQuote(input: {
       const unitUpfront = priceTokensUsd(pricingId, UPFRONT_TOKEN_VOLUMES[cond], input.asOfUtc);
       const unitFollowup = priceTokensUsd(pricingId, BLINDED_FOLLOWUP_TOKENS, input.asOfUtc);
       const upSessions = cond === "untouched-original" ? 0 : input.tasks_in_cohort;
-      const fuSessions = input.tasks_in_cohort;
+      const fuSessions = input.tasks_in_cohort * input.followup_attempts_per_task;
       const upUsd = unitUpfront * input.tasks_in_cohort;
-      const fuUsd = unitFollowup * input.tasks_in_cohort;
+      const fuUsd = unitFollowup * fuSessions;
 
       upfrontSum += upUsd;
       followupSum += fuUsd;
@@ -278,6 +281,7 @@ function buildWaveQuote(input: {
         pricing_model_id: pricingId,
         condition_id: cond,
         tasks: input.tasks_in_cohort,
+        followup_attempts_per_task: input.followup_attempts_per_task,
         upfront_sessions: upSessions,
         followup_sessions: fuSessions,
         upfront_expected_usd: round2(upUsd),
@@ -298,6 +302,7 @@ function buildWaveQuote(input: {
     wave_id: input.wave_id,
     name: input.name,
     tasks_in_cohort: input.tasks_in_cohort,
+    followup_attempts_per_task: input.followup_attempts_per_task,
     strata: input.strata,
     languages_covered: input.languages_covered,
     execution_backend: input.execution_backend,
@@ -328,8 +333,9 @@ export function computeSimplifyEvalQuote(
 ): SimplifyEvalQuote {
   const stage0 = buildWaveQuote({
     wave_id: "stage0_smoke",
-    name: "Wave 0: Stage-0 Mechanical Smoke (3 strata tasks x 3 models x 5 paired conditions + 3 probes, local Docker)",
+    name: "Wave 0: Stage-0 Mechanical Smoke (3 strata tasks x 3 models x 5 paired conditions, 1 follow-up attempt + 3 probes, local Docker)",
     tasks_in_cohort: 3,
+    followup_attempts_per_task: 1,
     strata: {
       "real-simplification-with-followup": 1,
       "tempting-false-duplicate": 1,
@@ -345,8 +351,9 @@ export function computeSimplifyEvalQuote(
 
   const calibration = buildWaveQuote({
     wave_id: "calibration_paired",
-    name: "Wave 1: Disjoint Multi-Language Calibration (N=12 tasks, 4/stratum, 3/language across TS/Go/Python/Rust)",
+    name: "Wave 1: Disjoint Multi-Language Calibration (N=12 tasks, 4/stratum, 3/language across TS/Go/Python/Rust, 1 follow-up attempt)",
     tasks_in_cohort: 12,
+    followup_attempts_per_task: 1,
     strata: {
       "real-simplification-with-followup": 4,
       "tempting-false-duplicate": 4,
@@ -362,8 +369,9 @@ export function computeSimplifyEvalQuote(
 
   const confirmation = buildWaveQuote({
     wave_id: "sealed_confirmation_paired",
-    name: "Wave 2: Fresh Sealed Unseen Confirmation (N=36 tasks, 12/stratum, 9/language, >=18 repo clusters, 0 reuse)",
+    name: "Wave 2: Fresh Sealed Unseen Confirmation (N=36 tasks, 12/stratum, 9/language, >=18 repo clusters, 3 independent follow-up attempts for pass^3, 0 reuse)",
     tasks_in_cohort: 36,
+    followup_attempts_per_task: 3,
     strata: {
       "real-simplification-with-followup": 12,
       "tempting-false-duplicate": 12,
@@ -373,7 +381,7 @@ export function computeSimplifyEvalQuote(
     execution_backend: "ubicloud-standard-4-docker",
     contingency_multiplier: 1.25,
     include_preflight_probes: false,
-    vm_expected_hours: 48,
+    vm_expected_hours: 112,
     asOfUtc,
   });
 
@@ -386,15 +394,18 @@ export function computeSimplifyEvalQuote(
   }
 
   const armPilotCompliance: ArmPilotComplianceRow[] = PAIRED_CONDITIONS.map((cond) => {
-    let perTaskAllModels = 0;
+    let upfrontPerTaskAllModels = 0;
+    let followupPerAttemptAllModels = 0;
     for (const slot of SIMPLIFY_MODEL_SLOTS) {
       const pricingId = FRONTIER_MODEL_ROUTES[slot].pricing_model_id;
-      perTaskAllModels +=
-        priceTokensUsd(pricingId, UPFRONT_TOKEN_VOLUMES[cond], asOfUtc) +
-        priceTokensUsd(pricingId, BLINDED_FOLLOWUP_TOKENS, asOfUtc);
+      upfrontPerTaskAllModels += priceTokensUsd(pricingId, UPFRONT_TOKEN_VOLUMES[cond], asOfUtc);
+      followupPerAttemptAllModels += priceTokensUsd(pricingId, BLINDED_FOLLOWUP_TOKENS, asOfUtc);
     }
-    const countedCeiling = round2(perTaskAllModels * (12 + 36) * 1.25);
-    const pilotCeiling = round2(perTaskAllModels * 3 * 1.2);
+    const countedExpected =
+      upfrontPerTaskAllModels * (12 + 36) +
+      followupPerAttemptAllModels * (12 * 1 + 36 * 3);
+    const countedCeiling = round2(countedExpected * 1.25);
+    const pilotCeiling = round2((upfrontPerTaskAllModels + followupPerAttemptAllModels) * 3 * 1.2);
     const sharePct = countedCeiling > 0 ? round2((pilotCeiling / countedCeiling) * 100) : 0;
     return {
       condition_id: cond,

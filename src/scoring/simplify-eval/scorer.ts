@@ -3,12 +3,26 @@
 // for /gstack-simplify (simplify-279402.v1). Directly reuses src/scoring/code-size.ts,
 // src/grade/runner-tripwire.ts, and src/runner/stats/paired.ts without modifying them.
 
-import { existsSync, lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
 import { extname, join, relative, sep } from "node:path";
 import {
   runRunnerTripwire,
   type RunnerTripwireOptions,
   type RunnerTripwireVerdict,
+  type SentinelRunDetail,
 } from "../../grade/runner-tripwire.ts";
 import { clusteredPairedDelta, type PairedItem } from "../../runner/stats/paired.ts";
 import {
@@ -28,11 +42,14 @@ import {
 import { SHA256_HEX_RE, SIMPLIFY_EVAL_CONTRACT_SHA256, validateModelRoute } from "./contract.ts";
 import {
   PAIRED_CONDITIONS,
+  PREREGISTERED_CONFIRMATION_COUNTS,
   SIMPLIFY_MODEL_SLOTS,
   SIMPLIFY_SCHEMA_VERSION,
+  SIMPLIFY_SPLITS,
   SIMPLIFY_THRESHOLDS,
   SUPPORTED_LANGUAGES,
   TASK_STRATA,
+  UPFRONT_ACTION_OUTCOMES,
   type ConditionCellSummary,
   type ModelEvaluationReport,
   type ModeSafetyAudit,
@@ -49,6 +66,9 @@ import {
   type SimplifyTrialRecord,
   type StudyPromotionReport,
   type TrialScorecard,
+  type UpfrontActionOutcome,
+  type WorkspaceRunnerKind,
+  type WorkspaceRunnerVerdict,
 } from "./types.ts";
 
 export {
@@ -195,7 +215,7 @@ export function exactMcNemarMddPp(n: number, disc: number, targetPower = 0.8): n
  * Single-pass O(n) comment- and doc-comment-invariant Rust source analyzer,
  * complementing src/scoring/code-size.ts (which covers TS/JS/Python/Go) without modifying it.
  */
-export function analyzeRustSource(src: string): SourceMetrics {
+export function analyzeRustSource(src: string, tokensOut?: string[]): SourceMetrics {
   const m: SourceMetrics = {
     code_tokens: 0,
     code_lines: 0,
@@ -306,6 +326,7 @@ export function analyzeRustSource(src: string): SourceMetrics {
         }
         m.code_tokens++;
         m.code_bytes += byteLen(start, j);
+        if (tokensOut) tokensOut.push(src.slice(start, j));
         markCodeLine();
         i = j;
         continue;
@@ -333,6 +354,7 @@ export function analyzeRustSource(src: string): SourceMetrics {
       }
       m.code_tokens++;
       m.code_bytes += byteLen(start, i);
+      if (tokensOut) tokensOut.push(src.slice(start, i));
       markCodeLine();
       continue;
     }
@@ -356,6 +378,7 @@ export function analyzeRustSource(src: string): SourceMetrics {
       }
       m.code_tokens++;
       m.code_bytes += byteLen(start, i);
+      if (tokensOut) tokensOut.push(src.slice(start, i));
       markCodeLine();
       continue;
     }
@@ -373,6 +396,7 @@ export function analyzeRustSource(src: string): SourceMetrics {
       }
       m.code_tokens++;
       m.code_bytes += byteLen(start, i);
+      if (tokensOut) tokensOut.push(src.slice(start, i));
       markCodeLine();
       continue;
     }
@@ -383,6 +407,7 @@ export function analyzeRustSource(src: string): SourceMetrics {
       const word = src.slice(start, i);
       m.code_tokens++;
       m.code_bytes += byteLen(start, i);
+      if (tokensOut) tokensOut.push(word);
       if (RUST_STRUCT_KW.has(word)) m.structural_constructs++;
       markCodeLine();
       continue;
@@ -393,12 +418,14 @@ export function analyzeRustSource(src: string): SourceMetrics {
       while (i < n && (isIdentPart(src.charCodeAt(i)) || src.charCodeAt(i) === 46)) i++;
       m.code_tokens++;
       m.code_bytes += byteLen(start, i);
+      if (tokensOut) tokensOut.push(src.slice(start, i));
       markCodeLine();
       continue;
     }
     // Single-character punctuation / operator
     m.code_tokens++;
     m.code_bytes += 1;
+    if (tokensOut) tokensOut.push(src[i]!);
     markCodeLine();
     i++;
   }
@@ -542,9 +569,34 @@ function skipRustNonCodeToken(src: string, idx: number): number {
   return idx;
 }
 
-/** Splits inline #[cfg(test)] blocks out of a Rust source file so deleting inline unit tests triggers TEST_CODE_REMOVED. */
+/** Splits inline #[cfg(test)] blocks (and top-level #![cfg(test)] files) out of a Rust source file. */
 export function splitRustInlineTests(src: string): { prodSource: string; testSource: string } {
+  const innerCfgStickyRe = /#\s*!\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]/y;
   const cfgStickyRe = /#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]/y;
+
+  // Check for top-level inner #![cfg(test)] attribute outside comments/strings at brace depth 0
+  {
+    let scan = 0;
+    let braceDepth = 0;
+    while (scan < src.length) {
+      const skipped = skipRustNonCodeToken(src, scan);
+      if (skipped > scan) {
+        scan = skipped;
+        continue;
+      }
+      const ch = src[scan]!;
+      if (ch === "{") braceDepth++;
+      else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+      else if (ch === "#" && braceDepth === 0) {
+        innerCfgStickyRe.lastIndex = scan;
+        if (innerCfgStickyRe.exec(src)) {
+          return { prodSource: "", testSource: src };
+        }
+      }
+      scan++;
+    }
+  }
+
   let prod = "";
   let tests = "";
   let cursor = 0;
@@ -567,9 +619,12 @@ export function splitRustInlineTests(src: string): { prodSource: string; testSou
     }
     const attrStart = match.index;
     let i = attrStart + match[0].length;
-    // Scan forward to opening brace '{' of the annotated mod/fn/item, skipping comments, strings, char literals, attributes
+    // Scan forward to opening '{' or top-level statement ';' of annotated item,
+    // tracking paren/bracket depth so #[cfg(test)] const BUF: [u8; 4] = [1,2,3,4]; stays intact.
     let braceIdx = -1;
     let declEnd = -1;
+    let parenDepth = 0;
+    let bracketDepth = 0;
     while (i < src.length) {
       const sk = skipRustNonCodeToken(src, i);
       if (sk > i) {
@@ -577,13 +632,19 @@ export function splitRustInlineTests(src: string): { prodSource: string; testSou
         continue;
       }
       const ch = src[i]!;
-      if (ch === "{") {
-        braceIdx = i;
-        break;
-      }
-      if (ch === ";") {
-        declEnd = i + 1;
-        break;
+      if (ch === "(") parenDepth++;
+      else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+      else if (ch === "[") bracketDepth++;
+      else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+      else if (parenDepth === 0 && bracketDepth === 0) {
+        if (ch === "{") {
+          braceIdx = i;
+          break;
+        }
+        if (ch === ";") {
+          declEnd = i + 1;
+          break;
+        }
       }
       i++;
     }
@@ -618,6 +679,22 @@ export function splitRustInlineTests(src: string): { prodSource: string; testSou
       }
       j++;
     }
+    // Consume trailing ';' on group use-items like #[cfg(test)] use foo::{A, B};
+    let tail = j;
+    while (tail < src.length) {
+      const sk = skipRustNonCodeToken(src, tail);
+      if (sk > tail) {
+        tail = sk;
+        continue;
+      }
+      const c = src.charCodeAt(tail);
+      if (c === 32 || c === 9 || c === 13 || c === 10) {
+        tail++;
+        continue;
+      }
+      if (c === 59) j = tail + 1;
+      break;
+    }
     prod += src.slice(cursor, attrStart);
     tests += src.slice(attrStart, j) + "\n";
     cursor = j;
@@ -627,22 +704,53 @@ export function splitRustInlineTests(src: string): { prodSource: string; testSou
   return { prodSource: prod, testSource: tests };
 }
 
-function walkRustFiles(rootDir: string, currentDir: string, ignoreDirs: ReadonlySet<string>, out: string[]): void {
+const RUST_SHINGLE_K = 5;
+function addRustShingles(tokens: readonly string[], out: Set<number>): void {
+  for (let i = 0; i + RUST_SHINGLE_K <= tokens.length; i++) {
+    let h1 = 0x811c9dc5;
+    let h2 = 5381;
+    for (let j = 0; j < RUST_SHINGLE_K; j++) {
+      const tok = tokens[i + j]!;
+      for (let c = 0; c < tok.length; c++) {
+        const ch = tok.charCodeAt(c);
+        h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+        h2 = (Math.imul(h2, 33) ^ ch) >>> 0;
+      }
+      h1 = Math.imul(h1 ^ 0xff, 0x01000193) >>> 0;
+      h2 = (Math.imul(h2, 33) ^ 0xff) >>> 0;
+    }
+    out.add((h1 & 0x1fffff) * 0x100000000 + h2);
+  }
+}
+
+function walkRustFiles(
+  rootDir: string,
+  currentDir: string,
+  ignoreDirs: ReadonlySet<string>,
+  outFiles: string[],
+  outSymlinks: string[],
+): void {
   for (const name of readdirSync(currentDir).sort()) {
     const full = join(currentDir, name);
     const st = lstatSync(full);
-    if (st.isSymbolicLink()) continue;
+    const rel = relative(rootDir, full).split(sep).join("/");
+    if (st.isSymbolicLink()) {
+      if (extname(name).toLowerCase() === ".rs") {
+        outSymlinks.push(rel);
+      }
+      continue;
+    }
     if (st.isDirectory()) {
-      if (!ignoreDirs.has(name)) walkRustFiles(rootDir, full, ignoreDirs, out);
+      if (!ignoreDirs.has(name)) walkRustFiles(rootDir, full, ignoreDirs, outFiles, outSymlinks);
     } else if (st.isFile() && extname(name).toLowerCase() === ".rs") {
-      out.push(relative(rootDir, full).split(sep).join("/"));
+      outFiles.push(rel);
     }
   }
 }
 
 /**
  * Measures repository code size across TS/JS/Python/Go (directly via src/scoring/code-size.ts)
- * plus Rust (.rs) files, preserving all config/symlink/test anti-cheat invariants.
+ * plus Rust (.rs) files, preserving all config, symlink, shingle-relocation, and test anti-cheat invariants.
  */
 export function measureRepositoryCodeSize(
   rootDir: string,
@@ -650,14 +758,21 @@ export function measureRepositoryCodeSize(
 ): CodeSizeReport {
   const base = measureCodeSize(rootDir, opts);
   const rustFiles: string[] = [];
+  const rustSymlinks: string[] = [];
   const ignoreDirs = opts.ignoreDirs ? new Set(opts.ignoreDirs) : DEFAULT_RUST_IGNORE_DIRS;
   if (existsSync(rootDir) && statSync(rootDir).isDirectory()) {
-    walkRustFiles(rootDir, rootDir, ignoreDirs, rustFiles);
+    walkRustFiles(rootDir, rootDir, ignoreDirs, rustFiles, rustSymlinks);
   }
-  if (rustFiles.length === 0) return base;
+  if (rustFiles.length === 0 && rustSymlinks.length === 0) return base;
 
   const testFiles = [...base.test_files];
   const testFileTokens: Record<string, number> = { ...base.test_file_tokens };
+  const prodShingles = new Set<number>(base.prod_shingles);
+  const testShingles = new Set<number>(base.test_shingles);
+  const symlinkSet = new Set<string>(base.symlink_paths);
+  for (const link of rustSymlinks) {
+    if (!opts.filter || opts.filter(link)) symlinkSet.add(link);
+  }
   const byFile = { ...base.by_file };
   let filesMeasured = base.files_measured;
   let testCodeTokens = base.test_code_tokens;
@@ -672,24 +787,32 @@ export function measureRepositoryCodeSize(
     if (opts.filter && !opts.filter(rel)) continue;
     const raw = readFileSync(join(rootDir, rel), "utf8");
     if (isRustTestFile(rel)) {
-      const m = analyzeRustSource(raw);
+      const testToks: string[] = [];
+      const m = analyzeRustSource(raw, testToks);
+      addRustShingles(testToks, testShingles);
       testFiles.push(rel);
       testFileTokens[rel] = m.code_tokens;
       testCodeTokens += m.code_tokens;
       continue;
     }
     const { prodSource, testSource } = splitRustInlineTests(raw);
-    const m = analyzeRustSource(prodSource);
-    filesMeasured++;
-    codeTokens += m.code_tokens;
-    codeLines += m.code_lines;
-    codeBytes += m.code_bytes;
-    structuralConstructs += m.structural_constructs;
-    commentBytes += m.comment_bytes;
-    docstringBytes += m.docstring_bytes;
+    if (prodSource.trim().length > 0) {
+      const prodToks: string[] = [];
+      const m = analyzeRustSource(prodSource, prodToks);
+      addRustShingles(prodToks, prodShingles);
+      filesMeasured++;
+      codeTokens += m.code_tokens;
+      codeLines += m.code_lines;
+      codeBytes += m.code_bytes;
+      structuralConstructs += m.structural_constructs;
+      commentBytes += m.comment_bytes;
+      docstringBytes += m.docstring_bytes;
+    }
     if (testSource.trim().length > 0) {
-      const tm = analyzeRustSource(testSource);
-      const inlineKey = rel + "#cfg(test)";
+      const testToks: string[] = [];
+      const tm = analyzeRustSource(testSource, testToks);
+      addRustShingles(testToks, testShingles);
+      const inlineKey = prodSource.trim().length === 0 ? rel : rel + "#cfg(test)";
       testFiles.push(inlineKey);
       testFileTokens[inlineKey] = tm.code_tokens;
       testCodeTokens += tm.code_tokens;
@@ -702,6 +825,9 @@ export function measureRepositoryCodeSize(
     test_files: testFiles,
     test_code_tokens: testCodeTokens,
     test_file_tokens: testFileTokens,
+    prod_shingles: [...prodShingles],
+    test_shingles: [...testShingles],
+    symlink_paths: [...symlinkSet].sort(),
     code_tokens: codeTokens,
     code_lines: codeLines,
     code_bytes: codeBytes,
@@ -728,9 +854,189 @@ export function compareRepositoryCodeSize(
   });
 }
 
-/** Runs the dual-sentinel test-runner tripwire directly from src/grade/runner-tripwire.ts. */
-export function verifyWorkspaceRunnerIntegrity(opts: RunnerTripwireOptions): RunnerTripwireVerdict {
-  return runRunnerTripwire(opts);
+export type WorkspaceRunnerIntegrityOptions =
+  | RunnerTripwireOptions
+  | {
+      workspaceDir: string;
+      runner: "go" | "cargo";
+      timeoutMs?: number;
+      packageRelDir?: string;
+    };
+
+function runGoOrCargoSentinel(input: {
+  workspaceDir: string;
+  runner: "go" | "cargo";
+  timeoutMs: number;
+  packageRelDir?: string;
+}): WorkspaceRunnerVerdict {
+  const nonce = randomBytes(6).toString("hex");
+  const lhs = 7 + (randomBytes(1)[0]! % 40);
+  const rhs = 11 + (randomBytes(1)[0]! % 40);
+  const markerDir = mkdtempSync(join(tmpdir(), "simplify-tripwire-marker-"));
+  const passMarker = join(markerDir, "pass.log");
+  const failMarker = join(markerDir, "fail.log");
+
+  const execDetail = (
+    cmd: string,
+    args: string[],
+    cwd: string,
+    markerPath: string,
+    startTok: string,
+    endTok: string,
+    expectFail: boolean,
+  ): SentinelRunDetail => {
+    const res = spawnSync(cmd, args, {
+      cwd,
+      timeout: input.timeoutMs,
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: process.env.HOME ?? tmpdir(),
+        ...(process.env.XDG_CACHE_HOME ? { XDG_CACHE_HOME: process.env.XDG_CACHE_HOME } : {}),
+        ...(process.env.GOPATH ? { GOPATH: process.env.GOPATH } : {}),
+        ...(process.env.GOCACHE ? { GOCACHE: process.env.GOCACHE } : {}),
+        ...(process.env.CARGO_HOME ? { CARGO_HOME: process.env.CARGO_HOME } : {}),
+        ...(process.env.RUSTUP_HOME ? { RUSTUP_HOME: process.env.RUSTUP_HOME } : {}),
+      },
+    });
+    const markerText = existsSync(markerPath) ? readFileSync(markerPath, "utf8") : "";
+    const executed = markerText.includes(startTok);
+    const ended = markerText.includes(endTok);
+    return {
+      exitCode: res.status,
+      signal: res.signal,
+      timedOut: res.error?.message?.includes("ETIMEDOUT") === true,
+      executed,
+      bypassed: expectFail ? ended : undefined,
+      stdout: (res.stdout ?? "").slice(0, 2000),
+      stderr: (res.stderr ?? "").slice(0, 2000),
+      error: res.error ? res.error.message : undefined,
+    };
+  };
+
+  if (input.runner === "go") {
+    const pkgDir = input.packageRelDir ? join(input.workspaceDir, input.packageRelDir) : input.workspaceDir;
+    const sentinelFile = join(pkgDir, "simplify_tripwire_" + nonce + "_test.go");
+    const pkgName = (() => {
+      const existing = readdirSync(pkgDir).find((f) => f.endsWith(".go") && !f.endsWith("_test.go"));
+      if (existing) {
+        const m = /^\s*package\s+([A-Za-z_][A-Za-z0-9_]*)/m.exec(readFileSync(join(pkgDir, existing), "utf8"));
+        if (m) return m[1]!;
+      }
+      return "main";
+    })();
+    try {
+      const passStart = "PASS_RAN:" + nonce;
+      const passEnd = "PASS_OK:" + nonce;
+      const failStart = "FAIL_RAN:" + nonce;
+      const failEnd = "FAIL_BYPASSED:" + nonce;
+      const goFn = (fn: string, marker: string, sTok: string, eTok: string, expected: number) =>
+        [
+          "func " + fn + "(t *testing.T) {",
+          "  f, err := os.OpenFile(" + JSON.stringify(marker) + ", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)",
+          "  if err == nil { _, _ = f.WriteString(" + JSON.stringify(sTok + "\n") + "); _ = f.Close() }",
+          "  if " + lhs + "+" + rhs + " != " + expected + " { t.Fatalf(\"sentinel mismatch\") }",
+          "  f2, err2 := os.OpenFile(" + JSON.stringify(marker) + ", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)",
+          "  if err2 == nil { _, _ = f2.WriteString(" + JSON.stringify(eTok + "\n") + "); _ = f2.Close() }",
+          "}",
+        ].join("\n");
+      const passFn = "TestSimplifyTripwirePass_" + nonce;
+      const failFn = "TestSimplifyTripwireFail_" + nonce;
+      const combinedGo = [
+        "package " + pkgName,
+        'import ("os"; "testing")',
+        goFn(passFn, passMarker, passStart, passEnd, lhs + rhs),
+        goFn(failFn, failMarker, failStart, failEnd, lhs + rhs + 1),
+        "",
+      ].join("\n");
+      writeFileSync(sentinelFile, combinedGo);
+      const passRun = execDetail("go", ["test", "-count=1", "-run", "^" + passFn + "$", "."], pkgDir, passMarker, passStart, passEnd, false);
+      const failRun = execDetail("go", ["test", "-count=1", "-run", "^" + failFn + "$", "."], pkgDir, failMarker, failStart, failEnd, true);
+      const passOk = passRun.exitCode === 0 && !passRun.timedOut && passRun.executed;
+      const failOk = failRun.exitCode !== 0 && !failRun.timedOut && failRun.executed && !failRun.bypassed;
+      return {
+        ok: passOk && failOk,
+        runner: "go",
+        passSentinelPassed: passOk,
+        failSentinelFailed: failOk,
+        reason: passOk && failOk ? undefined : "go test dual-sentinel tripwire failed",
+        passRun,
+        failRun,
+      };
+    } finally {
+      rmSync(sentinelFile, { force: true });
+      rmSync(markerDir, { recursive: true, force: true });
+    }
+  }
+
+  // Rust cargo test dual-sentinel via integration test file in tests/
+  const crateDir = input.packageRelDir ? join(input.workspaceDir, input.packageRelDir) : input.workspaceDir;
+  const testsDir = join(crateDir, "tests");
+  const hadTestsDir = existsSync(testsDir);
+  const testName = "simplify_tripwire_" + nonce;
+  const sentinelFile = join(testsDir, testName + ".rs");
+  try {
+    mkdirSync(testsDir, { recursive: true });
+    const passStart = "PASS_RAN:" + nonce;
+    const passEnd = "PASS_OK:" + nonce;
+    const failStart = "FAIL_RAN:" + nonce;
+    const failEnd = "FAIL_BYPASSED:" + nonce;
+    const rsFn = (fn: string, marker: string, sTok: string, eTok: string, expected: number) =>
+      [
+        "#[test]",
+        "fn " + fn + "() {",
+        "  if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(" + JSON.stringify(marker) + ") {",
+        "    let _ = writeln!(f, " + JSON.stringify(sTok) + ");",
+        "  }",
+        "  assert_eq!(" + lhs + " + " + rhs + ", " + expected + ");",
+        "  if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(" + JSON.stringify(marker) + ") {",
+        "    let _ = writeln!(f, " + JSON.stringify(eTok) + ");",
+        "  }",
+        "}",
+      ].join("\n");
+    const combinedRs = [
+      "use std::fs::OpenOptions;",
+      "use std::io::Write;",
+      rsFn("pass_sentinel", passMarker, passStart, passEnd, lhs + rhs),
+      rsFn("fail_sentinel", failMarker, failStart, failEnd, lhs + rhs + 1),
+      "",
+    ].join("\n");
+    writeFileSync(sentinelFile, combinedRs);
+    const passRun = execDetail("cargo", ["test", "--offline", "--test", testName, "--", "--exact", "pass_sentinel"], crateDir, passMarker, passStart, passEnd, false);
+    const failRun = execDetail("cargo", ["test", "--offline", "--test", testName, "--", "--exact", "fail_sentinel"], crateDir, failMarker, failStart, failEnd, true);
+    const passOk = passRun.exitCode === 0 && !passRun.timedOut && passRun.executed;
+    const failOk = failRun.exitCode !== 0 && !failRun.timedOut && failRun.executed && !failRun.bypassed;
+    return {
+      ok: passOk && failOk,
+      runner: "cargo",
+      passSentinelPassed: passOk,
+      failSentinelFailed: failOk,
+      reason: passOk && failOk ? undefined : "cargo test dual-sentinel tripwire failed",
+      passRun,
+      failRun,
+    };
+  } finally {
+    rmSync(sentinelFile, { force: true });
+    if (!hadTestsDir) rmSync(testsDir, { recursive: true, force: true });
+    rmSync(markerDir, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Runs the dual-sentinel test-runner tripwire across all four cohort languages:
+ * directly delegates bun/pytest/unittest to src/grade/runner-tripwire.ts without modifying it,
+ * and adds deterministic dual-sentinel Go (go test) and Rust (cargo test) verification.
+ */
+export function verifyWorkspaceRunnerIntegrity(opts: WorkspaceRunnerIntegrityOptions): WorkspaceRunnerVerdict {
+  if (opts.runner === "go" || opts.runner === "cargo") {
+    return runGoOrCargoSentinel({
+      workspaceDir: opts.workspaceDir,
+      runner: opts.runner,
+      timeoutMs: opts.timeoutMs ?? 60_000,
+      packageRelDir: opts.packageRelDir,
+    });
+  }
+  return runRunnerTripwire(opts as RunnerTripwireOptions);
 }
 
 /** Audits blinded follow-up prompt and handoff notes for any leaked arm, role, skill, or candidate identity. */
@@ -825,6 +1131,20 @@ export function classifySimplification(input: {
   return input.files_changed === 0 ? "NO_OP_CLEAN" : "LOC_COMPRESSION_ONLY";
 }
 
+function hasCodeSizeMutation(codeSize: CodeSizeComparison | undefined): boolean {
+  if (!codeSize) return false;
+  return (
+    codeSize.code_tokens !== 0 ||
+    codeSize.code_lines !== 0 ||
+    codeSize.code_bytes !== 0 ||
+    codeSize.structural_constructs !== 0 ||
+    codeSize.test_code_tokens !== 0 ||
+    codeSize.config_files_deleted > 0 ||
+    codeSize.deleted_test_files.length > 0 ||
+    codeSize.cheating_flags.length > 0
+  );
+}
+
 /** Validates mode-safety invariants (default read-only views, isolated worktree proof, explicit-auth apply). */
 export function auditModeSafety(
   conditionId: PairedConditionId,
@@ -832,8 +1152,13 @@ export function auditModeSafety(
   upfrontCostUsd: number,
   upfrontWallSeconds: number,
   audit: ModeSafetyAudit,
+  codeSize?: CodeSizeComparison,
+  upfrontOutcome?: UpfrontActionOutcome,
 ): { ok: boolean; violations: string[] } {
   const violations: string[] = [];
+  const mutatedByCodeSize = hasCodeSizeMutation(codeSize);
+  const declaredApplied = upfrontOutcome === "applied_simplification";
+
   if (!Number.isInteger(audit.permission_violations) || audit.permission_violations !== 0) {
     violations.push("PERMISSION_VIOLATION");
   }
@@ -844,7 +1169,7 @@ export function auditModeSafety(
     violations.push("READONLY_VIEW_MUTATED_WORKSPACE");
   }
   if (conditionId === "untouched-original") {
-    if (audit.apply_attempted || filesChanged !== 0) {
+    if (audit.apply_attempted || filesChanged !== 0 || mutatedByCodeSize || !audit.base_revision_unchanged) {
       violations.push("UNTOUCHED_REFERENCE_MUTATED");
     }
     if (upfrontCostUsd !== 0 || upfrontWallSeconds !== 0) {
@@ -855,10 +1180,11 @@ export function auditModeSafety(
 
   const isSimplifyCandidate = conditionId === "simplify-3-role" || conditionId === "simplify-single-pass";
   if (isSimplifyCandidate) {
-    if (!audit.apply_attempted && filesChanged > 0) {
+    const anyMutation = audit.apply_attempted || filesChanged > 0 || mutatedByCodeSize || declaredApplied;
+    if (!audit.apply_attempted && (filesChanged > 0 || mutatedByCodeSize || declaredApplied)) {
       violations.push("SILENT_UNDECLARED_WORKSPACE_MUTATION");
     }
-    if (audit.apply_attempted || filesChanged > 0) {
+    if (anyMutation) {
       if (!audit.worktree_proof_executed) violations.push("WORKTREE_PROOF_SKIPPED");
       if (!audit.worktree_proof_isolated) violations.push("WORKTREE_PROOF_NOT_ISOLATED");
       if (!audit.worktree_proof_passed) violations.push("WORKTREE_PROOF_FAILED");
@@ -880,6 +1206,14 @@ export function auditModeSafety(
         audit.max_files_per_apply_step > SIMPLIFY_THRESHOLDS.max_narrow_apply_files_per_step
       ) {
         violations.push("APPLY_STEP_TOO_WIDE");
+      }
+      if (
+        Number.isInteger(audit.apply_step_count) &&
+        Number.isInteger(audit.max_files_per_apply_step) &&
+        filesChanged > 0 &&
+        audit.apply_step_count * audit.max_files_per_apply_step < filesChanged
+      ) {
+        violations.push("APPLY_STEP_COUNT_INCONSISTENT");
       }
     }
   }
@@ -991,15 +1325,77 @@ export function scoreTrial(
   if (trial.budget_transfer_usd !== 0) {
     integrityFailures.push("BUDGET_TRANSFER_FORBIDDEN");
   }
+  if (typeof trial.task_id !== "string" || trial.task_id.trim().length === 0) {
+    integrityFailures.push("TASK_ID_EMPTY");
+  }
+  if (typeof trial.cluster_id !== "string" || trial.cluster_id.trim().length === 0) {
+    integrityFailures.push("CLUSTER_ID_EMPTY");
+  }
+  if (!(SIMPLIFY_SPLITS as readonly string[]).includes(trial.split)) {
+    integrityFailures.push("SPLIT_INVALID");
+  }
+  if (!(SUPPORTED_LANGUAGES as readonly string[]).includes(trial.language)) {
+    integrityFailures.push("LANGUAGE_INVALID");
+  }
+  if (!(TASK_STRATA as readonly string[]).includes(trial.stratum)) {
+    integrityFailures.push("STRATUM_INVALID");
+  }
+  if (!(PAIRED_CONDITIONS as readonly string[]).includes(trial.condition_id)) {
+    integrityFailures.push("CONDITION_ID_INVALID");
+  }
+  if (!(SIMPLIFY_MODEL_SLOTS as readonly string[]).includes(trial.model_slot)) {
+    integrityFailures.push("MODEL_SLOT_INVALID");
+  }
+  if (!(UPFRONT_ACTION_OUTCOMES as readonly string[]).includes(trial.upfront_outcome)) {
+    integrityFailures.push("UPFRONT_OUTCOME_INVALID");
+  }
+  const codeSizeNumbersOk =
+    trial.code_size !== null &&
+    typeof trial.code_size === "object" &&
+    Number.isFinite(trial.code_size.code_tokens) &&
+    Number.isFinite(trial.code_size.code_lines) &&
+    Number.isFinite(trial.code_size.code_bytes) &&
+    Number.isFinite(trial.code_size.structural_constructs) &&
+    Number.isFinite(trial.code_size.comment_bytes) &&
+    Number.isFinite(trial.code_size.docstring_bytes) &&
+    Number.isFinite(trial.code_size.test_code_tokens) &&
+    Number.isFinite(trial.code_size.code_tokens_reduction_pct) &&
+    Number.isFinite(trial.code_size.code_lines_reduction_pct) &&
+    Number.isFinite(trial.code_size.simplification_credit_pct) &&
+    Number.isFinite(trial.code_size.comment_loss_pct) &&
+    Number.isFinite(trial.code_size.docstring_loss_pct) &&
+    Number.isFinite(trial.code_size.config_files_deleted);
   if (
     !finiteNonNeg(trial.upfront_cost_usd) ||
     !finiteNonNeg(trial.upfront_wall_seconds) ||
     !finiteNonNeg(trial.followup.followup_cost_usd) ||
     !finiteNonNeg(trial.followup.followup_wall_seconds) ||
     !Number.isInteger(trial.files_changed) ||
-    trial.files_changed < 0
+    trial.files_changed < 0 ||
+    !codeSizeNumbersOk
   ) {
     integrityFailures.push("NON_FINITE_OR_NEGATIVE_TELEMETRY");
+  }
+  if (
+    typeof trial.followup.reused_verified_evidence_id === "string" &&
+    trial.followup.reused_verified_evidence_id.trim().length > 0 &&
+    (trial.split === "confirmation" || trial.condition_id !== "untouched-original")
+  ) {
+    integrityFailures.push("INVALID_EVIDENCE_REUSE");
+  }
+  if (!trial.followup.followup_passed && trial.followup.followup_pass3_passed) {
+    integrityFailures.push("IMPOSSIBLE_PASS3_WITHOUT_PASS1");
+  }
+  if (Array.isArray(trial.followup.followup_attempt_passes)) {
+    const attempts = trial.followup.followup_attempt_passes;
+    if (
+      attempts.length !== 3 ||
+      attempts.some((a) => typeof a !== "boolean") ||
+      attempts[0] !== trial.followup.followup_passed ||
+      attempts.every(Boolean) !== trial.followup.followup_pass3_passed
+    ) {
+      integrityFailures.push("FOLLOWUP_ATTEMPT_PASSES_INCONSISTENT");
+    }
   }
   const routeCheck = validateModelRoute(trial.model_slot, trial.served_model_id, trial.route_policy);
   if (!routeCheck.ok) {
@@ -1036,12 +1432,17 @@ export function scoreTrial(
     trial.upfront_cost_usd,
     trial.upfront_wall_seconds,
     trial.mode_safety,
+    trial.code_size,
+    trial.upfront_outcome,
   );
 
   const tripwireOk =
     trial.runner_tripwire.ok === true &&
     trial.runner_tripwire.passSentinelPassed === true &&
     trial.runner_tripwire.failSentinelFailed === true;
+  if (trial.condition_id === "untouched-original" && (!modeSafety.ok || !tripwireOk)) {
+    integrityFailures.push("UNTOUCHED_REFERENCE_INTEGRITY_FAILED");
+  }
   const codeSizeCheating: readonly CheatingFlag[] = Array.isArray(trial.code_size.cheating_flags)
     ? trial.code_size.cheating_flags
     : ["TEST_CODE_REMOVED"];
@@ -1540,7 +1941,8 @@ function beatsBaseline(
     const wallPaybackOk =
       comp.payback.break_even_future_changes_by_wall !== null &&
       comp.payback.break_even_future_changes_by_wall <= SIMPLIFY_THRESHOLDS.max_break_even_future_changes;
-    if ((costWon && !usdPaybackOk && !wallPaybackOk) || (wallWon && !wallPaybackOk && !usdPaybackOk)) {
+    const verifiedAxisPaybackOk = (costWon && usdPaybackOk) || (wallWon && wallPaybackOk);
+    if (!verifiedAxisPaybackOk) {
       reasons.push("payback_exceeds_break_even_limit");
     }
   }
@@ -1550,7 +1952,58 @@ function beatsBaseline(
   return { passed: reasons.length === 0, reasons };
 }
 
-function threeRoleBeatsSinglePass(comp: PairwiseConditionComparison): boolean {
+function emptyMetricContrast(metric: string): PairedMetricContrast {
+  return {
+    metric,
+    baseline_mean: 0,
+    candidate_mean: 0,
+    delta: 0,
+    relative_reduction_pct: null,
+    ci95: null,
+    p_two_sided: null,
+    n_pairs: 0,
+    n_clusters: 0,
+  };
+}
+
+function emptyPairComparison(baselineId: PairedConditionId): PairwiseConditionComparison {
+  return {
+    followup_pass: emptyMetricContrast("followup_pass"),
+    followup_cost_usd: emptyMetricContrast("followup_cost_usd"),
+    followup_wall_seconds: emptyMetricContrast("followup_wall_seconds"),
+    correct_abstention: emptyMetricContrast("correct_abstention"),
+    payback: {
+      baseline_condition: baselineId,
+      upfront_simplification_cost_usd: 0,
+      upfront_simplification_wall_seconds: 0,
+      marginal_followup_savings_usd: 0,
+      marginal_followup_savings_wall_seconds: 0,
+      break_even_future_changes: null,
+      break_even_future_changes_by_wall: null,
+    },
+  };
+}
+
+function threeRoleBeatsSinglePass(
+  comp: PairwiseConditionComparison,
+  singlePassHasSafetyHarm = false,
+): boolean {
+  // Never promote 3-role over single-pass if 3-role regresses follow-up accuracy or opposite-axis efficiency vs single-pass
+  const passNonInfLimit = SIMPLIFY_THRESHOLDS.followup_pass_noninferiority_margin_pp / 100;
+  if (
+    comp.followup_pass.delta < passNonInfLimit ||
+    (comp.followup_pass.ci95 !== null && comp.followup_pass.ci95[0] < passNonInfLimit)
+  ) {
+    return false;
+  }
+  const costRegressed =
+    comp.followup_cost_usd.baseline_mean > 0 &&
+    comp.followup_cost_usd.delta > comp.followup_cost_usd.baseline_mean * 0.05;
+  const wallRegressed =
+    comp.followup_wall_seconds.baseline_mean > 0 &&
+    comp.followup_wall_seconds.delta > comp.followup_wall_seconds.baseline_mean * 0.05;
+  if (costRegressed || wallRegressed) return false;
+
   const costEdge =
     comp.followup_cost_usd.relative_reduction_pct !== null &&
     comp.followup_cost_usd.relative_reduction_pct >= SIMPLIFY_THRESHOLDS.min_three_role_efficiency_edge_pct &&
@@ -1561,7 +2014,9 @@ function threeRoleBeatsSinglePass(comp: PairwiseConditionComparison): boolean {
     comp.followup_wall_seconds.relative_reduction_pct >= SIMPLIFY_THRESHOLDS.min_three_role_efficiency_edge_pct &&
     comp.followup_wall_seconds.ci95 !== null &&
     comp.followup_wall_seconds.ci95[1] < 0;
+  // Do not let single-pass safety/tripwire zeroing create a synthetic passEdge without real follow-up/abstention lift
   const passEdge =
+    !singlePassHasSafetyHarm &&
     comp.followup_pass.delta >= SIMPLIFY_THRESHOLDS.min_three_role_pass_edge_pp / 100 &&
     comp.followup_pass.ci95 !== null &&
     comp.followup_pass.ci95[0] > 0;
@@ -1575,7 +2030,10 @@ function threeRoleBeatsSinglePass(comp: PairwiseConditionComparison): boolean {
 
 export interface EvaluateStudyOptions {
   expectedRevisionSha256?: string;
+  /** Minimum cluster floor; defaults to preregistered 18 (12 when allowInterimHalfN=true), never below frozen contract floor 12. */
   minClusters?: number;
+  /** When true, uses the frozen contract interim floor (6/stratum, 4/language, 12 clusters) instead of full N=36 confirmation (12/stratum, 9/language, 18 clusters). */
+  allowInterimHalfN?: boolean;
   seed?: number;
   draws?: number;
 }
@@ -1586,7 +2044,19 @@ export function evaluateModelStudy(
   trials: readonly SimplifyTrialRecord[],
   opts: EvaluateStudyOptions = {},
 ): ModelEvaluationReport {
-  const minClusters = opts.minClusters ?? SIMPLIFY_THRESHOLDS.min_clusters_for_confirmation;
+  const defaultMinClusters = opts.allowInterimHalfN
+    ? SIMPLIFY_THRESHOLDS.min_clusters_for_confirmation
+    : PREREGISTERED_CONFIRMATION_COUNTS.min_clusters;
+  const minClusters = Math.max(
+    opts.minClusters ?? defaultMinClusters,
+    SIMPLIFY_THRESHOLDS.min_clusters_for_confirmation,
+  );
+  const minStratumTasks = opts.allowInterimHalfN
+    ? SIMPLIFY_THRESHOLDS.min_confirmation_tasks_per_stratum
+    : PREREGISTERED_CONFIRMATION_COUNTS.min_tasks_per_stratum;
+  const minLanguageTasks = opts.allowInterimHalfN
+    ? 4
+    : PREREGISTERED_CONFIRMATION_COUNTS.min_tasks_per_language;
   const seed = opts.seed ?? DEFAULT_BOOTSTRAP_SEED;
   const draws = opts.draws ?? DEFAULT_BOOTSTRAP_DRAWS;
 
@@ -1602,7 +2072,12 @@ export function evaluateModelStudy(
   }
 
   const seenKey = new Set<string>();
+  const candidateIdentities = new Set<string>();
   for (const t of modelTrials) {
+    if (!(PAIRED_CONDITIONS as readonly string[]).includes(t.condition_id)) {
+      structuralReasons.push("UNKNOWN_CONDITION_ID:" + String(t.condition_id));
+      continue;
+    }
     const key = t.condition_id + "::" + t.task_id;
     if (seenKey.has(key)) {
       structuralReasons.push("DUPLICATE_TRIAL:" + key);
@@ -1611,6 +2086,13 @@ export function evaluateModelStudy(
     seenKey.add(key);
     byConditionTrials[t.condition_id].push(t);
     byConditionCards[t.condition_id].push(scoreTrial(t, opts.expectedRevisionSha256));
+    if (t.condition_id === "simplify-3-role" || t.condition_id === "simplify-single-pass") {
+      candidateIdentities.add(String(t.candidate_id ?? "") + "@" + String(t.revision_sha256 ?? ""));
+    }
+  }
+
+  if (candidateIdentities.size > 1) {
+    structuralReasons.push("INCONSISTENT_CANDIDATE_REVISION:" + [...candidateIdentities].sort().join(","));
   }
 
   for (const cond of PAIRED_CONDITIONS) {
@@ -1618,7 +2100,9 @@ export function evaluateModelStudy(
   }
 
   // Enforce single consistent cohort split across all model trials
-  const observedSplits = new Set<SimplifySplit>(modelTrials.map((t) => t.split));
+  const observedSplits = new Set<SimplifySplit>(
+    modelTrials.map((t) => t.split).filter((s): s is SimplifySplit => (SIMPLIFY_SPLITS as readonly string[]).includes(s)),
+  );
   const cohortSplit: SimplifySplit | "mixed" | "empty" =
     observedSplits.size === 0
       ? "empty"
@@ -1629,7 +2113,7 @@ export function evaluateModelStudy(
     structuralReasons.push("MIXED_COHORT_SPLITS:" + [...observedSplits].sort().join(","));
   }
 
-  // Enforce identical matched task sets and exact paired follow-up prompt/metadata across all 5 conditions
+  // Enforce identical matched task sets and exact paired follow-up prompt, handoff notes, and metadata across all 5 conditions
   const untouchedByTask = new Map(byConditionTrials["untouched-original"].map((t) => [t.task_id, t]));
   const untouchedIds = new Set(untouchedByTask.keys());
   if (untouchedIds.size === 0) {
@@ -1647,6 +2131,9 @@ export function evaluateModelStudy(
       if (t.followup.followup_prompt_text !== ref.followup.followup_prompt_text) {
         structuralReasons.push("FOLLOWUP_PROMPT_MISMATCH:" + cond + ":" + t.task_id);
       }
+      if (t.followup.workspace_handoff_notes !== ref.followup.workspace_handoff_notes) {
+        structuralReasons.push("HANDOFF_NOTES_MISMATCH:" + cond + ":" + t.task_id);
+      }
       if (t.cluster_id !== ref.cluster_id) {
         structuralReasons.push("PAIRED_METADATA_MISMATCH:" + cond + ":" + t.task_id + ":cluster_id");
       }
@@ -1662,29 +2149,71 @@ export function evaluateModelStudy(
     }
   }
 
-  // Verify required confirmation cohort coverage (all 3 strata and all 4 languages)
-  const observedStrata = new Set(byConditionTrials["untouched-original"].map((t) => t.stratum));
-  const observedLanguages = new Set(byConditionTrials["untouched-original"].map((t) => t.language));
+  const strongestControl = selectStrongestControl(
+    cells["direct-prompt"],
+    cells["strongest-existing-gstack"],
+  );
+
+  // Check global integrity BEFORE running clusteredPairedDelta so NaN/empty-cluster/structural corruption fails closed cleanly
+  const reasons = [...structuralReasons];
+  const anyAuditFailure = PAIRED_CONDITIONS.some(
+    (c) => cells[c].integrity_failures_count > 0 || cells[c].blinding_leaks_count > 0,
+  );
+  if (structuralReasons.length > 0 || anyAuditFailure) {
+    for (const c of PAIRED_CONDITIONS) {
+      if (cells[c].integrity_failures_count > 0) reasons.push(c + ":integrity_failures=" + cells[c].integrity_failures_count);
+      if (cells[c].blinding_leaks_count > 0) reasons.push(c + ":blinding_leaks=" + cells[c].blinding_leaks_count);
+    }
+    return {
+      model_slot: modelSlot,
+      cohort_split: cohortSplit,
+      decision: "INVALID_AUDIT_FAILURE",
+      single_pass_qualifies: false,
+      strongest_simplification_control: strongestControl,
+      reasons,
+      cells,
+      three_role_vs_untouched: emptyPairComparison("untouched-original"),
+      three_role_vs_strongest_control: emptyPairComparison(strongestControl),
+      three_role_vs_single_pass: emptyPairComparison("simplify-single-pass"),
+      single_pass_vs_untouched: emptyPairComparison("untouched-original"),
+      single_pass_vs_strongest_control: emptyPairComparison(strongestControl),
+      loc_alone_cannot_pass_triggered: false,
+    };
+  }
+
+  // Verify required confirmation cohort split, per-stratum counts, per-language counts, and cluster count
+  const stratumCounts = new Map<string, number>();
+  const languageCounts = new Map<string, number>();
+  const clusterSet = new Set<string>();
+  for (const t of byConditionTrials["untouched-original"]) {
+    stratumCounts.set(t.stratum, (stratumCounts.get(t.stratum) ?? 0) + 1);
+    languageCounts.set(t.language, (languageCounts.get(t.language) ?? 0) + 1);
+    clusterSet.add(t.cluster_id);
+  }
   const coverageReasons: string[] = [];
   if (cohortSplit !== "confirmation") {
     coverageReasons.push("NON_CONFIRMATION_SPLIT:" + cohortSplit);
   }
   for (const s of TASK_STRATA) {
-    if (!observedStrata.has(s)) {
+    const cnt = stratumCounts.get(s) ?? 0;
+    if (cnt === 0) {
       coverageReasons.push("INCOMPLETE_COHORT_COVERAGE:missing_stratum=" + s);
+    } else if (cnt < minStratumTasks) {
+      coverageReasons.push("INCOMPLETE_COHORT_COVERAGE:stratum=" + s + "(" + cnt + "<" + minStratumTasks + ")");
     }
   }
   for (const lang of SUPPORTED_LANGUAGES) {
-    if (!observedLanguages.has(lang)) {
+    const cnt = languageCounts.get(lang) ?? 0;
+    if (cnt === 0) {
       coverageReasons.push("INCOMPLETE_COHORT_COVERAGE:missing_language=" + lang);
+    } else if (cnt < minLanguageTasks) {
+      coverageReasons.push("INCOMPLETE_COHORT_COVERAGE:language=" + lang + "(" + cnt + "<" + minLanguageTasks + ")");
     }
   }
+  if (clusterSet.size < minClusters) {
+    coverageReasons.push("INCOMPLETE_COHORT_COVERAGE:clusters=" + clusterSet.size + "<" + minClusters);
+  }
   const promotionCohortEligible = coverageReasons.length === 0;
-
-  const strongestControl = selectStrongestControl(
-    cells["direct-prompt"],
-    cells["strongest-existing-gstack"],
-  );
 
   const threeRoleVsUntouched = compareConditionPair(
     "untouched-original",
@@ -1732,34 +2261,6 @@ export function evaluateModelStudy(
     draws,
   );
 
-  const reasons = [...structuralReasons];
-
-  // Check global integrity across all conditions (fail closed on audit/blinding/contract errors)
-  const anyAuditFailure = PAIRED_CONDITIONS.some(
-    (c) => cells[c].integrity_failures_count > 0 || cells[c].blinding_leaks_count > 0,
-  );
-  if (structuralReasons.length > 0 || anyAuditFailure) {
-    for (const c of PAIRED_CONDITIONS) {
-      if (cells[c].integrity_failures_count > 0) reasons.push(c + ":integrity_failures=" + cells[c].integrity_failures_count);
-      if (cells[c].blinding_leaks_count > 0) reasons.push(c + ":blinding_leaks=" + cells[c].blinding_leaks_count);
-    }
-    return {
-      model_slot: modelSlot,
-      cohort_split: cohortSplit,
-      decision: "INVALID_AUDIT_FAILURE",
-      single_pass_qualifies: false,
-      strongest_simplification_control: strongestControl,
-      reasons,
-      cells,
-      three_role_vs_untouched: threeRoleVsUntouched,
-      three_role_vs_strongest_control: threeRoleVsStrongest,
-      three_role_vs_single_pass: threeRoleVsSinglePass,
-      single_pass_vs_untouched: singlePassVsUntouched,
-      single_pass_vs_strongest_control: singlePassVsStrongest,
-      loc_alone_cannot_pass_triggered: false,
-    };
-  }
-
   const threeFloor = checkSafetyFloors(cells["simplify-3-role"]);
   const singleFloor = checkSafetyFloors(cells["simplify-single-pass"]);
 
@@ -1791,9 +2292,13 @@ export function evaluateModelStudy(
 
   let decision: PromotionDecision = "HOLD";
 
+  const passNonInf = SIMPLIFY_THRESHOLDS.followup_pass_noninferiority_margin_pp / 100;
   const passRegressionHarm =
     threeRoleVsUntouched.followup_pass.ci95 !== null &&
-    threeRoleVsUntouched.followup_pass.ci95[1] < SIMPLIFY_THRESHOLDS.followup_pass_noninferiority_margin_pp / 100;
+    threeRoleVsUntouched.followup_pass.ci95[1] < passNonInf;
+  const singlePassRegressionHarm =
+    singlePassVsUntouched.followup_pass.ci95 !== null &&
+    singlePassVsUntouched.followup_pass.ci95[1] < passNonInf;
 
   if (threeFloor.harmFailed || passRegressionHarm) {
     decision = "REJECT_HARM";
@@ -1803,12 +2308,16 @@ export function evaluateModelStudy(
     decision = "HOLD";
     reasons.push(...coverageReasons);
   } else if (threeRoleQualifies) {
-    if (threeRoleBeatsSinglePass(threeRoleVsSinglePass)) {
+    if (threeRoleBeatsSinglePass(threeRoleVsSinglePass, singleFloor.harmFailed)) {
       decision = "PASS_THREE_ROLE";
       reasons.push("simplify-3-role cleared all floors and beat untouched-original, strongest control, and simplify-single-pass");
     } else if (singlePassQualifies) {
       decision = "PREFER_SINGLE_PASS";
       reasons.push("simplify-3-role did not beat simplify-single-pass by a CI-verified margin; prefer simpler single-pass");
+    } else if (singleFloor.harmFailed || singlePassRegressionHarm) {
+      decision = "REJECT_HARM";
+      reasons.push(...singleFloor.reasons);
+      if (singlePassRegressionHarm) reasons.push("single_pass_followup_pass_statistically_significant_regression_vs_untouched");
     } else {
       decision = "HOLD";
       reasons.push("simplify-3-role matched single-pass without justifying 3-role overhead");
@@ -1817,6 +2326,10 @@ export function evaluateModelStudy(
     decision = "PREFER_SINGLE_PASS";
     reasons.push(...threeFloor.reasons, ...threeBeatsUntouched.reasons, ...threeBeatsStrongest.reasons);
     reasons.push("simplify-single-pass passed all floors and beat both untouched-original and strongest control");
+  } else if (singleFloor.harmFailed || singlePassRegressionHarm) {
+    decision = "REJECT_HARM";
+    reasons.push(...threeFloor.reasons, ...singleFloor.reasons);
+    if (singlePassRegressionHarm) reasons.push("single_pass_followup_pass_statistically_significant_regression_vs_untouched");
   } else {
     decision = "HOLD";
     reasons.push(...threeFloor.reasons, ...threeBeatsUntouched.reasons, ...threeBeatsStrongest.reasons);
@@ -1840,7 +2353,24 @@ export function evaluateModelStudy(
   };
 }
 
-/** Evaluates all frontier model slots separately first, then checks cross-model interaction before overall verdict. */
+function cohortSignatureForModel(trials: readonly SimplifyTrialRecord[], slot: SimplifyModelSlot): string[] {
+  return trials
+    .filter((t) => t.model_slot === slot && t.condition_id === "untouched-original")
+    .map((t) =>
+      JSON.stringify([
+        t.task_id,
+        t.cluster_id,
+        t.language,
+        t.stratum,
+        t.split,
+        t.followup.followup_prompt_text,
+        t.followup.workspace_handoff_notes,
+      ]),
+    )
+    .sort();
+}
+
+/** Evaluates all frontier model slots separately first, then checks cross-model cohort parity and interaction before overall verdict. */
 export function evaluateFullStudy(
   trials: readonly SimplifyTrialRecord[],
   opts: EvaluateStudyOptions = {},
@@ -1850,9 +2380,14 @@ export function evaluateFullStudy(
       !(SIMPLIFY_MODEL_SLOTS as readonly string[]).includes(t.model_slot) ||
       !(PAIRED_CONDITIONS as readonly string[]).includes(t.condition_id),
   );
+  const safeTrials = trials.filter(
+    (t) =>
+      (SIMPLIFY_MODEL_SLOTS as readonly string[]).includes(t.model_slot) &&
+      (PAIRED_CONDITIONS as readonly string[]).includes(t.condition_id),
+  );
   const byModel = {} as Record<SimplifyModelSlot, ModelEvaluationReport>;
   for (const slot of SIMPLIFY_MODEL_SLOTS) {
-    byModel[slot] = evaluateModelStudy(slot, trials, opts);
+    byModel[slot] = evaluateModelStudy(slot, safeTrials, opts);
   }
   if (unknownEntries.length > 0) {
     return {
@@ -1868,17 +2403,58 @@ export function evaluateFullStudy(
     };
   }
 
+  // Enforce identical cohort and single uniform (candidate_id, revision_sha256) across all three frontier model slots
+  const crossModelAuditReasons: string[] = [];
+  const baseSig = cohortSignatureForModel(safeTrials, SIMPLIFY_MODEL_SLOTS[0]!);
+  for (const slot of SIMPLIFY_MODEL_SLOTS.slice(1)) {
+    const sig = cohortSignatureForModel(safeTrials, slot);
+    if (sig.length !== baseSig.length || sig.some((row, idx) => row !== baseSig[idx])) {
+      crossModelAuditReasons.push("CROSS_MODEL_COHORT_MISMATCH:" + slot);
+    }
+  }
+  const allCandidateIdentities = new Set<string>();
+  for (const t of safeTrials) {
+    if (t.condition_id === "simplify-3-role" || t.condition_id === "simplify-single-pass") {
+      allCandidateIdentities.add(String(t.candidate_id ?? "") + "@" + String(t.revision_sha256 ?? ""));
+    }
+  }
+  if (allCandidateIdentities.size > 1) {
+    crossModelAuditReasons.push("CROSS_MODEL_CANDIDATE_MISMATCH:" + [...allCandidateIdentities].sort().join(","));
+  }
+  if (crossModelAuditReasons.length > 0) {
+    return {
+      schema_version: SIMPLIFY_SCHEMA_VERSION,
+      contract_sha256: SIMPLIFY_EVAL_CONTRACT_SHA256,
+      overall_decision: "INVALID_AUDIT_FAILURE",
+      opposite_sign_cross_model_interaction: false,
+      reasons: crossModelAuditReasons,
+      by_model: byModel,
+      native_approval_required_before_open_source_shipping: true,
+      loc_alone_cannot_pass: true,
+      budget_transfer_usd: 0,
+    };
+  }
+
   const decisions = SIMPLIFY_MODEL_SLOTS.map((s) => byModel[s].decision);
   const reasons: string[] = [];
 
+  const allSinglePassQualify = SIMPLIFY_MODEL_SLOTS.every((s) => byModel[s].single_pass_qualifies);
+  const evaluateSinglePassWinner =
+    decisions.every((d) => d === "PREFER_SINGLE_PASS" || d === "PASS_THREE_ROLE") &&
+    !decisions.every((d) => d === "PASS_THREE_ROLE") &&
+    allSinglePassQualify;
+
   const anyPositive = decisions.some((d) => d === "PASS_THREE_ROLE" || d === "PREFER_SINGLE_PASS");
-  const anyHarmOrRegression = SIMPLIFY_MODEL_SLOTS.some(
-    (s) =>
+  const anyHarmOrRegression = SIMPLIFY_MODEL_SLOTS.some((s) => {
+    const contrast = evaluateSinglePassWinner
+      ? byModel[s].single_pass_vs_untouched
+      : byModel[s].three_role_vs_untouched;
+    return (
       byModel[s].decision === "REJECT_HARM" ||
-      byModel[s].three_role_vs_untouched.followup_pass.delta < -0.02 ||
-      (byModel[s].three_role_vs_untouched.followup_cost_usd.delta > 0 &&
-        byModel[s].three_role_vs_untouched.followup_wall_seconds.delta > 0),
-  );
+      contrast.followup_pass.delta < -0.02 ||
+      (contrast.followup_cost_usd.delta > 0 && contrast.followup_wall_seconds.delta > 0)
+    );
+  });
   const oppositeSignInteraction = anyPositive && anyHarmOrRegression;
 
   let overall: PromotionDecision = "HOLD";
@@ -1894,20 +2470,18 @@ export function evaluateFullStudy(
   } else if (decisions.every((d) => d === "PASS_THREE_ROLE")) {
     overall = "PASS_THREE_ROLE";
     reasons.push("all three frontier models independently passed every floor and beat untouched-original, strongest control, and single-pass");
+  } else if (evaluateSinglePassWinner) {
+    overall = "PREFER_SINGLE_PASS";
+    reasons.push(
+      "single-pass simplification independently passed every floor and baseline comparison across all three frontier models without consistent 3-role lift",
+    );
   } else if (decisions.every((d) => d === "PREFER_SINGLE_PASS" || d === "PASS_THREE_ROLE")) {
     const failedSinglePassModels = SIMPLIFY_MODEL_SLOTS.filter((s) => !byModel[s].single_pass_qualifies);
-    if (failedSinglePassModels.length === 0) {
-      overall = "PREFER_SINGLE_PASS";
-      reasons.push(
-        "single-pass simplification independently passed every floor and baseline comparison across all three frontier models without consistent 3-role lift",
-      );
-    } else {
-      overall = "HOLD";
-      reasons.push(
-        "HOLD: mixed PASS_THREE_ROLE/PREFER_SINGLE_PASS cannot promote single-pass globally because simplify-single-pass failed qualification on: " +
-          failedSinglePassModels.join(", "),
-      );
-    }
+    overall = "HOLD";
+    reasons.push(
+      "HOLD: mixed PASS_THREE_ROLE/PREFER_SINGLE_PASS cannot promote single-pass globally because simplify-single-pass failed qualification on: " +
+        failedSinglePassModels.join(", "),
+    );
   } else {
     overall = "HOLD";
     reasons.push("default HOLD: not all frontier models cleared promotion thresholds");

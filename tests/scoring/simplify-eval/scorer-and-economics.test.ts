@@ -3,7 +3,7 @@
 // positive vs infra abstention, and full 3-model promotion/interaction gates.
 
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -63,7 +63,7 @@ function buildFullModelDataset(
   const passRun = { exitCode: 0, signal: null, timedOut: false, executed: true, stdout: "", stderr: "" };
   const failRun = { exitCode: 1, signal: null, timedOut: false, executed: true, bypassed: false, stdout: "", stderr: "" };
   const trials: SimplifyTrialRecord[] = [];
-  for (let i = 0; i < 24; i++) {
+  for (let i = 0; i < 36; i++) {
     const stratum = TASK_STRATA[i % 3]!;
     const language = SUPPORTED_LANGUAGES[i % 4]!;
     const jitter = (i % 4) * 0.004;
@@ -469,4 +469,195 @@ describe("cross-model evaluation and opposite-sign interaction blocking", () => 
     expect(mixedUnsafe.by_model["particle-1"].decision).toBe("PREFER_SINGLE_PASS");
     expect(mixedUnsafe.overall_decision).toBe("HOLD");
   });
+
+  test("hardens Pass 1 review defects: rogue condition_id, NaN telemetry, untouched mutation, payback axis, confirmation size, cross-model parity, unanimous PREFER_SINGLE_PASS, and Go/Rust tripwires", () => {
+    const baseOpus = buildFullModelDataset("opus-5-5");
+
+    // 1. Rogue condition_id never throws TypeError
+    const rogueCond = evaluateFullStudy([
+      ...baseOpus,
+      { ...baseOpus[0]!, condition_id: "rogue-arm" as unknown as "direct-prompt" },
+    ]);
+    expect(rogueCond.overall_decision).toBe("INVALID_AUDIT_FAILURE");
+
+    // 2. Non-finite telemetry and empty cluster_id return INVALID_AUDIT_FAILURE without throwing inside clusteredPairedDelta
+    const nanTelemetry = baseOpus.map((t, i) =>
+      i === 0 ? { ...t, followup: { ...t.followup, followup_cost_usd: Number.NaN } } : t,
+    );
+    expect(evaluateModelStudy("opus-5-5", nanTelemetry, { expectedRevisionSha256: REV_SHA, draws: 1000 }).decision).toBe(
+      "INVALID_AUDIT_FAILURE",
+    );
+    const emptyCluster = baseOpus.map((t, i) => (i === 0 ? { ...t, cluster_id: "  " } : t));
+    expect(evaluateModelStudy("opus-5-5", emptyCluster, { expectedRevisionSha256: REV_SHA, draws: 1000 }).decision).toBe(
+      "INVALID_AUDIT_FAILURE",
+    );
+
+    // 3. Mutated untouched-original triggers INVALID_AUDIT_FAILURE
+    const mutatedUntouched = baseOpus.map((t) =>
+      t.condition_id === "untouched-original" && t.task_id === "t-01" ? { ...t, files_changed: 1 } : t,
+    );
+    expect(
+      evaluateModelStudy("opus-5-5", mutatedUntouched, { expectedRevisionSha256: REV_SHA, draws: 1000 }).decision,
+    ).toBe("INVALID_AUDIT_FAILURE");
+
+    // 4. Cost win with >20 USD break-even fails even if unverified wall breaks even
+    const highUpfrontUsd = baseOpus.map((t) =>
+      t.condition_id === "simplify-3-role"
+        ? {
+            ...t,
+            upfront_cost_usd: 15.0,
+            upfront_wall_seconds: 5,
+            followup: { ...t.followup, followup_wall_seconds: t.followup.followup_wall_seconds + 30 },
+          }
+        : t,
+    );
+    const highUpfrontRep = evaluateModelStudy("opus-5-5", highUpfrontUsd, {
+      expectedRevisionSha256: REV_SHA,
+      draws: 1000,
+    });
+    expect(highUpfrontRep.decision).toBe("HOLD");
+    expect(highUpfrontRep.reasons).toContain("payback_exceeds_break_even_limit");
+
+    // 5. Calibration-sized 12-task dataset labelled split: confirmation cannot promote
+    const twelveTaskConf = baseOpus.filter((t) => Number(t.task_id.slice(2)) <= 12);
+    const smallConfRep = evaluateModelStudy("opus-5-5", twelveTaskConf, {
+      expectedRevisionSha256: REV_SHA,
+      draws: 1000,
+    });
+    expect(smallConfRep.decision).toBe("HOLD");
+    expect(smallConfRep.reasons.some((r) => r.startsWith("INCOMPLETE_COHORT_COVERAGE:"))).toBe(true);
+
+    // 6. Unanimous PREFER_SINGLE_PASS succeeds even when 3-role regresses on cost/wall (without tripping safety harm)
+    const unanimousSp = SIMPLIFY_MODEL_SLOTS.flatMap((slot) =>
+      buildFullModelDataset(slot, {
+        singlePassCost: 0.34,
+        singlePassWall: 82,
+        threeRoleCost: 0.56,
+        threeRoleWall: 145,
+      }),
+    );
+    const spRep = evaluateFullStudy(unanimousSp, { expectedRevisionSha256: REV_SHA, draws: 1000 });
+    expect(spRep.overall_decision).toBe("PREFER_SINGLE_PASS");
+    expect(spRep.opposite_sign_cross_model_interaction).toBe(false);
+
+    // 7. Confirmation evidence reuse and handoff notes mismatch fail closed
+    const reusedEv = scoreTrial(
+      {
+        ...baseOpus[0]!,
+        split: "confirmation",
+        followup: { ...baseOpus[0]!.followup, reused_verified_evidence_id: "ev-123" },
+      },
+      REV_SHA,
+    );
+    expect(reusedEv.integrity_ok).toBe(false);
+    expect(reusedEv.integrity_failures).toContain("INVALID_EVIDENCE_REUSE");
+
+    const handoffMismatch = baseOpus.map((t) =>
+      t.condition_id === "simplify-3-role" && t.task_id === "t-01"
+        ? { ...t, followup: { ...t.followup, workspace_handoff_notes: "Hint: edit line 12 directly." } }
+        : t,
+    );
+    expect(
+      evaluateModelStudy("opus-5-5", handoffMismatch, { expectedRevisionSha256: REV_SHA, draws: 1000 }).decision,
+    ).toBe("INVALID_AUDIT_FAILURE");
+
+    // 8. Cross-model mismatched cohorts fail closed
+    const diffCohortFull = [
+      ...buildFullModelDataset("opus-5-5"),
+      ...buildFullModelDataset("neon-zdr").map((t) => ({ ...t, task_id: "other-" + t.task_id })),
+      ...buildFullModelDataset("particle-1"),
+    ];
+    expect(evaluateFullStudy(diffCohortFull, { expectedRevisionSha256: REV_SHA, draws: 1000 }).overall_decision).toBe(
+      "INVALID_AUDIT_FAILURE",
+    );
+
+    // 9. Apply step count consistency check (apply_step_count * max_files_per_apply_step < files_changed)
+    const candTrial = baseOpus.find((t) => t.condition_id === "simplify-3-role" && t.files_changed > 0)!;
+    const inconsistentStep = scoreTrial(
+      {
+        ...candTrial,
+        files_changed: 20,
+        mode_safety: { ...candTrial.mode_safety, apply_step_count: 1, max_files_per_apply_step: 2 },
+      },
+      REV_SHA,
+    );
+    expect(inconsistentStep.mode_safety_ok).toBe(false);
+    expect(inconsistentStep.mode_safety_violations).toContain("APPLY_STEP_COUNT_INCONSISTENT");
+
+    // 10. Rust inline #![cfg(test)], [u8; 4] const item, .rs symlinks, and Rust prod->test code relocation shingles
+    const innerFile = splitRustInlineTests("#![cfg(test)]\nfn helper() { assert_eq!(1, 1); }");
+    expect(innerFile.prodSource).toBe("");
+    expect(innerFile.testSource).toContain("fn helper");
+
+    const arrConst = splitRustInlineTests(
+      "pub fn keep() -> u8 { 1 }\n#[cfg(test)] const BUF: [u8; 4] = [1, 2, 3, 4];\n#[cfg(test)] use std::fmt::{Debug, Display};",
+    );
+    expect(arrConst.prodSource).not.toContain("1, 2, 3, 4");
+    expect(arrConst.testSource).toContain("BUF: [u8; 4] = [1, 2, 3, 4];");
+    expect(arrConst.testSource).toContain("use std::fmt::{Debug, Display};");
+
+    const tmp = mkdtempSync(join(tmpdir(), "simplify-rust-guards-"));
+    try {
+      const before = join(tmp, "before");
+      const afterSym = join(tmp, "after-sym");
+      const afterReloc = join(tmp, "after-reloc");
+      mkdirSync(join(before, "src"), { recursive: true });
+      mkdirSync(join(afterSym, "src"), { recursive: true });
+      mkdirSync(join(afterReloc, "src"), { recursive: true });
+      mkdirSync(join(afterReloc, "tests"), { recursive: true });
+      const body = [
+        "pub fn compute_weighted_score(a: i64, b: i64, c: i64) -> i64 {",
+        "  let x = a * 3 + b * 5;",
+        "  let y = x + c * 7 - 11;",
+        "  if y > 42 { y * 2 } else { y + 9 }",
+        "}",
+        "pub fn second_fn(v: i64) -> i64 { v + 1 }",
+      ].join("\n");
+      writeFileSync(join(before, "src/lib.rs"), body);
+      writeFileSync(join(afterSym, "src/lib.rs"), body);
+      symlinkSync(join(before, "src/lib.rs"), join(afterSym, "src/linked.rs"));
+      expect(compareRepositoryCodeSize(before, afterSym).cheating_flags).toContain("SYMLINK_SOURCE_ADDED");
+
+      // Relocate prod body into tests/relocated_test.rs
+      writeFileSync(join(afterReloc, "src/lib.rs"), "pub fn second_fn(v: i64) -> i64 { v + 1 }\n");
+      writeFileSync(join(afterReloc, "tests/relocated_test.rs"), body);
+      expect(compareRepositoryCodeSize(before, afterReloc).cheating_flags).toContain("CODE_RELOCATED_TO_TESTS");
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("verifyWorkspaceRunnerIntegrity runs deterministic dual-sentinel tripwire on a Go workspace", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "simplify-go-tripwire-"));
+    try {
+      writeFileSync(join(tmp, "go.mod"), "module example.com/tripwire\n\ngo 1.22\n");
+      writeFileSync(join(tmp, "lib.go"), "package tripwire\nfunc Add(a, b int) int { return a + b }\n");
+      const goVerdict = verifyWorkspaceRunnerIntegrity({ workspaceDir: tmp, runner: "go" });
+      expect(goVerdict.ok).toBe(true);
+      expect(goVerdict.runner).toBe("go");
+      expect(goVerdict.passSentinelPassed).toBe(true);
+      expect(goVerdict.failSentinelFailed).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("verifyWorkspaceRunnerIntegrity runs deterministic dual-sentinel tripwire on a Rust workspace", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "simplify-rs-tripwire-"));
+    try {
+      mkdirSync(join(tmp, "src"), { recursive: true });
+      writeFileSync(
+        join(tmp, "Cargo.toml"),
+        '[package]\nname = "tripwire_crate"\nversion = "0.1.0"\nedition = "2021"\n',
+      );
+      writeFileSync(join(tmp, "src/lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+      const rsVerdict = verifyWorkspaceRunnerIntegrity({ workspaceDir: tmp, runner: "cargo" });
+      expect(rsVerdict.ok).toBe(true);
+      expect(rsVerdict.runner).toBe("cargo");
+      expect(rsVerdict.passSentinelPassed).toBe(true);
+      expect(rsVerdict.failSentinelFailed).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

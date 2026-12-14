@@ -27,6 +27,10 @@ describe("standalone all-in USD quote (priced strictly from src/runner/pricing/p
     // Stage-0 strictly <$25 ceiling, $0 VM (local Docker)
     expect(q.waves.stage0_smoke.all_in_ceiling_usd).toBeLessThan(25);
     expect(q.waves.stage0_smoke.vm_expected_usd).toBe(0);
+    expect(q.waves.stage0_smoke.followup_attempts_per_task).toBe(1);
+    expect(q.waves.calibration_paired.followup_attempts_per_task).toBe(1);
+    expect(q.waves.sealed_confirmation_paired.followup_attempts_per_task).toBe(3);
+    expect(q.waves.sealed_confirmation_paired.followup_sessions).toBe(1620);
     expect(q.waves.stage0_smoke.api_expected_usd).toBe(17.42);
     expect(q.waves.stage0_smoke.api_ceiling_usd).toBe(20.91);
 
