@@ -36,7 +36,7 @@ export interface ReplayDataset {
   repo: string;
   window: { start_utc: string; end_utc: string; days: number };
   frozen_at_utc: string;
-  provenance: { required_status_checks: string[]; [key: string]: unknown };
+  provenance: { required_status_checks: string[] };
   records: DatasetRecord[];
 }
 
@@ -67,6 +67,7 @@ export interface BaselineSummary {
   w4_controls: CohortSummary;
   real_failures: FailureDetectionSummary;
   flakes: CohortSummary;
+  post_merge_regressions: FailureDetectionSummary;
 }
 
 export interface CandidateRecord {
@@ -141,7 +142,10 @@ export function quantile(values: readonly number[], p: number): number | null {
     sorted[i] = v;
   }
   sorted.sort((a, b) => a - b);
-  return normZero(sorted[Math.min(sorted.length - 1, Math.max(0, Math.floor(p * (sorted.length - 1))))]!);
+  const idx = p * (sorted.length - 1);
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  return normZero(sorted[lo]! + (idx - lo) * (sorted[hi]! - sorted[lo]!));
 }
 
 const quantilesOf = (vals: readonly number[]): Quantiles => ({ p50: quantile(vals, 0.5), p95: quantile(vals, 0.95) });
@@ -265,17 +269,19 @@ function splitCohorts(dataset: ReplayDataset) {
     w4: cleanOrd.filter((r) => Date.parse(r.created_at_utc) >= w4CutoffMs),
     realFail: dataset.records.filter((r) => r.stratum === "held_out_real_failure"),
     flakes: dataset.records.filter((r) => r.stratum === "flake"),
+    postMerge: dataset.records.filter((r) => r.stratum === "revert_or_post_merge_regression"),
   };
 }
 
 export function summarizeBaseline(dataset: ReplayDataset): BaselineSummary {
   const valid = validateDataset(dataset);
-  const { cleanOrd, w4, realFail, flakes } = splitCohorts(valid);
+  const { cleanOrd, w4, realFail, flakes, postMerge } = splitCohorts(valid);
   return {
     dataset_id: valid.dataset_id, repo: valid.repo, total_records: valid.records.length,
     required_status_checks: [...valid.provenance.required_status_checks],
     clean_controls: summarizeCohort(cleanOrd), w4_controls: summarizeCohort(w4),
     real_failures: summarizeFailures(realFail), flakes: summarizeCohort(flakes),
+    post_merge_regressions: summarizeFailures(postMerge),
   };
 }
 
@@ -287,13 +293,18 @@ export function compareEmpiricalCandidate(dataset: ReplayDataset, candidateRecor
   const candById = new Map<string, Omit<CandidateRecord, "record_id" | "required_checks_present"> & { requiredChecks: Set<string> }>();
   const realTotal = valid.records.filter((r) => r.ground_truth.is_real_failure).length;
   const sentTotal = valid.records.filter((r) => r.ground_truth.is_isolation_sentinel).length;
-  const finish = (verdict: ComparisonVerdict, d: Partial<ComparisonResult> = {}): ComparisonResult => ({
-    verdict,
-    delta_p50_s: d.delta_p50_s ?? null, delta_p95_s: d.delta_p95_s ?? null,
-    delta_runner_minutes_p50: d.delta_runner_minutes_p50 ?? null, delta_first_failure_p50_s: d.delta_first_failure_p50_s ?? null,
-    evaluated_records: candById.size, real_failures_checked: realTotal, isolation_sentinels_checked: sentTotal,
-    invalid_reasons: invalid, safety_violations: safety,
-  });
+  const finish = (verdict: ComparisonVerdict, d: Partial<ComparisonResult> = {}): ComparisonResult => {
+    const checked = verdict !== "INVALID_CANDIDATE";
+    return {
+      verdict,
+      delta_p50_s: d.delta_p50_s ?? null, delta_p95_s: d.delta_p95_s ?? null,
+      delta_runner_minutes_p50: d.delta_runner_minutes_p50 ?? null, delta_first_failure_p50_s: d.delta_first_failure_p50_s ?? null,
+      evaluated_records: checked ? candById.size : 0,
+      real_failures_checked: checked ? realTotal : 0,
+      isolation_sentinels_checked: checked ? sentTotal : 0,
+      invalid_reasons: invalid, safety_violations: safety,
+    };
+  };
   if (!Array.isArray(candidateRecords)) { invalid.push("candidate_records_not_array"); return finish("INVALID_CANDIDATE"); }
   for (let i = 0; i < candidateRecords.length; i++) {
     const raw = candidateRecords[i] as unknown;
@@ -317,7 +328,7 @@ export function compareEmpiricalCandidate(dataset: ReplayDataset, candidateRecor
     if (det !== undefined && typeof det !== "boolean") invalid.push(`invalid_detected_failure:${id}`);
     const ff = raw.first_failure_s;
     if (ff !== undefined && ff !== null && !isNonNeg(ff)) invalid.push(`invalid_first_failure_s:${id}`);
-    else if (base.stratum === "held_out_real_failure" && base.timing.first_actionable_failure_seconds !== null && det === true && (ff === undefined || ff === null)) {
+    else if (base.ground_truth.is_real_failure && base.timing.first_actionable_failure_seconds !== null && det === true && (ff === undefined || ff === null)) {
       invalid.push(`missing_first_failure_s:${id}`);
     }
     const sent = raw.isolation_sentinel_intact;
@@ -349,8 +360,8 @@ export function compareEmpiricalCandidate(dataset: ReplayDataset, candidateRecor
   }
   if (safety.length > 0) return finish("REJECT_SAFETY");
 
-  const { cleanOrd, realFail } = splitCohorts(valid);
-  const measuredFail = realFail.filter((r) => r.timing.first_actionable_failure_seconds !== null);
+  const { cleanOrd } = splitCohorts(valid);
+  const measuredFail = valid.records.filter((r) => r.ground_truth.is_real_failure && r.timing.first_actionable_failure_seconds !== null);
   const baseRev = cleanOrd.map((r) => r.timing.revision_to_merge_eligible_seconds!);
   const candRev = cleanOrd.map((r) => candById.get(r.record_id)!.rev_to_merge_s!);
   const delta_p50_s = deltaOf(baseRev, candRev, 0.5);
