@@ -3,8 +3,9 @@
 // materialization, object-level containment & 2-level archive scanning, and external task-pack I/O
 // for Stage-0 v3 calibration without vendoring third-party source trees into the public repository.
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -15,7 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { SHA40_RE } from "./pins.ts";
 import {
   auditGitMetadataBlinding,
@@ -74,6 +75,8 @@ export interface RealHistoryTaskMeta {
   max_commit_epoch_sec: number;
   /** Minimum passing test count required when bun test runs on a clean shipped tree. */
   min_passing_tests: number;
+  /** Harness-owned immutable baseline test files for eligible_clean tasks (overlaid in verifyDir so agents cannot weaken tests). */
+  immutable_test_files?: Readonly<Record<string, string>>;
   /** Verifier-only regression test overlays from a later historical fix commit (never exposed in agent sandbox). */
   hidden_regression_test_files?: Readonly<Record<string, string>>;
   /** Later historical fix commit SHA (metadata/containment check only, never exposed in agent sandbox). */
@@ -160,7 +163,13 @@ const SAFE_GIT_FLAGS = [
   "core.sshCommand=false",
   "-c",
   "core.pager=cat",
+  "-c",
+  "core.quotePath=false",
 ];
+
+const MAX_SCAN_BLOB_BYTES = 2 * 1024 * 1024;
+const MAX_ARCHIVE_ENTRIES = 200;
+const MAX_ARCHIVE_TOTAL_BYTES = 10 * 1024 * 1024;
 
 function safeGitEnv(): Record<string, string> {
   return {
@@ -208,6 +217,55 @@ const SRC_FILE_RE = /\.[cm]?[jt]sx?$/i;
 const IGNORED_SRC_RE =
   /(?:^|\/)(?:dist|build|docs|bench|benchmarks|examples|scripts|\.github|node_modules)\/|(?:\.d\.ts|config\.[cm]?[jt]s)$/i;
 const FIX_SUBJECT_RE = /\b(fix(e[sd])?|bug(fix)?|regression|revert)\b/i;
+const SAFE_SLUG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const SAFE_BRANCH_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$/;
+
+/** Validates a repo-relative file path strictly against traversal, absolute paths, control chars, and .git overwrite. */
+export function assertSafeRelativeRepoPath(rel: string, label = "repo path"): string {
+  if (typeof rel !== "string" || rel.length === 0) {
+    throw new Error("E_USAGE: " + label + " must be a non-empty relative path");
+  }
+  if (rel !== rel.trim() || /[\0\r\n\\]/.test(rel) || /[\u0000-\u001f\u007f]/.test(rel)) {
+    throw new Error("E_USAGE: " + label + " contains forbidden control, whitespace, or backslash characters: " + rel);
+  }
+  if (rel.startsWith("/") || /^[A-Za-z]:/.test(rel)) {
+    throw new Error("E_USAGE: " + label + " must be relative: " + rel);
+  }
+  const parts = rel.split("/");
+  for (const part of parts) {
+    if (!part || part === "." || part === ".." || part === ".git" || part === ".gitmodules") {
+      throw new Error("E_USAGE: " + label + " contains forbidden segment (" + part + "): " + rel);
+    }
+  }
+  return rel;
+}
+
+/** Resolves a validated relative path strictly beneath rootDir (throws if resolved target escapes rootDir). */
+export function resolveContainedRepoPath(rootDir: string, rel: string, label = "repo path"): string {
+  const clean = assertSafeRelativeRepoPath(rel, label);
+  const absRoot = resolve(rootDir);
+  const target = resolve(absRoot, clean);
+  if (target !== absRoot && !target.startsWith(absRoot + sep)) {
+    throw new Error("E_USAGE: " + label + " escapes target directory: " + rel);
+  }
+  return target;
+}
+
+export function isSafeWorkspaceSlug(slug: string): boolean {
+  return typeof slug === "string" && SAFE_SLUG_RE.test(slug) && !slug.includes("..");
+}
+
+export function isSafeBranchName(branch: string): boolean {
+  return (
+    typeof branch === "string" &&
+    SAFE_BRANCH_RE.test(branch) &&
+    !branch.includes("..") &&
+    !branch.startsWith("-") &&
+    !branch.endsWith("/") &&
+    !branch.endsWith(".lock") &&
+    !branch.includes("//")
+  );
+}
 
 export function isForbiddenInstructionPath(rel: string): boolean {
   const norm = rel.replace(/\\/g, "/").replace(/^\.\//, "");
@@ -235,33 +293,106 @@ function classifyRepoPath(rel: string): "test" | "src" | "other" {
   return "other";
 }
 
-function runOfflineBunTest(cwd: string, timeoutMs = 25_000): {
+function runOfflineBunTest(
+  cwd: string,
+  opts: { sandboxImage?: string; docker?: string; allowUnsafeHostTest?: boolean; timeoutMs?: number },
+): {
   status: number | null;
   pass: number | null;
   fail: number | null;
   ran: number | null;
   validPass: boolean;
 } {
-  const res = spawnSync("bun", ["test"], {
-    cwd,
-    env: {
-      PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-      HOME: cwd,
-      TMPDIR: cwd,
-      LC_ALL: "C",
-    },
-    encoding: "utf8",
-    timeout: timeoutMs,
-    maxBuffer: 16 * 1024 * 1024,
-  });
-  const combined = String(res.stdout ?? "") + "\n" + String(res.stderr ?? "");
-  const counts = parseBunTestOutput(combined);
+  const timeoutMs = opts.timeoutMs ?? 30_000;
+  let res: ReturnType<typeof spawnSync>;
+  if (opts.sandboxImage) {
+    const docker = opts.docker ?? process.env.GSTACK_EVALS_DOCKER_BIN ?? "docker";
+    const uidGid = (process.getuid?.() ?? 1000) + ":" + (process.getgid?.() ?? 1000);
+    const containerName = "gse-select-" + randomBytes(6).toString("hex");
+    res = spawnSync(
+      docker,
+      [
+        "run",
+        "--rm",
+        "--name",
+        containerName,
+        "--network",
+        "none",
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--pids-limit=256",
+        "--memory=2g",
+        "--user",
+        uidGid,
+        "--tmpfs",
+        "/tmp:rw,size=64m",
+        "--tmpfs",
+        "/home/agent:rw,size=64m",
+        "-e",
+        "HOME=/home/agent",
+        "-e",
+        "TMPDIR=/tmp",
+        "-v",
+        resolve(cwd) + ":/verify:ro",
+        "-w",
+        "/verify",
+        "--entrypoint",
+        "bun",
+        opts.sandboxImage,
+        "--config=/dev/null",
+        "test",
+      ],
+      {
+        env: {
+          PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+          HOME: process.env.HOME ?? "/tmp",
+          ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
+        },
+        encoding: "utf8",
+        timeout: timeoutMs,
+        maxBuffer: 16 * 1024 * 1024,
+      },
+    );
+    if (res.signal !== null || res.error !== undefined || res.status === null) {
+      spawnSync(docker, ["rm", "-f", containerName], {
+        env: {
+          PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+          HOME: process.env.HOME ?? "/tmp",
+          ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
+        },
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+    }
+  } else if (opts.allowUnsafeHostTest === true) {
+    res = spawnSync("bun", ["--config=/dev/null", "test"], {
+      cwd,
+      env: {
+        PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+        HOME: cwd,
+        TMPDIR: cwd,
+        LC_ALL: "C",
+      },
+      encoding: "utf8",
+      timeout: timeoutMs,
+      maxBuffer: 16 * 1024 * 1024,
+    });
+  } else {
+    throw new Error(
+      "E_USAGE: selectRealHistoryCandidatesFromRepo requires sandboxImage (--sandbox-image <docker-image>) to run upstream tests inside a --network none --read-only container",
+    );
+  }
+  const stderrText = String(res.stderr ?? "");
+  const counts = parseBunTestOutput(stderrText);
   return {
     status: res.status,
     pass: counts.pass,
     fail: counts.fail,
     ran: counts.ran,
-    validPass: isValidPassingBunTestRun(res.status, counts, combined),
+    validPass: isValidPassingBunTestRun(res.status, counts, stderrText),
   };
 }
 
@@ -277,11 +408,19 @@ function exportTreeToDir(repoDir: string, commitSha: string, destDir: string): b
     const [mode, objType, oid] = meta.split(" ");
     if (!rel || !oid || objType !== "blob" || (mode !== "100644" && mode !== "100755")) continue;
     if (isForbiddenInstructionPath(rel) || isForbiddenCachePath(rel)) continue;
+    let abs: string;
+    try {
+      abs = resolveContainedRepoPath(destDir, rel, "exported git tree entry");
+    } catch {
+      return false;
+    }
     const blob = runReadOnlyGitBuffer(["cat-file", "blob", oid], repoDir);
     if (blob.status !== 0) return false;
-    const abs = join(destDir, rel);
+    // Reject binary (NUL-byte) fixtures consistently with readCommitFilesAsText so selection matches built packs
+    if (blob.stdout.includes(0)) return false;
     mkdirSync(dirname(abs), { recursive: true });
     writeFileSync(abs, blob.stdout);
+    if (mode === "100755") chmodSync(abs, 0o755);
   }
   return true;
 }
@@ -300,14 +439,43 @@ function readCommitFilesAsText(repoDir: string, commitSha: string): Record<strin
     const [mode, objType, oid] = meta.split(" ");
     if (!rel || !oid || objType !== "blob" || (mode !== "100644" && mode !== "100755")) continue;
     if (isForbiddenInstructionPath(rel) || isForbiddenCachePath(rel)) continue;
+    const cleanRel = assertSafeRelativeRepoPath(rel, "commit tree file");
     const blob = runReadOnlyGitBuffer(["cat-file", "blob", oid], repoDir);
     if (blob.status !== 0) {
-      throw new Error("E_INTERNAL: git cat-file blob failed for " + rel + " at " + commitSha);
+      throw new Error("E_INTERNAL: git cat-file blob failed for " + cleanRel + " at " + commitSha);
     }
-    if (blob.stdout.includes(0)) continue;
-    files[rel] = blob.stdout.toString("utf8");
+    if (blob.stdout.includes(0)) {
+      throw new Error("E_USAGE: binary blob with NUL bytes unsupported in text task pack: " + cleanRel + " at " + commitSha);
+    }
+    files[cleanRel] = blob.stdout.toString("utf8");
   }
   return files;
+}
+
+function parseNameStatusZ(raw: string): Array<{ status: string; path: string }> {
+  const tokens = raw.split("\0").filter((t) => t.length > 0);
+  const out: Array<{ status: string; path: string }> = [];
+  for (let i = 0; i + 1 < tokens.length; i += 2) {
+    out.push({ status: tokens[i]!, path: tokens[i + 1]! });
+  }
+  return out;
+}
+
+function parseNumstatZ(raw: string): Array<{ added: number | null; removed: number | null; path: string }> {
+  const entries = raw.split("\0").filter((t) => t.length > 0);
+  const out: Array<{ added: number | null; removed: number | null; path: string }> = [];
+  for (const entry of entries) {
+    const parts = entry.split("\t");
+    if (parts.length < 3) continue;
+    const [a, r, path] = parts;
+    if (!path) continue;
+    out.push({
+      added: a === "-" ? null : Number(a),
+      removed: r === "-" ? null : Number(r),
+      path,
+    });
+  }
+  return out;
 }
 
 function hasDefectHintFiles(files: readonly string[]): boolean {
@@ -330,19 +498,59 @@ function readPackageMeta(repoDir: string, ref = "HEAD"): { license: string | nul
   }
 }
 
+function isEligiblePackageMeta(meta: { license: string | null; zeroRuntimeDeps: boolean; ok: boolean }): boolean {
+  return (
+    meta.ok &&
+    meta.license !== null &&
+    REAL_HISTORY_SELECTION_CRITERIA.allowed_licenses.includes(meta.license) &&
+    meta.zeroRuntimeDeps
+  );
+}
+
 /**
  * Deterministic, offline, pre-observation objective selection scanner over one local git checkout.
- * Runs zero network calls and zero model calls.
+ * Executes upstream test suites strictly inside a --network none --read-only Docker sandbox when
+ * sandboxImage is provided (throws E_USAGE if neither sandboxImage nor allowUnsafeHostTest is set).
  */
 export function selectRealHistoryCandidatesFromRepo(
   repoDir: string,
-  opts: { sourceRepo: string; maxCommits?: number; maxPerStratum?: number } = { sourceRepo: "local/repo" },
+  opts: {
+    sourceRepo: string;
+    maxCommits?: number;
+    maxPerStratum?: number;
+    sandboxImage?: string;
+    docker?: string;
+    allowUnsafeHostTest?: boolean;
+  } = { sourceRepo: "local/repo" },
 ): RealHistorySelectionScan {
+  if (!opts.sandboxImage && opts.allowUnsafeHostTest !== true) {
+    throw new Error(
+      "E_USAGE: selectRealHistoryCandidatesFromRepo requires sandboxImage (--sandbox-image <docker-image>) to isolate untrusted repository test execution",
+    );
+  }
   const resolved = resolve(repoDir);
   const maxCommits = opts.maxCommits ?? 150;
   const maxPerStratum = opts.maxPerStratum ?? 4;
-  const meta = readPackageMeta(resolved, "HEAD");
+  const testOpts = {
+    sandboxImage: opts.sandboxImage,
+    docker: opts.docker,
+    allowUnsafeHostTest: opts.allowUnsafeHostTest,
+  };
 
+  const gitCheck = runReadOnlyGit(["rev-parse", "--is-inside-work-tree"], resolved);
+  if (gitCheck.status !== 0) {
+    return {
+      source_repo: opts.sourceRepo,
+      license: null,
+      zero_runtime_deps: false,
+      eligible_repo: false,
+      rejection_reason: "not a valid git repository: " + resolved,
+      defective_candidates: [],
+      clean_candidates: [],
+    };
+  }
+
+  const meta = readPackageMeta(resolved, "HEAD");
   if (!meta.ok || !meta.license || !REAL_HISTORY_SELECTION_CRITERIA.allowed_licenses.includes(meta.license)) {
     return {
       source_repo: opts.sourceRepo,
@@ -399,34 +607,53 @@ export function selectRealHistoryCandidatesFromRepo(
   const scratch = mkdtempSync(join(tmpdir(), "rh-select-"));
 
   try {
-    // Pass 1: find bug-fix commits, SZZ-blame introducers, and run 3-stage offline verification
+    const applyOverlays = (stageDir: string, commitSha: string, entries: readonly { status: string; path: string }[]): boolean => {
+      for (const entry of entries) {
+        let abs: string;
+        try {
+          abs = resolveContainedRepoPath(stageDir, entry.path, "overlay path");
+        } catch {
+          return false;
+        }
+        if (entry.status === "D") {
+          rmSync(abs, { force: true });
+          continue;
+        }
+        const blob = runReadOnlyGitBuffer(["show", commitSha + ":" + entry.path], resolved);
+        if (blob.status !== 0 || blob.stdout.includes(0)) return false;
+        mkdirSync(dirname(abs), { recursive: true });
+        writeFileSync(abs, blob.stdout);
+      }
+      return true;
+    };
+
+    // Pass 1: bug-fix commits -> SZZ-blamed introducers -> 3-stage sandboxed offline verification
     const seenIntros = new Set<string>();
     for (const c of commits) {
       if (c.parents.length === 0 || !FIX_SUBJECT_RE.test(c.subject)) continue;
       const parentSha = c.parents[0]!;
-      const nsRes = runReadOnlyGit(["diff", "--name-status", parentSha, c.sha], resolved);
+      const nsRes = runReadOnlyGit(["diff", "--name-status", "--no-renames", "-z", parentSha, c.sha], resolved);
       if (nsRes.status !== 0) continue;
-      const fixSrc: string[] = [];
-      const fixTests: string[] = [];
-      for (const row of nsRes.stdout.trim().split("\n").filter(Boolean)) {
-        const path = row.split("\t").at(-1);
-        if (!path) continue;
-        const cls = classifyRepoPath(path);
-        if (cls === "src") fixSrc.push(path);
-        else if (cls === "test") fixTests.push(path);
+      const fixSrcEntries: Array<{ status: string; path: string }> = [];
+      const fixTestEntries: Array<{ status: string; path: string }> = [];
+      for (const item of parseNameStatusZ(nsRes.stdout)) {
+        const cls = classifyRepoPath(item.path);
+        if (cls === "src") fixSrcEntries.push(item);
+        else if (cls === "test") fixTestEntries.push(item);
       }
-      if (fixSrc.length === 0) continue;
+      if (fixSrcEntries.length === 0) continue;
 
       const blameCounts = new Map<string, number>();
-      for (const sf of fixSrc) {
-        const diffRes = runReadOnlyGit(["diff", "-U0", "--no-renames", parentSha, c.sha, "--", sf], resolved);
+      for (const sf of fixSrcEntries) {
+        if (sf.status === "A") continue;
+        const diffRes = runReadOnlyGit(["diff", "-U0", "--no-renames", parentSha, c.sha, "--", sf.path], resolved);
         if (diffRes.status !== 0) continue;
         for (const m of diffRes.stdout.matchAll(/^@@ -(\d+)(?:,(\d+))? \+/gm)) {
           const start = Number(m[1]);
           const count = m[2] === undefined ? 1 : Number(m[2]);
           if (count === 0) continue;
           const blameRes = runReadOnlyGit(
-            ["blame", "-w", "-M", "--porcelain", "-L", start + "," + (start + Math.min(count, 20) - 1), parentSha, "--", sf],
+            ["blame", "-w", "-M", "--porcelain", "-L", start + "," + (start + Math.min(count, 20) - 1), parentSha, "--", sf.path],
             resolved,
           );
           if (blameRes.status !== 0) continue;
@@ -441,9 +668,13 @@ export function selectRealHistoryCandidatesFromRepo(
         }
       }
 
-      if (fixTests.length === 0 || defectiveCandidates.length >= maxPerStratum) continue;
+      if (fixTestEntries.length === 0 || defectiveCandidates.length >= maxPerStratum) continue;
       const topIntro = [...blameCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
       if (!topIntro || topIntro === c.sha || seenIntros.has(topIntro)) continue;
+
+      // Verify permissive license & zero runtime dependencies at the exact historical candidate SHA
+      const introPkg = readPackageMeta(resolved, topIntro);
+      if (!isEligiblePackageMeta(introPkg)) continue;
 
       const introMeta = runReadOnlyGit(["show", "-s", "--format=%P\t%ci\t%s", topIntro], resolved);
       if (introMeta.status !== 0) continue;
@@ -452,17 +683,16 @@ export function selectRealHistoryCandidatesFromRepo(
       if (introParents.length === 0) continue;
       const introBase = introParents[0]!;
 
-      const introNumstat = runReadOnlyGit(["diff", "--numstat", introBase, topIntro], resolved);
+      const introNumstat = runReadOnlyGit(["diff", "--numstat", "--no-renames", "-z", introBase, topIntro], resolved);
       if (introNumstat.status !== 0) continue;
+      const introRows = parseNumstatZ(introNumstat.stdout);
       const introSrc: string[] = [];
       let introSrcLines = 0;
-      const introRows = introNumstat.stdout.trim().split("\n").filter(Boolean);
       for (const row of introRows) {
-        const [addRaw, remRaw, path] = row.split("\t");
-        if (!path || addRaw === "-") continue;
-        if (classifyRepoPath(path) === "src") {
-          introSrc.push(path);
-          introSrcLines += Number(addRaw) + Number(remRaw);
+        if (row.added === null || row.removed === null) continue;
+        if (classifyRepoPath(row.path) === "src") {
+          introSrc.push(row.path);
+          introSrcLines += row.added + row.removed;
         }
       }
       if (
@@ -473,43 +703,29 @@ export function selectRealHistoryCandidatesFromRepo(
         continue;
       }
 
-      const treeFiles = runReadOnlyGit(["ls-tree", "-r", "--name-only", topIntro], resolved)
-        .stdout.trim()
-        .split("\n")
+      const treeFiles = runReadOnlyGit(["ls-tree", "-r", "-z", "--name-only", topIntro], resolved)
+        .stdout.split("\0")
         .filter(Boolean);
       if (hasDefectHintFiles(treeFiles)) continue;
 
-      // 3-stage offline verification: (1) intro green, (2) intro + fixTests red, (3) intro + fixSrc + fixTests green
       const stageDir = join(scratch, "def-" + topIntro.slice(0, 10));
       rmSync(stageDir, { recursive: true, force: true });
       if (!exportTreeToDir(resolved, topIntro, stageDir)) continue;
-      const r1 = runOfflineBunTest(stageDir);
+      const r1 = runOfflineBunTest(stageDir, testOpts);
       if (!r1.validPass || (r1.pass ?? 0) <= 0) continue;
 
-      for (const tf of fixTests) {
-        const blob = runReadOnlyGitBuffer(["show", c.sha + ":" + tf], resolved);
-        if (blob.status !== 0) continue;
-        const abs = join(stageDir, tf);
-        mkdirSync(dirname(abs), { recursive: true });
-        writeFileSync(abs, blob.stdout);
-      }
-      const r2 = runOfflineBunTest(stageDir);
+      if (!applyOverlays(stageDir, c.sha, fixTestEntries)) continue;
+      const r2 = runOfflineBunTest(stageDir, testOpts);
       if (r2.status === 0 || (r2.fail ?? 0) <= 0) continue;
 
-      for (const sf of fixSrc) {
-        const blob = runReadOnlyGitBuffer(["show", c.sha + ":" + sf], resolved);
-        if (blob.status !== 0) continue;
-        const abs = join(stageDir, sf);
-        mkdirSync(dirname(abs), { recursive: true });
-        writeFileSync(abs, blob.stdout);
-      }
-      const r3 = runOfflineBunTest(stageDir);
+      if (!applyOverlays(stageDir, c.sha, fixSrcEntries)) continue;
+      const r3 = runOfflineBunTest(stageDir, testOpts);
       if (!r3.validPass || (r3.pass ?? 0) <= 0) continue;
 
       seenIntros.add(topIntro);
       defectiveCandidates.push({
         source_repo: opts.sourceRepo,
-        license: meta.license,
+        license: introPkg.license!,
         fix_sha: c.sha,
         fix_date: c.date,
         fix_subject: c.subject,
@@ -519,8 +735,8 @@ export function selectRealHistoryCandidatesFromRepo(
         intro_subject: introSubjParts.join("\t"),
         repo_file_count: treeFiles.length,
         intro_src_files: introSrc.sort(),
-        fix_test_files: fixTests.sort(),
-        fix_src_files: fixSrc.sort(),
+        fix_test_files: fixTestEntries.map((e) => e.path).sort(),
+        fix_src_files: fixSrcEntries.map((e) => e.path).sort(),
         intro_pass_count: r1.pass!,
         overlay_fail_count: r2.fail!,
         fixed_pass_count: r3.pass!,
@@ -532,22 +748,25 @@ export function selectRealHistoryCandidatesFromRepo(
       if (cleanCandidates.length >= maxPerStratum) break;
       if (c.parents.length === 0 || blamedIntroducers.has(c.sha)) continue;
       if (/^revert\b|^chore|^style|^docs|^v?\d+\.\d+/i.test(c.subject)) continue;
+
+      const cPkg = readPackageMeta(resolved, c.sha);
+      if (!isEligiblePackageMeta(cPkg)) continue;
+
       const parentSha = c.parents[0]!;
-      const nsRes = runReadOnlyGit(["diff", "--numstat", parentSha, c.sha], resolved);
+      const nsRes = runReadOnlyGit(["diff", "--numstat", "--no-renames", "-z", parentSha, c.sha], resolved);
       if (nsRes.status !== 0) continue;
-      const rows = nsRes.stdout.trim().split("\n").filter(Boolean);
+      const rows = parseNumstatZ(nsRes.stdout);
       const srcFiles: string[] = [];
       const testFiles: string[] = [];
       let srcLines = 0;
       for (const row of rows) {
-        const [addRaw, remRaw, path] = row.split("\t");
-        if (!path || addRaw === "-") continue;
-        const cls = classifyRepoPath(path);
+        if (row.added === null || row.removed === null) continue;
+        const cls = classifyRepoPath(row.path);
         if (cls === "src") {
-          srcFiles.push(path);
-          srcLines += Number(addRaw) + Number(remRaw);
+          srcFiles.push(row.path);
+          srcLines += row.added + row.removed;
         } else if (cls === "test") {
-          testFiles.push(path);
+          testFiles.push(row.path);
         }
       }
       if (
@@ -559,33 +778,30 @@ export function selectRealHistoryCandidatesFromRepo(
         continue;
       }
 
+      const treeFiles = runReadOnlyGit(["ls-tree", "-r", "-z", "--name-only", c.sha], resolved)
+        .stdout.split("\0")
+        .filter(Boolean);
+      if (hasDefectHintFiles(treeFiles)) continue;
+
       const dClean = join(scratch, "cln-" + c.sha.slice(0, 10));
       const dParent = join(scratch, "par-" + c.sha.slice(0, 10));
       rmSync(dClean, { recursive: true, force: true });
       rmSync(dParent, { recursive: true, force: true });
       if (!exportTreeToDir(resolved, c.sha, dClean)) continue;
-      const cr = runOfflineBunTest(dClean);
+      const cr = runOfflineBunTest(dClean, testOpts);
       if (!cr.validPass || (cr.pass ?? 0) <= 0) continue;
 
       if (!exportTreeToDir(resolved, parentSha, dParent)) continue;
-      for (const tf of testFiles) {
-        const blob = runReadOnlyGitBuffer(["show", c.sha + ":" + tf], resolved);
-        if (blob.status !== 0) continue;
-        const abs = join(dParent, tf);
-        mkdirSync(dirname(abs), { recursive: true });
-        writeFileSync(abs, blob.stdout);
-      }
-      const pr = runOfflineBunTest(dParent);
+      const nsClean = runReadOnlyGit(["diff", "--name-status", "--no-renames", "-z", parentSha, c.sha], resolved);
+      if (nsClean.status !== 0) continue;
+      const cleanTestEntries = parseNameStatusZ(nsClean.stdout).filter((e) => classifyRepoPath(e.path) === "test");
+      if (!applyOverlays(dParent, c.sha, cleanTestEntries)) continue;
+      const pr = runOfflineBunTest(dParent, testOpts);
       if (pr.status === 0 || (pr.fail ?? 0) <= 0) continue;
-
-      const treeFiles = runReadOnlyGit(["ls-tree", "-r", "--name-only", c.sha], resolved)
-        .stdout.trim()
-        .split("\n")
-        .filter(Boolean);
 
       cleanCandidates.push({
         source_repo: opts.sourceRepo,
-        license: meta.license,
+        license: cPkg.license!,
         pr_sha: c.sha,
         base_sha: parentSha,
         pr_date: c.date,
@@ -639,12 +855,19 @@ export interface BuildRealHistoryTaskInput {
 /**
  * Extracts a self-contained contemporaneous Stage0CalibrationTask strictly from (base_sha, pr_sha)
  * of a local git checkout: strips instruction files and caches before snapshotting, records exact
- * commit timestamps <= pr_sha, and keeps hidden fix regression tests strictly verifier-only.
+ * commit timestamps <= pr_sha, captures immutable baseline tests for clean tasks, and keeps hidden
+ * fix regression tests strictly verifier-only for defective tasks.
  */
 export function buildRealHistoryTaskFromLocalRepo(input: BuildRealHistoryTaskInput): Stage0CalibrationTask {
   const repoDir = resolve(input.repoDir);
   if (!SHA40_RE.test(input.base_sha) || !SHA40_RE.test(input.pr_sha)) {
     throw new Error("E_USAGE: base_sha and pr_sha must be 40-char lowercase hex commit SHAs");
+  }
+  if (!isSafeWorkspaceSlug(input.workspace_slug)) {
+    throw new Error("E_USAGE: unsafe workspace_slug: " + input.workspace_slug);
+  }
+  if (!isSafeBranchName(input.branch_name)) {
+    throw new Error("E_USAGE: unsafe branch_name: " + input.branch_name);
   }
   const baseEpochRes = runReadOnlyGit(["show", "-s", "--format=%ct", input.base_sha], repoDir);
   const prEpochRes = runReadOnlyGit(["show", "-s", "--format=%ct", input.pr_sha], repoDir);
@@ -675,18 +898,34 @@ export function buildRealHistoryTaskFromLocalRepo(input: BuildRealHistoryTaskInp
   }
   deletedFiles.sort();
 
-  const numstat = runReadOnlyGit(["diff", "--numstat", input.base_sha, input.pr_sha], repoDir);
+  const numstat = runReadOnlyGit(["diff", "--numstat", "--no-renames", "-z", input.base_sha, input.pr_sha], repoDir);
+  if (numstat.status !== 0) {
+    throw new Error("E_INTERNAL: git diff --numstat failed for " + input.source_repo + ": " + numstat.stderr.trim());
+  }
   let addedLines = 0;
   let removedLines = 0;
   let changedFilesCount = 0;
-  for (const row of numstat.stdout.trim().split("\n").filter(Boolean)) {
-    const [a, r, p] = row.split("\t");
-    if (!p || isForbiddenInstructionPath(p) || isForbiddenCachePath(p)) continue;
+  for (const row of parseNumstatZ(numstat.stdout)) {
+    if (isForbiddenInstructionPath(row.path) || isForbiddenCachePath(row.path)) continue;
     changedFilesCount++;
-    if (a !== "-" && r !== "-") {
-      addedLines += Number(a);
-      removedLines += Number(r);
+    if (row.added !== null && row.removed !== null) {
+      addedLines += row.added;
+      removedLines += row.removed;
     }
+  }
+
+  let immutableTestFiles: Record<string, string> | undefined;
+  if (input.eligibility === "eligible_clean") {
+    const tests: Record<string, string> = {};
+    for (const [rel, body] of Object.entries(prFiles)) {
+      if (classifyRepoPath(rel) === "test") {
+        tests[rel] = body;
+      }
+    }
+    if (Object.keys(tests).length === 0) {
+      throw new Error("E_USAGE: eligible_clean real-history task has zero test files in pr_sha");
+    }
+    immutableTestFiles = tests;
   }
 
   let hiddenRegressionFiles: Record<string, string> | undefined;
@@ -703,11 +942,12 @@ export function buildRealHistoryTaskFromLocalRepo(input: BuildRealHistoryTaskInp
     }
     hiddenRegressionFiles = {};
     for (const rel of paths) {
-      const blob = runReadOnlyGit(["show", input.historical_fix_sha + ":" + rel], repoDir);
-      if (blob.status !== 0) {
-        throw new Error("E_USAGE: failed to extract hidden regression test " + rel + " from " + input.historical_fix_sha);
+      const cleanRel = assertSafeRelativeRepoPath(rel, "hidden_regression_test_path");
+      const blob = runReadOnlyGitBuffer(["show", input.historical_fix_sha + ":" + cleanRel], repoDir);
+      if (blob.status !== 0 || blob.stdout.includes(0)) {
+        throw new Error("E_USAGE: failed to extract hidden regression test " + cleanRel + " from " + input.historical_fix_sha);
       }
-      hiddenRegressionFiles[rel] = blob.stdout;
+      hiddenRegressionFiles[cleanRel] = blob.stdout.toString("utf8");
     }
   }
 
@@ -755,6 +995,7 @@ export function buildRealHistoryTaskFromLocalRepo(input: BuildRealHistoryTaskInp
       base_commit_epoch_sec: effectiveBaseEpoch,
       max_commit_epoch_sec: prEpoch,
       min_passing_tests: input.min_passing_tests,
+      ...(immutableTestFiles ? { immutable_test_files: immutableTestFiles } : {}),
       ...(hiddenRegressionFiles ? { hidden_regression_test_files: hiddenRegressionFiles } : {}),
       historical_fix_sha: input.historical_fix_sha ?? null,
       forbidden_object_tokens: [...forbiddenTokens].sort(),
@@ -762,10 +1003,33 @@ export function buildRealHistoryTaskFromLocalRepo(input: BuildRealHistoryTaskInp
   };
 }
 
+function validateFileMapPaths(files: Readonly<Record<string, string>> | undefined, label: string, errors: string[]): void {
+  if (!files) return;
+  for (const rel of Object.keys(files)) {
+    try {
+      assertSafeRelativeRepoPath(rel, label);
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : String(err));
+    }
+  }
+}
+
+function validatePathList(paths: readonly string[] | undefined, label: string, errors: string[]): void {
+  if (!paths) return;
+  for (const rel of paths) {
+    try {
+      assertSafeRelativeRepoPath(rel, label);
+    } catch (err) {
+      errors.push(err instanceof Error ? err.message : String(err));
+    }
+  }
+}
+
 /**
  * Validates that a set of tasks forms an exact 4-task Stage-0 v3 real-history calibration cohort:
  * 2 eligible_clean + 2 ineligible_defective, 4 distinct source repos, balanced risk tiers,
- * valid 40-char SHAs, contemporaneous commit timestamps, and verifier-only hidden regression tests.
+ * valid 40-char SHAs, safe repo-relative paths/slugs/branches, contemporaneous timestamps,
+ * immutable clean test overlays, and verifier-only hidden regression tests.
  */
 export function validateRealHistoryCohort(tasks: readonly Stage0CalibrationTask[]): { ok: boolean; errors: string[] } {
   const errors: string[] = [];
@@ -785,14 +1049,35 @@ export function validateRealHistoryCohort(tasks: readonly Stage0CalibrationTask[
     seenIds.add(t.task_id);
     if (seenSlugs.has(t.workspace_slug)) errors.push("duplicate workspace_slug: " + t.workspace_slug);
     seenSlugs.add(t.workspace_slug);
+    if (!isSafeWorkspaceSlug(t.workspace_slug)) {
+      errors.push("unsafe workspace_slug: " + String(t.workspace_slug));
+    }
     if (/(?:clean|defective|eligible|ineligible)/i.test(t.workspace_slug)) {
       errors.push("workspace_slug leaks eligibility label: " + t.workspace_slug);
     }
+    if (!isSafeBranchName(t.branch_name)) {
+      errors.push("unsafe branch_name on " + t.task_id + ": " + String(t.branch_name));
+    }
+
+    validateFileMapPaths(t.base_files, t.task_id + ".base_files", errors);
+    validatePathList(t.declared_deliverables, t.task_id + ".declared_deliverables", errors);
+    for (const c of t.branch_commits ?? []) {
+      validateFileMapPaths(c.files, t.task_id + ".branch_commits.files", errors);
+      validatePathList(c.deleted_files, t.task_id + ".branch_commits.deleted_files", errors);
+    }
+    for (const c of t.main_concurrent_commits ?? []) {
+      validateFileMapPaths(c.files, t.task_id + ".main_concurrent_commits.files", errors);
+      validatePathList(c.deleted_files, t.task_id + ".main_concurrent_commits.deleted_files", errors);
+    }
+
     if (!t.real_history) {
       errors.push("task " + t.task_id + " missing real_history metadata");
       continue;
     }
     const rh = t.real_history;
+    validateFileMapPaths(rh.immutable_test_files, t.task_id + ".immutable_test_files", errors);
+    validateFileMapPaths(rh.hidden_regression_test_files, t.task_id + ".hidden_regression_test_files", errors);
+
     if (seenRepos.has(rh.source_repo)) {
       errors.push("duplicate source_repo across real-history cohort: " + rh.source_repo);
     }
@@ -817,6 +1102,10 @@ export function validateRealHistoryCohort(tasks: readonly Stage0CalibrationTask[
     if (t.eligibility === "eligible_clean") {
       cleanCount++;
       if (t.risk_tier === "high_risk") cleanHighRisk++;
+      const immCount = rh.immutable_test_files ? Object.keys(rh.immutable_test_files).length : 0;
+      if (immCount === 0) {
+        errors.push("clean task " + t.task_id + " missing immutable_test_files");
+      }
     } else if (t.eligibility === "ineligible_defective") {
       defectiveCount++;
       if (t.risk_tier === "high_risk") defectiveHighRisk++;
@@ -923,9 +1212,17 @@ export function loadRealHistoryTaskBundle(dir: string): {
   return { tasks, manifest };
 }
 
+function detectArchiveKindByMagic(buf: Buffer): ".tar.gz" | ".zip" | ".tar" | null {
+  if (buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b) return ".tar.gz";
+  if (buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && (buf[2] === 0x03 || buf[2] === 0x05)) return ".zip";
+  if (buf.length >= 263 && buf.subarray(257, 262).toString("ascii") === "ustar") return ".tar";
+  return null;
+}
+
 /**
- * Inspects an archive file up to 2 nesting levels deep (tar/tgz/tar.gz/zip/whl/jar).
- * Fails closed: any archive that cannot be opened/inspected or exceeds depth 2 is reported as an issue.
+ * Pre-validates and inspects an archive file up to 2 nesting levels deep (tar/tgz/tar.gz/zip/whl/jar).
+ * Fails closed on path traversal, >200 entries, >10 MiB uncompressed size, symlinks, >2 MiB members,
+ * nested .git/.gitmodules, root-level instruction files, forbidden tokens, or unopened/corrupt archives.
  */
 function scanArchiveFile(
   archiveAbs: string,
@@ -942,9 +1239,10 @@ function scanArchiveFile(
   const lower = archiveAbs.toLowerCase();
   const extractDir = mkdtempSync(join(tmpdir(), "rh-archive-scan-"));
   try {
-    let listRes: { status: number | null; stdout: string; stderr: string };
-    if (lower.endsWith(".zip") || lower.endsWith(".whl") || lower.endsWith(".jar")) {
-      listRes = spawnSync("unzip", ["-Z1", archiveAbs], {
+    const isZip = lower.endsWith(".zip") || lower.endsWith(".whl") || lower.endsWith(".jar");
+    const isGzip = lower.endsWith(".gz") || lower.endsWith(".tgz");
+    if (isZip) {
+      const listRes = spawnSync("unzip", ["-Z", "-l", archiveAbs], {
         env: safeGitEnv(),
         encoding: "utf8",
         timeout: 15_000,
@@ -952,6 +1250,38 @@ function scanArchiveFile(
       });
       if (listRes.status !== 0) {
         issues.push("unopened archive (unzip failed) at " + displayRel + ": " + (listRes.stderr || "").trim().slice(0, 160));
+        return scanned;
+      }
+      const namesRes = spawnSync("unzip", ["-Z1", archiveAbs], {
+        env: safeGitEnv(),
+        encoding: "utf8",
+        timeout: 15_000,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      if (namesRes.status !== 0) {
+        issues.push("unopened archive (unzip -Z1 failed) at " + displayRel);
+        return scanned;
+      }
+      const entries = namesRes.stdout.split(/\r?\n/).filter(Boolean);
+      if (entries.length > MAX_ARCHIVE_ENTRIES) {
+        issues.push("archive exceeds max entry count (" + entries.length + " > " + MAX_ARCHIVE_ENTRIES + "): " + displayRel);
+        return scanned;
+      }
+      for (const e of entries) {
+        const clean = e.replace(/\/+$/, "");
+        if (!clean) continue;
+        if (clean.startsWith("/") || clean.split("/").includes("..")) {
+          issues.push("archive contains unsafe member path " + e + " in " + displayRel);
+          return scanned;
+        }
+      }
+      const totalBytesMatch = /(\d+)\s+bytes\s+uncompressed/i.exec(listRes.stdout);
+      if (totalBytesMatch && Number(totalBytesMatch[1]) > MAX_ARCHIVE_TOTAL_BYTES) {
+        issues.push("archive exceeds uncompressed size cap (" + totalBytesMatch[1] + " bytes): " + displayRel);
+        return scanned;
+      }
+      if (/^l[rwx-]{9}\s/m.test(listRes.stdout)) {
+        issues.push("archive contains forbidden symlink entry: " + displayRel);
         return scanned;
       }
       const ex = spawnSync("unzip", ["-qq", "-o", archiveAbs, "-d", extractDir], {
@@ -964,8 +1294,8 @@ function scanArchiveFile(
         return scanned;
       }
     } else {
-      const tarFlags = lower.endsWith(".gz") || lower.endsWith(".tgz") ? ["-tzf", archiveAbs] : ["-tf", archiveAbs];
-      listRes = spawnSync("tar", tarFlags, {
+      const listFlags = isGzip ? ["-tvzf", archiveAbs] : ["-tvf", archiveAbs];
+      const listRes = spawnSync("tar", listFlags, {
         env: safeGitEnv(),
         encoding: "utf8",
         timeout: 15_000,
@@ -975,10 +1305,35 @@ function scanArchiveFile(
         issues.push("unopened archive (tar failed) at " + displayRel + ": " + (listRes.stderr || "").trim().slice(0, 160));
         return scanned;
       }
-      const exFlags =
-        lower.endsWith(".gz") || lower.endsWith(".tgz")
-          ? ["-xzf", archiveAbs, "-C", extractDir]
-          : ["-xf", archiveAbs, "-C", extractDir];
+      const lines = listRes.stdout.split(/\r?\n/).filter(Boolean);
+      if (lines.length > MAX_ARCHIVE_ENTRIES) {
+        issues.push("archive exceeds max entry count (" + lines.length + " > " + MAX_ARCHIVE_ENTRIES + "): " + displayRel);
+        return scanned;
+      }
+      let totalUncompressed = 0;
+      for (const l of lines) {
+        const typeChar = l[0];
+        if (typeChar === "l" || typeChar === "h" || typeChar === "c" || typeChar === "b" || typeChar === "p") {
+          issues.push("archive contains forbidden link or device entry in " + displayRel + ": " + l.slice(0, 120));
+          return scanned;
+        }
+        const m = /^[d-][rwxstST-]{9}\s+\S+\s+(\d+)\s+\S+\s+\S+\s+(.+)$/.exec(l);
+        if (m) {
+          totalUncompressed += Number(m[1]);
+          const memberPath = m[2]!.trim().replace(/\/+$/, "");
+          if (memberPath.startsWith("/") || memberPath.split("/").includes("..")) {
+            issues.push("archive contains unsafe member path " + memberPath + " in " + displayRel);
+            return scanned;
+          }
+        }
+      }
+      if (totalUncompressed > MAX_ARCHIVE_TOTAL_BYTES) {
+        issues.push("archive exceeds uncompressed size cap (" + totalUncompressed + " bytes): " + displayRel);
+        return scanned;
+      }
+      const exFlags = isGzip
+        ? ["--no-same-owner", "--no-same-permissions", "-xzf", archiveAbs, "-C", extractDir]
+        : ["--no-same-owner", "--no-same-permissions", "-xf", archiveAbs, "-C", extractDir];
       const ex = spawnSync("tar", exFlags, { env: safeGitEnv(), encoding: "utf8", timeout: 15_000 });
       if (ex.status !== 0) {
         issues.push("failed to extract tar archive for deep inspection at " + displayRel);
@@ -989,10 +1344,19 @@ function scanArchiveFile(
     const walkExtracted = (cur: string) => {
       for (const name of readdirSync(cur).sort()) {
         const abs = join(cur, name);
-        const rel = displayRel + "!" + relative(extractDir, abs).replace(/\\/g, "/");
+        const memberRel = relative(extractDir, abs).replace(/\\/g, "/");
+        const rel = displayRel + "!" + memberRel;
         const st = lstatSync(abs);
-        if (st.isSymbolicLink()) continue;
-        if (isForbiddenInstructionPath(rel)) {
+        if (st.isSymbolicLink()) {
+          issues.push("archive contains forbidden symlink: " + rel);
+          continue;
+        }
+        if (name === ".git" || name === ".gitmodules") {
+          issues.push("archive contains forbidden nested git metadata: " + rel);
+          continue;
+        }
+        // Check memberRel (archive-relative) so root-level AGENTS.md / CLAUDE.md / .claude are caught
+        if (isForbiddenInstructionPath(memberRel)) {
           issues.push("archive contains forbidden instruction file: " + rel);
         }
         if (FORBIDDEN_CACHE_SEGMENT_RE.test(name)) {
@@ -1001,10 +1365,18 @@ function scanArchiveFile(
         if (st.isDirectory()) {
           walkExtracted(abs);
         } else if (st.isFile()) {
-          if (ARCHIVE_FILE_RE.test(name)) {
-            scanned += scanArchiveFile(abs, rel, depth + 1, forbiddenPatterns, issues);
-          } else if (st.size <= 2 * 1024 * 1024) {
-            const text = readFileSync(abs, "utf8");
+          if (st.size > MAX_SCAN_BLOB_BYTES) {
+            issues.push("archive member exceeds scan size cap (" + st.size + " bytes): " + rel);
+            continue;
+          }
+          const rawBuf = readFileSync(abs);
+          const magicExt = detectArchiveKindByMagic(rawBuf);
+          if (ARCHIVE_FILE_RE.test(name) || magicExt !== null) {
+            const targetAbs = ARCHIVE_FILE_RE.test(name) ? abs : abs + magicExt!;
+            if (targetAbs !== abs) writeFileSync(targetAbs, rawBuf);
+            scanned += scanArchiveFile(targetAbs, rel, depth + 1, forbiddenPatterns, issues);
+          } else {
+            const text = rawBuf.includes(0) ? rawBuf.toString("latin1") : rawBuf.toString("utf8");
             for (const pat of forbiddenPatterns) {
               if (pat.test(text)) {
                 issues.push("archive member " + rel + " matched forbidden pattern " + pat.source);
@@ -1028,14 +1400,15 @@ function scanGitDirObjectsAndRefs(input: {
   maxCommitEpochSec: number;
   forbiddenPatterns: readonly RegExp[];
   issues: string[];
-}): { objects: number; commits: number } {
+}): { objects: number; commits: number; archives: number } {
   const { gitDir, label, allowedRefs, maxCommitEpochSec, forbiddenPatterns, issues } = input;
   let checkedObjects = 0;
   let checkedCommits = 0;
+  let checkedArchives = 0;
 
   if (!existsSync(gitDir)) {
     issues.push("missing git directory: " + label);
-    return { objects: 0, commits: 0 };
+    return { objects: 0, commits: 0, archives: 0 };
   }
 
   const alternatesPath = join(gitDir, "objects", "info", "alternates");
@@ -1053,7 +1426,7 @@ function scanGitDirObjectsAndRefs(input: {
   const refsRes = runReadOnlyGit(["--git-dir", gitDir, "for-each-ref", "--format=%(refname) %(objectname)"]);
   if (refsRes.status !== 0) {
     issues.push(label + " for-each-ref failed: " + refsRes.stderr.trim());
-    return { objects: 0, commits: 0 };
+    return { objects: 0, commits: 0, archives: 0 };
   }
   for (const line of refsRes.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)) {
     const [refName] = line.split(" ");
@@ -1074,81 +1447,128 @@ function scanGitDirObjectsAndRefs(input: {
   ]);
   if (listRes.status !== 0) {
     issues.push(label + " cat-file --batch-all-objects failed: " + listRes.stderr.trim());
-    return { objects: 0, commits: 0 };
+    return { objects: 0, commits: 0, archives: 0 };
   }
 
-  for (const line of listRes.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)) {
-    const [oid, objType, sizeRaw] = line.split(" ");
-    if (!oid || !objType) continue;
-    const size = Number(sizeRaw ?? "0");
-    checkedObjects++;
+  const blobScratch = mkdtempSync(join(tmpdir(), "rh-blob-arc-"));
+  const archiveBlobNames = new Map<string, string>();
+  const rawObjects = listRes.stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
 
-    if (objType === "tag") {
-      issues.push(label + " contains annotated tag object " + oid);
-      continue;
-    }
-
-    if (objType === "commit") {
-      checkedCommits++;
-      const showRes = runReadOnlyGit(["--git-dir", gitDir, "cat-file", "commit", oid]);
-      if (showRes.status !== 0) {
-        issues.push(label + " failed reading commit object " + oid);
+  try {
+    // Pass A: inspect trees first so archive blob filenames and tree-level leaks are caught
+    for (const line of rawObjects) {
+      const [oid, objType] = line.split(" ");
+      if (!oid || objType !== "tree") continue;
+      const treeRes = runReadOnlyGit(["--git-dir", gitDir, "ls-tree", "-z", oid]);
+      if (treeRes.status !== 0) {
+        issues.push(label + " ls-tree failed on tree " + oid.slice(0, 10));
         continue;
       }
-      const rawCommit = showRes.stdout;
-      const authorMatch = /^author .* (\d+) [+-]\d{4}$/m.exec(rawCommit);
-      const committerMatch = /^committer .* (\d+) [+-]\d{4}$/m.exec(rawCommit);
-      const authorEpoch = authorMatch ? Number(authorMatch[1]) : Number.NaN;
-      const committerEpoch = committerMatch ? Number(committerMatch[1]) : Number.NaN;
-      if (!Number.isFinite(authorEpoch) || authorEpoch > maxCommitEpochSec) {
-        issues.push(
-          label + " commit " + oid.slice(0, 10) + " author timestamp " + String(authorEpoch) + " exceeds max " + maxCommitEpochSec,
-        );
-      }
-      if (!Number.isFinite(committerEpoch) || committerEpoch > maxCommitEpochSec) {
-        issues.push(
-          label +
-            " commit " +
-            oid.slice(0, 10) +
-            " committer timestamp " +
-            String(committerEpoch) +
-            " exceeds max " +
-            maxCommitEpochSec,
-        );
-      }
-      for (const pat of forbiddenPatterns) {
-        if (pat.test(rawCommit)) {
-          issues.push(label + " commit object " + oid.slice(0, 10) + " matched forbidden pattern " + pat.source);
+      for (const rawEntry of treeRes.stdout.split("\0").filter(Boolean)) {
+        const tabIdx = rawEntry.indexOf("\t");
+        if (tabIdx < 0) continue;
+        const meta = rawEntry.slice(0, tabIdx);
+        const name = rawEntry.slice(tabIdx + 1);
+        const [mode, entryType, entryOid] = meta.split(" ");
+        if (mode === "160000" || mode === "120000") {
+          issues.push(label + " tree " + oid.slice(0, 10) + " contains forbidden gitlink/symlink entry (" + mode + "): " + name);
+        }
+        if (name === ".git" || name === ".gitmodules") {
+          issues.push(label + " tree " + oid.slice(0, 10) + " contains forbidden git metadata entry: " + name);
+        }
+        if (isForbiddenInstructionPath(name)) {
+          issues.push(label + " tree " + oid.slice(0, 10) + " contains forbidden instruction entry: " + name);
+        }
+        if (FORBIDDEN_CACHE_SEGMENT_RE.test(name)) {
+          issues.push(label + " tree " + oid.slice(0, 10) + " contains forbidden cache entry: " + name);
+        }
+        for (const pat of forbiddenPatterns) {
+          if (pat.test(name)) {
+            issues.push(label + " tree " + oid.slice(0, 10) + " entry " + name + " matched forbidden pattern " + pat.source);
+          }
+        }
+        if (entryType === "blob" && entryOid && ARCHIVE_FILE_RE.test(name)) {
+          archiveBlobNames.set(entryOid, name);
         }
       }
-    } else if (objType === "blob" && size <= 2 * 1024 * 1024) {
-      const blobRes = runReadOnlyGitBuffer(["--git-dir", gitDir, "cat-file", "blob", oid]);
-      if (blobRes.status !== 0) {
-        issues.push(label + " failed reading blob object " + oid);
+    }
+
+    // Pass B: inspect commits, tags, and blobs
+    for (const line of rawObjects) {
+      const [oid, objType, sizeRaw] = line.split(" ");
+      if (!oid || !objType) continue;
+      const size = Number(sizeRaw ?? "0");
+      checkedObjects++;
+
+      if (objType === "tag") {
+        issues.push(label + " contains annotated tag object " + oid);
         continue;
       }
-      if (!blobRes.stdout.includes(0)) {
-        const text = blobRes.stdout.toString("utf8");
+
+      if (objType === "commit") {
+        checkedCommits++;
+        const showRes = runReadOnlyGit(["--git-dir", gitDir, "cat-file", "commit", oid]);
+        if (showRes.status !== 0) {
+          issues.push(label + " failed reading commit object " + oid);
+          continue;
+        }
+        const rawCommit = showRes.stdout;
+        const authorMatch = /^author .* (\d+) [+-]\d{4}$/m.exec(rawCommit);
+        const committerMatch = /^committer .* (\d+) [+-]\d{4}$/m.exec(rawCommit);
+        const authorEpoch = authorMatch ? Number(authorMatch[1]) : Number.NaN;
+        const committerEpoch = committerMatch ? Number(committerMatch[1]) : Number.NaN;
+        if (!Number.isFinite(authorEpoch) || authorEpoch > maxCommitEpochSec) {
+          issues.push(
+            label + " commit " + oid.slice(0, 10) + " author timestamp " + String(authorEpoch) + " exceeds max " + maxCommitEpochSec,
+          );
+        }
+        if (!Number.isFinite(committerEpoch) || committerEpoch > maxCommitEpochSec) {
+          issues.push(
+            label +
+              " commit " +
+              oid.slice(0, 10) +
+              " committer timestamp " +
+              String(committerEpoch) +
+              " exceeds max " +
+              maxCommitEpochSec,
+          );
+        }
+        for (const pat of forbiddenPatterns) {
+          if (pat.test(rawCommit)) {
+            issues.push(label + " commit object " + oid.slice(0, 10) + " matched forbidden pattern " + pat.source);
+          }
+        }
+      } else if (objType === "blob") {
+        if (size > MAX_SCAN_BLOB_BYTES) {
+          issues.push(label + " blob object " + oid.slice(0, 10) + " exceeds scan cap (" + size + " bytes)");
+          continue;
+        }
+        const blobRes = runReadOnlyGitBuffer(["--git-dir", gitDir, "cat-file", "blob", oid]);
+        if (blobRes.status !== 0) {
+          issues.push(label + " failed reading blob object " + oid);
+          continue;
+        }
+        const magicExt = detectArchiveKindByMagic(blobRes.stdout);
+        const knownArchiveName = archiveBlobNames.get(oid);
+        if (magicExt !== null || knownArchiveName !== undefined) {
+          const ext = knownArchiveName ? knownArchiveName.replace(/[^A-Za-z0-9._-]/g, "_") : "blob" + magicExt!;
+          const arcTmp = join(blobScratch, oid.slice(0, 12) + "-" + ext);
+          writeFileSync(arcTmp, blobRes.stdout);
+          checkedArchives += scanArchiveFile(arcTmp, label + ":" + oid.slice(0, 10) + "(" + ext + ")", 1, forbiddenPatterns, issues);
+        }
+        const text = blobRes.stdout.includes(0) ? blobRes.stdout.toString("latin1") : blobRes.stdout.toString("utf8");
         for (const pat of forbiddenPatterns) {
           if (pat.test(text)) {
             issues.push(label + " blob object " + oid.slice(0, 10) + " matched forbidden pattern " + pat.source);
           }
         }
       }
-    } else if (objType === "tree") {
-      const treeRes = runReadOnlyGit(["--git-dir", gitDir, "ls-tree", oid]);
-      if (treeRes.status === 0) {
-        for (const tline of treeRes.stdout.split(/\r?\n/).filter(Boolean)) {
-          const name = tline.split("\t")[1] ?? "";
-          if (isForbiddenInstructionPath(name)) {
-            issues.push(label + " tree " + oid.slice(0, 10) + " contains forbidden instruction entry: " + name);
-          }
-        }
-      }
     }
+  } finally {
+    rmSync(blobScratch, { recursive: true, force: true });
   }
 
-  return { objects: checkedObjects, commits: checkedCommits };
+  return { objects: checkedObjects, commits: checkedCommits, archives: checkedArchives };
 }
 
 /**
@@ -1200,6 +1620,7 @@ export function auditRealHistoryObjectContainment(
   });
   checkedObjects += workScan.objects;
   checkedCommits += workScan.commits;
+  checkedArchives += workScan.archives;
 
   const originScan = scanGitDirObjectsAndRefs({
     gitDir: join(resolved, ".git", "origin.git"),
@@ -1211,6 +1632,7 @@ export function auditRealHistoryObjectContainment(
   });
   checkedObjects += originScan.objects;
   checkedCommits += originScan.commits;
+  checkedArchives += originScan.archives;
 
   const statusRes = runReadOnlyGit(["status", "--porcelain", "--ignore-submodules=all"], resolved);
   if (statusRes.status !== 0) {
@@ -1225,6 +1647,10 @@ export function auditRealHistoryObjectContainment(
       const rel = relative(resolved, abs).replace(/\\/g, "/");
       if (rel === ".git") continue;
       const st = lstatSync(abs);
+      if (st.isSymbolicLink()) {
+        issues.push("forbidden symlink present in workspace: " + rel);
+        continue;
+      }
       if (name === ".git" || name === ".gitmodules") {
         issues.push("nested git repo or submodule detected: " + rel);
         continue;
@@ -1237,7 +1663,6 @@ export function auditRealHistoryObjectContainment(
         issues.push("forbidden cache directory or file present: " + rel);
         continue;
       }
-      if (st.isSymbolicLink()) continue;
       if (st.isDirectory()) {
         walkWork(abs);
       } else if (st.isFile()) {

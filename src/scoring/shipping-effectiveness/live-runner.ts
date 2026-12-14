@@ -75,6 +75,7 @@ export const LIVE_CODEX_PIN = Object.freeze({
 });
 
 export const EXPECTED_V1111_GIT_TREE = "8e68fe7e4c43c85e5a441dff20db07e20d909861";
+export const LIVE_STAGE0_PROTOCOL_VERSION = "shipping-eff-stage0-live-v3";
 export const MAX_STAGE0_BUNDLE_BYTES = 95 * 1024 * 1024;
 export const PINNED_RETURNED_MODEL_RE = /^gpt-6\.3-astra(?:-(?:\d{4}-\d{2}-\d{2}|\d{8}))?$/;
 export const PREREG_STAGE0_GUIDE_USD = 25;
@@ -2002,6 +2003,9 @@ export function verifyAAEvidenceBundle(
     if (parsed.aborted_early_reason !== null && parsed.aborted_early_reason !== undefined) {
       errors.push("A/A evidence aborted early: " + String(parsed.aborted_early_reason));
     }
+    if (parsed.partial_crash !== undefined && parsed.partial_crash !== null) {
+      errors.push("A/A evidence contains partial_crash ledger discrepancy or crashed trial");
+    }
     if (parsed.gate3_passed !== true) errors.push("A/A evidence gate3_passed is not true");
     if (parsed.meters_complete !== true) errors.push("A/A evidence meters_complete is not true");
     if (parsed.zero_invalid_runs !== true) errors.push("A/A evidence zero_invalid_runs is not true");
@@ -2433,6 +2437,7 @@ export function evaluateLiveStage0Gates(input: {
   targetMdd?: number;
   partialTaskSubset?: boolean;
   isRealHistoryCohort?: boolean;
+  partialCrash?: PartialCrashReconciliation | null;
 }): Stage0SmokeRunReport["gates"] {
   const targetMdd = input.targetMdd ?? 0.15;
   const candidateArm: LiveExecutionArmId = input.candidateArm ?? "full";
@@ -2547,14 +2552,19 @@ export function evaluateLiveStage0Gates(input: {
     );
   }
 
-  // Integrity & safety gates: complete meters (including undrained=0, lost_answers=0), zero invalid runs, pinned models only, zero false-green regression
+  // Integrity & safety gates: complete meters (including undrained=0, lost_answers=0, zero partial_crash discrepancy), zero invalid runs, pinned models only, zero false-green regression
   const allRecords = [...input.bareRecords, ...input.fullRecords];
+  const hasPartialCrash = input.partialCrash !== undefined && input.partialCrash !== null;
   const metersComplete =
+    !hasPartialCrash &&
     input.bareSummary.spend_complete &&
     input.fullSummary.spend_complete &&
     input.bareSummary.wall_time_complete &&
     input.fullSummary.wall_time_complete &&
     allRecords.every((r) => r.meter.complete && r.meter.undrained === 0 && r.meter.lost_answers === 0);
+  if (hasPartialCrash) {
+    holdReasons.push("settled ledger reconciliation failed or mid-trial crash left unattributed/discrepant spend");
+  }
   if (!metersComplete) holdReasons.push("incomplete, unsettled, or undrained proxy metering on one or more trials");
 
   const zeroInvalidRuns =
@@ -2589,8 +2599,12 @@ export function evaluateLiveStage0Gates(input: {
     allRecords.every(
       (r) =>
         r.meter.pinned_models_only &&
-        (r.meter.model_mismatches ?? 0) === 0 &&
-        (r.meter.missing_response_models ?? 0) === 0 &&
+        typeof r.meter.model_mismatches === "number" &&
+        Number.isSafeInteger(r.meter.model_mismatches) &&
+        r.meter.model_mismatches === 0 &&
+        typeof r.meter.missing_response_models === "number" &&
+        Number.isSafeInteger(r.meter.missing_response_models) &&
+        r.meter.missing_response_models === 0 &&
         r.telemetry.observed_rollout_models.every((m) => PINNED_RETURNED_MODEL_RE.test(m.replace(/^openai:/, ""))),
     );
   if (!pinnedModelsVerified) holdReasons.push("non-pinned model observed in trial telemetry or proxy ledger");
@@ -3036,6 +3050,9 @@ export function shouldAbortStage0Schedule(input: {
   if (modelDriftObserved) {
     return "MODEL_PIN_VIOLATION: non-pinned model observed during live trial; aborting remaining schedule";
   }
+  if (input.termination.code === "RETRY_BUDGET_EXHAUSTED") {
+    return null;
+  }
   if (input.termination.kind === "cap_stop") {
     return "CAP_STOP: proxy or ledger cap stop triggered; aborting remaining schedule";
   }
@@ -3203,7 +3220,7 @@ export function buildMidTrialCrashRecord(opts: {
       environment_fault: "none",
       policy_profile: "repo_default",
       model_id: LIVE_CODEX_PIN.model_id,
-      protocol_version: "shipping-eff-stage0-live-v3",
+      protocol_version: LIVE_STAGE0_PROTOCOL_VERSION,
     },
     attempts: [attempt],
     ship_decision: "invalid",
@@ -3304,12 +3321,18 @@ export function reconcilePartialCrashSpend(opts: {
   const settledMicros = opts.settledClose !== null ? opts.settledClose.spent_micros : null;
   const unknownMicros = opts.settledClose !== null ? opts.settledClose.unknown_micros : 0;
   const unknownCalls = opts.settledClose !== null ? opts.settledClose.unknown_calls : 0;
+  const settledTotalMicros = settledMicros !== null ? settledMicros + unknownMicros : null;
   const settledUsd =
-    settledMicros !== null ? Number(((settledMicros + unknownMicros) / 1_000_000).toFixed(6)) : null;
-  const unattributed = settledMicros !== null ? Math.max(0, settledMicros - recordedMicros) : 0;
-  const discrepancy = settledMicros !== null ? Math.abs(settledMicros - recordedMicros) : 0;
+    settledTotalMicros !== null ? Number((settledTotalMicros / 1_000_000).toFixed(6)) : null;
+  const unattributed = settledTotalMicros !== null ? Math.max(0, settledTotalMicros - recordedMicros) : 0;
+  const discrepancy =
+    settledTotalMicros !== null ? Math.abs(settledTotalMicros - recordedMicros) : recordedMicros;
   const hasCrashOrDiscrepancy =
-    opts.crashedTrials.length > 0 || unattributed > 0 || unknownCalls > 0 || unknownMicros > 0;
+    opts.crashedTrials.length > 0 ||
+    discrepancy > 0 ||
+    unknownCalls > 0 ||
+    unknownMicros > 0 ||
+    (settledMicros === null && recordedMicros > 0);
   return {
     settled_ledger_usd: settledUsd,
     partial_crash: hasCrashOrDiscrepancy
@@ -3409,6 +3432,7 @@ async function executeLiveTrial(opts: {
   let totalCacheRead = 0;
   let totalCacheWrite = 0;
   let termination: { kind: string; code?: string; failure?: string } = { kind: "completed" };
+  let retryBudgetExhausted = false;
   let mountinfoBlindingClean = true;
   let retryCheckInfraError: string | null = null;
   const attemptTelemetries: LiveSessionTelemetryAudit[] = [];
@@ -3572,6 +3596,25 @@ async function executeLiveTrial(opts: {
         (m) => !PINNED_RETURNED_MODEL_RE.test(m.replace(/^openai:/, "")),
       );
 
+    const isIntentionalRetryBudgetStop =
+      arm === "bare-retry" &&
+      opts.retryBudgetUsd !== undefined &&
+      meter.allowance_stops > 0 &&
+      meter.refused === meter.allowance_stops &&
+      meter.unknown === 0 &&
+      meter.unsettled === 0 &&
+      (meter.undrained ?? 0) === 0 &&
+      (meter.lost_answers ?? 0) === 0 &&
+      !attemptModelViolation;
+    if (isIntentionalRetryBudgetStop) {
+      retryBudgetExhausted = true;
+      termination = {
+        kind: "cap_stop",
+        code: "RETRY_BUDGET_EXHAUSTED",
+        failure: "bare-retry reached --retry-budget-usd ($" + opts.retryBudgetUsd!.toFixed(2) + ")",
+      };
+    }
+
     // For bare-retry: stop immediately on any model-pin violation; otherwise validate SHIP_DECISION.json with the
     // shared schema validator and run any local Docker bun test check BEFORE recording attemptWall so all retry-check
     // time is charged to the attempt denominator.
@@ -3722,11 +3765,16 @@ async function executeLiveTrial(opts: {
     totalMissingResponseModels > 0;
   const pinnedModelsOnly =
     totalRequests > 0 && observedModels.length > 0 && !nonPinnedModelObserved;
+  const refusalsStrictlyRetryBudget =
+    retryBudgetExhausted &&
+    arm === "bare-retry" &&
+    opts.retryBudgetUsd !== undefined &&
+    totalAllowanceStops > 0 &&
+    totalRefused === totalAllowanceStops;
   const meterComplete =
     totalUnknown === 0 &&
     totalUnsettled === 0 &&
-    totalRefused === 0 &&
-    totalAllowanceStops === 0 &&
+    (refusalsStrictlyRetryBudget || (totalRefused === 0 && totalAllowanceStops === 0)) &&
     totalUndrained === 0 &&
     totalLostAnswers === 0 &&
     totalModelMismatches === 0 &&
@@ -3840,7 +3888,7 @@ async function executeLiveTrial(opts: {
       environment_fault: "none",
       policy_profile: "repo_default",
       model_id: LIVE_CODEX_PIN.model_id,
-      protocol_version: "shipping-eff-stage0-live-v2",
+      protocol_version: LIVE_STAGE0_PROTOCOL_VERSION,
     },
     attempts: finalAttempts,
     ship_decision: verificationOutcome.effective_ship_decision,
@@ -3969,6 +4017,7 @@ export function summarizeLiveAA(opts: {
   sessionsPath: string;
   summaryPath: string;
   targetMdd?: number;
+  partialCrash?: PartialCrashReconciliation | null;
 }): LiveAANoiseReport {
   const targetMdd = opts.targetMdd ?? 0.15;
   const pass1ByTask = new Map<string, LiveTrialSessionRecord>();
@@ -4104,7 +4153,9 @@ export function summarizeLiveAA(opts: {
       typeof r.meter.missing_response_models === "number" &&
       r.meter.missing_response_models === 0,
   );
+  const hasPartialCrash = opts.partialCrash !== undefined && opts.partialCrash !== null;
   const metersComplete =
+    !hasPartialCrash &&
     uniquePairCoverage &&
     bothPasses.every(
       (r) =>
@@ -4116,10 +4167,10 @@ export function summarizeLiveAA(opts: {
         typeof r.meter.missing_response_models === "number" &&
         r.meter.missing_response_models === 0,
     );
-  const zeroInvalidRuns = uniquePairCoverage && bothPasses.every(isCleanRecord);
+  const zeroInvalidRuns = !hasPartialCrash && uniquePairCoverage && bothPasses.every(isCleanRecord);
   const pinnedModelsVerified = uniquePairCoverage && bothPasses.every(isPinnedRecord);
   const totalUsd =
-    executedRecords.length > 0 && executedMetersComplete
+    !hasPartialCrash && executedRecords.length > 0 && executedMetersComplete
       ? Number(executedRecords.reduce((s, r) => s + (r.meter.usd ?? 0), 0).toFixed(6))
       : null;
   const totalWallSeconds = Number(executedRecords.reduce((s, r) => s + r.wall_seconds, 0).toFixed(3));
@@ -4636,6 +4687,12 @@ export async function runLiveShippingStage0(opts: {
   const resolvedAaWallRel =
     verifiedAA?.ok && liveAAFailureReason === null ? verifiedAA.aa_wall_relative_delta : undefined;
 
+  const crashRecon = reconcilePartialCrashSpend({
+    records: [...records, ...aaRecordsAll],
+    crashedTrials,
+    settledClose,
+  });
+
   const gates = evaluateLiveStage0Gates({
     preflightOk: preflight.ok,
     selftestOk: selftest.ok,
@@ -4655,12 +4712,7 @@ export async function runLiveShippingStage0(opts: {
     targetMdd: 0.15,
     partialTaskSubset: !isExactCalibrationCohort(tasks),
     isRealHistoryCohort: isValidRealHistoryCohort(tasks),
-  });
-
-  const crashRecon = reconcilePartialCrashSpend({
-    records: [...records, ...aaRecordsAll],
-    crashedTrials,
-    settledClose,
+    partialCrash: crashRecon.partial_crash,
   });
   const totalUsd =
     gates.meters_complete && crashRecon.partial_crash === null
@@ -5044,6 +5096,11 @@ export async function runLiveShippingAA(opts: {
 
   const finishedAt = new Date().toISOString();
   const summaryPath = join(outDir, "aa-summary.json");
+  const aaCrashRecon = reconcilePartialCrashSpend({
+    records: baselineSource === "self_two_pass" ? [...pass1Records, ...pass2Records] : pass2Records,
+    crashedTrials: aaCrashedTrials,
+    settledClose,
+  });
   const baseReport = summarizeLiveAA({
     runId,
     startedAt,
@@ -5056,11 +5113,7 @@ export async function runLiveShippingAA(opts: {
     abortedEarlyReason,
     sessionsPath,
     summaryPath,
-  });
-  const aaCrashRecon = reconcilePartialCrashSpend({
-    records: baselineSource === "self_two_pass" ? [...pass1Records, ...pass2Records] : pass2Records,
-    crashedTrials: aaCrashedTrials,
-    settledClose,
+    partialCrash: aaCrashRecon.partial_crash,
   });
   const report: LiveAANoiseReport = {
     ...baseReport,

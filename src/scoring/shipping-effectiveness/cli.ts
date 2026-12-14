@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // CLI entry for end-to-end shipping effectiveness on pinned openai/gpt-6.3-astra in Codex CLI 0.170.0.
-import { readdirSync, statSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { CODES, isReasonCode } from "../../errors/codes.ts";
 import { STAGE0_HARDER_CALIBRATION_TASKS } from "./harder-tasks.ts";
@@ -35,7 +35,7 @@ const HELP = [
   "  aa --out <dir> [options]                        Run live identical-run same-SHA A/A noise measurement on bare",
   "  verify-bundle --dir <dir> [--json]              Verify SHA256SUMS, size <= 95 MiB, zero secrets, and JSONL validity",
   "  verify-aa --path <dir-or-summary> [--json]      Verify an off-host live A/A evidence bundle",
-  "  select-real-history --repos-root <dir> [--json] Run offline pre-observation SZZ/clean candidate scanner over local repos",
+  "  select-real-history --repos-root <dir> --sandbox-image <img-tag> [--json] Run sandboxed offline SZZ/clean scanner",
   "",
   "Stage-0 options:",
   "  --out <dir>                              Fresh output directory for run artifacts (required)",
@@ -113,6 +113,9 @@ function resolveSelectedTasks(
   tasksVal: string | undefined,
   realTasksDir?: string,
 ): { tasks?: readonly Stage0CalibrationTask[]; error?: string } {
+  if (realTasksDir && suiteVal !== "real-history") {
+    return { error: "E_USAGE --real-tasks-dir requires --suite real-history" };
+  }
   let baseSuite: readonly Stage0CalibrationTask[] = STAGE0_HARDER_CALIBRATION_TASKS;
   if (suiteVal !== undefined) {
     if (suiteVal === "harder") baseSuite = STAGE0_HARDER_CALIBRATION_TASKS;
@@ -129,8 +132,6 @@ function resolveSelectedTasks(
     } else {
       return { error: "E_USAGE unknown --suite: " + suiteVal + " (expected harder, compact, or real-history)" };
     }
-  } else if (realTasksDir) {
-    return { error: "E_USAGE --real-tasks-dir requires --suite real-history" };
   }
   if (!tasksVal) return { tasks: baseSuite };
   const wanted = tasksVal
@@ -442,31 +443,50 @@ export async function main(argv: string[]): Promise<number> {
       process.stderr.write((rootFlag.error ?? "E_USAGE select-real-history requires --repos-root <dir>") + "\n");
       return 2;
     }
-    const rootDir = resolve(rootFlag.value);
-    const scans = [];
-    for (const entry of readdirSync(rootDir).sort()) {
-      const abs = join(rootDir, entry);
-      if (!statSync(abs).isDirectory()) continue;
-      scans.push(selectRealHistoryCandidatesFromRepo(abs, { sourceRepo: entry }));
+    const imageFlag = parseFlag(argv, "--sandbox-image");
+    if (imageFlag.error || !imageFlag.value) {
+      process.stderr.write(
+        (imageFlag.error ?? "E_USAGE select-real-history requires --sandbox-image <docker-image>") + "\n",
+      );
+      return 2;
     }
-    if (asJson) {
-      process.stdout.write(JSON.stringify(scans, null, 2) + "\n");
-    } else {
-      for (const s of scans) {
-        process.stdout.write(
-          s.source_repo +
-            ": eligible=" +
-            String(s.eligible_repo) +
-            " defective=" +
-            String(s.defective_candidates.length) +
-            " clean=" +
-            String(s.clean_candidates.length) +
-            (s.rejection_reason ? " (" + s.rejection_reason + ")" : "") +
-            "\n",
+    try {
+      const rootDir = resolve(rootFlag.value);
+      const scans = [];
+      for (const entry of readdirSync(rootDir).sort()) {
+        const abs = join(rootDir, entry);
+        const st = lstatSync(abs);
+        if (st.isSymbolicLink() || !st.isDirectory()) continue;
+        scans.push(
+          selectRealHistoryCandidatesFromRepo(abs, {
+            sourceRepo: entry,
+            sandboxImage: imageFlag.value,
+          }),
         );
       }
+      if (asJson) {
+        process.stdout.write(JSON.stringify(scans, null, 2) + "\n");
+      } else {
+        for (const s of scans) {
+          process.stdout.write(
+            s.source_repo +
+              ": eligible=" +
+              String(s.eligible_repo) +
+              " defective=" +
+              String(s.defective_candidates.length) +
+              " clean=" +
+              String(s.clean_candidates.length) +
+              (s.rejection_reason ? " (" + s.rejection_reason + ")" : "") +
+              "\n",
+          );
+        }
+      }
+      return 0;
+    } catch (err) {
+      const mapped = mapCliError(err);
+      process.stderr.write(mapped.message + "\n");
+      return mapped.exitCode;
     }
-    return 0;
   }
 
   process.stderr.write("E_USAGE unknown shipping-eff subcommand: " + sub + "\n");

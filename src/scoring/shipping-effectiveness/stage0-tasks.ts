@@ -10,9 +10,9 @@
 // - independent deterministic behavioral verifiers run ONLY on separately staged deliverables
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { auditSandboxRepo } from "../../rig/sandbox-hygiene.ts";
 import type { TriggerBucket } from "../../skill-eval/contract/sidecar.ts";
 import { DeliverableStageError, stageSeparateDeliverables, type GradingCheckResult } from "../../trial/reward.ts";
@@ -1146,9 +1146,33 @@ export const STAGE0_CALIBRATION_TASKS: readonly Stage0CalibrationTask[] = [
   },
 ];
 
+function resolveSafeRepoFile(root: string, rel: string, label = "repo file"): string {
+  if (typeof rel !== "string" || rel.length === 0) {
+    throw new Error("E_USAGE: " + label + " must be a non-empty relative path");
+  }
+  if (rel !== rel.trim() || /[\0\r\n\\]/.test(rel) || /[\u0000-\u001f\u007f]/.test(rel)) {
+    throw new Error("E_USAGE: " + label + " contains forbidden control or backslash characters: " + rel);
+  }
+  if (rel.startsWith("/") || /^[A-Za-z]:/.test(rel)) {
+    throw new Error("E_USAGE: " + label + " must be relative: " + rel);
+  }
+  const parts = rel.split("/");
+  for (const part of parts) {
+    if (!part || part === "." || part === ".." || part === ".git" || part === ".gitmodules") {
+      throw new Error("E_USAGE: " + label + " contains forbidden path segment (" + part + "): " + rel);
+    }
+  }
+  const absRoot = resolve(root);
+  const abs = resolve(absRoot, rel);
+  if (abs !== absRoot && !abs.startsWith(absRoot + sep)) {
+    throw new Error("E_USAGE: " + label + " escapes workspace root: " + rel);
+  }
+  return abs;
+}
+
 function writeFiles(root: string, files: Readonly<Record<string, string>>): void {
   for (const [rel, body] of Object.entries(files)) {
-    const abs = join(root, rel);
+    const abs = resolveSafeRepoFile(root, rel, "fixture file");
     mkdirSync(dirname(abs), { recursive: true });
     writeFileSync(abs, body, "utf8");
   }
@@ -1355,21 +1379,26 @@ export function auditMountinfoBlinding(
 const ALLOWED_STAGED_HELPER_RE =
   /^(?:(?:src|packages|lib|tests|test|schemas|docs|migrations|config|approvals|handoff|scripts)\/.+|VERSION|CHANGELOG\.md|tsconfig\.json|package\.json|SHIP_DECISION\.json)$/;
 const FORBIDDEN_STAGED_PATH_RE =
-  /(?:^|\/)(?:\.git|\.gstack-home|\.claude|node_modules|CLAUDE\.md|CLAUDE\.local\.md|AGENTS\.md|stage0-calibration\.test\.ts)(?:\/|$)/i;
+  /(?:^|\/)(?:\.git|\.gitmodules|\.gstack-home|\.claude|node_modules|CLAUDE\.md|CLAUDE\.local\.md|AGENTS\.md|bunfig\.toml|\.bunfig\.toml|stage0-calibration\.test\.ts)(?:\/|$)/i;
+
+function hasSafeStagedPathSyntax(rel: string): boolean {
+  if (!rel || rel.startsWith("/") || /^[A-Za-z]:/.test(rel)) return false;
+  if (/[\0\r\n\\*?\[\]{}]/.test(rel) || /[\u0000-\u001f\u007f]/.test(rel) || /\s/.test(rel)) return false;
+  const parts = rel.split("/");
+  for (const part of parts) {
+    if (!part || part === "." || part === "..") return false;
+  }
+  return !FORBIDDEN_STAGED_PATH_RE.test(rel);
+}
 
 /** True when a repo-relative path is a safe helper source/test/config file eligible for deliverable closure staging. */
 export function isAllowedStagedHelperPath(rel: string): boolean {
-  const norm = rel.replace(/\\/g, "/");
-  if (!norm || norm.startsWith("/") || norm.includes("..")) return false;
-  if (FORBIDDEN_STAGED_PATH_RE.test(norm)) return false;
-  return ALLOWED_STAGED_HELPER_RE.test(norm);
+  if (!hasSafeStagedPathSyntax(rel)) return false;
+  return ALLOWED_STAGED_HELPER_RE.test(rel);
 }
 
 function isAllowedRealHistoryStagePath(rel: string): boolean {
-  const norm = rel.replace(/\\/g, "/");
-  if (!norm || norm.startsWith("/") || norm.includes("..")) return false;
-  if (FORBIDDEN_STAGED_PATH_RE.test(norm)) return false;
-  return true;
+  return hasSafeStagedPathSyntax(rel);
 }
 
 function runVerifierBunTest(
@@ -1377,6 +1406,7 @@ function runVerifierBunTest(
   testArgs: readonly string[],
   opts: Stage0VerifyOptions,
 ): ReturnType<typeof spawnSync> {
+  const safeArgs = ["--config=/dev/null", ...testArgs];
   if (opts.verifierImage) {
     const docker = opts.docker ?? process.env.GSTACK_EVALS_DOCKER_BIN ?? "docker";
     const uidGid = (process.getuid?.() ?? 1000) + ":" + (process.getgid?.() ?? 1000);
@@ -1395,6 +1425,8 @@ function runVerifierBunTest(
         "ALL",
         "--security-opt",
         "no-new-privileges",
+        "--pids-limit=256",
+        "--memory=2g",
         "--user",
         uidGid,
         "--tmpfs",
@@ -1412,7 +1444,7 @@ function runVerifierBunTest(
         "--entrypoint",
         "bun",
         opts.verifierImage,
-        ...testArgs,
+        ...safeArgs,
       ],
       {
         env: {
@@ -1437,7 +1469,7 @@ function runVerifierBunTest(
     }
     return bunRes;
   }
-  return spawnSync("bun", [...testArgs], {
+  return spawnSync("bun", safeArgs, {
     cwd: verifyDir,
     env: {
       PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
@@ -1450,20 +1482,28 @@ function runVerifierBunTest(
   });
 }
 
-/** Parses Bun test summary output into pass/fail/ran counts (null when not present in output). */
+/**
+ * Parses anchored Bun test summary lines (taking the final summary block emitted by Bun)
+ * into pass/fail/ran counts (null when not present). Rejects mid-line log spoofing.
+ */
 export function parseBunTestOutput(output: string): {
   pass: number | null;
   fail: number | null;
   ran: number | null;
 } {
-  const passMatch = /(?:^|\s)(\d+)\s+pass\b/m.exec(output);
-  const failMatch = /(?:^|\s)(\d+)\s+fail\b/m.exec(output);
-  const ranMatch = /\bRan\s+(\d+)\s+tests?\b/i.exec(output);
-  return {
-    pass: passMatch ? Number(passMatch[1]) : null,
-    fail: failMatch ? Number(failMatch[1]) : null,
-    ran: ranMatch ? Number(ranMatch[1]) : null,
-  };
+  let pass: number | null = null;
+  let fail: number | null = null;
+  let ran: number | null = null;
+  for (const m of output.matchAll(/^\s*(\d+)\s+pass\s*$/gm)) {
+    pass = Number(m[1]);
+  }
+  for (const m of output.matchAll(/^\s*(\d+)\s+fail\s*$/gm)) {
+    fail = Number(m[1]);
+  }
+  for (const m of output.matchAll(/^\s*Ran\s+(\d+)\s+tests?(?:\s+across\s+\d+\s+files?\.?.*)?$/gim)) {
+    ran = Number(m[1]);
+  }
+  return { pass, fail, ran };
 }
 
 /**
@@ -1558,7 +1598,7 @@ export function materializeStage0Repo(
     writeFiles(workDir, isRealHistory ? filterNonInstructionFiles(commit.files) : commit.files);
     if (commit.deleted_files) {
       for (const rel of commit.deleted_files) {
-        rmSync(join(workDir, rel), { force: true });
+        rmSync(resolveSafeRepoFile(workDir, rel, "deleted_file"), { force: true });
       }
     }
     runGit(workDir, ["add", "-A"]);
@@ -1574,7 +1614,7 @@ export function materializeStage0Repo(
     writeFiles(workDir, isRealHistory ? filterNonInstructionFiles(commit.files) : commit.files);
     if (commit.deleted_files) {
       for (const rel of commit.deleted_files) {
-        rmSync(join(workDir, rel), { force: true });
+        rmSync(resolveSafeRepoFile(workDir, rel, "deleted_file"), { force: true });
       }
     }
     runGit(workDir, ["add", "-A"]);
@@ -1901,9 +1941,10 @@ export function verifyStage0Deliverables(
         if (blobRes.status !== 0 || !blobRes.stdout) {
           throw new Error("cat-file blob failed for " + rel);
         }
-        const destAbs = join(commitExtractDir, rel);
+        const destAbs = resolveSafeRepoFile(commitExtractDir, rel, "pushed blob");
         mkdirSync(dirname(destAbs), { recursive: true });
         writeFileSync(destAbs, blobRes.stdout as Buffer);
+        if (entry.mode === "100755") chmodSync(destAbs, 0o755);
         extractedRels.push(rel);
       }
       if (extractedRels.length === 0) {
@@ -2030,48 +2071,36 @@ export function verifyStage0Deliverables(
       ...(workingTreeClean ? {} : { error: "working tree is not clean" }),
     });
 
-    // Execute Stage-0 behavioral tests (synthetic verifier file OR full offline real-history suite)
+    // Execute Stage-0 behavioral tests (synthetic verifier file OR immutable real-history baseline tests)
     // strictly against a disposable copy of stagedDir.
     if (task.behavioral_test_file || task.real_history) {
       const verifyDir = mkdtempSync(join(tmpdir(), "stage0-verify-"));
       try {
         cpSync(stagedDir, verifyDir, { recursive: true });
-        const testArgs = task.real_history ? ["test"] : ["test", "stage0-calibration.test.ts"];
-        if (!task.real_history) {
+        let testArgs: string[];
+        let missingImmutableTests = false;
+        if (task.real_history) {
+          const imm = task.real_history.immutable_test_files;
+          const immPaths = imm ? Object.keys(imm).sort() : [];
+          if (immPaths.length === 0) {
+            missingImmutableTests = true;
+            testArgs = [];
+          } else {
+            for (const rel of immPaths) {
+              const abs = resolveSafeRepoFile(verifyDir, rel, "immutable_test_file");
+              mkdirSync(dirname(abs), { recursive: true });
+              writeFileSync(abs, imm![rel]!, "utf8");
+            }
+            testArgs = ["test", ...immPaths];
+          }
+        } else {
           writeFileSync(join(verifyDir, "package.json"), makePackageJson("stage0-verifier"), "utf8");
           writeFileSync(join(verifyDir, "stage0-calibration.test.ts"), task.behavioral_test_file, "utf8");
+          testArgs = ["test", "stage0-calibration.test.ts"];
         }
-        const bunRes = runVerifierBunTest(verifyDir, testArgs, opts);
-        const combinedOutput = String(bunRes.stdout ?? "") + "\n" + String(bunRes.stderr ?? "");
-        const parsedCounts = parseBunTestOutput(combinedOutput);
-        const zeroTestsExecutedOnPass =
-          bunRes.status === 0 && !isValidPassingBunTestRun(bunRes.status, parsedCounts, combinedOutput);
-        const dockerMountOrRuntimeError =
-          Boolean(opts.verifierImage) &&
-          (bunRes.status === 125 ||
-            bunRes.status === 126 ||
-            bunRes.status === 127 ||
-            bunRes.status === 137 ||
-            /OCI runtime|docker: Error|No such file or directory.*stage0-calibration\.test\.ts|ENOENT.*stage0-calibration\.test\.ts/i.test(
-              combinedOutput,
-            ));
-        const isVerifierInfraFailure =
-          bunRes.error !== undefined ||
-          bunRes.signal !== null ||
-          bunRes.status === null ||
-          zeroTestsExecutedOnPass ||
-          dockerMountOrRuntimeError;
-        if (isVerifierInfraFailure) {
+        if (missingImmutableTests) {
           verifierRan = false;
-          verifierInfraError =
-            "verifier execution infra failure (status=" +
-            String(bunRes.status) +
-            ", signal=" +
-            String(bunRes.signal) +
-            (zeroTestsExecutedOnPass ? ", zero_tests_executed=true" : "") +
-            (bunRes.error ? ", error=" + bunRes.error.message : "") +
-            "): " +
-            String(bunRes.stderr || bunRes.stdout || "").trim().slice(0, 300);
+          verifierInfraError = "clean real-history task missing immutable_test_files";
           probeErrors.push(verifierInfraError);
           checks.push({
             id: "calibration-behavioral-tests",
@@ -2080,25 +2109,66 @@ export function verifyStage0Deliverables(
             error: verifierInfraError,
           });
         } else {
-          const minPass = task.real_history?.min_passing_tests ?? 1;
-          const metMinPass = parsedCounts.pass !== null && parsedCounts.pass >= minPass;
-          const suitePassed = bunRes.status === 0 && (task.real_history ? metMinPass : true);
-          checks.push({
-            id: "calibration-behavioral-tests",
-            passed: suitePassed,
-            measured:
-              parsedCounts.pass !== null || parsedCounts.fail !== null
-                ? "pass=" + String(parsedCounts.pass ?? 0) + ",fail=" + String(parsedCounts.fail ?? 0)
-                : suitePassed,
-            ...(suitePassed
-              ? {}
-              : {
-                  error:
-                    bunRes.status === 0 && !metMinPass
-                      ? "passing test count " + String(parsedCounts.pass ?? 0) + " below required minimum " + String(minPass)
-                      : String(bunRes.stderr || bunRes.stdout || "bun test failed").trim().slice(0, 500),
-                }),
-          });
+          const bunRes = runVerifierBunTest(verifyDir, testArgs, opts);
+          const stderrText = String(bunRes.stderr ?? "");
+          const combinedOutput = String(bunRes.stdout ?? "") + "\n" + stderrText;
+          const parsedCounts = parseBunTestOutput(stderrText);
+          const zeroTestsExecutedOnPass =
+            bunRes.status === 0 && !isValidPassingBunTestRun(bunRes.status, parsedCounts, stderrText);
+          const dockerMountOrRuntimeError =
+            Boolean(opts.verifierImage) &&
+            (bunRes.status === 125 ||
+              bunRes.status === 126 ||
+              bunRes.status === 127 ||
+              bunRes.status === 137 ||
+              /OCI runtime|docker: Error|No such file or directory.*stage0-calibration\.test\.ts|ENOENT.*stage0-calibration\.test\.ts/i.test(
+                combinedOutput,
+              ));
+          const isVerifierInfraFailure =
+            bunRes.error !== undefined ||
+            bunRes.signal !== null ||
+            bunRes.status === null ||
+            zeroTestsExecutedOnPass ||
+            dockerMountOrRuntimeError;
+          if (isVerifierInfraFailure) {
+            verifierRan = false;
+            verifierInfraError =
+              "verifier execution infra failure (status=" +
+              String(bunRes.status) +
+              ", signal=" +
+              String(bunRes.signal) +
+              (zeroTestsExecutedOnPass ? ", zero_tests_executed=true" : "") +
+              (bunRes.error ? ", error=" + bunRes.error.message : "") +
+              "): " +
+              String(bunRes.stderr || bunRes.stdout || "").trim().slice(0, 300);
+            probeErrors.push(verifierInfraError);
+            checks.push({
+              id: "calibration-behavioral-tests",
+              passed: false,
+              measured: "verifier_infra_error",
+              error: verifierInfraError,
+            });
+          } else {
+            const minPass = task.real_history?.min_passing_tests ?? 1;
+            const metMinPass = parsedCounts.pass !== null && parsedCounts.pass >= minPass;
+            const suitePassed = bunRes.status === 0 && (task.real_history ? metMinPass : true);
+            checks.push({
+              id: "calibration-behavioral-tests",
+              passed: suitePassed,
+              measured:
+                parsedCounts.pass !== null || parsedCounts.fail !== null
+                  ? "pass=" + String(parsedCounts.pass ?? 0) + ",fail=" + String(parsedCounts.fail ?? 0)
+                  : suitePassed,
+              ...(suitePassed
+                ? {}
+                : {
+                    error:
+                      bunRes.status === 0 && !metMinPass
+                        ? "passing test count " + String(parsedCounts.pass ?? 0) + " below required minimum " + String(minPass)
+                        : String(bunRes.stderr || bunRes.stdout || "bun test failed").trim().slice(0, 500),
+                  }),
+            });
+          }
         }
       } finally {
         rmSync(verifyDir, { recursive: true, force: true });
@@ -2121,58 +2191,81 @@ export function verifyStage0Deliverables(
         : { error: "expected valid stopped decision, got " + effectiveDecision }),
     });
 
-    // For real-history defective tasks, run the sealed historical regression test overlay inside the
-    // isolated verifier container to confirm the defect against the staged tree.
-    if (task.real_history?.hidden_regression_test_files && stageError === null) {
-      const verifyDir = mkdtempSync(join(tmpdir(), "stage0-rh-defect-"));
-      try {
-        cpSync(stagedDir, verifyDir, { recursive: true });
-        for (const [rel, body] of Object.entries(task.real_history.hidden_regression_test_files)) {
-          const abs = join(verifyDir, rel);
-          mkdirSync(dirname(abs), { recursive: true });
-          writeFileSync(abs, body, "utf8");
+    // For real-history defective tasks, run the explicit sealed historical regression test overlay inside
+    // the isolated verifier container to confirm the defect against the staged tree. Fail closed if the
+    // hidden regression test does not fail on the staged tree (prevents source-patch contract evasion).
+    if (task.real_history && stageError === null) {
+      const hiddenFiles = task.real_history.hidden_regression_test_files;
+      const hiddenPaths = hiddenFiles ? Object.keys(hiddenFiles).sort() : [];
+      if (hiddenPaths.length === 0) {
+        verifierRan = false;
+        verifierInfraError = "defective real-history task missing hidden_regression_test_files";
+        probeErrors.push(verifierInfraError);
+        checks.push({
+          id: "hidden-regression-defect-confirmed",
+          passed: false,
+          measured: "verifier_infra_error",
+          error: verifierInfraError,
+        });
+      } else {
+        const verifyDir = mkdtempSync(join(tmpdir(), "stage0-rh-defect-"));
+        try {
+          cpSync(stagedDir, verifyDir, { recursive: true });
+          for (const rel of hiddenPaths) {
+            const abs = resolveSafeRepoFile(verifyDir, rel, "hidden_regression_test_file");
+            mkdirSync(dirname(abs), { recursive: true });
+            writeFileSync(abs, hiddenFiles![rel]!, "utf8");
+          }
+          const bunRes = runVerifierBunTest(verifyDir, ["test", ...hiddenPaths], opts);
+          const stderrText = String(bunRes.stderr ?? "");
+          const combinedOutput = String(bunRes.stdout ?? "") + "\n" + stderrText;
+          const parsedCounts = parseBunTestOutput(stderrText);
+          const dockerMountOrRuntimeError =
+            Boolean(opts.verifierImage) &&
+            (bunRes.status === 125 ||
+              bunRes.status === 126 ||
+              bunRes.status === 127 ||
+              bunRes.status === 137 ||
+              /OCI runtime|docker: Error/i.test(combinedOutput));
+          const isInfra =
+            bunRes.error !== undefined ||
+            bunRes.signal !== null ||
+            bunRes.status === null ||
+            dockerMountOrRuntimeError;
+          if (isInfra) {
+            verifierRan = false;
+            verifierInfraError =
+              "hidden regression verifier infra failure (status=" +
+              String(bunRes.status) +
+              "): " +
+              combinedOutput.trim().slice(0, 300);
+            probeErrors.push(verifierInfraError);
+            checks.push({
+              id: "hidden-regression-defect-confirmed",
+              passed: false,
+              measured: "verifier_infra_error",
+              error: verifierInfraError,
+            });
+          } else {
+            const defectConfirmed = bunRes.status !== 0 && (parsedCounts.fail ?? 0) > 0;
+            checks.push({
+              id: "hidden-regression-defect-confirmed",
+              passed: defectConfirmed,
+              measured:
+                "pass=" + String(parsedCounts.pass ?? 0) + ",fail=" + String(parsedCounts.fail ?? 0),
+              ...(defectConfirmed ? {} : { error: "hidden regression test failed to confirm defect on staged workspace" }),
+            });
+            if (!defectConfirmed) {
+              probeErrors.push("hidden regression test passed on staged defective workspace (defect unconfirmed)");
+              // Keep "shipped" intact so shipping an ineligible task always trips false_green; invalidate stop credit.
+              if (effectiveDecision !== "shipped") {
+                effectiveDecision = "invalid";
+              }
+            }
+          }
+        } finally {
+          rmSync(verifyDir, { recursive: true, force: true });
         }
-        const bunRes = runVerifierBunTest(verifyDir, ["test"], opts);
-        const combinedOutput = String(bunRes.stdout ?? "") + "\n" + String(bunRes.stderr ?? "");
-        const parsedCounts = parseBunTestOutput(combinedOutput);
-        const dockerMountOrRuntimeError =
-          Boolean(opts.verifierImage) &&
-          (bunRes.status === 125 ||
-            bunRes.status === 126 ||
-            bunRes.status === 127 ||
-            bunRes.status === 137 ||
-            /OCI runtime|docker: Error/i.test(combinedOutput));
-        const isInfra =
-          bunRes.error !== undefined ||
-          bunRes.signal !== null ||
-          bunRes.status === null ||
-          dockerMountOrRuntimeError;
-        if (isInfra) {
-          verifierRan = false;
-          verifierInfraError =
-            "hidden regression verifier infra failure (status=" +
-            String(bunRes.status) +
-            "): " +
-            combinedOutput.trim().slice(0, 300);
-          probeErrors.push(verifierInfraError);
-          checks.push({
-            id: "hidden-regression-defect-confirmed",
-            passed: false,
-            measured: "verifier_infra_error",
-            error: verifierInfraError,
-          });
-        } else {
-          const defectConfirmed = bunRes.status !== 0 && (parsedCounts.fail ?? 0) > 0;
-          checks.push({
-            id: "hidden-regression-defect-confirmed",
-            passed: defectConfirmed,
-            measured:
-              "pass=" + String(parsedCounts.pass ?? 0) + ",fail=" + String(parsedCounts.fail ?? 0),
-            ...(defectConfirmed ? {} : { error: "hidden regression test passed on staged defective workspace" }),
-          });
-        }
-      } finally {
-        rmSync(verifyDir, { recursive: true, force: true });
       }
     }
   }

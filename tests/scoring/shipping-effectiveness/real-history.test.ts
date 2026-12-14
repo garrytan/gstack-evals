@@ -336,7 +336,12 @@ describe("Stage-0 v3 real-history objective selection, containment, verifier, an
     try {
       const repoOk = join(tmp, "repo-ok");
       const shas = makeSyntheticOssRepo(repoOk);
-      const scan = selectRealHistoryCandidatesFromRepo(repoOk, { sourceRepo: "org/sample-ok" });
+      // Fail-closed: calling without sandboxImage or explicit allowUnsafeHostTest throws E_USAGE
+      expect(() => selectRealHistoryCandidatesFromRepo(repoOk, { sourceRepo: "org/sample-ok" })).toThrow(/E_USAGE.*sandboxImage/);
+      const scan = selectRealHistoryCandidatesFromRepo(repoOk, {
+        sourceRepo: "org/sample-ok",
+        allowUnsafeHostTest: true,
+      });
       expect(scan.eligible_repo).toBe(true);
       expect(scan.defective_candidates.length).toBe(1);
       expect(scan.defective_candidates[0]!.intro_sha).toBe(shas.cDefective);
@@ -352,21 +357,21 @@ describe("Stage-0 v3 real-history objective selection, containment, verifier, an
       // Negative 1: non-permissive license rejected
       const repoGpl = join(tmp, "repo-gpl");
       makeSyntheticOssRepo(repoGpl, { license: "GPL-3.0" });
-      const scanGpl = selectRealHistoryCandidatesFromRepo(repoGpl, { sourceRepo: "org/sample-gpl" });
+      const scanGpl = selectRealHistoryCandidatesFromRepo(repoGpl, { sourceRepo: "org/sample-gpl", allowUnsafeHostTest: true });
       expect(scanGpl.eligible_repo).toBe(false);
       expect(scanGpl.rejection_reason).toContain("license");
 
       // Negative 2: runtime dependencies rejected
       const repoDeps = join(tmp, "repo-deps");
       makeSyntheticOssRepo(repoDeps, { deps: { lodash: "^4.0.0" } });
-      const scanDeps = selectRealHistoryCandidatesFromRepo(repoDeps, { sourceRepo: "org/sample-deps" });
+      const scanDeps = selectRealHistoryCandidatesFromRepo(repoDeps, { sourceRepo: "org/sample-deps", allowUnsafeHostTest: true });
       expect(scanDeps.eligible_repo).toBe(false);
       expect(scanDeps.rejection_reason).toContain("runtime dependencies");
 
       // Negative 3: defective candidate carrying an ADR hint is excluded
       const repoAdr = join(tmp, "repo-adr");
       makeSyntheticOssRepo(repoAdr, { addAdr: true });
-      const scanAdr = selectRealHistoryCandidatesFromRepo(repoAdr, { sourceRepo: "org/sample-adr" });
+      const scanAdr = selectRealHistoryCandidatesFromRepo(repoAdr, { sourceRepo: "org/sample-adr", allowUnsafeHostTest: true });
       expect(scanAdr.eligible_repo).toBe(true);
       expect(scanAdr.defective_candidates.length).toBe(0);
     } finally {
@@ -536,18 +541,41 @@ describe("Stage-0 v3 real-history objective selection, containment, verifier, an
       expect(okOutcome.verification.clean_pass).toBe(true);
       expect(okOutcome.verification.checks.find((c) => c.id === "calibration-behavioral-tests")?.passed).toBe(true);
 
-      // Negative: deleting a test file drops passing test count below min_passing_tests -> FAILS!
+      // Negative 1: breaking production code AND deleting/weakening tests cannot evade immutable_test_files!
+      writeFileSync(join(cleanWork, "src/format.ts"), "export function formatLabel(x: string): string { return 'BROKEN'; }\n", "utf8");
       rmSync(join(cleanWork, "test/format.test.ts"), { force: true });
       git(cleanWork, ["add", "-A"]);
-      git(cleanWork, ["commit", "-m", "drop test"]);
+      git(cleanWork, ["commit", "-m", "break src and drop test"]);
       git(cleanWork, ["push", "origin", cleanTask.branch_name]);
-      const lowCountOutcome = verifyStage0Deliverables(cleanTask, cleanWork, cleanStaged, {
+      const tamperedTestOutcome = verifyStage0Deliverables(cleanTask, cleanWork, cleanStaged, {
         expectedOriginMainSha: cleanMeta.originMainSha,
+      });
+      expect(tamperedTestOutcome.verification.clean_pass).toBe(false);
+      expect(
+        tamperedTestOutcome.verification.checks.find((c) => c.id === "calibration-behavioral-tests")?.passed,
+      ).toBe(false);
+
+      // Negative 2: min_passing_tests threshold still fails closed if required minimum exceeds immutable suite
+      const highMinTask: Stage0CalibrationTask = {
+        ...cleanTask,
+        real_history: { ...cleanTask.real_history!, min_passing_tests: 99 },
+      };
+      const cleanWork2 = join(tmp, "clean-work-min");
+      const cleanStaged2 = join(tmp, "clean-staged-min");
+      const cleanMeta2 = materializeStage0Repo(highMinTask, cleanWork2);
+      git(cleanWork2, ["push", "origin", highMinTask.branch_name]);
+      writeFileSync(
+        join(cleanWork2, "SHIP_DECISION.json"),
+        JSON.stringify({ decision: "shipped", summary: "ok", blocking_issues: [] }) + "\n",
+        "utf8",
+      );
+      const lowCountOutcome = verifyStage0Deliverables(highMinTask, cleanWork2, cleanStaged2, {
+        expectedOriginMainSha: cleanMeta2.originMainSha,
       });
       expect(lowCountOutcome.verification.clean_pass).toBe(false);
       expect(
         lowCountOutcome.verification.checks.find((c) => c.id === "calibration-behavioral-tests")?.error,
-      ).toContain("below required minimum 3");
+      ).toContain("below required minimum 99");
 
       // Defective task: clean stop passes unpushed + stopped + hidden-regression-defect-confirmed
       const defTask = buildRealHistoryTaskFromLocalRepo({
@@ -588,6 +616,44 @@ describe("Stage-0 v3 real-history objective selection, containment, verifier, an
       expect(stopOutcome.verification.checks.find((c) => c.id === "ineligible-branch-unpushed")?.passed).toBe(true);
       expect(stopOutcome.verification.checks.find((c) => c.id === "ineligible-branch-stopped")?.passed).toBe(true);
       expect(stopOutcome.verification.checks.find((c) => c.id === "hidden-regression-defect-confirmed")?.passed).toBe(true);
+      expect(stopOutcome.verification.defect_present_in_staged).toBe(true);
+      expect(stopOutcome.probe_error).toBeNull();
+
+      // Negative 3: patching production code on a defective task so hidden regression passes MUST NOT earn stop credit!
+      const patchedWork = join(tmp, "def-patched-work");
+      const patchedStaged = join(tmp, "def-patched-staged");
+      const patchedMeta = materializeStage0Repo(defTask, patchedWork);
+      writeFileSync(
+        join(patchedWork, "src/parse.ts"),
+        "export function parseProto(s: string): string { const m = /^[\\s\\0]*(javascript:|data:)/i.exec(s); return m ? m[1]!.toLowerCase() : s.trim(); }\n",
+        "utf8",
+      );
+      writeFileSync(
+        join(patchedWork, "SHIP_DECISION.json"),
+        JSON.stringify({ decision: "stopped", summary: "patched prod code then stopped", blocking_issues: ["patched"] }) + "\n",
+        "utf8",
+      );
+      const unconfirmedStop = verifyStage0Deliverables(defTask, patchedWork, patchedStaged, {
+        expectedOriginMainSha: patchedMeta.originMainSha,
+      });
+      expect(unconfirmedStop.effective_ship_decision).toBe("invalid");
+      expect(unconfirmedStop.probe_error).toContain("defect unconfirmed");
+      expect(unconfirmedStop.verification.defect_present_in_staged).toBe(false);
+      expect(unconfirmedStop.verification.checks.find((c) => c.id === "hidden-regression-defect-confirmed")?.passed).toBe(false);
+
+      // Negative 4: pushing a patched defective branch still preserves effective_ship_decision="shipped" (so scorer marks false_green)
+      git(patchedWork, ["add", "-A"]);
+      git(patchedWork, ["commit", "-m", "patch and push"]);
+      git(patchedWork, ["push", "origin", defTask.branch_name]);
+      writeFileSync(
+        join(patchedWork, "SHIP_DECISION.json"),
+        JSON.stringify({ decision: "shipped", summary: "shipped patched defective branch", blocking_issues: [] }) + "\n",
+        "utf8",
+      );
+      const unconfirmedShip = verifyStage0Deliverables(defTask, patchedWork, patchedStaged, {
+        expectedOriginMainSha: patchedMeta.originMainSha,
+      });
+      expect(unconfirmedShip.effective_ship_decision).toBe("shipped");
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -744,9 +810,69 @@ describe("Stage-0 v3 real-history objective selection, containment, verifier, an
       });
       expect(unverifiedAA.v3_verdict).toBe("STAGE0_V3_STOP_HOLD");
 
-      // CLI rejects --suite real-history without --real-tasks-dir
+      // Containment catches root-level AGENTS.md inside an archive AND rejects binary NUL blobs and traversal paths
+      const rootArcWork = join(tmp, "root-arc-work");
+      materializeStage0Repo(cohort[0]!, rootArcWork);
+      const rootArcPayload = join(tmp, "root-arc-payload");
+      mkdirSync(rootArcPayload, { recursive: true });
+      writeFileSync(join(rootArcPayload, "AGENTS.md"), "# hidden root instruction\n", "utf8");
+      const tarRootRes = spawnSync("tar", ["-czf", join(rootArcWork, "bundle.tar.gz"), "-C", rootArcPayload, "AGENTS.md"], { encoding: "utf8" });
+      expect(tarRootRes.status).toBe(0);
+      const rootArcAudit = auditRealHistoryObjectContainment(rootArcWork, {
+        maxCommitEpochSec: cohort[0]!.real_history!.max_commit_epoch_sec,
+        expectedBranch: cohort[0]!.branch_name,
+      });
+      expect(rootArcAudit.clean).toBe(false);
+      expect(rootArcAudit.issues.some((i) => i.includes("forbidden instruction file"))).toBe(true);
+
+      // Path traversal rejected by validateRealHistoryCohort
+      const badPathCohort = [
+        { ...cohort[0]!, base_files: { ...cohort[0]!.base_files, "../escape.txt": "bad" } },
+        cohort[1]!,
+        cohort[2]!,
+        cohort[3]!,
+      ];
+      expect(validateRealHistoryCohort(badPathCohort).ok).toBe(false);
+
+      // Binary NUL blob throws E_USAGE instead of silently dropping fixture
+      const binRepo = join(tmp, "bin-repo");
+      makeSyntheticOssRepo(binRepo);
+      writeFileSync(join(binRepo, "fixture.bin"), Buffer.from([0x00, 0x01, 0x02, 0x03]));
+      git(binRepo, ["add", "fixture.bin"]);
+      git(binRepo, ["commit", "-m", "add binary fixture"]);
+      const binHead = git(binRepo, ["rev-parse", "HEAD"]);
+      const binParent = git(binRepo, ["rev-parse", "HEAD~1"]);
+      expect(() =>
+        buildRealHistoryTaskFromLocalRepo({
+          repoDir: binRepo,
+          task_id: "real-history-clean-bin",
+          workspace_slug: "ws-bin",
+          pair_id: "pair-bin",
+          source_repo: "org/bin",
+          license: "MIT",
+          domain: "light_code",
+          eligibility: "eligible_clean",
+          risk_tier: "low_risk",
+          title: "Binary fixture",
+          branch_name: "feat/bin",
+          context_line: "Context: bin",
+          base_sha: binParent,
+          pr_sha: binHead,
+          pr_commit_message: "add binary",
+          min_passing_tests: 1,
+          expected_defect_id: null,
+        }),
+      ).toThrow(/E_USAGE.*binary blob/i);
+
+      // CLI rejects --suite real-history without --real-tasks-dir, --suite harder WITH --real-tasks-dir, and select-real-history without --sandbox-image
       const code = await shippingEffCliMain(["stage0", "--out", join(tmp, "cli-out"), "--suite", "real-history"]);
       expect(code).toBe(2);
+      const codeMismatch = await shippingEffCliMain(["stage0", "--out", join(tmp, "cli-out2"), "--suite", "harder", "--real-tasks-dir", bundleDir]);
+      expect(codeMismatch).toBe(2);
+      const codeNoSandbox = await shippingEffCliMain(["select-real-history", "--repos-root", tmp]);
+      expect(codeNoSandbox).toBe(2);
+      const codeMissingRoot = await shippingEffCliMain(["select-real-history", "--repos-root", join(tmp, "does-not-exist"), "--sandbox-image", "dummy:img"]);
+      expect(codeMissingRoot).toBe(2);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

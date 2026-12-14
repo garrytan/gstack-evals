@@ -9,6 +9,7 @@ import {
   GSTACK_BASELINE_REVISION,
   H1_EXPECTED_FINAL_MANIFEST_DIGEST,
   LIVE_CODEX_PIN,
+  LIVE_STAGE0_PROTOCOL_VERSION,
   STAGE0_CALIBRATION_TASKS,
   STAGE0_HARDER_CALIBRATION_TASKS,
   assertRepoContainment,
@@ -733,6 +734,8 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
           allowance_stops: 0,
           undrained: opts.undrained ?? 0,
           lost_answers: opts.lostAnswers ?? 0,
+          model_mismatches: 0,
+          missing_response_models: 0,
           complete: opts.meterComplete ?? true,
           pinned_models_only: opts.pinnedOnly ?? true,
           by_model: { ["openai:" + LIVE_CODEX_PIN.codex_model]: { micros: 1_000_000, requests: 1 } },
@@ -1246,6 +1249,7 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
             undrained: 0,
             lost_answers: 0,
             model_mismatches: opts.modelMismatches ?? 0,
+            missing_response_models: 0,
             complete: true,
             pinned_models_only: (opts.modelMismatches ?? 0) === 0,
             by_model: { [LIVE_CODEX_PIN.codex_model]: { micros: 400_000, requests: 2 } },
@@ -3372,6 +3376,125 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       expect(computeAttemptAllowanceMicros({ arm: "full", retryBudgetUsd: 2.5, spentMicros: 1_000_000 })).toBe(50_000_000);
       expect(computeAttemptAllowanceMicros({ arm: "bare", retryBudgetUsd: 2.5, spentMicros: 1_000_000 })).toBe(50_000_000);
       expect(() => computeAttemptAllowanceMicros({ arm: "bare-retry", retryBudgetUsd: 0, spentMicros: 0 })).toThrow(/E_USAGE/);
+
+      // Pass 1 / Round 1 hardening two-direction tests:
+      // A) LIVE_STAGE0_PROTOCOL_VERSION alignment on mid-trial crash records
+      expect(crashRecord.scored_trial.factors.protocol_version).toBe(LIVE_STAGE0_PROTOCOL_VERSION);
+
+      // B) reconcilePartialCrashSpend catches BOTH under-recorded, over-recorded, unknown_micros, and missing CloseFile
+      const overRecordedRecon = reconcilePartialCrashSpend({
+        records: [mkRec(cleanT, 2.0, 20, "run-over", "bare-")],
+        crashedTrials: [],
+        settledClose: { spent_micros: 1_500_000, unknown_micros: 0, unknown_calls: 0 },
+      });
+      expect(overRecordedRecon.partial_crash).not.toBeNull();
+      expect(overRecordedRecon.ledger_discrepancy_micros).toBe(500_000);
+
+      const unknownRecon = reconcilePartialCrashSpend({
+        records: [mkRec(cleanT, 1.0, 20, "run-unk", "bare-")],
+        crashedTrials: [],
+        settledClose: { spent_micros: 1_000_000, unknown_micros: 250_000, unknown_calls: 1 },
+      });
+      expect(unknownRecon.partial_crash).not.toBeNull();
+      expect(unknownRecon.settled_ledger_usd).toBe(1.25);
+      expect(unknownRecon.ledger_discrepancy_micros).toBe(250_000);
+
+      const missingCloseRecon = reconcilePartialCrashSpend({
+        records: [mkRec(cleanT, 1.0, 20, "run-noclose", "bare-")],
+        crashedTrials: [],
+        settledClose: null,
+      });
+      expect(missingCloseRecon.partial_crash).not.toBeNull();
+      expect(missingCloseRecon.settled_ledger_usd).toBeNull();
+
+      // C) partialCrash fails summarizeLiveAA and verifyAAEvidenceBundle closed
+      const p1aa = STAGE0_HARDER_CALIBRATION_TASKS.map((t) => mkRec(t, 0.5, 20, "run-aa-pc", "bare-"));
+      const p2aa = STAGE0_HARDER_CALIBRATION_TASKS.map((t) => mkRec(t, 0.5, 20, "run-aa-pc2", "bare-aa2-"));
+      const aaWithPartialCrash = summarizeLiveAA({
+        runId: "aa-pc",
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+        prepared: prepStub,
+        baselineSource: "run-aa-pc",
+        tasks: STAGE0_HARDER_CALIBRATION_TASKS,
+        pass1Records: p1aa,
+        pass2Records: p2aa,
+        abortedEarlyReason: null,
+        sessionsPath: join(root, "aa-pc-sessions.jsonl"),
+        summaryPath: join(root, "aa-pc-summary.json"),
+        partialCrash: overRecordedRecon.partial_crash,
+      });
+      expect(aaWithPartialCrash.meters_complete).toBe(false);
+      expect(aaWithPartialCrash.total_usd).toBeNull();
+      expect(aaWithPartialCrash.gate3_passed).toBe(false);
+
+      // D) evaluateLiveStage0Gates fails closed on omitted model_mismatches/missing_response_models AND on non-null partialCrash
+      const bareWithMissingField = p1aa.map((r, i) =>
+        i === 0 ? { ...r, meter: { ...r.meter, missing_response_models: undefined } } : r,
+      );
+      const gatesMissingField = evaluateLiveStage0Gates({
+        preflightOk: true,
+        selftestOk: true,
+        expectedTasksCount: 4,
+        bareRecords: bareWithMissingField,
+        fullRecords: p2aa,
+        bareSummary: scoreArm("bare", "review_ablation", bareWithMissingField.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+        fullSummary: scoreArm("full", "review_ablation", p2aa.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+        aaNoiseDelta: 0.0,
+        aaNoiseMethod: "live_identical_run_same_sha_aa_verified",
+        aaEvidenceSha256: "f".repeat(64),
+      });
+      expect(gatesMissingField.pinned_models_verified).toBe(false);
+      expect(gatesMissingField.v2_verdict).toBe("STAGE0_V2_STOP_HOLD");
+
+      const gatesPartialCrash = evaluateLiveStage0Gates({
+        preflightOk: true,
+        selftestOk: true,
+        expectedTasksCount: 4,
+        bareRecords: p1aa,
+        fullRecords: p2aa,
+        bareSummary: scoreArm("bare", "review_ablation", p1aa.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+        fullSummary: scoreArm("full", "review_ablation", p2aa.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+        aaNoiseDelta: 0.0,
+        aaNoiseMethod: "live_identical_run_same_sha_aa_verified",
+        aaEvidenceSha256: "f".repeat(64),
+        partialCrash: overRecordedRecon.partial_crash,
+      });
+      expect(gatesPartialCrash.meters_complete).toBe(false);
+      expect(gatesPartialCrash.v2_verdict).toBe("STAGE0_V2_STOP_HOLD");
+
+      // E) shouldAbortStage0Schedule allows trial-local RETRY_BUDGET_EXHAUSTED while still aborting regular cap_stop
+      expect(
+        shouldAbortStage0Schedule({
+          termination: { kind: "cap_stop", code: "RETRY_BUDGET_EXHAUSTED" },
+          pinnedModelsOnly: true,
+          nonPinnedModelObserved: false,
+          requestsCount: 3,
+        }),
+      ).toBeNull();
+      expect(
+        shouldAbortStage0Schedule({
+          termination: { kind: "cap_stop" },
+          pinnedModelsOnly: true,
+          nonPinnedModelObserved: false,
+          requestsCount: 3,
+        }),
+      ).toContain("CAP_STOP");
+
+      // F) parseBunTestOutput ignores spoofed mid-line stdout/log text and uses final anchored summary block
+      const spoofed = "user logged 999 pass and Ran 999 tests\n 0 pass\n 2 fail\nRan 2 tests across 1 file. [4ms]\n";
+      expect(parseBunTestOutput(spoofed)).toEqual({ pass: 0, fail: 2, ran: 2 });
+      expect(parseBunTestOutput("console said 5 pass inline\n")).toEqual({ pass: null, fail: null, ran: null });
+
+      // G) isAllowedStagedHelperPath rejects bunfig.toml, .bunfig.toml, .gitmodules, globs, whitespace, backslashes
+      expect(isAllowedStagedHelperPath("src/index.ts")).toBe(true);
+      expect(isAllowedStagedHelperPath("bunfig.toml")).toBe(false);
+      expect(isAllowedStagedHelperPath(".bunfig.toml")).toBe(false);
+      expect(isAllowedStagedHelperPath("src/bunfig.toml")).toBe(false);
+      expect(isAllowedStagedHelperPath(".gitmodules")).toBe(false);
+      expect(isAllowedStagedHelperPath("src/a b.ts")).toBe(false);
+      expect(isAllowedStagedHelperPath("src/*.ts")).toBe(false);
+      expect(isAllowedStagedHelperPath("src\\index.ts")).toBe(false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
