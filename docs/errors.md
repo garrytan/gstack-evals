@@ -651,6 +651,10 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_REGRADE_CACHED_ARM](#e_regrade_cached_arm) | 2 | U20 |
 | [E_REGRADE_GRADER_LOCK](#e_regrade_grader_lock) | 2 | U20 |
 | [E_REGRADE_MISMATCH](#e_regrade_mismatch) | 2 | U20 |
+| [E_SANDBOX_VIOLATION](#e_sandbox_violation) | 2 | U20 |
+| [E_COHORT_SCHEMA](#e_cohort_schema) | 2 | U20 |
+| [E_PREFLIGHT_FAILED](#e_preflight_failed) | 2 | U20 |
+| [E_SECRET_LEAK](#e_secret_leak) | 2 | U20 |
 
 ## Exit 1: the edit lost something (FAIL)
 
@@ -5191,6 +5195,38 @@ compare regrade ran the loop's frozen command grader offline under env -i, and e
 Fix: Inspect the regrade output directory's grader.log, sessions.jsonl and scores.jsonl against the restored archive copy, and verify the original --suite file is present on disk at its recorded path (suites are never archived in plaintext to preserve sealed-suite custody).
 
 Exit 2. Side effects: None on the loop: restored files and regraded outputs stay inside the caller's --out directory, and no model calls or ledger spend occurred. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_SANDBOX_VIOLATION
+
+A compiler-3x5 pre-run or custody safety check detected an unsafe repository, archive path, symlink, or containment violation before running host git or sealing artifacts.
+
+Fix: Inspect the reported .git config/hook, tar archive entry, path traversal, or symlink problem, repair the input checkout or bundle, and rerun.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_COHORT_SCHEMA
+
+A compiler-3x5 cohort bundle, candidate manifest, or frozen prompt tarball failed schema, digest, or commit-alignment validation.
+
+Fix: Verify the cohort JSON, candidate manifest, prompt tarball SHA-256 digests, and prepared repository HEAD commits, then rerun.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_PREFLIGHT_FAILED
+
+The compiler-3x5 three-provider metered preflight failed readiness checks, or --skip-preflight was passed without a valid READY preflight.json in the run directory.
+
+Fix: Inspect preflight.json errors (API keys, model response_model match, OpenRouter ZDR routing, or unsettled ledger reservations) and run compiler-3x5 preflight cleanly before stage0.
+
+Exit 2. Side effects: At most one token-capped probe per subject provider (zero spend when --skip-preflight fails validation). Retry safe: yes. Resumable: yes. Owner: U20.
+
+### E_SECRET_LEAK
+
+The compiler-3x5 custody bundler detected a credential or secret pattern while scanning files to seal into SHA256SUMS.
+
+Fix: Remove or scrub the flagged file before sealing; never commit or archive raw provider keys or tokens.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
 
 ## Exit 3: calibration failed (INCOMPLETE)
 

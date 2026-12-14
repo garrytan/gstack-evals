@@ -104,8 +104,8 @@ export interface Sandbox {
   /** The HOME every child gets, given the trial's evaluator-side directory. */
   homePath(dir: string): string;
   step(role: "setup" | "check", command: string, task: string, opts: StepOptions): StepResult;
-  /** ram puts the agent's HOME and /tmp on tmpfs of that size, owned by the runner's uid and gid like the container's user, HOME seeded with the image's own copy; unset, both stay on the container's disk layer. */
-  agent(task: string, opts: { work: string; env: Record<string, string>; network?: string | null; root?: boolean; mounts?: readonly ReadOnlyMount[]; ram?: { size: string }; resources?: ResourceEnvelope }): AgentSession;
+  /** ram puts the agent's HOME and /tmp on tmpfs of that size, owned by the runner's uid and gid like the container's user, HOME seeded with the image's own copy; unset, both stay on the container's disk layer. readOnlyWork mounts the work dir read-only (:ro in docker, --ro-bind in bwrap). */
+  agent(task: string, opts: { work: string; env: Record<string, string>; network?: string | null; root?: boolean; readOnlyWork?: boolean; mounts?: readonly ReadOnlyMount[]; ram?: { size: string }; resources?: ResourceEnvelope }): AgentSession;
 }
 
 /** A host file or directory the agent sees read-only at path. */
@@ -325,7 +325,8 @@ export function dockerSandbox(opts: { trialImage: string; armImage?: string; doc
       const owner = ",uid=" + (process.getuid?.() ?? 1000) + ",gid=" + (process.getgid?.() ?? 1000);
       const ram = o.ram ? ["--tmpfs", "/tmp:rw,exec,mode=1777,size=" + o.ram.size + owner, "--tmpfs", "/home/agent:rw,exec,mode=1777,size=" + o.ram.size + owner] : [];
       const resFlags = dockerResourceFlags(o.resources ?? defaultResources);
-      const start = dockerStep(docker, ["-d", "--network", o.network ?? "none", "--user", uid(), ...HARDENING, ...resFlags, ...ram, "-v", o.work + ":" + path, ...ro, "-w", path], ["--entrypoint", "sleep", image, "infinity"], name, o.env, 120_000);
+      const workMount = o.work + ":" + path + (o.readOnlyWork ? ":ro" : "");
+      const start = dockerStep(docker, ["-d", "--network", o.network ?? "none", "--user", uid(), ...HARDENING, ...resFlags, ...ram, "-v", workMount, ...ro, "-w", path], ["--entrypoint", "sleep", image, "infinity"], name, o.env, 120_000);
       if (start.exitCode !== 0) throw new IsolationError("could not start the agent container: " + start.stderr.trim().split("\n").slice(-1)[0]);
       if (o.ram) {
         const seed = 'set -o pipefail; d=$1 img=$2 n=$3; shift 3; "$d" run --rm --network none "$@" --entrypoint tar "$img" -C /home/agent -cf - . | "$d" exec -i "$n" tar -C /home/agent -xf -';
@@ -358,16 +359,16 @@ export function dockerSandbox(opts: { trialImage: string; armImage?: string; doc
 }
 
 /** The bubblewrap command that runs one agent step: system directories read-only, the trial's own HOME, the work dir and nothing else. */
-export function bwrapArgs(work: string, home: string, command: string): string[] {
-  return bwrapArgv(work, home, ["sh", "-c", command]);
+export function bwrapArgs(work: string, home: string, command: string, readOnlyWork = false): string[] {
+  return bwrapArgv(work, home, ["sh", "-c", command], readOnlyWork);
 }
 
 /** The bubblewrap command for one agent process given as an argv. */
-export function bwrapArgv(work: string, home: string, argv: readonly string[]): string[] {
+export function bwrapArgv(work: string, home: string, argv: readonly string[], readOnlyWork = false): string[] {
   return [
     "--die-with-parent", "--unshare-all", "--share-net", "--new-session",
     "--ro-bind", "/usr", "/usr", "--ro-bind", "/etc", "/etc", "--symlink", "usr/bin", "/bin", "--symlink", "usr/sbin", "/sbin", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
-    "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind", home, home, "--bind", work, work, "--chdir", work, ...argv,
+    "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind", home, home, readOnlyWork ? "--ro-bind" : "--bind", work, work, "--chdir", work, ...argv,
   ];
 }
 
@@ -401,8 +402,8 @@ export function processSandbox(opts: { bwrap?: string } = {}): Sandbox {
       if (!home) throw new IsolationError("the agent's env has no HOME to bind into its bubblewrap session");
       if (o.root || o.mounts?.length) throw new IsolationError("a session with a work root or read-only mounts runs under --isolation docker");
       return {
-        exec: (command, timeoutMs, input) => result(spawnSync(bwrap, bwrapArgs(o.work, home, command), { env: o.env, timeout: timeoutMs, encoding: "utf8", maxBuffer: STEP_BUFFER, input })),
-        spawn: (argv, env = {}) => spawn(bwrap, bwrapArgv(o.work, home, argv), { env: { ...o.env, ...env }, stdio: ["pipe", "pipe", "pipe"] }),
+        exec: (command, timeoutMs, input) => result(spawnSync(bwrap, bwrapArgs(o.work, home, command, o.readOnlyWork === true), { env: o.env, timeout: timeoutMs, encoding: "utf8", maxBuffer: STEP_BUFFER, input })),
+        spawn: (argv, env = {}) => spawn(bwrap, bwrapArgv(o.work, home, argv, o.readOnlyWork === true), { env: { ...o.env, ...env }, stdio: ["pipe", "pipe", "pipe"] }),
         stop: () => {},
       };
     },

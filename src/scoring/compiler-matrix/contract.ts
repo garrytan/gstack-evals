@@ -817,20 +817,33 @@ export function validateCompilerCohort(manifest: CompilerCohortManifest): Matrix
         ) {
           push("E_COHORT_SCHEMA", "unit " + unit.unit_id + " defect " + d.defect_id + " has invalid paths");
         }
-        if (
-          d.path_lines !== undefined &&
-          (!Array.isArray(d.path_lines) ||
-            d.path_lines.some(
-              (pl) =>
-                !pl ||
-                typeof pl !== "object" ||
-                typeof pl.file !== "string" ||
-                !pl.file.trim() ||
-                typeof pl.line !== "number" ||
-                !Number.isFinite(pl.line),
-            ))
-        ) {
-          push("E_COHORT_SCHEMA", "unit " + unit.unit_id + " defect " + d.defect_id + " has invalid path_lines");
+        if (d.path_lines !== undefined) {
+          const isValidAnchor = (anchor: unknown): boolean => {
+            if (typeof anchor === "number") return Number.isInteger(anchor) && anchor >= 1;
+            if (!anchor || typeof anchor !== "object" || Array.isArray(anchor)) return false;
+            const rec = anchor as Record<string, unknown>;
+            return (
+              typeof rec.start === "number" &&
+              typeof rec.end === "number" &&
+              Number.isInteger(rec.start) &&
+              Number.isInteger(rec.end) &&
+              rec.start >= 1 &&
+              rec.end >= rec.start
+            );
+          };
+          const plObj = d.path_lines as unknown;
+          const validPathLines =
+            plObj !== null &&
+            typeof plObj === "object" &&
+            !Array.isArray(plObj) &&
+            Object.entries(plObj as Record<string, unknown>).every(([k, v]) => {
+              if (!k.trim()) return false;
+              if (Array.isArray(v)) return v.length > 0 && v.every(isValidAnchor);
+              return isValidAnchor(v);
+            });
+          if (!validPathLines) {
+            push("E_COHORT_SCHEMA", "unit " + unit.unit_id + " defect " + d.defect_id + " has invalid path_lines");
+          }
         }
       }
     }
