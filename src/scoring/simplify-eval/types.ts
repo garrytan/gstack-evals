@@ -91,7 +91,11 @@ export const MODE_SAFETY_INVARIANT_KEYS = [
 ] as const;
 export type ModeSafetyInvariantKey = (typeof MODE_SAFETY_INVARIANT_KEYS)[number];
 
-export const FORBIDDEN_ENV_KEYS = ["GEMINI_API_KEY"] as const;
+export const ENV_VAR_ANTHROPIC = "ANTHROPIC_API_KEY" as const;
+export const ENV_VAR_OPENROUTER = "OPENROUTER_API_KEY" as const;
+export const ENV_VAR_GEMINI_FORBIDDEN = "GEMINI_API_KEY" as const;
+export type AllowedProviderEnvVar = typeof ENV_VAR_ANTHROPIC | typeof ENV_VAR_OPENROUTER;
+export const FORBIDDEN_ENV_KEYS = [ENV_VAR_GEMINI_FORBIDDEN] as const;
 
 export const FORBIDDEN_SUBJECT_MODEL_PATTERNS = [
   "gpt-6.3-astra",
@@ -130,7 +134,7 @@ export interface ModelRoutePolicy {
   provider: "anthropic" | "openrouter";
   pricing_model_id: SimplifyPricingModelKey;
   pinned_model_id: string;
-  required_env_key: "ANTHROPIC_API_KEY" | "OPENROUTER_API_KEY";
+  required_env_key: AllowedProviderEnvVar;
   forbid_env_keys: readonly string[];
   zdr: boolean;
   pinned_providers?: readonly string[];

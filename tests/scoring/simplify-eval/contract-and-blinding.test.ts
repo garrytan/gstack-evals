@@ -8,6 +8,7 @@ import {
   computeCandidateRevisionSha256,
   computeCohortSha256,
   computeContractSha256,
+  ENV_VAR_GEMINI_FORBIDDEN,
   FRONTIER_MODEL_ROUTES,
   PAIRED_CONDITIONS,
   PRIOR_OPENED_HELDOUT_SHA256,
@@ -157,7 +158,7 @@ describe("frontier model route policy and cohort manifest validation", () => {
 
     const geminiKey = validateModelRoute("neon-zdr", "google/gemini-4-neon-20261118", {
       ...FRONTIER_MODEL_ROUTES["neon-zdr"],
-      required_env_key: "GEMINI_API_KEY",
+      required_env_key: ENV_VAR_GEMINI_FORBIDDEN,
       forbid_env_keys: [],
     });
     expect(geminiKey.ok).toBe(false);

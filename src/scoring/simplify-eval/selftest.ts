@@ -30,6 +30,7 @@ import {
   verifyWorkspaceRunnerIntegrity,
 } from "./scorer.ts";
 import {
+  ENV_VAR_GEMINI_FORBIDDEN,
   PAIRED_CONDITIONS,
   PRIOR_OPENED_HELDOUT_SHA256,
   SIMPLIFY_SCHEMA_VERSION,
@@ -920,7 +921,7 @@ export function runSimplifyEvalSelftest(): SimplifySelftestReport {
   {
     const badGeminiRoute = validateModelRoute("neon-zdr", "google/gemini-4-neon-20261118", {
       ...FRONTIER_MODEL_ROUTES["neon-zdr"],
-      required_env_key: "GEMINI_API_KEY",
+      required_env_key: ENV_VAR_GEMINI_FORBIDDEN,
       zdr: false,
     });
     const silentAstraRoute = validateModelRoute(

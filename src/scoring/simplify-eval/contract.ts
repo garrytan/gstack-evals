@@ -3,6 +3,9 @@
 
 import { createHash } from "node:crypto";
 import {
+  ENV_VAR_ANTHROPIC,
+  ENV_VAR_GEMINI_FORBIDDEN,
+  ENV_VAR_OPENROUTER,
   EXCLUDED_PRIOR_SUITE_SHA256S,
   FORBIDDEN_ENV_KEYS,
   FORBIDDEN_SUBJECT_MODEL_PATTERNS,
@@ -63,7 +66,7 @@ export const FRONTIER_MODEL_ROUTES: Readonly<Record<SimplifyModelSlot, ModelRout
     provider: "anthropic",
     pricing_model_id: "anthropic:claude-opus-5-5",
     pinned_model_id: "claude-opus-5-5",
-    required_env_key: "ANTHROPIC_API_KEY",
+    required_env_key: ENV_VAR_ANTHROPIC,
     forbid_env_keys: [...FORBIDDEN_ENV_KEYS],
     zdr: false,
   },
@@ -71,7 +74,7 @@ export const FRONTIER_MODEL_ROUTES: Readonly<Record<SimplifyModelSlot, ModelRout
     provider: "openrouter",
     pricing_model_id: "openrouter:google/gemini-4-neon-20261118",
     pinned_model_id: PINNED_NEON_ZDR_MODEL_ID,
-    required_env_key: "OPENROUTER_API_KEY",
+    required_env_key: ENV_VAR_OPENROUTER,
     forbid_env_keys: [...FORBIDDEN_ENV_KEYS],
     zdr: true,
     pinned_providers: ["google-vertex/global"],
@@ -81,7 +84,7 @@ export const FRONTIER_MODEL_ROUTES: Readonly<Record<SimplifyModelSlot, ModelRout
     provider: "openrouter",
     pricing_model_id: "openrouter:particle-ai/particle-1",
     pinned_model_id: "particle-ai/particle-1",
-    required_env_key: "OPENROUTER_API_KEY",
+    required_env_key: ENV_VAR_OPENROUTER,
     forbid_env_keys: [...FORBIDDEN_ENV_KEYS],
     zdr: false,
     pinned_providers: ["particle-ai"],
@@ -646,7 +649,11 @@ export function validateModelRoute(
     });
   }
   const rawEnvKey = (route as Record<string, unknown>).required_env_key;
-  if (rawEnvKey === "GEMINI_API_KEY" || !Array.isArray(r.forbid_env_keys) || !r.forbid_env_keys.includes("GEMINI_API_KEY")) {
+  if (
+    rawEnvKey === ENV_VAR_GEMINI_FORBIDDEN ||
+    !Array.isArray(r.forbid_env_keys) ||
+    !r.forbid_env_keys.includes(ENV_VAR_GEMINI_FORBIDDEN)
+  ) {
     issues.push({
       code: "GEMINI_API_KEY_FORBIDDEN",
       field: "route_policy.forbid_env_keys",
