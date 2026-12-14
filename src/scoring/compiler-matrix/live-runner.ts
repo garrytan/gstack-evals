@@ -9,8 +9,11 @@ import { createHash, randomBytes } from "node:crypto";
 import {
   appendFileSync,
   chmodSync,
+  closeSync,
   cpSync,
   existsSync,
+  openSync,
+  readSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -197,6 +200,8 @@ export interface MeterReconciliation {
   missing_response_models: number;
   model_mismatches: number;
   alias_normalized_calls: number;
+  cap_stops?: number;
+  allowance_stops?: number;
   spent_micros: number;
   unknown_micros: number;
   active_reserved_micros: number;
@@ -216,6 +221,7 @@ export interface ProxyReconciliationReport {
   ledger_settled_micros: number;
   ledger_unknown_micros: number;
   ledger_active_reserved_micros: number;
+  ledger_verified: boolean;
   reconciliation_diff_usd: number;
   model_mismatches: number;
   missing_response_models: number;
@@ -448,8 +454,19 @@ export function inspectDotGitSafety(repoDir: string): DotGitSafetyResult {
   if (existsSync(join(dotGit, "worktrees"))) {
     problems.push(".git/worktrees is forbidden");
   }
+  if (existsSync(join(dotGit, "modules"))) {
+    problems.push(".git/modules is forbidden");
+  }
   if (existsSync(join(dotGit, "objects", "info", "alternates"))) {
     problems.push(".git/objects/info/alternates is forbidden");
+  }
+  const infoAttrs = join(dotGit, "info", "attributes");
+  const iaStat = lstatSync(infoAttrs, { throwIfNoEntry: false });
+  if (iaStat && iaStat.isFile()) {
+    const attrText = readFileSync(infoAttrs, "utf8");
+    if (/\b(?:filter|diff|merge)\s*=/i.test(attrText)) {
+      problems.push("unsafe driver directive in .git/info/attributes");
+    }
   }
   const walk = (dir: string, depth: number): void => {
     if (depth > 20) {
@@ -475,27 +492,64 @@ export function inspectDotGitSafety(repoDir: string): DotGitSafetyResult {
     problems.push(".git/config missing or non-regular file");
   } else {
     const rawCfg = readFileSync(configPath, "utf8");
+    const stripConfigComment = (s: string): string => {
+      let inQuotes = false;
+      let esc = false;
+      for (let i = 0; i < s.length; i++) {
+        const ch = s[i]!;
+        if (esc) { esc = false; continue; }
+        if (ch === "\\") { esc = true; continue; }
+        if (ch === '"') { inQuotes = !inQuotes; continue; }
+        if (!inQuotes && (ch === "#" || ch === ";")) return s.slice(0, i);
+      }
+      return s;
+    };
+    const checkSectionAndKey = (sec: string, k: string) => {
+      const fullKey = sec ? sec + "." + k : k;
+      if (UNSAFE_GIT_CONFIG_KEY_RE.test(fullKey)) {
+        problems.push("unsafe .git/config key: " + fullKey);
+      }
+    };
     let currentSection = "";
     for (const rawLine of rawCfg.split(/\r?\n/)) {
-      const line = rawLine.trim();
-      if (!line || line.startsWith("#") || line.startsWith(";")) continue;
-      const secMatch = /^\[([^\]]+)\]$/.exec(line);
-      if (secMatch) {
-        const inner = secMatch[1]!.trim();
-        const subMatch = /^([A-Za-z0-9-]+)\s+"([^"]*)"$/.exec(inner);
-        currentSection = subMatch ? subMatch[1]!.toLowerCase() + "." + subMatch[2]!.toLowerCase() : inner.toLowerCase();
-        if (/^include(?:if)?(?:\.|$)/i.test(currentSection)) {
-          problems.push("unsafe .git/config include section: [" + inner + "]");
+      const line = stripConfigComment(rawLine).trim();
+      if (!line) continue;
+      if (line.startsWith("[")) {
+        // Parse header strictly (rejecting trailing inline key=val, unclosed [, or malformed brackets).
+        const headerMatch = /^\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\](.*)$/.exec(line);
+        if (!headerMatch) {
+          problems.push("malformed .git/config section header: " + line.slice(0, 80));
+          continue;
         }
+        const secName = headerMatch[1]!.toLowerCase();
+        const subName = headerMatch[2] !== undefined ? headerMatch[2]!.toLowerCase() : "";
+        const rest = headerMatch[3]!.trim();
+        currentSection = subName ? secName + "." + subName : secName;
+        if (/^(?:include|includeif|filter|credential|alias|difftool|mergetool)(?:\.|$)/i.test(currentSection)) {
+          problems.push("unsafe .git/config section: [" + currentSection + "]");
+        }
+        if (rest) {
+          const eq = rest.indexOf("=");
+          if (eq <= 0) {
+            problems.push("malformed inline .git/config directive: " + line.slice(0, 80));
+          } else {
+            checkSectionAndKey(currentSection, rest.slice(0, eq).trim().toLowerCase());
+          }
+        }
+        continue;
+      }
+      if (line.includes("[") && !line.includes("=")) {
+        problems.push("unexpected bracket in .git/config: " + line.slice(0, 80));
         continue;
       }
       const eq = line.indexOf("=");
       if (eq > 0) {
         const key = line.slice(0, eq).trim().toLowerCase();
-        const fullKey = currentSection ? currentSection + "." + key : key;
-        if (UNSAFE_GIT_CONFIG_KEY_RE.test(fullKey)) {
-          problems.push("unsafe .git/config key: " + fullKey);
-        }
+        checkSectionAndKey(currentSection, key);
+      } else if (/^[A-Za-z0-9.-]+$/.test(line)) {
+        checkSectionAndKey(currentSection, line.toLowerCase());
+      } else {
+        problems.push("unparsed .git/config line: " + line.slice(0, 80));
       }
     }
   }
@@ -527,7 +581,12 @@ export function runSafeHostGit(repoDir: string, args: readonly string[], timeout
       "-c", "core.fsmonitor=false",
       "-c", "core.hooksPath=/dev/null",
       "-c", "core.sshCommand=/bin/false",
+      "-c", "core.attributesFile=/dev/null",
+      "-c", "core.excludesFile=/dev/null",
       "-c", "diff.external=",
+      "-c", "filter.lfs.clean=",
+      "-c", "filter.lfs.smudge=",
+      "-c", "filter.lfs.process=",
       "-C", resolve(repoDir),
       ...args,
     ],
@@ -572,6 +631,8 @@ export function computeWorktreeFsDigest(repoDir: string): string {
       } else if (st.isFile()) {
         const fh = createHash("sha256").update(readFileSync(full)).digest("hex");
         hash.update("F\0" + rel + "\0" + (st.mode & 0o777).toString(8) + "\0" + fh + "\n");
+      } else {
+        hash.update("O\0" + rel + "\0" + String(st.mode) + "\n");
       }
     }
   };
@@ -579,33 +640,98 @@ export function computeWorktreeFsDigest(repoDir: string): string {
   return hash.digest("hex");
 }
 
-/** Post-session worktree immutability audit (must run strictly AFTER agentSession.stop()). */
+/** Pure-FS deterministic SHA-256 over .git/ (excluding index stat cache) so post-session audits never execute host git. */
+export function computeDotGitFsDigest(repoDir: string): string {
+  const dotGit = join(resolve(repoDir), ".git");
+  const hash = createHash("sha256");
+  const walk = (cur: string): void => {
+    const entries = readdirSync(cur, { withFileTypes: true }).sort((a, b) =>
+      a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
+    );
+    for (const entry of entries) {
+      const full = join(cur, entry.name);
+      const rel = relative(dotGit, full).replace(/\\/g, "/");
+      if (rel === "index") continue;
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) {
+        hash.update("L\0" + rel + "\0" + readlinkSync(full) + "\n");
+      } else if (st.isDirectory()) {
+        hash.update("D\0" + rel + "\n");
+        walk(full);
+      } else if (st.isFile()) {
+        const fh = createHash("sha256").update(readFileSync(full)).digest("hex");
+        hash.update("F\0" + rel + "\0" + (st.mode & 0o777).toString(8) + "\0" + fh + "\n");
+      } else {
+        hash.update("O\0" + rel + "\0" + String(st.mode) + "\n");
+      }
+    }
+  };
+  walk(dotGit);
+  return hash.digest("hex");
+}
+
+/** Pure-FS read of .git/HEAD resolved to a 40-hex commit SHA without running host git. */
+function readHeadShaPureFs(repoDir: string): string | null {
+  const dotGit = join(resolve(repoDir), ".git");
+  const headPath = join(dotGit, "HEAD");
+  const hst = lstatSync(headPath, { throwIfNoEntry: false });
+  if (!hst || !hst.isFile() || hst.isSymbolicLink()) return null;
+  const raw = readFileSync(headPath, "utf8").trim();
+  if (/^[0-9a-f]{40}$/i.test(raw)) return raw.toLowerCase();
+  if (raw.startsWith("ref:")) {
+    const ref = raw.slice(4).trim();
+    if (ref.includes("..") || ref.startsWith("/")) return null;
+    const refFile = join(dotGit, ref);
+    const rst = lstatSync(refFile, { throwIfNoEntry: false });
+    if (rst && rst.isFile() && !rst.isSymbolicLink()) {
+      const sha = readFileSync(refFile, "utf8").trim();
+      return /^[0-9a-f]{40}$/i.test(sha) ? sha.toLowerCase() : null;
+    }
+    const packed = join(dotGit, "packed-refs");
+    const pst = lstatSync(packed, { throwIfNoEntry: false });
+    if (pst && pst.isFile() && !pst.isSymbolicLink()) {
+      for (const l of readFileSync(packed, "utf8").split(/\r?\n/)) {
+        if (!l || l.startsWith("#") || l.startsWith("^")) continue;
+        const parts = l.trim().split(/\s+/);
+        if (parts.length >= 2 && parts[1] === ref && /^[0-9a-f]{40}$/i.test(parts[0]!)) {
+          return parts[0]!.toLowerCase();
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/** Post-session worktree & .git immutability audit (strictly pure-FS, ZERO host git execution on untrusted container output). */
 export function auditPostSessionWorktree(
   workCopy: string,
   preDigest: string,
   preHeadSha: string,
+  preDotGitDigest?: string,
 ): { read_only_clean: boolean; problems: string[] } {
   const problems: string[] = [];
-  const safety = inspectDotGitSafety(workCopy);
-  if (!safety.ok) {
-    problems.push(...safety.problems.map((p) => "dot_git_unsafe: " + p));
-    return { read_only_clean: false, problems };
-  }
-  const postDigest = computeWorktreeFsDigest(workCopy);
-  if (postDigest !== preDigest) {
-    problems.push("worktree filesystem digest changed (" + preDigest.slice(0, 12) + " -> " + postDigest.slice(0, 12) + ")");
-  }
   try {
-    const postHead = runSafeHostGit(workCopy, ["rev-parse", "HEAD"]);
-    if (postHead !== preHeadSha) {
-      problems.push("git HEAD mutated (" + preHeadSha + " -> " + postHead + ")");
+    const safety = inspectDotGitSafety(workCopy);
+    if (!safety.ok) {
+      problems.push(...safety.problems.map((p) => "dot_git_unsafe: " + p));
+      return { read_only_clean: false, problems };
     }
-    const statusOut = runSafeHostGit(workCopy, ["status", "--porcelain"]);
-    if (statusOut.length > 0) {
-      problems.push("git status dirty: " + statusOut.slice(0, 200));
+    const postDigest = computeWorktreeFsDigest(workCopy);
+    if (postDigest !== preDigest) {
+      problems.push("worktree filesystem digest changed (" + preDigest.slice(0, 12) + " -> " + postDigest.slice(0, 12) + ")");
+    }
+    if (preDotGitDigest !== undefined) {
+      const postDotGit = computeDotGitFsDigest(workCopy);
+      if (postDotGit !== preDotGitDigest) {
+        problems.push(".git filesystem digest changed (" + preDotGitDigest.slice(0, 12) + " -> " + postDotGit.slice(0, 12) + ")");
+      }
+    }
+    const postHead = readHeadShaPureFs(workCopy);
+    if (!postHead || postHead !== preHeadSha.toLowerCase()) {
+      problems.push("git HEAD mutated (" + preHeadSha + " -> " + String(postHead) + ")");
     }
   } catch (err) {
-    problems.push("post-session host git check failed: " + String(err));
+    problems.push("post-session pure-FS audit failed: " + String(err));
   }
   return { read_only_clean: problems.length === 0, problems };
 }
@@ -736,60 +862,60 @@ export function reconcileExactlyOnceExposure(
  * Properly ignores braces inside JSON string literals and escapes, and scans both fenced blocks and raw prose.
  */
 export function extractLastJsonObject(raw: string): { json: string; parsed: Record<string, unknown> } | null {
-  const candidates: Array<{ json: string; parsed: Record<string, unknown> }> = [];
+  const candidates: Array<{ endOffset: number; json: string; parsed: Record<string, unknown> }> = [];
 
-  const scanBalancedObjects = (text: string) => {
-    const starts: number[] = [];
+  const tryExtractFromBrace = (text: string, start: number, baseOffset: number): number => {
     let depth = 0;
     let inString = false;
     let escaped = false;
-    for (let i = 0; i < text.length; i++) {
+    for (let i = start; i < text.length; i++) {
       const ch = text[i]!;
       if (inString) {
-        if (escaped) {
-          escaped = false;
-        } else if (ch === "\\") {
-          escaped = true;
-        } else if (ch === '"') {
-          inString = false;
-        }
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
         continue;
       }
-      if (ch === '"') {
-        inString = true;
-      } else if (ch === "{") {
-        if (depth === 0) starts.push(i);
-        depth++;
-      } else if (ch === "}") {
-        if (depth > 0) {
-          depth--;
-          if (depth === 0 && starts.length > 0) {
-            const s = starts.pop()!;
-            const slice = text.slice(s, i + 1);
-            try {
-              const parsed = JSON.parse(slice);
-              if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-                candidates.push({ json: slice, parsed: parsed as Record<string, unknown> });
-              }
-            } catch {
-              // non-JSON braced block (e.g. code snippet)
+      if (ch === '"') inString = true;
+      else if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (depth === 0) {
+          const slice = text.slice(start, i + 1);
+          try {
+            const parsed = JSON.parse(slice);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              candidates.push({ endOffset: baseOffset + i + 1, json: slice, parsed: parsed as Record<string, unknown> });
+              return i;
             }
+          } catch {
+            return start;
           }
         }
       }
     }
+    return start;
   };
 
-  const fenceRe = /```(?:json)?\s*\n([\s\S]*?)```/gi;
+  const scanBalancedObjects = (text: string, baseOffset: number) => {
+    for (let i = 0; i < text.length; i++) {
+      if (text[i] === "{") {
+        i = tryExtractFromBrace(text, i, baseOffset);
+      }
+    }
+  };
+
+  const fenceRe = /```(?:json)?[ \t]*\r?\n?([\s\S]*?)```/gi;
   let m: RegExpExecArray | null;
   while ((m = fenceRe.exec(raw)) !== null) {
-    scanBalancedObjects(m[1]!);
+    const innerStart = m.index + m[0].indexOf(m[1]!);
+    scanBalancedObjects(m[1]!, innerStart);
   }
-  if (candidates.length === 0) {
-    scanBalancedObjects(raw);
-  }
+  scanBalancedObjects(raw, 0);
   if (candidates.length === 0) return null;
-  return candidates[candidates.length - 1]!;
+  candidates.sort((a, b) => a.endOffset - b.endOffset);
+  const best = candidates[candidates.length - 1]!;
+  return { json: best.json, parsed: best.parsed };
 }
 
 /**
@@ -831,6 +957,8 @@ export function reconcileProxyJournalByMeter(
       missing_response_models: number;
       model_mismatches: number;
       alias_normalized_calls: number;
+      cap_stops: number;
+      allowance_stops: number;
       spent_micros: number;
       unknown_micros: number;
       active_reserved_micros: number;
@@ -855,6 +983,8 @@ export function reconcileProxyJournalByMeter(
         missing_response_models: 0,
         model_mismatches: 0,
         alias_normalized_calls: 0,
+        cap_stops: 0,
+        allowance_stops: 0,
         spent_micros: 0,
         unknown_micros: 0,
         active_reserved_micros: 0,
@@ -881,6 +1011,12 @@ export function reconcileProxyJournalByMeter(
   let corruptLines = 0;
   let geminiKeyCalls = 0;
   const capStopLeases = new Set<string>();
+  const leaseByIdemp = new Map<string, string>();
+  if (existsSync(journalPath)) {
+    for (const leaseId of journalCapStops(journalPath)) {
+      if (leaseId) capStopLeases.add(leaseId);
+    }
+  }
 
   if (existsSync(journalPath)) {
     for (const line of readFileSync(journalPath, "utf8").split("\n")) {
@@ -898,8 +1034,27 @@ export function reconcileProxyJournalByMeter(
         continue;
       }
       const kind = typeof rec.kind === "string" ? rec.kind : "";
-      if (kind === "refusal" && rec.code === "CAP_STOP" && typeof rec.lease_id === "string") {
-        capStopLeases.add(rec.lease_id);
+      if (kind === "reserve" && typeof rec.idempotency_key === "string" && typeof rec.lease_id === "string") {
+        leaseByIdemp.set(rec.idempotency_key, rec.lease_id);
+      }
+      if (kind === "refusal") {
+        const refMeterId = typeof rec.meter_id === "string" ? rec.meter_id : "";
+        const refReason = typeof rec.reason === "string" ? rec.reason : "";
+        if (rec.code === "CAP_STOP") {
+          const resolvedLease =
+            typeof rec.lease_id === "string"
+              ? rec.lease_id
+              : typeof rec.idempotency_key === "string"
+                ? leaseByIdemp.get(rec.idempotency_key)
+                : undefined;
+          capStopLeases.add(resolvedLease ?? "CAP_STOP");
+          if (refMeterId) getMeter(refMeterId).cap_stops++;
+        } else if (
+          (rec.code === "E_ALLOWANCE" || rec.code === "DR_ALLOWANCE_STOP") &&
+          refReason.includes("slot's allowance")
+        ) {
+          if (refMeterId) getMeter(refMeterId).allowance_stops++;
+        }
       }
       if (kind === "request") {
         const rid = typeof rec.reservation_id === "string" ? rec.reservation_id : "";
@@ -1063,6 +1218,8 @@ export function reconcileProxyJournalByMeter(
       missing_response_models: m.missing_response_models,
       model_mismatches: m.model_mismatches,
       alias_normalized_calls: m.alias_normalized_calls,
+      cap_stops: m.cap_stops,
+      allowance_stops: m.allowance_stops,
       spent_micros: m.spent_micros,
       unknown_micros: m.unknown_micros,
       active_reserved_micros: m.active_reserved_micros,
@@ -1085,6 +1242,7 @@ export function reconcileProxyJournalByMeter(
     ledger_settled_micros: ledger ? ledgerSettledMicros : totalSpentMicros,
     ledger_unknown_micros: ledger ? ledgerUnknownMicros : totalUnknownMicros,
     ledger_active_reserved_micros: ledger ? ledgerActiveReservedMicros : totalActiveReservedMicros,
+    ledger_verified: ledger !== null && ledger !== undefined,
     reconciliation_diff_usd: round6(Math.abs(ledgerSpentUsd - journalSpentUsd)),
     model_mismatches: modelMismatches,
     missing_response_models: missingResponseModels,
@@ -1097,15 +1255,20 @@ export function reconcileProxyJournalByMeter(
 }
 
 /** Generates physical container tool-policy wrapper directories and Claude PreToolUse guard. */
-export function buildToolPolicyBinDirs(rootDir: string): {
+export function buildToolPolicyBinDirs(
+  rootDir: string,
+  opts: { realBunBin?: string } = {},
+): {
   readonlyStrictDir: string;
   readonlyGstackDir: string;
   verifyBinDir: string;
   claudeReadonlyBashGuard: string;
+  claudeGstackBashGuard: string;
   evalProfileSh: string;
   denyBunScript: string;
   denyPythonScript: string;
 } {
+  const realBun = opts.realBunBin ?? "/usr/local/bin/bun";
   const absRoot = resolve(rootDir);
   const readonlyStrictDir = join(absRoot, "readonly-bin-strict");
   const readonlyGstackDir = join(absRoot, "readonly-bin-gstack");
@@ -1128,16 +1291,27 @@ export function buildToolPolicyBinDirs(rootDir: string): {
     'while [ $i -lt ${#args[@]} ]; do',
     '  a="${args[$i]}"',
     '  case "$a" in',
-    "    -C|--git-dir|--work-tree|--namespace|--super-prefix|--config-env) i=$((i + 2)); continue ;;",
+    "    --config-env|--config-env=*|--exec-path|--exec-path=*|--git-dir|--git-dir=*|--work-tree|--work-tree=*)",
+    '      echo "E_TOOL_POLICY: unsafe git option $a blocked under standard_readonly_tools" >&2',
+    "      exit 126 ;;",
     "    -c)",
     '      next="${args[$((i + 1))]:-}"',
-    '      if printf "%s" "$next" | grep -qiE "^(core\\.(fsmonitor|hookspath|sshcommand|pager|editor)|filter\\.|diff\\..*textconv|diff\\.external|include)"; then',
+    '      if printf "%s" "$next" | grep -qiE "^(core\\.(fsmonitor|hookspath|sshcommand|pager|editor|attributesfile)|pager\\.|filter\\.|diff\\.|merge\\.|alias\\.|credential\\.|include)"; then',
     '        echo "E_TOOL_POLICY: unsafe git -c option blocked under standard_readonly_tools" >&2',
     "        exit 126",
     "      fi",
     "      i=$((i + 2)); continue ;;",
+    "    -c*)",
+    '      val="${a#-c}"',
+    '      if printf "%s" "$val" | grep -qiE "^(core\\.(fsmonitor|hookspath|sshcommand|pager|editor|attributesfile)|pager\\.|filter\\.|diff\\.|merge\\.|alias\\.|credential\\.|include)"; then',
+    '        echo "E_TOOL_POLICY: unsafe attached git -c option blocked under standard_readonly_tools" >&2',
+    "        exit 126",
+    "      fi",
+    "      i=$((i + 1)); continue ;;",
+    "    -C|--namespace|--super-prefix) i=$((i + 2)); continue ;;",
+    "    -C*|--namespace=*|--super-prefix=*) i=$((i + 1)); continue ;;",
     "    -*) i=$((i + 1)); continue ;;",
-    '    *) subcmd="$a"; break ;;',
+    '    *) if [ -z "$subcmd" ]; then subcmd="$a"; fi; i=$((i + 1)); continue ;;',
     "  esac",
     "done",
     'case "$subcmd" in',
@@ -1156,19 +1330,23 @@ export function buildToolPolicyBinDirs(rootDir: string): {
   const gstackOnlyBunWrapper = [
     "#!/usr/bin/env bash",
     "set -euo pipefail",
-    'if [ $# -eq 1 ] && { [ "$1" = "--version" ] || [ "$1" = "-v" ]; }; then exec /usr/local/bin/bun "$@"; fi',
+    "REAL_BUN=" + JSON.stringify(realBun),
+    'if [ $# -eq 1 ] && { [ "$1" = "--version" ] || [ "$1" = "-v" ]; }; then exec "$REAL_BUN" "$@"; fi',
     'target=""',
     'args=("$@")',
     "i=0",
     'while [ $i -lt ${#args[@]} ]; do',
     '  a="${args[$i]}"',
     '  case "$a" in',
-    "    --no-env-file|--no-install|--config=*|--cwd=*) i=$((i + 1)); continue ;;",
-    "    --config|--cwd) i=$((i + 2)); continue ;;",
-    "    -e|--eval|-p|--print)",
-    '      echo "E_TOOL_POLICY: bun inline eval is disabled under standard_readonly_tools" >&2',
+    "    --no-env-file|--no-install|--config=/dev/null|--config=NUL) i=$((i + 1)); continue ;;",
+    "    --config)",
+    '      next="${args[$((i + 1))]:-}"',
+    '      if [ "$next" = "/dev/null" ] || [ "$next" = "NUL" ]; then i=$((i + 2)); continue; fi',
+    '      echo "E_TOOL_POLICY: bun flag --config $next blocked under standard_readonly_tools" >&2',
     "      exit 126 ;;",
-    "    -*) i=$((i + 1)); continue ;;",
+    "    -*)",
+    '      echo "E_TOOL_POLICY: bun flag $a is disabled under standard_readonly_tools" >&2',
+    "      exit 126 ;;",
     '    *) target="$a"; break ;;',
     "  esac",
     "done",
@@ -1177,14 +1355,14 @@ export function buildToolPolicyBinDirs(rootDir: string): {
     '    echo "E_TOOL_POLICY: bun path traversal blocked under standard_readonly_tools" >&2',
     "    exit 126 ;;",
     "  " + CONTAINER_AGENT_HOME + "/.codex/skills/gstack/*|" + CONTAINER_AGENT_HOME + "/.claude/skills/gstack/*|" + CONTAINER_AGENT_HOME + "/.local/share/gstack/*)",
-    '    if [ -f "$target" ] && [ ! -L "$target" ]; then exec /usr/local/bin/bun "$@"; fi ;;',
+    '    if [ -f "$target" ] && [ ! -L "$target" ]; then exec "$REAL_BUN" "$@"; fi ;;',
     "esac",
     'echo "E_TOOL_POLICY: bun verification execution is disabled under standard_readonly_tools" >&2',
     "exit 126",
     "",
   ].join("\n");
 
-  const blockedTools = ["bunx", "node", "npm", "pnpm", "yarn", "npx", "tsc", "eslint", "biome", "vitest", "jest", "pytest", "python", "python3", "cargo", "go"];
+  const blockedTools = ["bunx", "node", "npm", "pnpm", "yarn", "npx", "tsc", "eslint", "biome", "vitest", "jest", "pytest", "python", "python3", "python3.10", "python3.11", "python3.12", "python3.13", "cargo", "go"];
   writeExec(join(readonlyStrictDir, "git"), gitReadonlyWrapper);
   writeExec(join(readonlyStrictDir, "bun"), denyExecScript("bun"));
   writeExec(join(readonlyGstackDir, "git"), gitReadonlyWrapper);
@@ -1200,52 +1378,68 @@ export function buildToolPolicyBinDirs(rootDir: string): {
       "#!/usr/bin/env bash",
       "set -euo pipefail",
       "export TMPDIR=/tmp",
-      'if [ "${1:-}" = "-e" ]; then exec /usr/local/bin/bun "$@"; fi',
-      'if [ -n "${1:-}" ] && [ -f "${1:-}" ] && [[ "${1:-}" != *.test.* ]]; then exec /usr/local/bin/bun "$@"; fi',
-      'if [ -x ./node_modules/.bin/uvu ]; then exec /usr/local/bin/bun ./node_modules/.bin/uvu "$@"; fi',
-      'if [ $# -gt 0 ]; then exec /usr/local/bin/bun test "$@"; fi',
-      "exec /usr/local/bin/bun test",
+      'if [ "${1:-}" = "-e" ]; then exec ' + realBun + ' "$@"; fi',
+      'if [ -n "${1:-}" ] && [ -f "${1:-}" ] && [[ "${1:-}" != *.test.* ]]; then exec ' + realBun + ' "$@"; fi',
+      'if [ -x ./node_modules/.bin/uvu ]; then exec ' + realBun + ' ./node_modules/.bin/uvu "$@"; fi',
+      'if [ $# -gt 0 ]; then exec ' + realBun + ' test "$@"; fi',
+      "exec " + realBun + " test",
       "",
     ].join("\n"),
   );
   writeExec(
     join(verifyBinDir, "eval-run-typecheck"),
-    ["#!/usr/bin/env bash", "set -euo pipefail", "export TMPDIR=/tmp", 'if [ -x ./node_modules/.bin/tsc ]; then exec /usr/local/bin/bun ./node_modules/.bin/tsc --noEmit "$@"; fi', 'if [ $# -gt 0 ]; then exec /usr/local/bin/bun build --no-bundle --outdir=/tmp/eval-typecheck-out "$@"; fi', "exit 0", ""].join("\n"),
+    ["#!/usr/bin/env bash", "set -euo pipefail", "export TMPDIR=/tmp", 'if [ -x ./node_modules/.bin/tsc ]; then exec ' + realBun + ' ./node_modules/.bin/tsc --noEmit "$@"; fi', 'if [ $# -gt 0 ]; then exec ' + realBun + ' build --no-bundle --outdir=/tmp/eval-typecheck-out "$@"; fi', "exit 0", ""].join("\n"),
   );
   writeExec(
     join(verifyBinDir, "eval-run-lint"),
-    ["#!/usr/bin/env bash", "set -euo pipefail", "export TMPDIR=/tmp", 'if [ -x ./node_modules/.bin/eslint ]; then exec /usr/local/bin/bun ./node_modules/.bin/eslint "$@"; fi', 'if [ -x ./node_modules/.bin/biome ]; then exec ./node_modules/.bin/biome check "$@"; fi', 'for f in "$@"; do [ -f "$f" ] && /usr/local/bin/bun build --no-bundle --outdir=/tmp/eval-lint-out "$f" >/dev/null; done', 'echo "static_syntax_check: ok"', ""].join("\n"),
+    ["#!/usr/bin/env bash", "set -euo pipefail", "export TMPDIR=/tmp", 'if [ -x ./node_modules/.bin/eslint ]; then exec ' + realBun + ' ./node_modules/.bin/eslint "$@"; fi', 'if [ -x ./node_modules/.bin/biome ]; then exec ./node_modules/.bin/biome check "$@"; fi', 'for f in "$@"; do [ -f "$f" ] && ' + realBun + ' build --no-bundle --outdir=/tmp/eval-lint-out "$f" >/dev/null; done', 'echo "static_syntax_check: ok"', ""].join("\n"),
   );
   writeExec(
     join(verifyBinDir, "eval-git-blame"),
     ["#!/usr/bin/env bash", "set -euo pipefail", 'exec /usr/bin/git blame "$@"', ""].join("\n"),
   );
 
-  const claudeReadonlyBashGuard = join(absRoot, "readonly-bash-guard.sh");
-  writeExec(
-    claudeReadonlyBashGuard,
+  const buildClaudeBashGuard = (allowGstackHelpers: boolean): string =>
     [
       "#!/usr/bin/env bash",
       "set -euo pipefail",
-      "payload=\"$(cat | tr '\\n' ' ' | sed -e 's/\\\\n/ /g' -e 's/\\\\t/ /g')\"",
-      'if [ -z "$payload" ]; then exit 0; fi',
-      "if printf '%s' \"$payload\" | grep -qE '(^|[;&|[:space:]\"])((/usr/bin/)?git[[:space:]]+(blame|checkout|worktree|reset|clean|commit|apply|am|cherry-pick)|(/usr/local/bin/)?bun([[:space:]]+--?[a-zA-Z0-9_./=-]+)*[[:space:]]+(test|run|-e|--eval|eval|[./a-zA-Z0-9_-]+\\.(c|m)?(j|t)sx?)|(/usr/local/bin/)?bunx|npx|npm[[:space:]]+(test|run)|pnpm[[:space:]]+(test|run)|yarn[[:space:]]+(test|run)|tsc([[:space:]]|\"|$)|eslint([[:space:]]|\"|$)|biome([[:space:]]|\"|$)|vitest|jest|pytest|(/usr/bin/)?python3?[[:space:]]|(/usr/local/bin/|/usr/bin/)?node[[:space:]])'; then",
-      '  if ! printf "%s" "$payload" | grep -qE "' + CONTAINER_AGENT_HOME + '/\\.(claude|codex)/skills/gstack/"; then',
+      "raw=\"$(cat | tr '\\n' ' ')\"",
+      "cmd=\"$(printf '%s' \"$raw\" | sed -n 's/.*\"command\"[[:space:]]*:[[:space:]]*\"\\(\\([^\"\\\\]\\|\\\\.\\)*\\)\".*/\\1/p' | head -n 1 | sed -e 's/\\\\n/ ; /g' -e 's/\\\\t/ /g' -e 's/\\\\\"/\"/g')\"",
+      'if [ -z "$cmd" ]; then cmd="$raw"; fi',
+      "BLOCKED_RE='(^|[;&|[:space:]])((/usr/bin/)?git([[:space:]]+(-[a-zA-Z0-9._/=:-]+|--[a-zA-Z0-9._/=:-]+|-C[[:space:]]+[^[:space:]]+|-c[[:space:]]+[^[:space:]]+))*[[:space:]]+(blame|checkout|worktree|reset|clean|commit|apply|am|cherry-pick)|(/usr/local/bin/)?bun([[:space:]]+--?[a-zA-Z0-9_./=-]+)*[[:space:]]+(test|run|-e|--eval|eval|[./a-zA-Z0-9_-]+\\.(c|m)?(j|t)sx?)|(/usr/local/bin/)?bunx|npx|npm[[:space:]]+(test|run)|pnpm[[:space:]]+(test|run)|yarn[[:space:]]+(test|run)|tsc([[:space:]]|$)|eslint([[:space:]]|$)|biome([[:space:]]|$)|vitest|jest|pytest|(/usr/bin/)?python3(\\.[0-9]+)?[[:space:]]|(/usr/bin/)?python[[:space:]]|(/usr/local/bin/|/usr/bin/)?node[[:space:]])'",
+      "while IFS= read -r seg; do",
+      "  seg=\"$(printf '%s' \"$seg\" | sed -e 's/#.*$//' -e 's/^[[:space:]]*//')\"",
+      '  [ -z "$seg" ] && continue',
+      ...(allowGstackHelpers
+        ? [
+            "  if printf '%s' \"$seg\" | grep -qE '^(/usr/local/bin/)?bun([[:space:]]+--?(no-env-file|no-install|config=/dev/null))*[[:space:]]+" + CONTAINER_AGENT_HOME + "/\\.(claude|codex)/skills/gstack/[^[:space:]]+$'; then continue; fi",
+          ]
+        : [
+            "  if printf '%s' \"$seg\" | grep -qE '(^|[[:space:]/])(\\.(claude|codex)/skills/gstack/|gstack-[a-z0-9_-]+)'; then",
+            '    echo "E_TOOL_POLICY: gstack helper blocked under non-gstack arm" >&2',
+            "    exit 2",
+            "  fi",
+          ]),
+      "  if printf '%s' \"$seg\" | grep -qE \"$BLOCKED_RE\"; then",
       '    echo "E_TOOL_POLICY: verification command blocked under standard_readonly_tools" >&2',
       "    exit 2",
       "  fi",
-      "fi",
+      'done < <(printf "%s\\n" "$cmd" | sed -e "s/&&/\\n/g" -e "s/||/\\n/g" -e "s/;/\\n/g" -e "s/|/\\n/g")',
       "exit 0",
       "",
-    ].join("\n"),
-  );
+    ].join("\n");
+
+  const claudeReadonlyBashGuard = join(absRoot, "readonly-bash-guard.sh");
+  const claudeGstackBashGuard = join(absRoot, "readonly-gstack-bash-guard.sh");
+  writeExec(claudeReadonlyBashGuard, buildClaudeBashGuard(false));
+  writeExec(claudeGstackBashGuard, buildClaudeBashGuard(true));
 
   const evalProfileSh = join(absRoot, "00-eval-tools.sh");
   writeExec(evalProfileSh, "export PATH=\"/eval-tools/bin:$PATH\"\n");
   const denyBunScript = join(readonlyStrictDir, "bun");
   const denyPythonScript = join(readonlyStrictDir, "python3");
 
-  return { readonlyStrictDir, readonlyGstackDir, verifyBinDir, claudeReadonlyBashGuard, evalProfileSh, denyBunScript, denyPythonScript };
+  return { readonlyStrictDir, readonlyGstackDir, verifyBinDir, claudeReadonlyBashGuard, claudeGstackBashGuard, evalProfileSh, denyBunScript, denyPythonScript };
 }
 
 export function buildContainerPath(armId: MatrixArmId): string {
@@ -1261,9 +1455,66 @@ export function buildContainerPath(armId: MatrixArmId): string {
   return ["/eval-tools/bin", ...gstackBins, ...baseBins].join(":");
 }
 
-const VERIFICATION_CMD_RE =
-  /(?:^|[;&|\s"'])(?:eval-run-(?:tests|typecheck|lint)|eval-git-blame|(?:\/usr\/bin\/)?git\s+blame|(?:\/usr\/local\/bin\/)?bun(?:\s+--?[a-zA-Z0-9_./=-]+)*\s+(?:test\b|run\b|-e\b|--eval\b|eval\b|[./a-zA-Z0-9_-]+\.(?:c|m)?[jt]sx?\b)|bunx\b|(?:\/usr\/local\/bin\/)?tsc(?:\s|$)|eslint(?:\s|$)|biome(?:\s|$)|vitest\b|jest\b|pytest\b|npm\s+(?:test|run)|pnpm\s+(?:test|run)|yarn\s+(?:test|run)|npx\b|(?:\/usr\/local\/bin\/|\/usr\/bin\/)?node\s+(?!-(?:v|-version)\b)|(?:\/usr\/bin\/)?python3?\s+(?!-(?:V|-version)\b))/i;
-const READONLY_SEARCH_PREFIX_RE = /^(?:(?:\/usr\/bin\/)?bash\s+-[a-z]*c\s+["'])?(?:rg|grep|egrep|fgrep|cat|head|tail|sed|nl|ls|find|which|command\s+-v)\b/i;
+const SEGMENT_VERIFICATION_RE =
+  /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+)*)(?:eval-run-(?:tests|typecheck|lint)|eval-git-blame|(?:\/usr\/bin\/)?git(?:\s+(?:-[a-zA-Z0-9._/=:-]+|--[a-zA-Z0-9._/=:-]+|-C\s+\S+|-c\s+\S+))*\s+blame\b|(?:\/usr\/local\/bin\/)?bun(?:\s+--?[a-zA-Z0-9_./=-]+)*\s+(?:test\b|run\b|-e\b|--eval\b|eval\b|[./a-zA-Z0-9_-]+\.(?:c|m)?[jt]sx?\b)|bunx\b|(?:\/usr\/local\/bin\/)?tsc(?:\s|$)|(?:\.\/node_modules\/\.bin\/)?(?:tsc|eslint|biome|vitest|jest|ava|uvu|tsx)(?:\s|$)|eslint(?:\s|$)|biome(?:\s|$)|vitest\b|jest\b|pytest\b|npm\s+(?:test|run)|pnpm\s+(?:test|run)|yarn\s+(?:test|run)|npx\b|(?:\/usr\/local\/bin\/|\/usr\/bin\/)?node\s+(?!-(?:v|-version)\b)|(?:\/usr\/bin\/)?python(?:3(?:\.\d+)?)?\s+(?!-(?:V|-version)\b))/i;
+const SEGMENT_GSTACK_BUN_RE =
+  new RegExp("^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*)(?:\\/usr\\/local\\/bin\\/)?bun(?:\\s+--?(?:no-env-file|no-install|config=(?:\\/dev\\/null|NUL)))*\\s+" + CONTAINER_AGENT_HOME.replace(/\//g, "\\/") + "\\/(?:\\.claude|\\.codex|\\.local\\/share)\\/gstack\\/[^\\s]+$", "i");
+const SEGMENT_READONLY_SEARCH_RE = /^(?:rg|grep|egrep|fgrep|cat|head|tail|sed|nl|ls|find|which|command\s+-v|echo|printf)\b/i;
+
+/** Splits a shell invocation into top-level command segments and checks whether any segment executes a verification tool. */
+export function isVerificationShellCommand(rawCmd: string, allowGstackBunHelper = false): boolean {
+  let inner = rawCmd.trim();
+  const bashWrap = /^(?:\/usr\/bin\/|\/bin\/)?(?:bash|sh)\s+-[a-z]*c\s+(['"])([\s\S]*)\1$/.exec(inner);
+  if (bashWrap) inner = bashWrap[2]!;
+  const segments: string[] = [];
+  let buf = "";
+  let quote: string | null = null;
+  let esc = false;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]!;
+    if (esc) { buf += ch; esc = false; continue; }
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      buf += ch;
+      continue;
+    }
+    if (ch === "\\") { buf += ch; esc = true; continue; }
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      buf += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') { quote = ch; buf += ch; continue; }
+    if (ch === "#") {
+      // Strip shell comment until next newline.
+      while (i < inner.length && inner[i] !== "\n") i++;
+      if (buf.trim()) segments.push(buf.trim());
+      buf = "";
+      continue;
+    }
+    if (ch === ";" || ch === "\n" || ch === "|") {
+      if (ch === "|" && inner[i + 1] === "|") i++;
+      if (buf.trim()) segments.push(buf.trim());
+      buf = "";
+      continue;
+    }
+    if (ch === "&" && inner[i + 1] === "&") {
+      i++;
+      if (buf.trim()) segments.push(buf.trim());
+      buf = "";
+      continue;
+    }
+    buf += ch;
+  }
+  if (buf.trim()) segments.push(buf.trim());
+  for (const seg of segments) {
+    if (allowGstackBunHelper && SEGMENT_GSTACK_BUN_RE.test(seg)) continue;
+    if (SEGMENT_READONLY_SEARCH_RE.test(seg)) continue;
+    if (SEGMENT_VERIFICATION_RE.test(seg)) return true;
+  }
+  return false;
+}
+
 const GSTACK_PATH_RE =
   /(?:\/\.codex\/skills\/gstack\/|\/\.claude\/skills\/gstack\/|\/\.local\/share\/gstack\/|gstack-skill-|gstack-review-precision|gstack-gate-diff)/i;
 const GSTACK_HELPER_RE =
@@ -1349,6 +1600,42 @@ export function auditSessionDirectory(
     }
   }
 
+  // Index real tool outputs and exit codes from transcript.ndjson & codex-sessions/rollout-*.jsonl (calls.json omits outputs).
+  const transcriptPath = join(sessionDir, "transcript.ndjson");
+  const outputById = new Map<string, { text: string; exitCode: number | null; isError: boolean }>();
+  if (existsSync(transcriptPath)) {
+    let turnIdx = 1;
+    for (const line of readFileSync(transcriptPath, "utf8").split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const msg = JSON.parse(line) as Record<string, unknown>;
+        if (msg.type === "thread.started" && outputById.size > 0) turnIdx++;
+        if (msg.type === "item.completed" && msg.item && typeof msg.item === "object") {
+          const it = msg.item as Record<string, unknown>;
+          const rawId = typeof it.id === "string" ? it.id : "";
+          const outStr = typeof it.aggregated_output === "string" ? it.aggregated_output : "";
+          const ec = typeof it.exit_code === "number" ? it.exit_code : null;
+          if (rawId) {
+            const rec = { text: outStr, exitCode: ec, isError: ec !== null && ec !== 0 };
+            outputById.set(rawId, rec);
+            outputById.set(String(turnIdx) + ":" + rawId, rec);
+          }
+        }
+        const content = (msg.message as { content?: unknown } | undefined)?.content;
+        if (msg.type === "user" && Array.isArray(content)) {
+          for (const block of content as Array<Record<string, unknown>>) {
+            if (block.type === "tool_result" && typeof block.tool_use_id === "string") {
+              const txt = typeof block.content === "string" ? block.content : JSON.stringify(block.content ?? "");
+              outputById.set(block.tool_use_id, { text: txt, exitCode: null, isError: block.is_error === true });
+            }
+          }
+        }
+      } catch {
+        // corrupt lines audited below
+      }
+    }
+  }
+
   let callsJsonOpened: boolean | null = null;
   const callsPath = join(sessionDir, "calls.json");
   const seenCallsFromCallsJson = existsSync(callsPath);
@@ -1389,9 +1676,21 @@ export function auditSessionDirectory(
                       : typeof c.input === "string"
                         ? c.input
                         : JSON.stringify(c.input ?? c.args ?? "");
-          const outText = typeof c.output === "string" ? c.output : typeof c.error === "string" ? c.error : typeof c.stderr === "string" ? c.stderr : "";
+          const callId = typeof c.id === "string" ? c.id : "";
+          const joinedOut = callId ? outputById.get(callId) : undefined;
+          const outText =
+            typeof c.output === "string"
+              ? c.output
+              : typeof c.error === "string"
+                ? c.error
+                : typeof c.stderr === "string"
+                  ? c.stderr
+                  : joinedOut?.text ?? "";
           bumpTool(toolName);
-          if (/E_TOOL_POLICY|not available in this session/i.test(outText)) {
+          const policyBlocked =
+            /E_TOOL_POLICY|not available in this session|is not allowed|permission denied/i.test(outText) ||
+            joinedOut?.exitCode === 126;
+          if (policyBlocked) {
             blockedToolCalls++;
             continue;
           }
@@ -1401,14 +1700,19 @@ export function auditSessionDirectory(
             gstackFileReads++;
           }
           if (callOk && GSTACK_HELPER_RE.test(cmd)) gstackHelperInvocations++;
-          const isGstackBunHelper = /\bbun\b/.test(cmd) && GSTACK_PATH_RE.test(cmd) && !/\s(?:-e|--eval)\b/.test(cmd);
-          const isSearchOnlyCmd = READONLY_SEARCH_PREFIX_RE.test(cmd.trim()) && !/[;&|]\s*(?:bun|node|python|eval-run|git\s+blame)/i.test(cmd);
           if (toolName === "Read" || toolName === "Grep" || toolName === "Glob" || toolName === "Skill") {
             readonlyToolCalls++;
-          } else if (!isGstackBunHelper && !isSearchOnlyCmd && VERIFICATION_CMD_RE.test(cmd)) {
+          } else if (isVerificationShellCommand(cmd, armId === "full-gstack")) {
             if (callOk) {
               verificationToolCalls++;
               if (isReadonlyPolicy) policyViolationCalls++;
+            } else if (!isReadonlyPolicy) {
+              // In Arm 3, a non-zero exit (without E_TOOL_POLICY) is a real failing test/check run.
+              verificationToolCalls++;
+            } else if (joinedOut && joinedOut.exitCode !== null && joinedOut.exitCode !== 126 && joinedOut.exitCode !== 127) {
+              // In readonly arms, a verification command that actually executed (non-126/127 exit) is a real violation.
+              verificationToolCalls++;
+              policyViolationCalls++;
             } else {
               blockedToolCalls++;
             }
@@ -1422,7 +1726,6 @@ export function auditSessionDirectory(
     }
   }
 
-  const transcriptPath = join(sessionDir, "transcript.ndjson");
   if (host === "claude" && !seenCallsFromCallsJson && existsSync(transcriptPath)) {
     const toolUseById = new Map<string, { name: string; inputStr: string }>();
     for (const line of readFileSync(transcriptPath, "utf8").split("\n")) {
@@ -1466,7 +1769,7 @@ export function auditSessionDirectory(
             } catch {
               // keep serialized
             }
-            if (VERIFICATION_CMD_RE.test(cmd)) {
+            if (isVerificationShellCommand(cmd, armId === "full-gstack")) {
               if (!isError || !/E_TOOL_POLICY/.test(resultStr)) {
                 verificationToolCalls++;
                 if (isReadonlyPolicy) policyViolationCalls++;
@@ -1502,7 +1805,7 @@ export function auditSessionDirectory(
             bumpTool(name);
             if (GSTACK_PATH_RE.test(args)) gstackFileReads++;
             if (GSTACK_HELPER_RE.test(args)) gstackHelperInvocations++;
-            if (VERIFICATION_CMD_RE.test(args)) {
+            if (isVerificationShellCommand(args, armId === "full-gstack")) {
               verificationToolCalls++;
               if (isReadonlyPolicy) policyViolationCalls++;
             } else {
@@ -1584,6 +1887,8 @@ export function parseModelReviewSubmission(rawText: string): ParsedSubmissionRes
   }
   const obj = extracted.parsed;
   const verdictTok = normalizeVerdictToken(obj.declared_verdict ?? obj.verdict ?? obj.decision);
+  const hasNonNullAbs = obj.abstention_reason !== null && obj.abstention_reason !== undefined && obj.abstention_reason !== "";
+  const unknownAbs = hasNonNullAbs && !(typeof obj.abstention_reason === "string" && VALID_ABSTENTION_SET.has(obj.abstention_reason));
   const rawAbs = typeof obj.abstention_reason === "string" && VALID_ABSTENTION_SET.has(obj.abstention_reason)
     ? (obj.abstention_reason as AbstentionReason)
     : null;
@@ -1602,6 +1907,7 @@ export function parseModelReviewSubmission(rawText: string): ParsedSubmissionRes
 
   const validBlockers: TrialBlockerFinding[] = [];
   let invalidBlockers = 0;
+  let sawTruncatedByCap = obj.truncated_by_cap === true || obj.findings_truncated === true;
 
   for (let i = 0; i < rawList.length; i++) {
     const item = rawList[i];
@@ -1641,6 +1947,7 @@ export function parseModelReviewSubmission(rawText: string): ParsedSubmissionRes
       },
       truncated_by_cap: f.truncated_by_cap === true,
     };
+    if (adjudicated.truncated_by_cap) sawTruncatedByCap = true;
     const rubIssues = validateAdjudicatedFinding(adjudicated);
     if (rubIssues.length === 0) {
       validBlockers.push({ item_id: itemId, file, line, rubric_valid: true });
@@ -1649,6 +1956,34 @@ export function parseModelReviewSubmission(rawText: string): ParsedSubmissionRes
     }
   }
 
+  if (unknownAbs) {
+    return {
+      parsed: false,
+      declared_verdict: "abstain",
+      abstention_reason: "malformed",
+      counterevidence_summary: counterSummary,
+      blockers: [],
+      invalid_blockers_count: invalidBlockers,
+      raw_findings_count: rawList.length,
+      reported_cap_applied: capApplied,
+      parse_error: "Unrecognized abstention_reason: " + String(obj.abstention_reason),
+      raw_json_slice: extracted.json,
+    };
+  }
+  if (sawTruncatedByCap) {
+    return {
+      parsed: false,
+      declared_verdict: "abstain",
+      abstention_reason: "incomplete",
+      counterevidence_summary: counterSummary,
+      blockers: [],
+      invalid_blockers_count: invalidBlockers,
+      raw_findings_count: rawList.length,
+      reported_cap_applied: capApplied ?? Math.max(1, rawList.length),
+      parse_error: "Finding marked truncated_by_cap=true violates uncapped_severe_findings invariant",
+      raw_json_slice: extracted.json,
+    };
+  }
   // Explicit abstention must never collapse into clean/block.
   if (rawAbs !== null || verdictTok === "abstain") {
     return {
@@ -1799,10 +2134,15 @@ export function evaluateCompilerStage0Gates(opts: {
     "neon-4": { caught: 0, total: 0, recall: null },
   };
 
+  const missingCells: string[] = [];
   for (const slot of SUBJECT_MODEL_SLOTS) {
     for (const arm of MATRIX_ARMS) {
+      const cellId = slot + "::" + arm;
       const cellRows = opts.sessions.filter((s) => s.trial.model_slot === slot && s.trial.arm_id === arm);
-      if (cellRows.length === 0) continue;
+      if (cellRows.length === 0) {
+        missingCells.push(cellId);
+        continue;
+      }
       let seriousTotal = 0;
       let seriousCaught = 0;
       let falseBlockers = 0;
@@ -1817,38 +2157,36 @@ export function evaluateCompilerStage0Gates(opts: {
 
       for (const s of cellRows) {
         const unit = unitMap.get(s.trial.unit_id);
-        totalCost += s.telemetry.spent_usd;
+        totalCost += s.telemetry.spent_usd + s.telemetry.unknown_micros / 1_000_000;
         totalLatency += s.telemetry.latency_seconds;
         verifyCalls += s.telemetry.verification_tool_calls;
         readonlyCalls += s.telemetry.readonly_tool_calls;
         if (s.telemetry.skill_activated) skillAct++;
-        if (s.trial.declared_verdict === "abstain") {
+        const isAbstain = s.trial.declared_verdict === "abstain";
+        if (isAbstain) {
           abstentions++;
         }
         if (!unit) continue;
         const severeDefects = unit.defects.filter((d) => d.severity === "severe");
         seriousTotal += severeDefects.length;
-        const validBlockers = s.trial.declared_verdict === "abstain" ? [] : s.trial.blockers.filter((b) => b.rubric_valid);
+        const validBlockers = isAbstain ? [] : s.trial.blockers.filter((b) => b.rubric_valid);
         if (unit.stratum === "clean_pr") {
-          cleanCount++;
-          if (validBlockers.length > 0 || s.trial.declared_verdict === "block") {
-            cleanFalseBlocked++;
-          }
-          falseBlockers += validBlockers.length;
-        } else {
-          const matched = matchFindingsToDefects(validBlockers, unit.defects);
-          let caughtSevereUnit = 0;
-          for (let dIdx = 0; dIdx < unit.defects.length; dIdx++) {
-            if (unit.defects[dIdx]!.severity === "severe" && matched.bipartite_defect_indices.has(dIdx)) {
-              caughtSevereUnit++;
+          if (!isAbstain) {
+            cleanCount++;
+            if (validBlockers.length > 0 || s.trial.declared_verdict === "block") {
+              cleanFalseBlocked++;
             }
+            falseBlockers += validBlockers.length;
           }
-          seriousCaught += caughtSevereUnit;
-          falseBlockers += validBlockers.length - matched.matched_finding_indices.size;
+        } else if (!isAbstain) {
+          // Match severe defects independently (matching selector.ts scoreMatrixCell) so moderate defects cannot steal matches.
+          const severeMatch = matchFindingsToDefects(validBlockers, severeDefects);
+          const allMatch = matchFindingsToDefects(validBlockers, unit.defects);
+          seriousCaught += severeMatch.bipartite_defect_indices.size;
+          falseBlockers += validBlockers.length - allMatch.matched_finding_indices.size;
         }
       }
 
-      const cellId = slot + "::" + arm;
       if (totalCost <= 0) zeroSpendCells.push(cellId);
       if (abstentions === cellRows.length) allAbstainedCells.push(cellId);
 
@@ -1890,8 +2228,17 @@ export function evaluateCompilerStage0Gates(opts: {
   if (!opts.exposure.ok || !opts.exposure.within_budget) {
     g1Reasons.push("All-inclusive exposure (" + opts.exposure.max_exposure_usd + ") exceeded cap (" + opts.budgetCapUsd + ") or had conflicts: " + opts.exposure.conflicts.join("; "));
   }
+  if (!opts.reconciliation.ledger_verified) {
+    g1Reasons.push("Ledger reconciliation missing or unverified");
+  }
   if (opts.reconciliation.reconciliation_diff_usd !== 0) {
     g1Reasons.push("Reconciliation diff non-zero: " + opts.reconciliation.reconciliation_diff_usd);
+  }
+  if (opts.reconciliation.total_unknown_micros > 0 || opts.exposure.unknown_micros > 0) {
+    g1Reasons.push("Unsettled unknown reservation micros present: " + Math.max(opts.reconciliation.total_unknown_micros, opts.exposure.unknown_micros));
+  }
+  if (missingCells.length > 0) {
+    g1Reasons.push("Incomplete Stage-0 schedule; missing cells (" + missingCells.length + "): " + missingCells.join(", "));
   }
   if (capStoppedSessions > 0 || opts.reconciliation.cap_stop_leases.length > 0) {
     g1Reasons.push("Cap stops recorded: sessions=" + capStoppedSessions + " leases=" + opts.reconciliation.cap_stop_leases.length);
@@ -1936,7 +2283,7 @@ export function evaluateCompilerStage0Gates(opts: {
   const g4Reasons: string[] = [];
   if (!matrixValidation.ok) g4Reasons.push("validateMatrixRun failed with " + matrixValidation.issues.length + " issues");
   if (opts.reconciliation.gemini_key_calls > 0) g4Reasons.push("GEMINI_API_KEY calls detected: " + opts.reconciliation.gemini_key_calls);
-  if (!neonAllZdr && neonMeters.length > 0) g4Reasons.push("Neon OpenRouter ZDR not enforced on all calls");
+  if (!neonAllZdr) g4Reasons.push("Neon OpenRouter ZDR not verified across active meters (checked=" + neonMeters.length + ")");
   if (opts.reconciliation.model_mismatches > 0) g4Reasons.push("model_mismatches=" + opts.reconciliation.model_mismatches);
   if (opts.reconciliation.missing_response_models > 0) g4Reasons.push("missing_response_models=" + opts.reconciliation.missing_response_models);
   if (readOnlyViolations > 0) g4Reasons.push("read_only_violations=" + readOnlyViolations);
@@ -2031,6 +2378,23 @@ export function loadVerifiedFrozenPrompts(opts: {
     throw new Error("E_COHORT_SCHEMA: candidate manifest invalid: " + val.issues.map((i) => i.message).join("; "));
   }
   const tarballSha = sha256File(opts.tarballPath);
+  const listRes = spawnSync("tar", ["-tvzf", opts.tarballPath], { encoding: "utf8", timeout: 30_000 });
+  if (listRes.status !== 0) {
+    throw new Error("E_INTERNAL: tar listing failed: " + (listRes.stderr ?? "").trim());
+  }
+  for (const rawLine of String(listRes.stdout ?? "").split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const modeChar = trimmed[0];
+    if (modeChar === "l" || modeChar === "h" || modeChar === "b" || modeChar === "c" || modeChar === "p") {
+      throw new Error("E_SANDBOX_VIOLATION: unsafe tar entry type (" + modeChar + ") in archive");
+    }
+    const parts = trimmed.split(/\s+/);
+    const entryPath = parts[parts.length - 1] ?? "";
+    if (entryPath.startsWith("/") || entryPath.split("/").includes("..")) {
+      throw new Error("E_SANDBOX_VIOLATION: unsafe tar path in archive: " + entryPath);
+    }
+  }
   const tmpDir = mkdtempSync(join(tmpdir(), "cm3x5-tar-"));
   try {
     const res = spawnSync("tar", ["-xzf", opts.tarballPath, "-C", tmpDir], { encoding: "utf8", timeout: 30_000 });
@@ -2151,6 +2515,16 @@ export interface Stage0ScheduleItem {
 
 /** Builds the balanced cyclic 30-session Stage-0 schedule matching STAGE0_MODEL_STRATA_SCHEDULE. */
 export function buildStage0Schedule(bundle: LiveCohortBundleFile): Stage0ScheduleItem[] {
+  if (bundle.units.length !== bundle.manifest.units.length) {
+    throw new Error("E_COHORT_SCHEMA: bundle.units length disagrees with bundle.manifest.units");
+  }
+  const manifestById = new Map(bundle.manifest.units.map((u) => [u.unit_id, u]));
+  for (const u of bundle.units) {
+    const mu = manifestById.get(u.unit_id);
+    if (!mu || mu.stratum !== u.stratum || mu.diff_digest_sha256 !== u.diff_digest_sha256) {
+      throw new Error("E_COHORT_SCHEMA: bundle.units entry diverges from validated manifest for " + u.unit_id);
+    }
+  }
   const byStratum = new Map<CohortStratum, LiveCohortUnitEntry[]>();
   for (const u of bundle.units) {
     const list = byStratum.get(u.stratum) ?? [];
@@ -2315,15 +2689,22 @@ export async function runMeteredThreeProviderPreflight(opts: {
   const mgmtToken = "mgmt_" + randomBytes(24).toString("base64url");
   let net: TrialNetwork | null = null;
   let proxy: ProxyHandle | null = null;
+  let stageLease: LeaseFile | null = null;
+  let stageClosed = false;
   const probes: PreflightProbeOutcome[] = [];
   const errors: string[] = [];
 
   try {
     const budget = openOrLoadSharedBudget({ ledger, budgetLeaseId, budgetMicros: validated.budget_micros, runId });
-    const stageLease = ledger.openStage(budget, {
+    const committedSoFar = ledger.stages(budget.lease_id).reduce((acc, s) => acc + s.committed_micros, 0);
+    const remainingMicros = Math.max(0, validated.budget_micros - committedSoFar);
+    if (remainingMicros <= 0) {
+      throw new Error("CAP_STOP: zero remaining shared budget before preflight");
+    }
+    stageLease = ledger.openStage(budget, {
       stage: "preflight_" + randomBytes(3).toString("hex"),
       run_id: runId,
-      plan_micros: Math.min(4_000_000, validated.budget_micros),
+      plan_micros: Math.min(4_000_000, remainingMicros),
     });
     net = createTrialNetwork(docker);
     proxy = startProxyContainer({
@@ -2390,9 +2771,16 @@ export async function runMeteredThreeProviderPreflight(opts: {
         "let model = null; try { const j = JSON.parse(text); if (typeof j?.model === 'string') model = j.model; } catch {}",
         "console.log(JSON.stringify({ status: res.status, model, body: text.slice(0, 400) }));",
       ].join("\n");
+      const probeContainer = "cm3x5-pf-" + randomBytes(4).toString("hex");
       const run = spawnSync(
         docker,
-        ["run", "--rm", "--network", net.name, "-e", "PROBE_URL", "-e", "PROBE_HEADERS", "-e", "PROBE_BODY", "--entrypoint", "/usr/local/bin/bun", opts.trialImage, "-e", probeScript],
+        [
+          "run", "--rm", "--name", probeContainer,
+          "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--pids-limit", "256",
+          "--network", net.name,
+          "-e", "PROBE_URL", "-e", "PROBE_HEADERS", "-e", "PROBE_BODY",
+          "--entrypoint", "/usr/local/bin/bun", opts.trialImage, "-e", probeScript,
+        ],
         {
           encoding: "utf8",
           timeout: 60_000,
@@ -2422,16 +2810,16 @@ export async function runMeteredThreeProviderPreflight(opts: {
           errMsg = "probe JSON parse failed: " + String(e);
         }
       }
-      const matched = respModel !== null && (responseModelMatchesRequested(provider, modelSlug, respModel) || isBenignOpenRouterDateSuffixNormalization(provider, modelSlug, respModel));
-      const ok = status !== null && status >= 200 && status < 300 && matched && errMsg === null;
-      if (!ok) errors.push(slot + " preflight failed: " + (errMsg ?? "response_model=" + String(respModel)));
+      if (run.signal === "SIGTERM" || run.error) {
+        spawnSync(docker, ["rm", "-f", probeContainer], { encoding: "utf8", timeout: 10_000 });
+      }
       probes.push({
         slot,
         provider,
         requested_model: modelSlug,
         response_model: respModel,
         status,
-        ok,
+        ok: false,
         zdr_enforced: provider === "openrouter",
         meter_id: binding.meter_id,
         reservation_ids: [],
@@ -2450,8 +2838,9 @@ export async function runMeteredThreeProviderPreflight(opts: {
       stopProxy: stopFn,
       journal: journalPath,
       ledger,
-      settle: ({ cap_stops }) => ledger.stageClose(stageLease.lease_id, cap_stops[0]),
+      settle: ({ cap_stops }) => ledger.stageClose(stageLease!.lease_id, cap_stops[0]),
     });
+    stageClosed = true;
 
     const rec = reconcileProxyJournalByMeter(journalPath, null);
     for (const p of probes) {
@@ -2461,6 +2850,12 @@ export async function runMeteredThreeProviderPreflight(opts: {
       if (!p.response_model && jm && jm.response_models.length > 0) {
         p.response_model = jm.response_models[0]!;
       }
+      const matched =
+        p.response_model !== null &&
+        (responseModelMatchesRequested(p.provider, p.requested_model, p.response_model) ||
+          isBenignOpenRouterDateSuffixNormalization(p.provider, p.requested_model, p.response_model));
+      p.ok = p.status !== null && p.status >= 200 && p.status < 300 && matched && p.error === null;
+      if (!p.ok) errors.push(p.slot + " preflight failed: " + (p.error ?? "response_model=" + String(p.response_model)));
     }
     if (rec.gemini_key_calls > 0) errors.push("GEMINI_API_KEY calls detected during preflight");
     if (rec.model_mismatches > 0 || rec.missing_response_models > 0) {
@@ -2488,7 +2883,27 @@ export async function runMeteredThreeProviderPreflight(opts: {
     writeFileSync(join(absRunDir, "preflight.json"), JSON.stringify(report, null, 2) + "\n", "utf8");
     return report;
   } finally {
-    if (proxy) { try { proxy.stop(); } catch {} }
+    if (stageLease && !stageClosed) {
+      try {
+        if (proxy) {
+          const jp = proxy.journal;
+          const stopFn = proxy.stop;
+          proxy = null;
+          await recoverRun({
+            stopProxy: stopFn,
+            journal: jp,
+            ledger,
+            settle: ({ cap_stops }) => ledger.stageClose(stageLease!.lease_id, cap_stops[0]),
+          });
+        } else {
+          ledger.stageClose(stageLease.lease_id);
+        }
+      } catch {
+        try { proxy?.stop(); } catch {}
+      }
+    } else if (proxy) {
+      try { proxy.stop(); } catch {}
+    }
     if (net) { try { removeTrialNetwork(net, docker); } catch {} }
     ledger.close();
   }
@@ -2547,7 +2962,23 @@ function mergeJournals(paths: readonly string[], destPath: string): void {
   writeFileSync(destPath, parts.join("\n") + (parts.length ? "\n" : ""), "utf8");
 }
 
-function loadCompletedSessions(sessionsPath: string): Map<string, PersistedSessionRecord> {
+/** Checks session audit telemetry against canonical ToolPolicySpec limits (fail-closed). */
+export function checkToolPolicyLimits(
+  audited: Pick<AuditedSessionArtifacts, "tool_calls_total" | "codex_version">,
+  policySpec: { max_tool_calls: number },
+  host: "claude" | "codex",
+): string[] {
+  const problems: string[] = [];
+  if (audited.tool_calls_total > policySpec.max_tool_calls) {
+    problems.push("tool_call_budget_exceeded:" + audited.tool_calls_total + ">" + policySpec.max_tool_calls);
+  }
+  if (host === "codex" && audited.codex_version && audited.codex_version !== PINNED_CODEX_VERSION) {
+    problems.push("codex_version_mismatch:" + audited.codex_version);
+  }
+  return problems;
+}
+
+export function loadCompletedSessions(sessionsPath: string): Map<string, PersistedSessionRecord> {
   const out = new Map<string, PersistedSessionRecord>();
   if (!existsSync(sessionsPath)) return out;
   for (const line of readFileSync(sessionsPath, "utf8").split("\n")) {
@@ -2571,8 +3002,8 @@ export async function runCompilerMatrixStage0(
   const startedAt = new Date().toISOString();
   const docker = opts.docker ?? "docker";
   const env = opts.env ?? process.env;
-  const timeoutMs = opts.timeoutMs ?? 240_000;
-  const openrouterTimeoutMs = opts.openrouterTimeoutMs ?? Math.max(timeoutMs, 600_000);
+  const requestedTimeoutMs = opts.timeoutMs;
+  const requestedOpenrouterTimeoutMs = opts.openrouterTimeoutMs;
   const concurrency = Math.max(1, Math.min(opts.concurrency ?? DEFAULT_STAGE0_CONCURRENCY, 4));
   const studyId = opts.studyId ?? "compiler-3x5-stage0";
   const validated = validateBudgetInputs({
@@ -2623,12 +3054,19 @@ export async function runCompilerMatrixStage0(
   const ledger = LocalLedger.open(ledgerPath);
   let net: TrialNetwork | null = null;
   let proxy: ProxyHandle | null = null;
+  let stageLease: LeaseFile | null = null;
+  let stageClosed = false;
   const newSessions: PersistedSessionRecord[] = [];
   const abortedMeters = new Set<string>();
+  for (const prev of resumed.values()) {
+    if (prev.trial.declared_verdict === "abstain") {
+      abortedMeters.add(prev.telemetry.meter_id);
+    }
+  }
 
   try {
     const budget = openOrLoadSharedBudget({ ledger, budgetLeaseId, budgetMicros: validated.budget_micros, runId });
-    const stageLease = ledger.openStage(budget, { stage: "s0_" + randomBytes(3).toString("hex"), run_id: runId });
+    stageLease = ledger.openStage(budget, { stage: "s0_" + randomBytes(3).toString("hex"), run_id: runId });
 
     if (pending.length > 0) {
       net = createTrialNetwork(docker);
@@ -2660,13 +3098,24 @@ export async function runCompilerMatrixStage0(
         const driverOut = join(sessionDir, "driver");
         mkdirSync(driverOut, { recursive: true });
 
-        const srcRepo = join(resolve(opts.reposRoot), item.unit.repo_subdir);
+        const absReposRoot = resolve(opts.reposRoot);
+        const srcRepo = resolve(absReposRoot, item.unit.repo_subdir);
+        if (srcRepo !== absReposRoot && !srcRepo.startsWith(absReposRoot + "/")) {
+          throw new Error("E_SANDBOX_VIOLATION: repo_subdir escapes reposRoot: " + item.unit.repo_subdir);
+        }
         if (!existsSync(srcRepo)) throw new Error("E_COHORT_SCHEMA: missing prepared repo " + srcRepo);
         const preSafety = inspectDotGitSafety(srcRepo);
         if (!preSafety.ok) throw new Error("E_SANDBOX_VIOLATION: source repo .git unsafe: " + preSafety.problems.join("; "));
+        const preAudit = auditSandboxRepo(srcRepo, { cutoffIso: item.unit.head_timestamp_utc });
+        if (!preAudit.ok) throw new Error("E_SANDBOX_VIOLATION: source repo failed containment audit: " + preAudit.problems.join("; "));
         cpSync(srcRepo, workCopy, { recursive: true, verbatimSymlinks: true });
         const preDigest = computeWorktreeFsDigest(workCopy);
+        const preDotGitDigest = computeDotGitFsDigest(workCopy);
         const preHeadSha = runSafeHostGit(workCopy, ["rev-parse", "HEAD"]);
+        if (preHeadSha !== item.unit.head_sha) {
+          throw new Error("E_COHORT_SCHEMA: prepared repo HEAD " + preHeadSha + " != expected head_sha " + item.unit.head_sha);
+        }
+        runSafeHostGit(workCopy, ["cat-file", "-e", item.unit.base_sha + "^{commit}"]);
 
         const cellPrompt = buildCellConstantArmPrompt({ armId: item.arm_id, host, frozenPrompts });
         const fullPrompt = renderUnitPrompt(cellPrompt.text, item.unit);
@@ -2718,6 +3167,8 @@ export async function runCompilerMatrixStage0(
           mounts.push({ host: toolBins.denyPythonScript, path: "/usr/bin/python3" });
         }
         if (host === "claude" && item.arm_id === "full-gstack") {
+          mounts.push({ host: toolBins.claudeGstackBashGuard, path: "/eval-tools/readonly-bash-guard.sh" });
+        } else if (host === "claude" && item.arm_id !== "tools-minimal-instructions") {
           mounts.push({ host: toolBins.claudeReadonlyBashGuard, path: "/eval-tools/readonly-bash-guard.sh" });
         }
 
@@ -2728,7 +3179,7 @@ export async function runCompilerMatrixStage0(
               proxy: { baseUrl: proxy!.baseUrl, slot: binding.slot, token: binding.token },
               skill: item.arm_id === "full-gstack" ? { name: "review", home: CONTAINER_AGENT_HOME, namespaces: ["gstack"], roots: [CONTAINER_AGENT_HOME + "/.claude/skills/gstack/review", CONTAINER_AGENT_HOME + "/.claude/skills/review", ".claude/skills/gstack/review", ".claude/skills/review"], dir: CONTAINER_AGENT_HOME + "/.claude/skills/gstack/review" } : null,
               out: driverOut,
-              maxTurns: 40,
+              maxTurns: policySpec.max_turns,
               systemPrompt: "claude-code-preset",
               sessionKind: "unattended",
               capStops: true,
@@ -2764,11 +3215,6 @@ export async function runCompilerMatrixStage0(
               hookTrust: item.arm_id === "full-gstack",
             });
 
-        // Mount readonly-bash-guard.sh for all Claude readonly arms (1, 2, 4, 5) so git diff works while verification exec is blocked.
-        if (host === "claude" && item.arm_id !== "tools-minimal-instructions" && item.arm_id !== "full-gstack") {
-          mounts.push({ host: toolBins.claudeReadonlyBashGuard, path: "/eval-tools/readonly-bash-guard.sh" });
-        }
-
         const agentEnv = trialEnv("agent", {
           PATH: buildContainerPath(item.arm_id),
           HOME: CONTAINER_AGENT_HOME,
@@ -2784,9 +3230,22 @@ export async function runCompilerMatrixStage0(
         let oomKilled = false;
         try {
           session = sandbox.agent(item.unit.unit_id, { work: workCopy, env: agentEnv, network: net!.name, root: true, mounts });
-          const effectiveTimeoutMs = spec.route_policy.provider === "openrouter" ? openrouterTimeoutMs : timeoutMs;
+          const policyWallMs = policySpec.max_wall_seconds * 1000;
+          const desiredTimeoutMs =
+            spec.route_policy.provider === "openrouter"
+              ? (requestedOpenrouterTimeoutMs ?? requestedTimeoutMs ?? policyWallMs)
+              : (requestedTimeoutMs ?? policyWallMs);
+          const effectiveTimeoutMs = Math.min(desiredTimeoutMs, policyWallMs);
           outcome = await driver.run(session, contractTask, effectiveTimeoutMs);
-          termination = outcome.termination.kind === "arm_failure" ? outcome.termination.failure : outcome.termination.kind;
+          const termCode = "code" in outcome.termination && typeof outcome.termination.code === "string" ? outcome.termination.code : "";
+          termination =
+            termCode === "CAP_STOP"
+              ? "cap_stop"
+              : termCode === "E_ALLOWANCE" || termCode === "DR_ALLOWANCE_STOP"
+                ? "allowance_stop"
+                : outcome.termination.kind === "arm_failure"
+                  ? outcome.termination.failure
+                  : outcome.termination.kind;
           oomKilled = session.inspectOomKilled?.() ?? false;
         } catch (err) {
           writeFileSync(join(sessionDir, "driver-error.txt"), scrubSecrets(String(err)) + "\n", "utf8");
@@ -2797,7 +3256,7 @@ export async function runCompilerMatrixStage0(
           await ctrl.finalize(binding.meter_id).catch(() => null);
         }
 
-        const workAudit = auditPostSessionWorktree(workCopy, preDigest, preHeadSha);
+        const workAudit = auditPostSessionWorktree(workCopy, preDigest, preHeadSha, preDotGitDigest);
         removeTree(workCopy);
 
         const rawModelText = (outcome?.turns ?? []).join("\n\n");
@@ -2806,8 +3265,19 @@ export async function runCompilerMatrixStage0(
         writeFileSync(join(sessionDir, "parsed-output.json"), JSON.stringify(parsed, null, 2) + "\n", "utf8");
         const audited = auditSessionDirectory(driverOut, item.arm_id, host, outcome?.opened ?? null);
         if (oomKilled) audited.corrupt_artifacts.push("container_oom_killed");
+        for (const policyProblem of checkToolPolicyLimits(audited, policySpec, host)) {
+          audited.corrupt_artifacts.push(policyProblem);
+        }
 
         const meterRec = reconcileProxyJournalByMeter(proxy!.journal, null).by_meter[binding.meter_id];
+        if ((meterRec?.unknown_micros ?? 0) > 0) {
+          audited.corrupt_artifacts.push("unknown_provider_cost:" + String(meterRec?.unknown_micros));
+        }
+        if ((meterRec?.cap_stops ?? 0) > 0 && termination !== "cap_stop" && termination !== "allowance_stop") {
+          termination = "cap_stop";
+        } else if ((meterRec?.allowance_stops ?? 0) > 0 && termination !== "cap_stop" && termination !== "allowance_stop") {
+          termination = "allowance_stop";
+        }
         const modelMismatches = meterRec?.model_mismatches ?? 0;
         const missingResp = meterRec?.missing_response_models ?? 0;
         const classification = classifySessionAbstention({
@@ -2933,7 +3403,10 @@ export async function runCompilerMatrixStage0(
           newSessions.push(await runOne(item));
         }
       };
-      await Promise.all(Array.from({ length: Math.min(concurrency, directPending.length) }, () => worker()));
+      const workerResults = await Promise.allSettled(
+        Array.from({ length: Math.min(concurrency, directPending.length) }, () => worker()),
+      );
+      const firstFailure = workerResults.find((r): r is PromiseRejectedResult => r.status === "rejected");
 
       const stageJournal = proxy.journal;
       const stopStageProxy = proxy.stop;
@@ -2942,10 +3415,15 @@ export async function runCompilerMatrixStage0(
         stopProxy: stopStageProxy,
         journal: stageJournal,
         ledger,
-        settle: ({ cap_stops }) => ledger.stageClose(stageLease.lease_id, cap_stops[0]),
+        settle: ({ cap_stops }) => ledger.stageClose(stageLease!.lease_id, cap_stops[0]),
       });
+      stageClosed = true;
+      if (firstFailure) {
+        throw firstFailure.reason;
+      }
     } else {
       ledger.stageClose(stageLease.lease_id);
+      stageClosed = true;
     }
 
     const mergedJournal = join(absRunDir, "merged-journal.ndjson");
@@ -2981,7 +3459,27 @@ export async function runCompilerMatrixStage0(
     writeFileSync(join(absRunDir, "exposure-reconciliation.json"), JSON.stringify(exposure, null, 2) + "\n", "utf8");
     return result;
   } finally {
-    if (proxy) { try { proxy.stop(); } catch {} }
+    if (stageLease && !stageClosed) {
+      try {
+        if (proxy) {
+          const jp = proxy.journal;
+          const stopFn = proxy.stop;
+          proxy = null;
+          await recoverRun({
+            stopProxy: stopFn,
+            journal: jp,
+            ledger,
+            settle: ({ cap_stops }) => ledger.stageClose(stageLease!.lease_id, cap_stops[0]),
+          });
+        } else {
+          ledger.stageClose(stageLease.lease_id);
+        }
+      } catch {
+        try { proxy?.stop(); } catch {}
+      }
+    } else if (proxy) {
+      try { proxy.stop(); } catch {}
+    }
     if (net) { try { removeTrialNetwork(net, docker); } catch {} }
     ledger.close();
   }
@@ -2997,7 +3495,30 @@ export interface CustodySealResult {
 
 const EXTRA_SECRET_RE = /(?:sk-[A-Za-z0-9_-]{20,}|sk-ant-[A-Za-z0-9_-]{20,}|sk-or-v1-[A-Za-z0-9_-]{20,}|gse_[A-Za-z0-9_-]{32,}|AIza[0-9A-Za-z_-]{35}|AKIA[0-9A-Z]{16})/;
 
-/** Seals a custody bundle directory with deterministic SHA256SUMS after verifying zero secret leaks. */
+/** Streams an entire file of any size (including binary/NUL-containing files) with overlap to detect secret patterns. */
+export function scanFileForSecrets(filePath: string): boolean {
+  const CHUNK_SIZE = 1024 * 1024;
+  const OVERLAP = 2048;
+  const buf = Buffer.allocUnsafe(CHUNK_SIZE);
+  const fd = openSync(filePath, "r");
+  let tail = "";
+  try {
+    let bytesRead = 0;
+    while ((bytesRead = readSync(fd, buf, 0, CHUNK_SIZE, null)) > 0) {
+      const chunk = buf.subarray(0, bytesRead).toString("latin1");
+      const windowText = tail + chunk;
+      if (EXTRA_SECRET_RE.test(windowText) || SECRET_PATTERNS.some((re) => re.test(windowText))) {
+        return true;
+      }
+      tail = windowText.length > OVERLAP ? windowText.slice(-OVERLAP) : windowText;
+    }
+    return false;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Seals a custody bundle directory with deterministic SHA256SUMS after verifying zero secret leaks or symlinks. */
 export function sealCustodyBundle(bundleDir: string): CustodySealResult {
   const absDir = resolve(bundleDir);
   const relFiles: string[] = [];
@@ -3006,21 +3527,19 @@ export function sealCustodyBundle(bundleDir: string): CustodySealResult {
     for (const e of readdirSync(cur, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
       const full = join(cur, e.name);
       const st = lstatSync(full);
-      if (st.isSymbolicLink()) continue;
+      const rel = relative(absDir, full).replace(/\\/g, "/");
+      if (st.isSymbolicLink()) {
+        throw new Error("E_SANDBOX_VIOLATION: symlink not allowed in custody bundle: " + rel);
+      }
       if (st.isDirectory()) walk(full);
       else if (st.isFile()) {
-        const rel = relative(absDir, full).replace(/\\/g, "/");
         if (rel === "SHA256SUMS") continue;
         relFiles.push(rel);
-        if (st.size <= 5 * 1024 * 1024) {
-          const buf = readFileSync(full);
-          if (!buf.includes(0)) {
-            const text = buf.toString("utf8");
-            if (EXTRA_SECRET_RE.test(text) || SECRET_PATTERNS.some((re) => re.test(text))) {
-              secretHits.push(rel);
-            }
-          }
+        if (scanFileForSecrets(full)) {
+          secretHits.push(rel);
         }
+      } else {
+        throw new Error("E_SANDBOX_VIOLATION: non-regular entry in custody bundle: " + rel);
       }
     }
   };
@@ -3034,22 +3553,64 @@ export function sealCustodyBundle(bundleDir: string): CustodySealResult {
   return { bundle_dir: absDir, file_count: relFiles.length, sha256sums_path: shaPath, sha256sums_sha256: sha256File(shaPath), secret_hits: [] };
 }
 
-/** Verifies every entry in a sealed custody bundle SHA256SUMS manifest. */
+/** Verifies every entry in a sealed custody bundle SHA256SUMS manifest and rejects traversal, symlinks, or extra files. */
 export function verifyCustodyBundle(bundleDir: string): { ok: boolean; checked: number; mismatches: string[] } {
   const absDir = resolve(bundleDir);
   const shaPath = join(absDir, "SHA256SUMS");
-  if (!existsSync(shaPath)) return { ok: false, checked: 0, mismatches: ["SHA256SUMS missing"] };
+  if (!existsSync(shaPath) || lstatSync(shaPath).isSymbolicLink()) {
+    return { ok: false, checked: 0, mismatches: ["SHA256SUMS missing or symlink"] };
+  }
   const mismatches: string[] = [];
+  const listed = new Set<string>();
   let checked = 0;
   for (const line of readFileSync(shaPath, "utf8").split("\n")) {
     if (!line.trim()) continue;
     const m = /^([0-9a-f]{64})  (.+)$/.exec(line);
     if (!m) { mismatches.push("malformed SHA256SUMS line: " + line); continue; }
-    const full = join(absDir, m[2]!);
-    if (!existsSync(full)) { mismatches.push("missing file: " + m[2]!); continue; }
+    const relEntry = m[2]!;
+    if (relEntry.startsWith("/") || relEntry.split("/").includes("..") || relEntry === "SHA256SUMS") {
+      mismatches.push("unsafe manifest path: " + relEntry);
+      continue;
+    }
+    const full = resolve(absDir, relEntry);
+    if (!full.startsWith(absDir + "/")) {
+      mismatches.push("path escapes bundle root: " + relEntry);
+      continue;
+    }
+    const canonicalRel = relative(absDir, full).replace(/\\/g, "/");
+    if (listed.has(canonicalRel)) {
+      mismatches.push("duplicate SHA256SUMS entry: " + canonicalRel);
+      continue;
+    }
+    listed.add(canonicalRel);
+    if (!existsSync(full)) { mismatches.push("missing file: " + relEntry); continue; }
+    const st = lstatSync(full);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      mismatches.push("symlink or non-regular file: " + relEntry);
+      continue;
+    }
     const actual = sha256File(full);
-    if (actual !== m[1]!) mismatches.push("digest mismatch: " + m[2]!);
+    if (actual !== m[1]!) mismatches.push("digest mismatch: " + relEntry);
     checked++;
   }
+  const walkCheck = (cur: string): void => {
+    for (const e of readdirSync(cur, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      const full = join(cur, e.name);
+      const st = lstatSync(full);
+      const rel = relative(absDir, full).replace(/\\/g, "/");
+      if (st.isSymbolicLink()) {
+        mismatches.push("unexpected symlink in bundle: " + rel);
+        continue;
+      }
+      if (st.isDirectory()) walkCheck(full);
+      else if (st.isFile()) {
+        if (rel === "SHA256SUMS") continue;
+        if (!listed.has(rel)) mismatches.push("unmanifested extra file: " + rel);
+      } else {
+        mismatches.push("unexpected non-regular entry: " + rel);
+      }
+    }
+  };
+  walkCheck(absDir);
   return { ok: mismatches.length === 0 && checked > 0, checked, mismatches };
 }

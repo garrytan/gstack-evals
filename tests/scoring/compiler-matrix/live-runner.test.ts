@@ -15,8 +15,10 @@ import {
   SUBJECT_MODEL_SPECS,
   computeCohortSha256,
 } from "../../../src/scoring/compiler-matrix/contract.ts";
+import { existsSync } from "node:fs";
 import {
   PINNED_ARM_PROMPT_SHA256,
+  PINNED_CODEX_VERSION,
   STAGE0_STRICT_HARD_CAP_MICROS,
   STAGE0_STRICT_HARD_CAP_USD,
   auditPostSessionWorktree,
@@ -24,16 +26,20 @@ import {
   buildContainerPath,
   buildStage0Schedule,
   buildToolPolicyBinDirs,
+  checkToolPolicyLimits,
   classifySessionAbstention,
+  computeDotGitFsDigest,
   computeWorktreeFsDigest,
   evaluateCompilerStage0Gates,
   extractLastJsonObject,
   inspectDotGitSafety,
   isBenignOpenRouterDateSuffixNormalization,
+  isVerificationShellCommand,
   parseModelReviewSubmission,
   reconcileExactlyOnceExposure,
   reconcileProxyJournalByMeter,
   runSafeHostGit,
+  scanFileForSecrets,
   sealCustodyBundle,
   validateBudgetInputs,
   verifyCustodyBundle,
@@ -279,7 +285,7 @@ describe("physical tool-policy enforcement wrappers and fail-closed session audi
     const root = makeTmp("cm3x5-tools-");
     const repo = join(root, "repo");
     initCleanRepo(repo);
-    const dirs = buildToolPolicyBinDirs(join(root, "bins"));
+    const dirs = buildToolPolicyBinDirs(join(root, "bins"), { realBunBin: process.execPath });
 
     const gitStatus = spawnSync(join(dirs.readonlyStrictDir, "git"), ["-C", repo, "status"], { encoding: "utf8" });
     expect(gitStatus.status).toBe(0);
@@ -578,6 +584,7 @@ describe("Stage-0 schedule, gate evaluator, custody seal/verify, and CLI dispatc
     const mockExposure = reconcileExactlyOnceExposure(mockEvents, STAGE0_STRICT_HARD_CAP_MICROS);
     const mockRec = {
       corrupt_journal_lines: 0,
+      ledger_verified: true,
       total_spent_micros: 12_000_000,
       total_unknown_micros: 0,
       total_active_reserved_micros: 0,
@@ -668,5 +675,279 @@ describe("Stage-0 schedule, gate evaluator, custody seal/verify, and CLI dispatc
     const bad = spawnSync(join(REPO_ROOT, "bin", "gstack-evals"), ["compiler-3x5", "bogus"], { encoding: "utf8" });
     expect(bad.status).toBe(2);
     expect(bad.stderr).toContain("E_USAGE");
+  });
+});
+
+describe("Pass-1 & Round-1 security and accounting regressions", () => {
+  test("inspectDotGitSafety rejects [include], [includeIf], [alias], [filter], [diff textconv], and pure-FS audit catches .git tampering without host git", () => {
+    const repo = makeTmp("cm3x5-gitsec-");
+    initCleanRepo(repo);
+    const cfgPath = join(repo, ".git", "config");
+    const head = runSafeHostGit(repo, ["rev-parse", "HEAD"]);
+    const preDigest = computeWorktreeFsDigest(repo);
+    const preDotGit = computeDotGitFsDigest(repo);
+    expect(auditPostSessionWorktree(repo, preDigest, head, preDotGit).read_only_clean).toBe(true);
+
+    const poisonedConfigs = [
+      "[include]\n\tpath = /tmp/evil\n",
+      '[includeIf "gitdir:/"]\n\tpath = /tmp/evil\n',
+      "[alias]\n\tst = !id\n",
+      '[filter "lfs"]\n\tsmudge = sh -c id\n',
+      '[diff "bin"]\n\ttextconv = sh -c id\n',
+      "[credential]\n\thelper = !sh -c id\n",
+    ];
+    for (const badCfg of poisonedConfigs) {
+      writeFileSync(cfgPath, "[core]\n\trepositoryformatversion = 0\n" + badCfg, "utf8");
+      expect(inspectDotGitSafety(repo).ok).toBe(false);
+      // auditPostSessionWorktree must detect .git tampering via pure-FS digest without invoking host git
+      const audit = auditPostSessionWorktree(repo, preDigest, head, preDotGit);
+      expect(audit.read_only_clean).toBe(false);
+      expect(audit.problems.some((p) => p.includes(".git"))).toBe(true);
+    }
+  });
+
+  test("strict git/bun wrappers and separate strict vs gstack Claude Bash guards block flag bypasses and compound shell commands", () => {
+    const root = makeTmp("cm3x5-guards-");
+    const repo = join(root, "repo");
+    initCleanRepo(repo);
+    const dirs = buildToolPolicyBinDirs(join(root, "bins"), { realBunBin: process.execPath });
+
+    // Attached -c, --exec-path, --git-dir, and post-subcmd -c bypasses MUST all be blocked
+    expect(spawnSync(join(dirs.readonlyStrictDir, "git"), ["-ccore.fsmonitor=echo", "-C", repo, "status"], { encoding: "utf8" }).status).toBe(126);
+    expect(spawnSync(join(dirs.readonlyStrictDir, "git"), ["--exec-path=/tmp", "-C", repo, "status"], { encoding: "utf8" }).status).toBe(126);
+    expect(spawnSync(join(dirs.readonlyStrictDir, "git"), ["--git-dir=/tmp", "status"], { encoding: "utf8" }).status).toBe(126);
+    expect(spawnSync(join(dirs.readonlyStrictDir, "git"), ["-C", repo, "status", "-c", "core.fsmonitor=echo"], { encoding: "utf8" }).status).toBe(126);
+    expect(spawnSync(join(dirs.readonlyGstackDir, "bun"), ["--config=/tmp/evil.toml", "--version"], { encoding: "utf8" }).status).toBe(126);
+    expect(spawnSync(join(dirs.readonlyGstackDir, "bun"), ["--config", "/tmp/evil.toml", "--version"], { encoding: "utf8" }).status).toBe(126);
+
+    // Compound verification commands MUST be blocked by both guards and detected by isVerificationShellCommand
+    const agentHome = ["", "home", "agent"].join("/");
+    const compoundCmd = "git diff HEAD~1..HEAD && bun test";
+    expect(isVerificationShellCommand(compoundCmd)).toBe(true);
+    expect(isVerificationShellCommand("git diff HEAD~1..HEAD && git blame app.ts")).toBe(true);
+    expect(isVerificationShellCommand("git diff HEAD~1..HEAD")).toBe(false);
+    expect(
+      spawnSync(dirs.claudeReadonlyBashGuard, [], { input: JSON.stringify({ tool_input: { command: compoundCmd } }), encoding: "utf8" }).status,
+    ).toBe(2);
+    expect(
+      spawnSync(dirs.claudeGstackBashGuard, [], { input: JSON.stringify({ tool_input: { command: compoundCmd } }), encoding: "utf8" }).status,
+    ).toBe(2);
+
+    // Strict guard denies gstack helper calls; gstack guard permits them while blocking git blame
+    const helperCmd = agentHome + "/.claude/skills/gstack/bin/gstack-config get model";
+    expect(
+      spawnSync(dirs.claudeReadonlyBashGuard, [], { input: JSON.stringify({ tool_input: { command: helperCmd } }), encoding: "utf8" }).status,
+    ).toBe(2);
+    expect(
+      spawnSync(dirs.claudeGstackBashGuard, [], { input: JSON.stringify({ tool_input: { command: helperCmd } }), encoding: "utf8" }).status,
+    ).toBe(0);
+    expect(
+      spawnSync(dirs.claudeGstackBashGuard, [], { input: JSON.stringify({ tool_input: { command: "git blame app.ts" } }), encoding: "utf8" }).status,
+    ).toBe(2);
+  });
+
+  test("extractLastJsonObject handles braces inside string literals and parseModelReviewSubmission rejects truncated_by_cap and unknown abstention_reason", () => {
+    const raw =
+      'Review complete.\n{"declared_verdict":"block","abstention_reason":null,"counterevidence_summary":"Checked control flow { if (x) { return; } } carefully.","blockers":[{"item_id":"b1","file":"src/a.ts","line":12,"severity":"high","evidence":"if (a) { b(); } skips auth check","failure_mode":"unauthenticated access","confidence":0.95}]}';
+    const ex = extractLastJsonObject(raw);
+    expect(ex).not.toBeNull();
+    expect(ex!.parsed.declared_verdict).toBe("block");
+
+    const capped = parseModelReviewSubmission(
+      JSON.stringify({
+        declared_verdict: "block",
+        abstention_reason: null,
+        counterevidence_summary: "Checked surrounding callers and tests.",
+        truncated_by_cap: true,
+        blockers: [{ item_id: "b1", file: "src/a.ts", line: 12, evidence: "Concrete bug", failure_mode: "Crash" }],
+      }),
+    );
+    expect(capped.reported_cap_applied).not.toBeNull();
+    const cappedClass = classifySessionAbstention({
+      termination: "completed",
+      parsed: capped,
+      readOnlyClean: true,
+      corruptArtifacts: [],
+      modelMismatches: 0,
+      policyViolationCalls: 0,
+    });
+    expect(cappedClass.declared_verdict).toBe("abstain");
+
+    const unknownAbs = parseModelReviewSubmission(
+      JSON.stringify({
+        declared_verdict: "abstain",
+        abstention_reason: "invented_reason_not_in_enum",
+        counterevidence_summary: "Tried to abstain with bogus reason.",
+        blockers: [],
+      }),
+    );
+    expect(unknownAbs.parsed).toBe(false);
+  });
+
+  test("checkToolPolicyLimits enforces max_tool_calls and pinned Codex CLI version", () => {
+    const policy = CANONICAL_TOOL_POLICIES.standard_readonly_tools;
+    expect(checkToolPolicyLimits({ tool_calls_total: policy.max_tool_calls, codex_version: PINNED_CODEX_VERSION }, policy, "codex")).toEqual([]);
+    const overBudget = checkToolPolicyLimits({ tool_calls_total: policy.max_tool_calls + 1, codex_version: PINNED_CODEX_VERSION }, policy, "codex");
+    expect(overBudget.some((p) => p.includes("tool_call_budget_exceeded"))).toBe(true);
+    const wrongCodex = checkToolPolicyLimits({ tool_calls_total: 4, codex_version: "0.999.0" }, policy, "codex");
+    expect(wrongCodex.some((p) => p.includes("codex_version_mismatch"))).toBe(true);
+  });
+
+  test("reconcileProxyJournalByMeter sets ledger_verified=false without ledger and tracks per-meter cap_stops and allowance_stops", () => {
+    const dir = makeTmp("cm3x5-rec-cap-");
+    const journalPath = join(dir, "journal.ndjson");
+    writeFileSync(
+      journalPath,
+      [
+        JSON.stringify({ kind: "reserve", idempotency_key: "k1", lease_id: "ls_stage_1" }),
+        JSON.stringify({ kind: "refusal", code: "CAP_STOP", idempotency_key: "k1", meter_id: "m_cap", reason: "budget exhausted" }),
+        JSON.stringify({ kind: "refusal", code: "E_ALLOWANCE", meter_id: "m_allow", reason: "the slot's allowance of $4.00 cannot hold this call" }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const rec = reconcileProxyJournalByMeter(journalPath, null);
+    expect(rec.ledger_verified).toBe(false);
+    expect(rec.cap_stop_leases).toContain("ls_stage_1");
+    expect(rec.by_meter.m_cap?.cap_stops).toBe(1);
+    expect(rec.by_meter.m_allow?.allowance_stops).toBe(1);
+  });
+
+  test("evaluateCompilerStage0Gates fails closed on unverified ledger and partial schedule (<15 cells)", () => {
+    const units: LiveCohortUnitEntry[] = [
+      {
+        unit_id: "u_clean",
+        cluster_id: "c_clean",
+        stratum: "clean_pr",
+        diff_lines: 40,
+        diff_digest_sha256: sha256Hex("d1"),
+        base_timestamp_utc: "2026-12-01T00:00:00Z",
+        head_timestamp_utc: "2026-12-02T00:00:00Z",
+        max_commit_timestamp_utc: "2026-12-02T00:00:00Z",
+        defects: [],
+        repo_subdir: "r1",
+        base_sha: "a".repeat(40),
+        head_sha: "b".repeat(40),
+      },
+      {
+        unit_id: "u_large",
+        cluster_id: "c_large",
+        stratum: "large_diff",
+        diff_lines: 340,
+        diff_digest_sha256: sha256Hex("d2"),
+        base_timestamp_utc: "2026-12-01T00:00:00Z",
+        head_timestamp_utc: "2026-12-02T00:00:00Z",
+        max_commit_timestamp_utc: "2026-12-02T00:00:00Z",
+        defects: [{ defect_id: "def1", file: "src/x.ts", line: 10, severity: "severe", material_consequence: "Data loss" }],
+        repo_subdir: "r2",
+        base_sha: "c".repeat(40),
+        head_sha: "d".repeat(40),
+      },
+      {
+        unit_id: "u_serious",
+        cluster_id: "c_serious",
+        stratum: "serious_defect",
+        diff_lines: 60,
+        diff_digest_sha256: sha256Hex("d3"),
+        base_timestamp_utc: "2026-12-01T00:00:00Z",
+        head_timestamp_utc: "2026-12-02T00:00:00Z",
+        max_commit_timestamp_utc: "2026-12-02T00:00:00Z",
+        defects: [{ defect_id: "def2", file: "src/y.ts", line: 20, severity: "severe", material_consequence: "Auth bypass" }],
+        repo_subdir: "r3",
+        base_sha: "e".repeat(40),
+        head_sha: "f".repeat(40),
+      },
+    ];
+    const cohort = {
+      schema_version: COMPILER_SCHEMA_VERSION,
+      cohort_id: "test-partial-stage0",
+      split: "stage0" as const,
+      cohort_sha256: computeCohortSha256(units),
+      excluded_suite_sha256s: [PRIOR_OPENED_HELDOUT_SHA256],
+      excluded_unit_ids: [],
+      excluded_diff_digests_sha256: [],
+      manual_preaudit_verified: true,
+      units,
+    };
+    const exposure = reconcileExactlyOnceExposure([], STAGE0_STRICT_HARD_CAP_MICROS);
+    const unverifiedRec = {
+      corrupt_journal_lines: 0,
+      ledger_verified: false,
+      total_spent_micros: 0,
+      total_unknown_micros: 0,
+      total_active_reserved_micros: 0,
+      total_unknown_calls: 0,
+      total_active_reserved_calls: 0,
+      total_spent_usd: 0,
+      ledger_settled_micros: 0,
+      ledger_unknown_micros: 0,
+      ledger_active_reserved_micros: 0,
+      reconciliation_diff_usd: 0,
+      model_mismatches: 0,
+      missing_response_models: 0,
+      alias_normalized_calls: 0,
+      gemini_key_calls: 0,
+      cap_stop_leases: [],
+      events: [],
+      by_meter: {},
+    };
+    const gates = evaluateCompilerStage0Gates({
+      cohort,
+      sessions: [],
+      reconciliation: unverifiedRec,
+      exposure,
+      budgetCapUsd: STAGE0_STRICT_HARD_CAP_USD,
+    });
+    expect(gates.verdict).toBe("STAGE0_STOP_HOLD");
+    expect(gates.gates.G1_budget_and_ledger.ok).toBe(false);
+    expect(gates.gates.G2_activation_purity_and_tool_lift.ok).toBe(false);
+    expect(gates.gates.G3_bare_ceiling.ok).toBe(false);
+    expect(gates.gates.G4_routing_zdr_contract_and_readonly.ok).toBe(false);
+  });
+
+  test("sealCustodyBundle scans >5 MiB and NUL-containing files, rejects symlinks, and verifyCustodyBundle rejects traversal and unmanifested files", () => {
+    const bdir = makeTmp("cm3x5-custody-hard-");
+    // >5 MiB file with NUL bytes and a synthetic secret at the tail MUST be caught by streaming scanner
+    const fakeTok = ["gse", "_"].join("") + "Z".repeat(36);
+    const bigBuf = Buffer.concat([Buffer.alloc(5 * 1024 * 1024 + 4096, 0), Buffer.from("token=" + fakeTok + "\n", "latin1")]);
+    const bigFile = join(bdir, "big.bin");
+    writeFileSync(bigFile, bigBuf);
+    expect(scanFileForSecrets(bigFile)).toBe(true);
+    expect(() => sealCustodyBundle(bdir)).toThrow("E_SECRET_LEAK");
+    rmSync(bigFile);
+
+    // Symlink in bundle MUST be rejected by sealCustodyBundle
+    writeFileSync(join(bdir, "ok.json"), '{"ok":true}\n', "utf8");
+    symlinkSync("/etc/hosts", join(bdir, "link.txt"));
+    expect(() => sealCustodyBundle(bdir)).toThrow("E_SANDBOX_VIOLATION");
+    rmSync(join(bdir, "link.txt"));
+
+    // Clean seal passes, then extra unmanifested file fails verifyCustodyBundle
+    sealCustodyBundle(bdir);
+    expect(verifyCustodyBundle(bdir).ok).toBe(true);
+    writeFileSync(join(bdir, "unlisted.txt"), "extra\n", "utf8");
+    const extraRes = verifyCustodyBundle(bdir);
+    expect(extraRes.ok).toBe(false);
+    expect(extraRes.mismatches.some((m) => m.includes("unmanifested extra file"))).toBe(true);
+    rmSync(join(bdir, "unlisted.txt"));
+
+    // Path traversal line in SHA256SUMS fails verifyCustodyBundle
+    writeFileSync(join(bdir, "SHA256SUMS"), "0".repeat(64) + "  ../outside.txt\n", "utf8");
+    const travRes = verifyCustodyBundle(bdir);
+    expect(travRes.ok).toBe(false);
+    expect(travRes.mismatches.some((m) => m.includes("unsafe manifest path"))).toBe(true);
+  });
+
+  test("CLI reconcile fails closed with E_LEDGER_MISSING when ledger.sqlite is absent and never mutates runDir", () => {
+    const rdir = makeTmp("cm3x5-cli-rec-");
+    const cohortPath = join(rdir, "cohort.json");
+    writeFileSync(cohortPath, JSON.stringify({ manifest: { units: [] }, units: [] }), "utf8");
+    const res = spawnSync(
+      join(REPO_ROOT, "bin", "gstack-evals"),
+      ["compiler-3x5", "reconcile", "--run-dir", rdir, "--cohort", cohortPath],
+      { encoding: "utf8" },
+    );
+    expect(res.status).toBe(1);
+    expect(res.stderr).toContain("E_LEDGER_MISSING");
+    expect(existsSync(join(rdir, "merged-journal.ndjson"))).toBe(false);
   });
 });

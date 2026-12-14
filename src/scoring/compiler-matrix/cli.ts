@@ -1,23 +1,24 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // CLI entry point for the GStack-as-a-Compiler matched 3x5 /review matrix runner.
 
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { REPO_ROOT } from "../../cli.ts";
+import { CODES } from "../../errors/codes.ts";
 import { LocalLedger } from "../../runner/ledger/local.ts";
 import { buildTrialImage, checkImagePin } from "../../trial/image.ts";
 import {
   DEFAULT_PER_SESSION_ALLOWANCE_USD,
   DEFAULT_STAGE0_CONCURRENCY,
   STAGE0_STRICT_HARD_CAP_USD,
-  ensureCompilerMatrixImages,
   evaluateCompilerStage0Gates,
+  loadCompletedSessions,
   reconcileExactlyOnceExposure,
   reconcileProxyJournalByMeter,
   runCompilerMatrixStage0,
   runMeteredThreeProviderPreflight,
   sealCustodyBundle,
-  validateBudgetInputs,
   verifyCustodyBundle,
   type LiveCohortBundleFile,
   type PersistedSessionRecord,
@@ -49,7 +50,8 @@ function usage(): string {
     "  --tarball <file>         Path to frozen prompt tarball.",
     "  --gstack-source <dir>    Additional local git checkout containing the pinned gstack baseline commit.",
     "  --concurrency <n>        Concurrent sessions (default: 2, max: 4).",
-    "  --timeout-s <sec>        Per-session timeout in seconds (default: 240).",
+    "  --timeout-s <sec>        Per-session timeout in seconds (default: 300, alias: --timeout-sec).",
+    "  --only-sessions <ids>    Comma-separated Stage-0 session IDs to run.",
     "  --resume                 Resume completed sessions in --run-dir under the same shared ledger.",
     "  --skip-preflight         Skip preflight when already verified in the same run directory.",
     "  --bundle <dir>           Custody bundle directory for seal/verify.",
@@ -188,7 +190,7 @@ export async function main(argv: string[]): Promise<number> {
       const allowanceUsd = parseNum(allowanceRaw, DEFAULT_PER_SESSION_ALLOWANCE_USD, "--allowance");
       const concurrency = parseNum(getOne(parsed.flags, "--concurrency"), DEFAULT_STAGE0_CONCURRENCY, "--concurrency");
       const timeoutRaw = getOne(parsed.flags, "--timeout-s") ?? getOne(parsed.flags, "--timeout-sec");
-      const timeoutS = parseNum(timeoutRaw, 240, "--timeout-s");
+      const timeoutS = parseNum(timeoutRaw, 300, "--timeout-s");
       const onlySessionsRaw = getOne(parsed.flags, "--only-sessions");
       const onlySessions = onlySessionsRaw ? onlySessionsRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
       const gstackSources = parsed.flags.get("--gstack-source") ?? [];
@@ -232,49 +234,51 @@ export async function main(argv: string[]): Promise<number> {
       const runDir = resolve(requireOne(parsed.flags, "--run-dir"));
       const cohortBundlePath = requireOne(parsed.flags, "--cohort");
       const budgetUsd = parseNum(getOne(parsed.flags, "--budget"), STAGE0_STRICT_HARD_CAP_USD, "--budget");
-      const validated = validateBudgetInputs({ budgetUsd, perSessionAllowanceUsd: DEFAULT_PER_SESSION_ALLOWANCE_USD });
+      if (!Number.isFinite(budgetUsd) || budgetUsd <= 0 || budgetUsd > 10_000) {
+        throw new Error("E_USAGE: --budget must be a positive finite number <= 10000, got " + String(budgetUsd));
+      }
+      const budgetMicros = Math.round(budgetUsd * 1_000_000);
       const bundle = JSON.parse(readFileSync(cohortBundlePath, "utf8")) as LiveCohortBundleFile;
       const ledgerPath = join(runDir, "ledger.sqlite");
+      if (!existsSync(ledgerPath)) {
+        throw new Error("E_LEDGER_MISSING: ledger.sqlite not found in " + runDir);
+      }
       const sessionsPath = join(runDir, "sessions.ndjson");
-      const mergedJournal = join(runDir, "merged-journal.ndjson");
       const journals: string[] = [];
       for (const e of readdirSync(runDir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
         if (!e.isDirectory()) continue;
         const p = join(runDir, e.name, "journal.ndjson");
         if (existsSync(p)) journals.push(p);
       }
-      writeFileSync(
-        mergedJournal,
-        journals.map((j) => readFileSync(j, "utf8").trim()).filter(Boolean).join("\n") + "\n",
-        "utf8",
-      );
-      const sessions: PersistedSessionRecord[] = [];
-      const abortedMeters = new Set<string>();
-      if (existsSync(sessionsPath)) {
-        const byId = new Map<string, PersistedSessionRecord>();
-        for (const line of readFileSync(sessionsPath, "utf8").split("\n")) {
-          if (!line.trim()) continue;
-          const r = JSON.parse(line) as PersistedSessionRecord;
-          if (r.trial.declared_verdict === "abstain") abortedMeters.add(r.telemetry.meter_id);
-          byId.set(r.session_id, r);
-        }
-        sessions.push(...byId.values());
-      }
-      const ledger = existsSync(ledgerPath) ? LocalLedger.open(ledgerPath) : null;
+      const tmpDir = mkdtempSync(join(tmpdir(), "cm3x5-reconcile-"));
+      const mergedJournal = join(tmpDir, "merged-journal.ndjson");
+      const ledger = LocalLedger.open(ledgerPath);
       try {
+        writeFileSync(
+          mergedJournal,
+          journals.map((j) => readFileSync(j, "utf8").trim()).filter(Boolean).join("\n") + "\n",
+          "utf8",
+        );
+        const byId = loadCompletedSessions(sessionsPath);
+        const sessions: PersistedSessionRecord[] = [...byId.values()];
+        const abortedMeters = new Set<string>();
+        for (const r of sessions) {
+          if (r.trial.declared_verdict === "abstain") abortedMeters.add(r.telemetry.meter_id);
+        }
         const rec = reconcileProxyJournalByMeter(mergedJournal, ledger, abortedMeters);
-        const exposure = reconcileExactlyOnceExposure(rec.events, validated.budget_micros);
+        const exposure = reconcileExactlyOnceExposure(rec.events, budgetMicros);
         const gates = evaluateCompilerStage0Gates({
           cohort: bundle.manifest,
           sessions,
           reconciliation: rec,
           exposure,
-          budgetCapUsd: validated.budget_usd,
+          budgetCapUsd: Math.round(budgetUsd * 1_000_000) / 1_000_000,
         });
         console.log(JSON.stringify({ exposure, reconciliation: rec, gates }, null, 2));
         return gates.verdict === "STAGE0_PASS_READY_FOR_HAND_CHECK" ? 0 : 1;
       } finally {
-        ledger?.close();
+        ledger.close();
+        rmSync(tmpDir, { recursive: true, force: true });
       }
     }
 
@@ -297,7 +301,9 @@ export async function main(argv: string[]): Promise<number> {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.startsWith("E_USAGE")) return errUsage(msg);
-    console.error(msg.startsWith("E_") ? msg : "E_INTERNAL: " + msg);
+    const m = /^([A-Z][A-Z0-9_]+)(?::|\s|$)/.exec(msg);
+    const registered = m && Object.prototype.hasOwnProperty.call(CODES, m[1]!);
+    console.error(registered ? msg : "E_INTERNAL: " + msg);
     return 1;
   }
 }
