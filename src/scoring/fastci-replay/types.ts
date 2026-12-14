@@ -186,6 +186,7 @@ export interface ReplayProvenance {
   collection_method: string;
   primary_workflow: string;
   primary_workflow_id?: number | null;
+  primary_required_check?: string | null;
   required_status_checks: string[];
   ruleset_id?: number | null;
   anchor_commit_sha?: string | null;

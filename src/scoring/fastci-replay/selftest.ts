@@ -732,6 +732,197 @@ export function runFastciReplaySelftest(): FastciSelftestReport {
     );
   }
 
+  // ST-17: Cross-track split-skip union bypass (fast_lane skips job A, enforced shadow_tier skips job B)
+  {
+    const splitDs = structuredClone(dataset);
+    const dualFail = splitDs.records.find((r) => r.record_id === "synth-real-fail-02")!;
+    dualFail.ground_truth.failed_jobs = ["free-suite (2)", "free-suite (3)"];
+    dualFail.jobs = [
+      {
+        name: "free-suite (2)",
+        role: "free_suite_shard",
+        os: "linux",
+        conclusion: "failure",
+        queued_s: 20,
+        setup_s: 40,
+        test_run_s: 240,
+        duration_s: 280,
+        failed_steps: ["Run tests"],
+        is_sentinel_job: false,
+        retry_attempt: 1,
+      },
+      {
+        name: "free-suite (3)",
+        role: "free_suite_shard",
+        os: "linux",
+        conclusion: "failure",
+        queued_s: 20,
+        setup_s: 40,
+        test_run_s: 240,
+        duration_s: 280,
+        failed_steps: ["Run tests"],
+        is_sentinel_job: false,
+        retry_attempt: 1,
+      },
+    ];
+    const splitPolicy = makeBasePolicy({
+      policy_id: "bug-split-skip-union",
+      fast_lane: {
+        enabled: true,
+        intercepted_categories: [],
+        fast_lane_wall_seconds: 20,
+        fast_lane_runner_minutes: 0.5,
+        skips_full_suite_jobs: ["free-suite (2)"],
+      },
+      shadow_tier: {
+        enabled: true,
+        mode: "enforce",
+        tier_name: "split-selector",
+        default_action: "run",
+        decisions: {
+          "synth-real-fail-02": { action: "skip", skipped_jobs: ["free-suite (3)"] },
+        },
+      },
+    });
+    const rep = evaluateReplayPolicy(splitDs, splitPolicy);
+    const ok =
+      rep.verdict === "FAIL" &&
+      !rep.gates.zero_missed_real_failures &&
+      !rep.gates.shadow_tier_safe &&
+      rep.fail_closed_reasons.some((r) => r.code === "MISSED_REAL_FAILURE") &&
+      rep.fail_closed_reasons.some((r) => r.code === "SHADOW_TIER_REAL_MISS");
+    add(
+      "ST-17",
+      "Cross-track split-skip union fails closed when fast_lane and shadow_tier together skip every failing job",
+      ok,
+      `verdict=${rep.verdict}, missed=${rep.three_separate_quantities.required_check_coverage_and_failure_detection.real_failures_missed}`
+    );
+  }
+
+  // ST-18: Co-failing isolation sentinel bypass (skipping only the is_sentinel_job=true job fails closed)
+  {
+    const coFailDs = structuredClone(dataset);
+    const sent = coFailDs.records.find((r) => r.record_id === "synth-sentinel-home-01")!;
+    sent.ground_truth.failed_jobs = ["free-suite (5)", "free-suite (1)"];
+    sent.jobs = [
+      ...sent.jobs,
+      {
+        name: "free-suite (1)",
+        role: "free_suite_shard",
+        os: "linux",
+        conclusion: "failure",
+        queued_s: 10,
+        setup_s: 35,
+        test_run_s: 120,
+        duration_s: 155,
+        failed_steps: ["Run tests"],
+        is_sentinel_job: false,
+        retry_attempt: 1,
+      },
+    ];
+    const skipOnlySentinelJob = makeBasePolicy({
+      policy_id: "bug-skip-sentinel-job-only",
+      shadow_tier: {
+        enabled: true,
+        mode: "enforce",
+        tier_name: "skip-sentinel-job",
+        default_action: "run",
+        decisions: {
+          "synth-sentinel-home-01": { action: "skip", skipped_jobs: ["free-suite (5)"] },
+        },
+      },
+    });
+    const rep = evaluateReplayPolicy(coFailDs, skipOnlySentinelJob);
+    const ok =
+      rep.verdict === "FAIL" &&
+      !rep.gates.zero_bypassed_isolation_sentinels &&
+      rep.fail_closed_reasons.some((r) => r.code === "ISOLATION_SENTINEL_BYPASSED");
+    add(
+      "ST-18",
+      "Skipping an is_sentinel_job=true job fails closed even when a non-sentinel job co-failed",
+      ok,
+      `verdict=${rep.verdict}, bypassed=${rep.three_separate_quantities.required_check_coverage_and_failure_detection.isolation_sentinels_bypassed}`
+    );
+  }
+
+  // ST-19: Required-check ordering independence & zero phantom speedup on ineffective optimization
+  {
+    const reorderedDs = structuredClone(dataset);
+    reorderedDs.provenance.required_status_checks = [
+      "windows-smoke",
+      "free-tests",
+      "quality",
+      "actionlint",
+    ];
+    for (const r of reorderedDs.records) {
+      if (r.stratum === "clean_control") {
+        const win = r.required_checks.find((c) => c.context === "windows-smoke");
+        if (win) win.wall_seconds = 900;
+        r.timing.revision_to_merge_eligible_seconds = 900;
+      }
+    }
+    const zeroHitCache = makeBasePolicy({
+      policy_id: "zero-hit-cache-reordered",
+      required_checks_enforced: reorderedDs.provenance.required_status_checks,
+      artifact_cache: {
+        enabled: true,
+        key_components: {
+          inputs_digest: true,
+          base_commit_or_tree: true,
+          toolchain_version: true,
+          env_fingerprint: true,
+        },
+        fail_closed_on_uncertainty: true,
+        hit_rate_on_clean_controls: 0,
+      },
+    });
+    const repZero = evaluateReplayPolicy(reorderedDs, zeroHitCache);
+    const fastPrimary = makeBasePolicy({
+      policy_id: "fast-primary-reordered",
+      required_checks_enforced: reorderedDs.provenance.required_status_checks,
+      sharding: {
+        enabled: true,
+        target_shard_count: 16,
+        target_imbalance_ratio: 1.0,
+        setup_reduction_fraction: 0.8,
+        queue_reduction_fraction: 0.9,
+      },
+    });
+    const repFast = evaluateReplayPolicy(reorderedDs, fastPrimary);
+    const ok =
+      repZero.verdict === "PASS" &&
+      repZero.primary_metric_revision_to_merge_eligible.candidate_p50_s === 900 &&
+      repZero.primary_metric_revision_to_merge_eligible.delta_p50_s === 0 &&
+      repFast.verdict === "PASS" &&
+      repFast.primary_metric_revision_to_merge_eligible.candidate_p50_s === 900;
+    add(
+      "ST-19",
+      "Reordered required_status_checks and zero-hit optimizations never fabricate merge-ready speedups",
+      ok,
+      `zeroHitP50=${repZero.primary_metric_revision_to_merge_eligible.candidate_p50_s}s, fastPrimaryP50=${repFast.primary_metric_revision_to_merge_eligible.candidate_p50_s}s`
+    );
+  }
+
+  // ST-20: No-op sharding config produces exact zero critical-path delta
+  {
+    const noopShardPolicy = makeBasePolicy({
+      policy_id: "noop-sharding-enabled",
+      sharding: { enabled: true },
+    });
+    const rep = evaluateReplayPolicy(dataset, noopShardPolicy);
+    const ok =
+      rep.verdict === "PASS" &&
+      rep.primary_metric_revision_to_merge_eligible.delta_p50_s === 0 &&
+      rep.three_separate_quantities.critical_path_wall_including_queueing.delta_p50_s === 0 &&
+      rep.three_separate_quantities.total_runner_minutes_including_retries_and_parallel.delta_sum_min === 0;
+    add(
+      "ST-20",
+      "No-op sharding policy calibrated to observed baseline produces exact zero wall and capacity deltas",
+      ok,
+      `deltaP50=${rep.primary_metric_revision_to_merge_eligible.delta_p50_s}s, deltaCrit=${rep.three_separate_quantities.critical_path_wall_including_queueing.delta_p50_s}s`
+    );
+  }
+
   const passed = checks.filter((c) => c.passed).length;
   const failed = checks.length - passed;
   return {

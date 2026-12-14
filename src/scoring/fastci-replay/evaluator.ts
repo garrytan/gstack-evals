@@ -18,7 +18,13 @@ import {
   type RunnerMinutesCapacitySummary,
   type ShadowTierReport,
 } from "./types.ts";
-import { computeDatasetDigest, sha256Hex, validateCandidatePolicy, validateReplayDataset } from "./validate.ts";
+import {
+  computeDatasetDigest,
+  sha256Hex,
+  validateCandidatePolicy,
+  validateReplayDataset,
+  validateReplayTargets,
+} from "./validate.ts";
 
 function round1(n: number): number {
   return Math.round(n * 10) / 10;
@@ -80,11 +86,34 @@ function deterministicUnitHash(seed: string): number {
 
 function jobMatchesSkipSpec(jobName: string, jobRole: string, skipSpecs: readonly string[]): boolean {
   for (const spec of skipSpecs) {
-    if (spec === jobName || spec === jobRole) return true;
+    if (spec === "*" || spec === jobName || spec === jobRole) return true;
     if (spec.endsWith("*") && jobName.startsWith(spec.slice(0, -1))) return true;
     if (spec === "free-suite" && /^free-suite\b/i.test(jobName)) return true;
   }
   return false;
+}
+
+function normalizeCheckName(s: string): string {
+  return s.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+function resolvePrimaryRequiredCheck(
+  provenance: FrozenReplayDataset["provenance"] | undefined,
+  expectedReqChecks: readonly string[]
+): string | null {
+  if (typeof provenance?.primary_required_check === "string" && provenance.primary_required_check.length > 0) {
+    return provenance.primary_required_check;
+  }
+  if (typeof provenance?.primary_workflow === "string" && provenance.primary_workflow.length > 0) {
+    const wfNorm = normalizeCheckName(provenance.primary_workflow);
+    if (wfNorm.length > 0) {
+      const matched = expectedReqChecks.find((ctx) => normalizeCheckName(ctx) === wfNorm);
+      if (matched) return matched;
+    }
+  }
+  const freeTests = expectedReqChecks.find((ctx) => ctx.toLowerCase() === "free-tests");
+  if (freeTests) return freeTests;
+  return null;
 }
 
 function estimateListCostUsd(
@@ -114,6 +143,128 @@ function estimateListCostUsd(
   );
 }
 
+function buildEmptyFailClosedReport(
+  dataset: FrozenReplayDataset | null | undefined,
+  policy: OptimizationCandidatePolicy | null | undefined,
+  targets: ReplayTargets,
+  issues: FailClosedIssue[],
+  datasetDigest: string
+): FastciReplayReport {
+  const expectedReqChecks = Array.isArray(dataset?.provenance?.required_status_checks)
+    ? dataset.provenance.required_status_checks
+    : [];
+  const enforcedArr = Array.isArray(policy?.required_checks_enforced) ? policy.required_checks_enforced : [];
+  const enforcedSet = new Set(enforcedArr);
+  const droppedReqChecks = expectedReqChecks.filter((c) => !enforcedSet.has(c));
+
+  return {
+    schema_version: FASTCI_SCHEMA_VERSION,
+    dataset_id: typeof dataset?.dataset_id === "string" ? dataset.dataset_id : "",
+    dataset_digest_sha256: datasetDigest,
+    repo: typeof dataset?.repo === "string" ? dataset.repo : "",
+    policy_id: typeof policy?.policy_id === "string" ? policy.policy_id : "",
+    targets,
+    verdict: "FAIL",
+    fail_closed_reasons: issues,
+    gates: {
+      zero_missed_real_failures: false,
+      zero_bypassed_isolation_sentinels: !issues.some((i) => i.code === "ISOLATION_SENTINEL_BYPASSED"),
+      required_checks_intact: droppedReqChecks.length === 0 && !issues.some((i) => i.code === "REQUIRED_CHECK_DROPPED"),
+      cache_safety_ok: !issues.some((i) => i.code === "CACHE_KEY_INCOMPLETE" || i.code === "CACHE_FAIL_OPEN"),
+      flake_separation_ok: !issues.some((i) => i.code === "FLAKE_CONFLATED_WITH_REAL_FAILURE"),
+      merge_ready_measurement_ok: !issues.some((i) => i.code === "MEASUREMENT_BADGE_ONLY_INVALID"),
+      shadow_tier_safe: false,
+    },
+    primary_metric_revision_to_merge_eligible: {
+      ordinary_code_pr_count: 0,
+      baseline_p50_s: null,
+      candidate_p50_s: null,
+      delta_p50_s: null,
+      delta_p50_pct: null,
+      meets_p50_target: null,
+      baseline_p95_s: null,
+      candidate_p95_s: null,
+      delta_p95_s: null,
+      delta_p95_pct: null,
+      meets_p95_target: null,
+    },
+    three_separate_quantities: {
+      critical_path_wall_including_queueing: {
+        baseline_p50_s: null,
+        candidate_p50_s: null,
+        delta_p50_s: null,
+        baseline_p95_s: null,
+        candidate_p95_s: null,
+        delta_p95_s: null,
+        baseline_queued_p50_s: null,
+        candidate_queued_p50_s: null,
+        baseline_queued_p95_s: null,
+        candidate_queued_p95_s: null,
+        baseline_active_run_p50_s: null,
+        candidate_active_run_p50_s: null,
+        baseline_active_run_p95_s: null,
+        candidate_active_run_p95_s: null,
+      },
+      total_runner_minutes_including_retries_and_parallel: {
+        baseline_p50_min: null,
+        candidate_p50_min: null,
+        delta_p50_min: null,
+        delta_p50_pct: null,
+        baseline_p95_min: null,
+        candidate_p95_min: null,
+        baseline_sum_min: 0,
+        candidate_sum_min: 0,
+        delta_sum_min: 0,
+        delta_sum_pct: null,
+        baseline_equiv_list_cost_usd_sum: 0,
+        candidate_equiv_list_cost_usd_sum: 0,
+        delta_equiv_list_cost_usd_sum: 0,
+        public_repo_billed_usd:
+          typeof dataset?.cost_model?.public_repo_billable_usd === "number" &&
+          Number.isFinite(dataset.cost_model.public_repo_billable_usd)
+            ? dataset.cost_model.public_repo_billable_usd
+            : 0,
+      },
+      required_check_coverage_and_failure_detection: {
+        required_checks_expected: expectedReqChecks.length,
+        required_checks_enforced: Math.max(0, expectedReqChecks.length - droppedReqChecks.length),
+        required_checks_dropped: droppedReqChecks,
+        mean_required_check_coverage: null,
+        real_failures_total: 0,
+        real_failures_caught: 0,
+        real_failures_missed: 0,
+        missed_real_failure_ids: [],
+        isolation_sentinels_total: 0,
+        isolation_sentinels_caught: 0,
+        isolation_sentinels_bypassed: 0,
+        bypassed_sentinel_record_ids: [],
+        incremental_detections: 0,
+        faster_failure_detections: 0,
+        flakes_total: 0,
+        rerun_pass_flakes: 0,
+        infra_flakes: 0,
+      },
+    },
+    failure_latency: {
+      held_out_real_failures_n: 0,
+      baseline_first_failure_p50_s: null,
+      candidate_first_failure_p50_s: null,
+      delta_first_failure_p50_s: null,
+      meets_30s_first_failure_p50_target: null,
+      baseline_first_failure_p95_s: null,
+      candidate_first_failure_p95_s: null,
+      delta_first_failure_p95_s: null,
+      meets_90s_feedback_p95_target: null,
+      baseline_pct_within_30s: null,
+      candidate_pct_within_30s: null,
+      baseline_pct_within_90s: null,
+      candidate_pct_within_90s: null,
+    },
+    shadow_tier_report: null,
+    per_record: [],
+  };
+}
+
 export function evaluateReplayPolicy(
   dataset: FrozenReplayDataset,
   policy: OptimizationCandidatePolicy,
@@ -121,18 +272,42 @@ export function evaluateReplayPolicy(
 ): FastciReplayReport {
   const dsValidation = validateReplayDataset(dataset);
   const polValidation = validateCandidatePolicy(policy, dataset);
-  const issues: FailClosedIssue[] = [...dsValidation.issues, ...polValidation.issues];
+  const targetsValidation = validateReplayTargets(targets);
+  const issues: FailClosedIssue[] = [
+    ...dsValidation.issues,
+    ...polValidation.issues,
+    ...targetsValidation.issues,
+  ];
 
-  const datasetDigest = computeDatasetDigest(dataset);
+  let datasetDigest = "";
+  try {
+    datasetDigest = computeDatasetDigest(dataset);
+  } catch {
+    datasetDigest = sha256Hex("invalid-dataset");
+  }
+
+  // Never replay malformed datasets, malformed policies, or malformed targets.
+  const hasStructuralInvalidity =
+    !dsValidation.ok ||
+    !targetsValidation.ok ||
+    !policy ||
+    typeof policy !== "object" ||
+    polValidation.issues.some((i) => i.code === "INVALID_POLICY" || i.code === "INVALID_DATASET");
+  if (hasStructuralInvalidity) {
+    return buildEmptyFailClosedReport(dataset, policy, targets, issues, datasetDigest);
+  }
+
   const enforcedSet = new Set(policy.required_checks_enforced ?? []);
-  const expectedReqChecks = Array.isArray(dataset?.provenance?.required_status_checks) ? dataset.provenance.required_status_checks : [];
-  const safeRecords = Array.isArray(dataset?.records) ? dataset.records : [];
+  const expectedReqChecks = dataset.provenance.required_status_checks;
+  const safeRecords = dataset.records;
   const droppedReqChecks = expectedReqChecks.filter((c) => !enforcedSet.has(c));
 
   const cacheSafetyOk = !issues.some(
     (i) => i.code === "CACHE_KEY_INCOMPLETE" || i.code === "CACHE_FAIL_OPEN"
   );
-  const cacheUsable = Boolean(policy.artifact_cache?.enabled && cacheSafetyOk && !policy.artifact_cache.bypass_isolation_sentinels_on_hit);
+  const cacheUsable = Boolean(
+    policy.artifact_cache?.enabled && cacheSafetyOk && !policy.artifact_cache.bypass_isolation_sentinels_on_hit
+  );
   const disabledSentinels = new Set(policy.disabled_sentinel_ids ?? []);
   const fastLane = policy.fast_lane?.enabled ? policy.fast_lane : null;
   const sharding = policy.sharding?.enabled ? policy.sharding : null;
@@ -141,10 +316,12 @@ export function evaluateReplayPolicy(
   const fastCatchIds = new Set(fastLane?.catch_record_ids ?? []);
   const fastMissIds = new Set(fastLane?.miss_record_ids ?? []);
   const fastCategories = new Set(fastLane?.intercepted_categories ?? []);
-  const fastRoles = new Set(fastLane?.intercepted_job_roles ?? []);
+  const fastRoles = new Set(
+    (fastLane?.intercepted_job_roles ?? []).filter((r) => r !== "aggregate")
+  );
   const fastSkips = fastLane?.skips_full_suite_jobs ?? [];
 
-  const primaryReqCheckName = expectedReqChecks[0] ?? "free-tests";
+  const primaryReqCheckName = resolvePrimaryRequiredCheck(dataset.provenance, expectedReqChecks);
 
   const perRecord: PerRecordReplayOutcome[] = [];
   const missedRealIds: string[] = [];
@@ -189,12 +366,22 @@ export function evaluateReplayPolicy(
     if (gt.is_real_failure) realFailuresTotal++;
     if (gt.is_isolation_sentinel) isolationSentinelsTotal++;
 
-    // Shadow tier decision for this record
-    const shadowDec = shadow ? (shadow.decisions[rec.record_id] ?? { action: shadow.default_action }) : null;
+    // Shadow tier decision for this record (own-property lookup only)
+    const shadowDec = shadow
+      ? Object.hasOwn(shadow.decisions, rec.record_id)
+        ? shadow.decisions[rec.record_id]!
+        : { action: shadow.default_action }
+      : null;
     const shadowSkipsRecord = shadowDec?.action === "skip";
     const shadowSkipJobs = shadowDec?.skipped_jobs ?? [];
+    const shadowSkipsAllJobs =
+      shadowSkipsRecord && (shadowSkipJobs.length === 0 || shadowSkipJobs.includes("*"));
+    const shadowMatchesAnyRecordJob =
+      shadowSkipsRecord &&
+      (shadowSkipsAllJobs ||
+        rec.jobs.some((j) => jobMatchesSkipSpec(j.name, j.role, shadowSkipJobs)));
 
-    // Check whether fast lane catches this record
+    // Check whether fast lane catches this record (aggregate summary jobs never qualify as fast-lane interception)
     let fastLaneCatches = false;
     if (fastLane && gt.is_real_failure && !fastMissIds.has(rec.record_id)) {
       if (fastCatchIds.has(rec.record_id)) {
@@ -205,6 +392,7 @@ export function evaluateReplayPolicy(
         fastRoles.size > 0 &&
         rec.jobs.some(
           (j) =>
+            j.role !== "aggregate" &&
             (j.conclusion === "failure" || j.conclusion === "timed_out") &&
             fastRoles.has(j.role)
         )
@@ -213,31 +401,68 @@ export function evaluateReplayPolicy(
       }
     }
 
-    // Check whether any failing job on this record was skipped by fast_lane or enforced shadow_tier
+    // Evaluate skip coverage across individual tracks AND their active union (prevents cross-track split-skip bypasses)
     const failedJobs = rec.jobs.filter(
       (j) =>
         (j.conclusion === "failure" || j.conclusion === "timed_out") &&
         j.role !== "aggregate"
     );
     const failedJobNames = failedJobs.length > 0 ? failedJobs.map((j) => j.name) : gt.failed_jobs;
+    const sentinelJobs = rec.jobs.filter((j) => j.is_sentinel_job === true);
 
-    const allFailedJobsSkippedByFast =
-      fastSkips.includes("*") ||
-      (fastSkips.length > 0 &&
-        failedJobNames.length > 0 &&
-        failedJobNames.every((name) => {
-          const matchedJob = rec.jobs.find((j) => j.name === name);
-          return jobMatchesSkipSpec(name, matchedJob?.role ?? "", fastSkips);
-        }));
+    const fastSkipsAllJobs = fastSkips.includes("*");
+    const enforcedShadowSkipsRecord = shadow?.mode === "enforce" && shadowSkipsRecord;
 
-    const shadowSkipsAllFailedJobs =
+    const jobSkippedByFast = (name: string): boolean => {
+      if (fastSkipsAllJobs) return true;
+      if (fastSkips.length === 0) return false;
+      const matchedJob = rec.jobs.find((j) => j.name === name);
+      return jobMatchesSkipSpec(name, matchedJob?.role ?? "", fastSkips);
+    };
+
+    const jobSkippedByShadow = (name: string): boolean => {
+      if (!shadowSkipsRecord) return false;
+      if (shadowSkipsAllJobs) return true;
+      const matchedJob = rec.jobs.find((j) => j.name === name);
+      return jobMatchesSkipSpec(name, matchedJob?.role ?? "", shadowSkipJobs);
+    };
+
+    const jobSkippedByCombined = (name: string): boolean =>
+      jobSkippedByFast(name) || (enforcedShadowSkipsRecord && jobSkippedByShadow(name));
+
+    const jobSkippedIfShadowEnforced = (name: string): boolean =>
+      jobSkippedByFast(name) || jobSkippedByShadow(name);
+
+    const shadowTouchesAnyFailedJob =
+      shadowSkipsAllJobs ||
+      (failedJobNames.length > 0 && failedJobNames.some(jobSkippedByShadow));
+
+    const allFailedJobsSkippedByShadow =
       shadowSkipsRecord &&
-      (shadowSkipJobs.length === 0 ||
-        (failedJobNames.length > 0 &&
-          failedJobNames.every((name) => {
-            const matchedJob = rec.jobs.find((j) => j.name === name);
-            return jobMatchesSkipSpec(name, matchedJob?.role ?? "", shadowSkipJobs);
-          })));
+      shadowTouchesAnyFailedJob &&
+      (shadowSkipsAllJobs ||
+        (failedJobNames.length > 0 && failedJobNames.every(jobSkippedIfShadowEnforced)));
+
+    const allFailedJobsSkippedCombined =
+      fastSkipsAllJobs ||
+      (enforcedShadowSkipsRecord && shadowSkipsAllJobs) ||
+      (failedJobNames.length > 0 && failedJobNames.every(jobSkippedByCombined));
+
+    const shadowSkipsAnySentinelJob =
+      gt.is_isolation_sentinel &&
+      shadowSkipsRecord &&
+      (shadowSkipsAllJobs ||
+        (sentinelJobs.length > 0
+          ? sentinelJobs.some((j) => jobSkippedByShadow(j.name))
+          : allFailedJobsSkippedByShadow));
+
+    const combinedSkipsAnySentinelJob =
+      gt.is_isolation_sentinel &&
+      (fastSkipsAllJobs ||
+        (enforcedShadowSkipsRecord && shadowSkipsAllJobs) ||
+        (sentinelJobs.length > 0
+          ? sentinelJobs.some((j) => jobSkippedByCombined(j.name))
+          : allFailedJobsSkippedCombined));
 
     // Record shadow tier projections cleanly before enforcement adjustments
     if (shadow) {
@@ -247,27 +472,32 @@ export function evaluateReplayPolicy(
       if (rec.stratum === "clean_control" && rec.is_ordinary_code_pr) {
         shadowBaselineOrdinaryWalls.push(t.critical_path_wall_seconds);
         shadowProjectedOrdinaryWalls.push(
-          shadowSkipsRecord
+          shadowMatchesAnyRecordJob
             ? round1(t.critical_path_wall_seconds * (1 - wallFrac))
             : t.critical_path_wall_seconds
         );
       }
       if (shadowSkipsRecord) {
         shadowWouldSkipTotal++;
-        shadowProjectedRunnerMinSaved += t.runner_minutes_total * runMinFrac;
+        if (shadowMatchesAnyRecordJob) {
+          shadowProjectedRunnerMinSaved += t.runner_minutes_total * runMinFrac;
+        }
         if (rec.stratum === "clean_control") shadowWouldSkipClean++;
         if (isFlakeRecord) shadowWouldSkipFlakes++;
-        if (gt.is_real_failure && shadowSkipsAllFailedJobs && !fastLaneCatches) {
+        if (gt.is_real_failure && allFailedJobsSkippedByShadow && !fastLaneCatches) {
           shadowWouldSkipReal++;
           shadowMissedRealIds.push(rec.record_id);
         }
-        if (gt.is_isolation_sentinel && shadowSkipsAllFailedJobs) {
+        if (shadowSkipsAnySentinelJob) {
           shadowWouldSkipSentinels++;
+          if (!shadowMissedRealIds.includes(rec.record_id)) {
+            shadowMissedRealIds.push(rec.record_id);
+          }
         }
       }
     }
 
-    // Isolation sentinel bypass evaluation
+    // Isolation sentinel bypass evaluation (fast lane NEVER substitutes for a real-HOME isolation sentinel)
     let bypassedSentinel = false;
     if (gt.is_isolation_sentinel) {
       if (!policy.enforce_isolation_sentinels) bypassedSentinel = true;
@@ -275,8 +505,7 @@ export function evaluateReplayPolicy(
       if (policy.artifact_cache?.enabled && policy.artifact_cache.bypass_isolation_sentinels_on_hit) {
         bypassedSentinel = true;
       }
-      if (allFailedJobsSkippedByFast) bypassedSentinel = true;
-      if (shadow?.mode === "enforce" && shadowSkipsAllFailedJobs) bypassedSentinel = true;
+      if (combinedSkipsAnySentinelJob || allFailedJobsSkippedCombined) bypassedSentinel = true;
       if (fastMissIds.has(rec.record_id)) bypassedSentinel = true;
     }
 
@@ -291,16 +520,14 @@ export function evaluateReplayPolicy(
         // Post-merge regression that baseline pre-merge CI missed: only caught if candidate explicitly adds detection
         caught = fastLaneCatches && !bypassedSentinel;
         incrementalDetection = caught;
-        // Not counted as a regression miss if baseline also missed it, unless it is in held_out_real_failure
-        missedReal = false;
+        // Retain baseline-miss exemption strictly for post-merge regressions, never for held-out real failures
+        missedReal = rec.stratum === "held_out_real_failure" && !caught;
       } else {
         // Baseline pre-merge CI caught this real failure; candidate MUST NOT miss it!
-        const droppedByFastSkip = allFailedJobsSkippedByFast && !fastLaneCatches;
-        const droppedByEnforcedShadow =
-          shadow?.mode === "enforce" && shadowSkipsAllFailedJobs && !fastLaneCatches;
+        const droppedByCombinedSkips = allFailedJobsSkippedCombined && !fastLaneCatches;
         const explicitlyMissed = fastMissIds.has(rec.record_id);
         const droppedBySentinelBypass = bypassedSentinel;
-        missedReal = droppedByFastSkip || droppedByEnforcedShadow || explicitlyMissed || droppedBySentinelBypass;
+        missedReal = droppedByCombinedSkips || explicitlyMissed || droppedBySentinelBypass;
         caught = !missedReal;
       }
     }
@@ -320,7 +547,7 @@ export function evaluateReplayPolicy(
     let candQueuedS = t.queued_seconds;
     let candRunnerMin = t.runner_minutes_total;
 
-    // Track 2: Sharding, setup amortization, and aggregation wait optimization
+    // Track 2: Sharding, setup amortization, and aggregation wait cap
     if (sharding) {
       const baseShards = t.shard_count;
       const baseSetupP50 = t.setup_seconds_p50 ?? 0;
@@ -334,23 +561,43 @@ export function evaluateReplayPolicy(
         candRunnerMin = Math.max(0, candRunnerMin - (baseShards * setupSavedPerShardS) / 60);
       }
 
-      // Shard rebalancing & target shard count adjustment (honestly separating wall from runner-minutes!)
-      if (baseShards > 0 && t.shard_max_seconds !== null && t.shard_p50_seconds !== null) {
+      // Shard rebalancing & target shard count adjustment: run ONLY when explicitly requested,
+      // and calibrate strictly against observed baseline max test duration so a no-op yields 0 delta.
+      const rebalanceRequested =
+        sharding.target_shard_count !== undefined || sharding.target_imbalance_ratio !== undefined;
+      if (rebalanceRequested && baseShards > 0 && t.shard_max_seconds !== null && t.shard_p50_seconds !== null) {
+        const baseShardMaxTestS =
+          t.shard_test_seconds.length > 0
+            ? Math.max(...t.shard_test_seconds)
+            : Math.max(0, t.shard_max_seconds - baseSetupP50);
         const baseTestTotalS =
           t.shard_test_seconds.length > 0
             ? t.shard_test_seconds.reduce((a, b) => a + b, 0)
             : baseShards * Math.max(0, t.shard_p50_seconds - baseSetupP50);
         const targetShards = sharding.target_shard_count ?? baseShards;
-        const baseImb = t.shard_imbalance_ratio ?? 1;
-        const targetImb = sharding.target_imbalance_ratio
-          ? Math.min(baseImb, sharding.target_imbalance_ratio)
-          : baseImb;
+        const baseMeanTest = baseShards > 0 ? baseTestTotalS / baseShards : 0;
+        const baseObservedImb =
+          t.shard_imbalance_ratio !== null
+            ? Math.max(1, t.shard_imbalance_ratio)
+            : baseMeanTest > 0
+              ? Math.max(1, baseShardMaxTestS / baseMeanTest)
+              : 1;
+        const targetImb =
+          sharding.target_imbalance_ratio !== undefined
+            ? Math.min(baseObservedImb, sharding.target_imbalance_ratio)
+            : baseObservedImb;
+        const imbScale = baseObservedImb > 0 ? targetImb / baseObservedImb : 1;
+        const shardScale = targetShards > 0 ? baseShards / targetShards : 1;
 
-        const baseShardMaxTestS = Math.max(0, t.shard_max_seconds - baseSetupP50);
-        const newMeanTestPerShardS = targetShards > 0 ? baseTestTotalS / targetShards : baseShardMaxTestS;
-        const newShardMaxTestS = newMeanTestPerShardS * targetImb;
+        const floorMeanTest = targetShards > 0 ? baseTestTotalS / targetShards : 0;
+        const newShardMaxTestS =
+          targetShards === baseShards && Math.abs(imbScale - 1) < 1e-9
+            ? baseShardMaxTestS
+            : Math.max(floorMeanTest, baseShardMaxTestS * shardScale * imbScale);
         const shardTestDeltaS = newShardMaxTestS - baseShardMaxTestS;
-        candActiveRunS = Math.max(1, candActiveRunS + shardTestDeltaS);
+        if (Math.abs(shardTestDeltaS) > 1e-9) {
+          candActiveRunS = Math.max(1, candActiveRunS + shardTestDeltaS);
+        }
 
         // Adding or removing shards changes total runner-minutes via setup overhead on added/removed machines!
         const shardCountDelta = targetShards - baseShards;
@@ -368,24 +615,18 @@ export function evaluateReplayPolicy(
         const savedAggWaitS = t.aggregation_wait_seconds - sharding.aggregation_wait_cap_seconds;
         candQueuedS = Math.max(0, candQueuedS - savedAggWaitS);
       }
-
-      // Queue scaling with runner-minute capacity or explicit queue contention reduction
-      if (sharding.queue_reduction_fraction !== undefined && sharding.queue_reduction_fraction > 0) {
-        candQueuedS = candQueuedS * (1 - sharding.queue_reduction_fraction);
-      } else if (sharding.queue_scale_with_runner_minutes && t.runner_minutes_total > 0) {
-        const capRatio = candRunnerMin / t.runner_minutes_total;
-        candQueuedS = candQueuedS * capRatio;
-      }
     }
 
     // Track 3: Deterministic artifact cache (ONLY when completely keyed and fail-closed!)
+    // Hash is seeded by dataset_id + record_id (NOT policy_id) so paired policy comparisons share the exact hit subset.
     if (cacheUsable && policy.artifact_cache) {
       const hitRate = policy.artifact_cache.hit_rate_on_clean_controls ?? 0;
       const eligibleForHit =
+        hitRate > 0 &&
         rec.stratum === "clean_control" &&
         !gt.is_real_failure &&
         !gt.is_isolation_sentinel &&
-        deterministicUnitHash(`${policy.policy_id}:${rec.record_id}:cache`) < hitRate;
+        deterministicUnitHash(`${dataset.dataset_id}:${rec.record_id}:cache`) < hitRate;
       if (eligibleForHit) {
         const setupSaveFrac = policy.artifact_cache.setup_hit_savings_fraction ?? 0;
         const testSaveFrac = policy.artifact_cache.test_hit_savings_fraction ?? 0;
@@ -401,11 +642,12 @@ export function evaluateReplayPolicy(
       }
     }
 
-    // Track 1: Fast lane capacity cost & failure-detection acceleration
+    // Track 1: Fast lane capacity cost & failure-detection acceleration (only when failure is genuinely caught!)
     let candFirstFailureS = t.first_actionable_failure_seconds;
     if (fastLane) {
+      const preFastRunnerMin = candRunnerMin;
       candRunnerMin += fastLane.fast_lane_runner_minutes;
-      if (fastLaneCatches && gt.is_real_failure) {
+      if (fastLaneCatches && gt.is_real_failure && caught) {
         const initialQueueCapS = Math.min(candQueuedS, 5);
         const fastDetectS = round1(fastLane.fast_lane_wall_seconds + initialQueueCapS);
         if (t.first_actionable_failure_seconds === null || fastDetectS < t.first_actionable_failure_seconds) {
@@ -416,9 +658,7 @@ export function evaluateReplayPolicy(
         }
         if (fastLane.fail_fast_cancels_remaining_shards && t.workflow_wall_seconds > 0) {
           const runFrac = Math.min(1, Math.max(0.1, fastDetectS / t.workflow_wall_seconds));
-          candRunnerMin = round2(
-            fastLane.fast_lane_runner_minutes + t.runner_minutes_total * runFrac
-          );
+          candRunnerMin = round2(fastLane.fast_lane_runner_minutes + preFastRunnerMin * runFrac);
         }
       } else if (missedReal) {
         candFirstFailureS = null;
@@ -427,8 +667,8 @@ export function evaluateReplayPolicy(
       candFirstFailureS = null;
     }
 
-    // Track 4: Enforced shadow tier savings (shadow_only never alters actual wall or runner-minutes)
-    if (shadow && shadow.mode === "enforce" && shadowSkipsRecord) {
+    // Track 4: Enforced shadow tier savings (ONLY when skipped_jobs matches at least one job on this record; shadow_only never alters actual wall or runner-minutes)
+    if (shadow && shadow.mode === "enforce" && shadowMatchesAnyRecordJob) {
       const wallFrac = shadow.skipped_job_wall_savings_fraction ?? 0;
       const runMinFrac = shadow.skipped_job_runner_min_savings_fraction ?? 0;
       candActiveRunS = Math.max(0, candActiveRunS * (1 - wallFrac));
@@ -436,23 +676,52 @@ export function evaluateReplayPolicy(
       candRunnerMin = Math.max(0, candRunnerMin * (1 - runMinFrac));
     }
 
+    // Track 2 queue scaling applied AFTER all tracks finish updating candRunnerMin
+    if (sharding) {
+      if (sharding.queue_reduction_fraction !== undefined && sharding.queue_reduction_fraction > 0) {
+        candQueuedS = candQueuedS * (1 - sharding.queue_reduction_fraction);
+      } else if (sharding.queue_scale_with_runner_minutes && t.runner_minutes_total > 0) {
+        const capRatio = candRunnerMin / t.runner_minutes_total;
+        candQueuedS = candQueuedS * capRatio;
+      }
+    }
+
     candActiveRunS = round1(Math.max(0, candActiveRunS));
     candQueuedS = round1(Math.max(0, candQueuedS));
     const candCritWallS = round1(candQueuedS + candActiveRunS);
     candRunnerMin = round2(Math.max(0, candRunnerMin));
 
-    // End-to-end revision-to-merge-eligible time across ALL required checks (never just one badge!)
+    // End-to-end revision-to-merge-eligible time across ALL required checks (preserving baseline offset & non-primary floors!)
     let candRevToMergeS: number | null = null;
     if (t.revision_to_merge_eligible_seconds !== null) {
-      const otherReqWalls = rec.required_checks
-        .filter((rc) => rc.context !== primaryReqCheckName && rc.wall_seconds !== null)
-        .map((rc) => rc.wall_seconds!);
-      const maxOtherReqS = otherReqWalls.length > 0 ? Math.max(...otherReqWalls) : 0;
-      // Preserve exact identity when no optimization is active
-      if (!fastLane && !sharding && !cacheUsable && !(shadow && shadow.mode === "enforce")) {
-        candRevToMergeS = t.revision_to_merge_eligible_seconds;
+      const baseRev = t.revision_to_merge_eligible_seconds;
+      const deltaCrit = candCritWallS - t.critical_path_wall_seconds;
+      if (Math.abs(deltaCrit) < 1e-9) {
+        candRevToMergeS = baseRev;
       } else {
-        candRevToMergeS = round1(Math.max(candCritWallS, maxOtherReqS));
+        const primaryNorm = primaryReqCheckName ? primaryReqCheckName.toLowerCase() : null;
+        const primaryCheck = primaryNorm
+          ? rec.required_checks.find((rc) => rc.context.toLowerCase() === primaryNorm)
+          : undefined;
+        const otherChecks = primaryNorm
+          ? rec.required_checks.filter((rc) => rc.context.toLowerCase() !== primaryNorm)
+          : rec.required_checks;
+        const otherReqWalls = otherChecks
+          .map((rc) => rc.wall_seconds)
+          .filter((w): w is number => w !== null && Number.isFinite(w));
+        const maxOtherReqS = otherReqWalls.length > 0 ? Math.max(...otherReqWalls) : 0;
+        const hasUnmeasuredNonPrimary =
+          otherChecks.some((rc) => rc.conclusion !== null && rc.wall_seconds === null) ||
+          (rec.required_checks.length === 0 && baseRev > t.critical_path_wall_seconds);
+        const basePrimaryCompletion =
+          primaryCheck && primaryCheck.wall_seconds !== null && Number.isFinite(primaryCheck.wall_seconds)
+            ? primaryCheck.wall_seconds
+            : t.critical_path_wall_seconds;
+        const wfPreAttemptOffset = Math.max(0, basePrimaryCompletion - t.critical_path_wall_seconds);
+        const wfStartLag = Math.max(0, baseRev - Math.max(basePrimaryCompletion, maxOtherReqS));
+        const candPrimaryCompletion = Math.max(0, wfPreAttemptOffset + wfStartLag + candCritWallS);
+        const nonPrimaryFloor = hasUnmeasuredNonPrimary ? Math.max(maxOtherReqS, baseRev) : maxOtherReqS;
+        candRevToMergeS = round1(Math.max(candPrimaryCompletion, nonPrimaryFloor));
       }
     }
 
@@ -509,7 +778,7 @@ export function evaluateReplayPolicy(
   }
 
   // Aggregate primary metric and 3 separate quantities on ordinary full-suite clean controls
-  const ordinaryControls = perRecord.filter((r, idx) => {
+  const ordinaryControls = perRecord.filter((_r, idx) => {
     const src = safeRecords[idx]!;
     return src.stratum === "clean_control" && src.is_ordinary_code_pr;
   });
@@ -585,7 +854,7 @@ export function evaluateReplayPolicy(
     baseline_equiv_list_cost_usd_sum: round2(baselineCostSum),
     candidate_equiv_list_cost_usd_sum: round2(candidateCostSum),
     delta_equiv_list_cost_usd_sum: round2(candidateCostSum - baselineCostSum),
-    public_repo_billed_usd: dataset?.cost_model?.public_repo_billable_usd ?? 0,
+    public_repo_billed_usd: dataset.cost_model.public_repo_billable_usd,
   };
 
   // Quantity 3: Required-check coverage and equivalent failure detection
@@ -697,10 +966,7 @@ export function evaluateReplayPolicy(
   };
 
   const verdict: "PASS" | "FAIL" =
-    issues.length === 0 &&
-    Object.values(gates).every((g) => g === true)
-      ? "PASS"
-      : "FAIL";
+    issues.length === 0 && Object.values(gates).every((g) => g === true) ? "PASS" : "FAIL";
 
   return {
     schema_version: FASTCI_SCHEMA_VERSION,

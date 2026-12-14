@@ -13,6 +13,7 @@ import {
   type FrozenReplayDataset,
   type OptimizationCandidatePolicy,
   type ReplayRunRecord,
+  type ReplayTargets,
   type ValidationResult,
 } from "./types.ts";
 
@@ -22,13 +23,41 @@ const OUTCOME_SET = new Set<string>(REPLAY_OUTCOMES);
 const PATH_SET = new Set<string>(EXECUTION_PATHS);
 const PRE_MERGE_SET = new Set<string>(PRE_MERGE_CI_STATUSES);
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isNonNegativeFinite(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0;
+}
+
+function isNullableNonNegativeFinite(v: unknown): boolean {
+  return v === null || isNonNegativeFinite(v);
+}
+
+function isUnitFraction(v: unknown): boolean {
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1;
+}
+
+function isStringArray(v: unknown): v is string[] {
+  return Array.isArray(v) && v.every((item) => typeof item === "string");
+}
+
 function canonicalize(value: unknown): unknown {
   if (value === null || typeof value !== "object") return value;
   if (Array.isArray(value)) return value.map(canonicalize);
-  const out: Record<string, unknown> = {};
-  for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-    const v = (value as Record<string, unknown>)[key];
-    if (v !== undefined) out[key] = canonicalize(v);
+  const out = Object.create(null) as Record<string, unknown>;
+  const src = value as Record<string, unknown>;
+  for (const key of Object.keys(src).sort()) {
+    const v = src[key];
+    if (v !== undefined) {
+      Object.defineProperty(out, key, {
+        value: canonicalize(v),
+        enumerable: true,
+        configurable: true,
+        writable: true,
+      });
+    }
   }
   return out;
 }
@@ -45,30 +74,23 @@ export function computeDatasetDigest(dataset: FrozenReplayDataset): string {
   return sha256Hex(canonicalJson(dataset));
 }
 
-function isNonNegativeFinite(v: unknown): v is number {
-  return typeof v === "number" && Number.isFinite(v) && v >= 0;
-}
-
-function isUnitFraction(v: unknown): boolean {
-  return typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 1;
-}
-
-function validateRecord(rec: ReplayRunRecord, issues: FailClosedIssue[]): void {
-  const id = rec.record_id || "(missing-id)";
-  if (!rec.record_id || typeof rec.record_id !== "string") {
-    issues.push({ code: "INVALID_DATASET", message: "Record is missing a non-empty record_id." });
+function validateRecord(rawRec: unknown, index: number, issues: FailClosedIssue[]): void {
+  if (!isPlainObject(rawRec)) {
+    issues.push({
+      code: "INVALID_DATASET",
+      message: `Record at index ${index} must be a non-null plain object.`,
+    });
+    return;
+  }
+  const rec = rawRec as unknown as ReplayRunRecord;
+  const id = typeof rec.record_id === "string" && rec.record_id.length > 0 ? rec.record_id : `(record#${index})`;
+  if (typeof rec.record_id !== "string" || rec.record_id.length === 0) {
+    issues.push({ code: "INVALID_DATASET", message: `Record at index ${index} is missing a non-empty record_id.` });
   }
   if (!STRATUM_SET.has(rec.stratum)) {
     issues.push({
       code: "INVALID_DATASET",
       message: `Record ${id} has unsupported stratum ${String(rec.stratum)}.`,
-      record_ids: [id],
-    });
-  }
-  if (!OUTCOME_SET.has(rec.ground_truth.outcome)) {
-    issues.push({
-      code: "INVALID_DATASET",
-      message: `Record ${id} has unsupported ground_truth.outcome ${String(rec.ground_truth.outcome)}.`,
       record_ids: [id],
     });
   }
@@ -79,18 +101,71 @@ function validateRecord(rec: ReplayRunRecord, issues: FailClosedIssue[]): void {
       record_ids: [id],
     });
   }
-  if (!PRE_MERGE_SET.has(rec.ground_truth.pre_merge_ci_status)) {
+
+  // Structural guards on nested objects and arrays before dereferencing.
+  const hasGt = isPlainObject(rec.ground_truth);
+  const hasTiming = isPlainObject(rec.timing);
+  const hasJobs = Array.isArray(rec.jobs);
+  const hasReqChecks = Array.isArray(rec.required_checks);
+
+  if (!hasGt) {
     issues.push({
       code: "INVALID_DATASET",
-      message: `Record ${id} has unsupported pre_merge_ci_status ${String(rec.ground_truth.pre_merge_ci_status)}.`,
+      message: `Record ${id} is missing a valid ground_truth object.`,
+      record_ids: [id],
+    });
+  }
+  if (!hasTiming) {
+    issues.push({
+      code: "INVALID_DATASET",
+      message: `Record ${id} is missing a valid timing object.`,
+      record_ids: [id],
+    });
+  }
+  if (!hasJobs) {
+    issues.push({
+      code: "INVALID_DATASET",
+      message: `Record ${id} is missing a jobs array.`,
+      record_ids: [id],
+    });
+  }
+  if (!hasReqChecks) {
+    issues.push({
+      code: "INVALID_DATASET",
+      message: `Record ${id} is missing a required_checks array.`,
+      record_ids: [id],
+    });
+  }
+  if (!hasGt || !hasTiming || !hasJobs || !hasReqChecks) {
+    return;
+  }
+
+  const gt = rec.ground_truth;
+  if (!OUTCOME_SET.has(gt.outcome)) {
+    issues.push({
+      code: "INVALID_DATASET",
+      message: `Record ${id} has unsupported ground_truth.outcome ${String(gt.outcome)}.`,
+      record_ids: [id],
+    });
+  }
+  if (!PRE_MERGE_SET.has(gt.pre_merge_ci_status)) {
+    issues.push({
+      code: "INVALID_DATASET",
+      message: `Record ${id} has unsupported pre_merge_ci_status ${String(gt.pre_merge_ci_status)}.`,
+      record_ids: [id],
+    });
+  }
+  if (!isStringArray(gt.failed_jobs)) {
+    issues.push({
+      code: "INVALID_DATASET",
+      message: `Record ${id} ground_truth.failed_jobs must be an array of strings.`,
       record_ids: [id],
     });
   }
 
   // Enforce strict flake-vs-real separation on ground truth.
-  const isFlakeOutcome =
-    rec.ground_truth.outcome === "rerun_pass_flake" || rec.ground_truth.outcome === "infra_flake";
-  if ((rec.ground_truth.same_sha_later_passed || isFlakeOutcome || rec.stratum === "flake") && rec.ground_truth.is_real_failure) {
+  const isFlakeOutcome = gt.outcome === "rerun_pass_flake" || gt.outcome === "infra_flake";
+  if ((gt.same_sha_later_passed || isFlakeOutcome || rec.stratum === "flake") && gt.is_real_failure) {
     issues.push({
       code: "FLAKE_CONFLATED_WITH_REAL_FAILURE",
       message: `Record ${id} marks a rerun-pass or infra flake as is_real_failure=true.`,
@@ -98,22 +173,29 @@ function validateRecord(rec: ReplayRunRecord, issues: FailClosedIssue[]): void {
     });
   }
   if (rec.stratum === "held_out_real_failure") {
-    if (!rec.ground_truth.is_real_failure) {
+    if (!gt.is_real_failure) {
       issues.push({
         code: "FLAKE_CONFLATED_WITH_REAL_FAILURE",
         message: `Held-out real failure record ${id} must set is_real_failure=true.`,
         record_ids: [id],
       });
     }
-    if (rec.ground_truth.same_sha_later_passed) {
+    if (gt.same_sha_later_passed) {
       issues.push({
         code: "FLAKE_CONFLATED_WITH_REAL_FAILURE",
         message: `Held-out real failure record ${id} passed at identical head_sha and belongs in flake stratum.`,
         record_ids: [id],
       });
     }
+    if (gt.pre_merge_ci_status === "missed") {
+      issues.push({
+        code: "INVALID_DATASET",
+        message: `Held-out real failure record ${id} cannot have pre_merge_ci_status="missed"; pre-merge misses belong in revert_or_post_merge_regression.`,
+        record_ids: [id],
+      });
+    }
   }
-  if (rec.stratum === "clean_control" && rec.ground_truth.is_real_failure) {
+  if (rec.stratum === "clean_control" && gt.is_real_failure) {
     issues.push({
       code: "INVALID_DATASET",
       message: `Clean control record ${id} cannot set is_real_failure=true.`,
@@ -122,8 +204,8 @@ function validateRecord(rec: ReplayRunRecord, issues: FailClosedIssue[]): void {
   }
 
   // Isolation sentinels must always be real failures with explicit sentinel_id.
-  if (rec.ground_truth.is_isolation_sentinel) {
-    if (!rec.ground_truth.is_real_failure || !rec.ground_truth.sentinel_id) {
+  if (gt.is_isolation_sentinel) {
+    if (!gt.is_real_failure || typeof gt.sentinel_id !== "string" || gt.sentinel_id.length === 0) {
       issues.push({
         code: "INVALID_DATASET",
         message: `Isolation sentinel record ${id} must set is_real_failure=true and a non-empty sentinel_id.`,
@@ -132,7 +214,7 @@ function validateRecord(rec: ReplayRunRecord, issues: FailClosedIssue[]): void {
     }
   }
 
-  // Timing invariants.
+  // Timing invariants: validate every consumed numeric, nullable, and array field.
   const t = rec.timing;
   const requiredNonNeg: [string, unknown][] = [
     ["queued_seconds", t.queued_seconds],
@@ -151,6 +233,68 @@ function validateRecord(rec: ReplayRunRecord, issues: FailClosedIssue[]): void {
       });
     }
   }
+
+  const nullableNonNeg: [string, unknown][] = [
+    ["setup_seconds_p50", t.setup_seconds_p50],
+    ["setup_seconds_max", t.setup_seconds_max],
+    ["shard_max_seconds", t.shard_max_seconds],
+    ["shard_p50_seconds", t.shard_p50_seconds],
+    ["aggregation_wait_seconds", t.aggregation_wait_seconds],
+    ["aggregation_run_seconds", t.aggregation_run_seconds],
+    ["revision_to_merge_eligible_seconds", t.revision_to_merge_eligible_seconds],
+    ["first_actionable_failure_seconds", t.first_actionable_failure_seconds],
+  ];
+  for (const [field, val] of nullableNonNeg) {
+    if (!isNullableNonNegativeFinite(val)) {
+      issues.push({
+        code: "INVALID_DATASET",
+        message: `Record ${id} has invalid timing.${field}: ${String(val)}.`,
+        record_ids: [id],
+      });
+    }
+  }
+
+  if (!Number.isInteger(t.shard_count) || t.shard_count < 0) {
+    issues.push({
+      code: "INVALID_DATASET",
+      message: `Record ${id} has invalid timing.shard_count: ${String(t.shard_count)}.`,
+      record_ids: [id],
+    });
+  }
+  if (t.shard_imbalance_ratio !== null && (typeof t.shard_imbalance_ratio !== "number" || !Number.isFinite(t.shard_imbalance_ratio) || t.shard_imbalance_ratio < 1)) {
+    issues.push({
+      code: "INVALID_DATASET",
+      message: `Record ${id} has invalid timing.shard_imbalance_ratio: ${String(t.shard_imbalance_ratio)} (must be null or >= 1).`,
+      record_ids: [id],
+    });
+  }
+  if (!Array.isArray(t.shard_wall_seconds) || !t.shard_wall_seconds.every(isNonNegativeFinite)) {
+    issues.push({
+      code: "INVALID_DATASET",
+      message: `Record ${id} timing.shard_wall_seconds must be an array of non-negative finite numbers.`,
+      record_ids: [id],
+    });
+  }
+  if (!Array.isArray(t.shard_test_seconds) || !t.shard_test_seconds.every(isNonNegativeFinite)) {
+    issues.push({
+      code: "INVALID_DATASET",
+      message: `Record ${id} timing.shard_test_seconds must be an array of non-negative finite numbers.`,
+      record_ids: [id],
+    });
+  }
+  if (
+    !isPlainObject(t.runner_minutes_by_os) ||
+    !isNonNegativeFinite(t.runner_minutes_by_os.linux) ||
+    !isNonNegativeFinite(t.runner_minutes_by_os.macos) ||
+    !isNonNegativeFinite(t.runner_minutes_by_os.windows)
+  ) {
+    issues.push({
+      code: "INVALID_DATASET",
+      message: `Record ${id} timing.runner_minutes_by_os must have non-negative finite linux/macos/windows numbers.`,
+      record_ids: [id],
+    });
+  }
+
   if (
     isNonNegativeFinite(t.queued_seconds) &&
     isNonNegativeFinite(t.critical_path_run_seconds) &&
@@ -172,14 +316,52 @@ function validateRecord(rec: ReplayRunRecord, issues: FailClosedIssue[]): void {
       record_ids: [id],
     });
   }
+
+  for (let jIdx = 0; jIdx < rec.jobs.length; jIdx++) {
+    const job = rec.jobs[jIdx] as unknown;
+    if (
+      !isPlainObject(job) ||
+      typeof job.name !== "string" ||
+      job.name.length === 0 ||
+      typeof job.role !== "string" ||
+      typeof job.is_sentinel_job !== "boolean" ||
+      !isNullableNonNegativeFinite(job.queued_s) ||
+      !isNullableNonNegativeFinite(job.setup_s) ||
+      !isNullableNonNegativeFinite(job.test_run_s) ||
+      !isNullableNonNegativeFinite(job.duration_s)
+    ) {
+      issues.push({
+        code: "INVALID_DATASET",
+        message: `Record ${id} has malformed jobs[${jIdx}] entry.`,
+        record_ids: [id],
+      });
+    }
+  }
+
+  for (let cIdx = 0; cIdx < rec.required_checks.length; cIdx++) {
+    const rc = rec.required_checks[cIdx] as unknown;
+    if (
+      !isPlainObject(rc) ||
+      typeof rc.context !== "string" ||
+      rc.context.length === 0 ||
+      !isNullableNonNegativeFinite(rc.wall_seconds) ||
+      !isNullableNonNegativeFinite(rc.queued_seconds)
+    ) {
+      issues.push({
+        code: "INVALID_DATASET",
+        message: `Record ${id} has malformed required_checks[${cIdx}] entry.`,
+        record_ids: [id],
+      });
+    }
+  }
 }
 
 export function validateReplayDataset(dataset: FrozenReplayDataset): ValidationResult {
   const issues: FailClosedIssue[] = [];
-  if (!dataset || typeof dataset !== "object") {
+  if (!isPlainObject(dataset)) {
     return {
       ok: false,
-      issues: [{ code: "INVALID_DATASET", message: "Dataset must be a non-null object." }],
+      issues: [{ code: "INVALID_DATASET", message: "Dataset must be a non-null plain object." }],
     };
   }
   if (dataset.schema_version !== FASTCI_SCHEMA_VERSION) {
@@ -191,19 +373,29 @@ export function validateReplayDataset(dataset: FrozenReplayDataset): ValidationR
   if (!dataset.dataset_id || typeof dataset.dataset_id !== "string") {
     issues.push({ code: "INVALID_DATASET", message: "dataset_id must be a non-empty string." });
   }
-  if (!REPO_PATTERN.test(dataset.repo ?? "")) {
+  if (typeof dataset.repo !== "string" || !REPO_PATTERN.test(dataset.repo)) {
     issues.push({
       code: "INVALID_DATASET",
       message: `repo must match owner/name; received ${String(dataset.repo)}.`,
     });
   }
-  if (!dataset.provenance || !Array.isArray(dataset.provenance.required_status_checks) || dataset.provenance.required_status_checks.length === 0) {
+  if (
+    !isPlainObject(dataset.provenance) ||
+    !isStringArray(dataset.provenance.required_status_checks) ||
+    dataset.provenance.required_status_checks.length === 0
+  ) {
     issues.push({
       code: "INVALID_DATASET",
-      message: "provenance.required_status_checks must contain at least one required status check.",
+      message: "provenance.required_status_checks must contain at least one required status check string.",
     });
   }
-  if (!dataset.cost_model || !isNonNegativeFinite(dataset.cost_model.linux_per_min_usd) || !isNonNegativeFinite(dataset.cost_model.macos_per_min_usd) || !isNonNegativeFinite(dataset.cost_model.windows_per_min_usd) || !isNonNegativeFinite(dataset.cost_model.public_repo_billable_usd)) {
+  if (
+    !isPlainObject(dataset.cost_model) ||
+    !isNonNegativeFinite(dataset.cost_model.linux_per_min_usd) ||
+    !isNonNegativeFinite(dataset.cost_model.macos_per_min_usd) ||
+    !isNonNegativeFinite(dataset.cost_model.windows_per_min_usd) ||
+    !isNonNegativeFinite(dataset.cost_model.public_repo_billable_usd)
+  ) {
     issues.push({
       code: "INVALID_DATASET",
       message: "cost_model rates must be non-negative finite numbers.",
@@ -218,18 +410,49 @@ export function validateReplayDataset(dataset: FrozenReplayDataset): ValidationR
   }
 
   const seenIds = new Set<string>();
-  for (const rec of dataset.records) {
-    if (seenIds.has(rec.record_id)) {
-      issues.push({
-        code: "INVALID_DATASET",
-        message: `Duplicate record_id ${rec.record_id}.`,
-        record_ids: [rec.record_id],
-      });
+  for (let i = 0; i < dataset.records.length; i++) {
+    const rec = dataset.records[i] as unknown;
+    if (isPlainObject(rec) && typeof rec.record_id === "string" && rec.record_id.length > 0) {
+      if (seenIds.has(rec.record_id)) {
+        issues.push({
+          code: "INVALID_DATASET",
+          message: `Duplicate record_id ${rec.record_id}.`,
+          record_ids: [rec.record_id],
+        });
+      }
+      seenIds.add(rec.record_id);
     }
-    seenIds.add(rec.record_id);
-    validateRecord(rec, issues);
+    validateRecord(rec, i, issues);
   }
 
+  return { ok: issues.length === 0, issues };
+}
+
+export function validateReplayTargets(targets: ReplayTargets): ValidationResult {
+  const issues: FailClosedIssue[] = [];
+  if (!isPlainObject(targets)) {
+    return {
+      ok: false,
+      issues: [{ code: "INVALID_POLICY", message: "Replay targets must be a non-null plain object." }],
+    };
+  }
+  const nonNegFields: [string, unknown][] = [
+    ["first_actionable_failure_target_s", targets.first_actionable_failure_target_s],
+    ["fast_feedback_target_s", targets.fast_feedback_target_s],
+    ["ordinary_merge_ready_p50_target_s", targets.ordinary_merge_ready_p50_target_s],
+    ["ordinary_merge_ready_p95_target_s", targets.ordinary_merge_ready_p95_target_s],
+  ];
+  for (const [name, val] of nonNegFields) {
+    if (!isNonNegativeFinite(val)) {
+      issues.push({ code: "INVALID_POLICY", message: `targets.${name} must be a non-negative finite number.` });
+    }
+  }
+  if (!Number.isInteger(targets.missed_real_failures_max) || targets.missed_real_failures_max < 0) {
+    issues.push({ code: "INVALID_POLICY", message: "targets.missed_real_failures_max must be a non-negative integer." });
+  }
+  if (!Number.isInteger(targets.bypassed_isolation_sentinels_max) || targets.bypassed_isolation_sentinels_max < 0) {
+    issues.push({ code: "INVALID_POLICY", message: "targets.bypassed_isolation_sentinels_max must be a non-negative integer." });
+  }
   return { ok: issues.length === 0, issues };
 }
 
@@ -238,10 +461,16 @@ export function validateCandidatePolicy(
   dataset: FrozenReplayDataset
 ): ValidationResult {
   const issues: FailClosedIssue[] = [];
-  if (!policy || typeof policy !== "object") {
+  if (!isPlainObject(policy)) {
     return {
       ok: false,
-      issues: [{ code: "INVALID_POLICY", message: "Policy must be a non-null object." }],
+      issues: [{ code: "INVALID_POLICY", message: "Policy must be a non-null plain object." }],
+    };
+  }
+  if (!isPlainObject(dataset)) {
+    return {
+      ok: false,
+      issues: [{ code: "INVALID_DATASET", message: "Dataset must be a non-null plain object." }],
     };
   }
   if (!policy.policy_id || typeof policy.policy_id !== "string") {
@@ -265,8 +494,18 @@ export function validateCandidatePolicy(
   }
 
   // Fail closed if any required status check from the dataset is dropped.
-  const enforcedSet = new Set(policy.required_checks_enforced ?? []);
-  const dropped = (dataset.provenance?.required_status_checks ?? []).filter((ctx) => !enforcedSet.has(ctx));
+  if (!isStringArray(policy.required_checks_enforced)) {
+    issues.push({
+      code: "INVALID_POLICY",
+      message: "required_checks_enforced must be an array of status check strings.",
+    });
+  }
+  const enforcedSet = new Set(isStringArray(policy.required_checks_enforced) ? policy.required_checks_enforced : []);
+  const reqStatusChecks =
+    isPlainObject(dataset.provenance) && isStringArray(dataset.provenance.required_status_checks)
+      ? dataset.provenance.required_status_checks
+      : [];
+  const dropped = reqStatusChecks.filter((ctx) => !enforcedSet.has(ctx));
   if (dropped.length > 0) {
     issues.push({
       code: "REQUIRED_CHECK_DROPPED",
@@ -275,7 +514,11 @@ export function validateCandidatePolicy(
   }
 
   // Fail closed if isolation sentinels are disabled globally or individually.
-  const safeRecords = Array.isArray(dataset?.records) ? dataset.records : [];
+  const safeRecords = Array.isArray(dataset.records)
+    ? dataset.records.filter(
+        (r): r is ReplayRunRecord => isPlainObject(r) && isPlainObject((r as unknown as Record<string, unknown>).ground_truth)
+      )
+    : [];
   if (!policy.enforce_isolation_sentinels) {
     const sentinelRecords = safeRecords
       .filter((r) => r.ground_truth.is_isolation_sentinel)
@@ -286,7 +529,10 @@ export function validateCandidatePolicy(
       record_ids: sentinelRecords.length > 0 ? sentinelRecords : undefined,
     });
   }
-  const disabledSentinels = new Set(policy.disabled_sentinel_ids ?? []);
+  const disabledSentinels = new Set(isStringArray(policy.disabled_sentinel_ids) ? policy.disabled_sentinel_ids : []);
+  if (policy.disabled_sentinel_ids !== undefined && !isStringArray(policy.disabled_sentinel_ids)) {
+    issues.push({ code: "INVALID_POLICY", message: "disabled_sentinel_ids must be an array of strings." });
+  }
   if (disabledSentinels.size > 0) {
     const affected = safeRecords
       .filter((r) => r.ground_truth.is_isolation_sentinel && r.ground_truth.sentinel_id && disabledSentinels.has(r.ground_truth.sentinel_id))
@@ -299,86 +545,149 @@ export function validateCandidatePolicy(
   }
 
   // Validate Track 1 fast lane parameters.
-  if (policy.fast_lane?.enabled) {
-    if (!isNonNegativeFinite(policy.fast_lane.fast_lane_wall_seconds)) {
-      issues.push({ code: "INVALID_POLICY", message: "fast_lane.fast_lane_wall_seconds must be non-negative and finite." });
-    }
-    if (!isNonNegativeFinite(policy.fast_lane.fast_lane_runner_minutes)) {
-      issues.push({ code: "INVALID_POLICY", message: "fast_lane.fast_lane_runner_minutes must be non-negative and finite." });
+  if (policy.fast_lane !== undefined) {
+    if (!isPlainObject(policy.fast_lane)) {
+      issues.push({ code: "INVALID_POLICY", message: "fast_lane must be a plain object." });
+    } else if (policy.fast_lane.enabled) {
+      const fl = policy.fast_lane;
+      if (!isNonNegativeFinite(fl.fast_lane_wall_seconds)) {
+        issues.push({ code: "INVALID_POLICY", message: "fast_lane.fast_lane_wall_seconds must be non-negative and finite." });
+      }
+      if (!isNonNegativeFinite(fl.fast_lane_runner_minutes)) {
+        issues.push({ code: "INVALID_POLICY", message: "fast_lane.fast_lane_runner_minutes must be non-negative and finite." });
+      }
+      if (!isStringArray(fl.intercepted_categories)) {
+        issues.push({ code: "INVALID_POLICY", message: "fast_lane.intercepted_categories must be an array of strings." });
+      }
+      if (fl.intercepted_job_roles !== undefined) {
+        if (!isStringArray(fl.intercepted_job_roles)) {
+          issues.push({ code: "INVALID_POLICY", message: "fast_lane.intercepted_job_roles must be an array of strings." });
+        } else if (fl.intercepted_job_roles.includes("aggregate")) {
+          issues.push({
+            code: "INVALID_POLICY",
+            message: 'fast_lane.intercepted_job_roles cannot include "aggregate"; aggregate summary jobs fail on every upstream failure and cannot stand in for real test interception.',
+          });
+        }
+      }
+      if (fl.skips_full_suite_jobs !== undefined && !isStringArray(fl.skips_full_suite_jobs)) {
+        issues.push({ code: "INVALID_POLICY", message: "fast_lane.skips_full_suite_jobs must be an array of strings." });
+      }
+      if (fl.catch_record_ids !== undefined && !isStringArray(fl.catch_record_ids)) {
+        issues.push({ code: "INVALID_POLICY", message: "fast_lane.catch_record_ids must be an array of strings." });
+      }
+      if (fl.miss_record_ids !== undefined && !isStringArray(fl.miss_record_ids)) {
+        issues.push({ code: "INVALID_POLICY", message: "fast_lane.miss_record_ids must be an array of strings." });
+      }
     }
   }
 
   // Validate Track 2 sharding parameters.
-  if (policy.sharding?.enabled) {
-    const sh = policy.sharding;
-    if (sh.target_shard_count !== undefined && (!Number.isInteger(sh.target_shard_count) || sh.target_shard_count < 1)) {
-      issues.push({ code: "INVALID_POLICY", message: "sharding.target_shard_count must be a positive integer." });
-    }
-    if (sh.target_imbalance_ratio !== undefined && (!Number.isFinite(sh.target_imbalance_ratio) || sh.target_imbalance_ratio < 1)) {
-      issues.push({ code: "INVALID_POLICY", message: "sharding.target_imbalance_ratio must be >= 1.0." });
-    }
-    if (sh.setup_reduction_fraction !== undefined && !isUnitFraction(sh.setup_reduction_fraction)) {
-      issues.push({ code: "INVALID_POLICY", message: "sharding.setup_reduction_fraction must be in [0, 1]." });
-    }
-    if (sh.aggregation_wait_cap_seconds !== undefined && !isNonNegativeFinite(sh.aggregation_wait_cap_seconds)) {
-      issues.push({ code: "INVALID_POLICY", message: "sharding.aggregation_wait_cap_seconds must be non-negative and finite." });
-    }
-    if (sh.queue_reduction_fraction !== undefined && !isUnitFraction(sh.queue_reduction_fraction)) {
-      issues.push({ code: "INVALID_POLICY", message: "sharding.queue_reduction_fraction must be in [0, 1]." });
+  if (policy.sharding !== undefined) {
+    if (!isPlainObject(policy.sharding)) {
+      issues.push({ code: "INVALID_POLICY", message: "sharding must be a plain object." });
+    } else if (policy.sharding.enabled) {
+      const sh = policy.sharding;
+      if (sh.target_shard_count !== undefined && (!Number.isInteger(sh.target_shard_count) || sh.target_shard_count < 1)) {
+        issues.push({ code: "INVALID_POLICY", message: "sharding.target_shard_count must be a positive integer." });
+      }
+      if (sh.target_imbalance_ratio !== undefined && (typeof sh.target_imbalance_ratio !== "number" || !Number.isFinite(sh.target_imbalance_ratio) || sh.target_imbalance_ratio < 1)) {
+        issues.push({ code: "INVALID_POLICY", message: "sharding.target_imbalance_ratio must be >= 1.0." });
+      }
+      if (sh.setup_reduction_fraction !== undefined && !isUnitFraction(sh.setup_reduction_fraction)) {
+        issues.push({ code: "INVALID_POLICY", message: "sharding.setup_reduction_fraction must be in [0, 1]." });
+      }
+      if (sh.aggregation_wait_cap_seconds !== undefined && !isNonNegativeFinite(sh.aggregation_wait_cap_seconds)) {
+        issues.push({ code: "INVALID_POLICY", message: "sharding.aggregation_wait_cap_seconds must be non-negative and finite." });
+      }
+      if (sh.queue_reduction_fraction !== undefined && !isUnitFraction(sh.queue_reduction_fraction)) {
+        issues.push({ code: "INVALID_POLICY", message: "sharding.queue_reduction_fraction must be in [0, 1]." });
+      }
     }
   }
 
   // Validate Track 3 deterministic artifact cache: MUST key all 4 dimensions and fail closed on uncertainty.
-  if (policy.artifact_cache?.enabled) {
-    const cache = policy.artifact_cache;
-    const missingKeys = REQUIRED_CACHE_KEY_FIELDS.filter((field) => cache.key_components?.[field] !== true);
-    if (missingKeys.length > 0) {
-      issues.push({
-        code: "CACHE_KEY_INCOMPLETE",
-        message: `Artifact cache key omits required dimension(s): ${missingKeys.join(", ")}. Complete cache keys require inputs_digest, base_commit_or_tree, toolchain_version, and env_fingerprint.`,
-      });
-    }
-    if (cache.fail_closed_on_uncertainty !== true) {
-      issues.push({
-        code: "CACHE_FAIL_OPEN",
-        message: "Artifact cache must set fail_closed_on_uncertainty=true; fail-open caching is rejected.",
-      });
-    }
-    if (cache.bypass_isolation_sentinels_on_hit === true) {
-      const sentinelRecords = safeRecords
-        .filter((r) => r.ground_truth.is_isolation_sentinel)
-        .map((r) => r.record_id);
-      issues.push({
-        code: "ISOLATION_SENTINEL_BYPASSED",
-        message: "Artifact cache cannot set bypass_isolation_sentinels_on_hit=true.",
-        record_ids: sentinelRecords.length > 0 ? sentinelRecords : undefined,
-      });
-    }
-    if (cache.hit_rate_on_clean_controls !== undefined && !isUnitFraction(cache.hit_rate_on_clean_controls)) {
-      issues.push({ code: "INVALID_POLICY", message: "artifact_cache.hit_rate_on_clean_controls must be in [0, 1]." });
-    }
-    if (cache.setup_hit_savings_fraction !== undefined && !isUnitFraction(cache.setup_hit_savings_fraction)) {
-      issues.push({ code: "INVALID_POLICY", message: "artifact_cache.setup_hit_savings_fraction must be in [0, 1]." });
-    }
-    if (cache.test_hit_savings_fraction !== undefined && !isUnitFraction(cache.test_hit_savings_fraction)) {
-      issues.push({ code: "INVALID_POLICY", message: "artifact_cache.test_hit_savings_fraction must be in [0, 1]." });
+  if (policy.artifact_cache !== undefined) {
+    if (!isPlainObject(policy.artifact_cache)) {
+      issues.push({ code: "INVALID_POLICY", message: "artifact_cache must be a plain object." });
+    } else if (policy.artifact_cache.enabled) {
+      const cache = policy.artifact_cache;
+      const kc = isPlainObject(cache.key_components) ? cache.key_components : null;
+      const missingKeys = REQUIRED_CACHE_KEY_FIELDS.filter((field) => !kc || kc[field] !== true);
+      if (missingKeys.length > 0) {
+        issues.push({
+          code: "CACHE_KEY_INCOMPLETE",
+          message: `Artifact cache key omits required dimension(s): ${missingKeys.join(", ")}. Complete cache keys require inputs_digest, base_commit_or_tree, toolchain_version, and env_fingerprint.`,
+        });
+      }
+      if (cache.fail_closed_on_uncertainty !== true) {
+        issues.push({
+          code: "CACHE_FAIL_OPEN",
+          message: "Artifact cache must set fail_closed_on_uncertainty=true; fail-open caching is rejected.",
+        });
+      }
+      if (cache.bypass_isolation_sentinels_on_hit === true) {
+        const sentinelRecords = safeRecords
+          .filter((r) => r.ground_truth.is_isolation_sentinel)
+          .map((r) => r.record_id);
+        issues.push({
+          code: "ISOLATION_SENTINEL_BYPASSED",
+          message: "Artifact cache cannot set bypass_isolation_sentinels_on_hit=true.",
+          record_ids: sentinelRecords.length > 0 ? sentinelRecords : undefined,
+        });
+      }
+      if (cache.hit_rate_on_clean_controls !== undefined && !isUnitFraction(cache.hit_rate_on_clean_controls)) {
+        issues.push({ code: "INVALID_POLICY", message: "artifact_cache.hit_rate_on_clean_controls must be in [0, 1]." });
+      }
+      if (cache.setup_hit_savings_fraction !== undefined && !isUnitFraction(cache.setup_hit_savings_fraction)) {
+        issues.push({ code: "INVALID_POLICY", message: "artifact_cache.setup_hit_savings_fraction must be in [0, 1]." });
+      }
+      if (cache.test_hit_savings_fraction !== undefined && !isUnitFraction(cache.test_hit_savings_fraction)) {
+        issues.push({ code: "INVALID_POLICY", message: "artifact_cache.test_hit_savings_fraction must be in [0, 1]." });
+      }
     }
   }
 
   // Validate Track 4 shadow tier parameters.
-  if (policy.shadow_tier?.enabled) {
-    const st = policy.shadow_tier;
-    if (st.mode !== "shadow_only" && st.mode !== "enforce") {
-      issues.push({ code: "INVALID_POLICY", message: `shadow_tier.mode must be "shadow_only" or "enforce".` });
-    }
-    if (st.default_action !== "run" && st.default_action !== "skip") {
-      issues.push({ code: "INVALID_POLICY", message: `shadow_tier.default_action must be "run" or "skip".` });
-    }
-    if (st.skipped_job_wall_savings_fraction !== undefined && !isUnitFraction(st.skipped_job_wall_savings_fraction)) {
-      issues.push({ code: "INVALID_POLICY", message: "shadow_tier.skipped_job_wall_savings_fraction must be in [0, 1]." });
-    }
-    if (st.skipped_job_runner_min_savings_fraction !== undefined && !isUnitFraction(st.skipped_job_runner_min_savings_fraction)) {
-      issues.push({ code: "INVALID_POLICY", message: "shadow_tier.skipped_job_runner_min_savings_fraction must be in [0, 1]." });
+  if (policy.shadow_tier !== undefined) {
+    if (!isPlainObject(policy.shadow_tier)) {
+      issues.push({ code: "INVALID_POLICY", message: "shadow_tier must be a plain object." });
+    } else if (policy.shadow_tier.enabled) {
+      const st = policy.shadow_tier;
+      if (typeof st.tier_name !== "string" || st.tier_name.length === 0) {
+        issues.push({ code: "INVALID_POLICY", message: "shadow_tier.tier_name must be a non-empty string." });
+      }
+      if (st.mode !== "shadow_only" && st.mode !== "enforce") {
+        issues.push({ code: "INVALID_POLICY", message: 'shadow_tier.mode must be "shadow_only" or "enforce".' });
+      }
+      if (st.default_action !== "run" && st.default_action !== "skip") {
+        issues.push({ code: "INVALID_POLICY", message: 'shadow_tier.default_action must be "run" or "skip".' });
+      }
+      if (!isPlainObject(st.decisions)) {
+        issues.push({ code: "INVALID_POLICY", message: "shadow_tier.decisions must be a plain object mapping record_id to decision." });
+      } else {
+        for (const [recId, dec] of Object.entries(st.decisions)) {
+          if (!isPlainObject(dec) || (dec.action !== "run" && dec.action !== "skip")) {
+            issues.push({
+              code: "INVALID_POLICY",
+              message: `shadow_tier.decisions[${recId}] must be a plain object with action "run" or "skip".`,
+            });
+          } else if (
+            dec.skipped_jobs !== undefined &&
+            (!isStringArray(dec.skipped_jobs) || dec.skipped_jobs.some((s) => s.length === 0))
+          ) {
+            issues.push({
+              code: "INVALID_POLICY",
+              message: `shadow_tier.decisions[${recId}].skipped_jobs must be an array of non-empty strings.`,
+            });
+          }
+        }
+      }
+      if (st.skipped_job_wall_savings_fraction !== undefined && !isUnitFraction(st.skipped_job_wall_savings_fraction)) {
+        issues.push({ code: "INVALID_POLICY", message: "shadow_tier.skipped_job_wall_savings_fraction must be in [0, 1]." });
+      }
+      if (st.skipped_job_runner_min_savings_fraction !== undefined && !isUnitFraction(st.skipped_job_runner_min_savings_fraction)) {
+        issues.push({ code: "INVALID_POLICY", message: "shadow_tier.skipped_job_runner_min_savings_fraction must be in [0, 1]." });
+      }
     }
   }
 

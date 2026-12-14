@@ -46,12 +46,56 @@ describe("fastci-replay dataset validation", () => {
     expect(res.ok).toBe(false);
     expect(res.issues.some((i) => i.code === "FLAKE_CONFLATED_WITH_REAL_FAILURE")).toBe(true);
 
+    const dsInfra = buildMultiStratumDataset();
+    const infraFlake = dsInfra.records.find((r) => r.record_id === "fixture-flake-infra")!;
+    infraFlake.ground_truth.is_real_failure = true;
+    const resInfra = validateReplayDataset(dsInfra);
+    expect(resInfra.ok).toBe(false);
+    expect(resInfra.issues.some((i) => i.code === "FLAKE_CONFLATED_WITH_REAL_FAILURE")).toBe(true);
+
     const ds2 = buildMultiStratumDataset();
     const realFail = ds2.records.find((r) => r.record_id === "fixture-real-suite")!;
     realFail.ground_truth.same_sha_later_passed = true;
     const res2 = validateReplayDataset(ds2);
     expect(res2.ok).toBe(false);
     expect(res2.issues.some((i) => i.code === "FLAKE_CONFLATED_WITH_REAL_FAILURE")).toBe(true);
+  });
+
+  test("fails closed without throwing on malformed null/nested records and invalid timing fields", () => {
+    const ds = buildMultiStratumDataset();
+    expect(validateReplayDataset(null as never).ok).toBe(false);
+    expect(validateCandidatePolicy(buildPolicy(), null as never).ok).toBe(false);
+    expect(validateCandidatePolicy(null as never, ds).ok).toBe(false);
+
+    const brokenNested = {
+      ...structuredClone(ds),
+      records: [null, { record_id: "partial-null-gt", stratum: "clean_control", execution_path: "full_suite", ground_truth: null, timing: null }],
+    } as never;
+    const brokenRes = validateReplayDataset(brokenNested);
+    expect(brokenRes.ok).toBe(false);
+    expect(brokenRes.issues.some((i) => i.code === "INVALID_DATASET")).toBe(true);
+
+    const negLatDs = structuredClone(ds);
+    negLatDs.records[0]!.timing.revision_to_merge_eligible_seconds = -1;
+    expect(validateReplayDataset(negLatDs).ok).toBe(false);
+
+    const negFirstFailDs = structuredClone(ds);
+    negFirstFailDs.records.find((r) => r.record_id === "fixture-real-suite")!.timing.first_actionable_failure_seconds = -5;
+    expect(validateReplayDataset(negFirstFailDs).ok).toBe(false);
+
+    const badImbDs = structuredClone(ds);
+    badImbDs.records[0]!.timing.shard_imbalance_ratio = 0.5;
+    expect(validateReplayDataset(badImbDs).ok).toBe(false);
+
+    const heldOutMissedDs = structuredClone(ds);
+    heldOutMissedDs.records.find((r) => r.record_id === "fixture-real-suite")!.ground_truth.pre_merge_ci_status = "missed";
+    expect(validateReplayDataset(heldOutMissedDs).ok).toBe(false);
+  });
+
+  test("canonicalJson preserves own __proto__ keys instead of silently dropping them", () => {
+    const withProto = JSON.parse('{"__proto__":{"injected":1},"b":2}');
+    const withoutProto = { b: 2 };
+    expect(canonicalJson(withProto)).not.toBe(canonicalJson(withoutProto));
   });
 });
 
@@ -107,5 +151,53 @@ describe("fastci-replay policy validation", () => {
     const sentRes = validateCandidatePolicy(buildPolicy({ enforce_isolation_sentinels: false }), ds);
     expect(sentRes.ok).toBe(false);
     expect(sentRes.issues.some((i) => i.code === "ISOLATION_SENTINEL_BYPASSED")).toBe(true);
+
+    const cacheBypassRes = validateCandidatePolicy(
+      buildPolicy({
+        artifact_cache: {
+          enabled: true,
+          key_components: {
+            inputs_digest: true,
+            base_commit_or_tree: true,
+            toolchain_version: true,
+            env_fingerprint: true,
+          },
+          fail_closed_on_uncertainty: true,
+          bypass_isolation_sentinels_on_hit: true,
+        },
+      }),
+      ds
+    );
+    expect(cacheBypassRes.ok).toBe(false);
+    expect(cacheBypassRes.issues.some((i) => i.code === "ISOLATION_SENTINEL_BYPASSED")).toBe(true);
+
+    const aggRoleRes = validateCandidatePolicy(
+      buildPolicy({
+        fast_lane: {
+          enabled: true,
+          intercepted_categories: [],
+          intercepted_job_roles: ["aggregate"],
+          fast_lane_wall_seconds: 15,
+          fast_lane_runner_minutes: 0.3,
+        },
+      }),
+      ds
+    );
+    expect(aggRoleRes.ok).toBe(false);
+    expect(aggRoleRes.issues.some((i) => i.code === "INVALID_POLICY")).toBe(true);
+
+    const missingDecisionsShadow = validateCandidatePolicy(
+      buildPolicy({
+        shadow_tier: {
+          enabled: true,
+          mode: "shadow_only",
+          tier_name: "broken-shadow",
+          default_action: "run",
+        } as never,
+      }),
+      ds
+    );
+    expect(missingDecisionsShadow.ok).toBe(false);
+    expect(missingDecisionsShadow.issues.some((i) => i.code === "INVALID_POLICY")).toBe(true);
   });
 });
