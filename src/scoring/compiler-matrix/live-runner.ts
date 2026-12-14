@@ -912,12 +912,10 @@ export function extractLastJsonObject(raw: string): { json: string; parsed: Reco
     "findings" in obj ||
     "blockers" in obj ||
     "adjudicated_findings" in obj;
-  const pickBest = (list: typeof candidates) => {
+  const pickLast = (list: typeof candidates) => {
     if (list.length === 0) return null;
     const sorted = [...list].sort((a, b) => a.endOffset - b.endOffset);
-    const withSchema = sorted.filter((c) => hasReviewSchemaKey(c.parsed));
-    const pool = withSchema.length > 0 ? withSchema : sorted;
-    return pool[pool.length - 1]!;
+    return sorted[sorted.length - 1]!;
   };
 
   const fenceRe = /```(?:json)?[ \t]*\r?\n?([\s\S]*?)```/gi;
@@ -926,13 +924,18 @@ export function extractLastJsonObject(raw: string): { json: string; parsed: Reco
     const innerStart = m.index + m[0].indexOf(m[1]!);
     scanBalancedObjects(m[1]!, innerStart);
   }
-  const fencedBest = pickBest(candidates);
-  if (fencedBest) return { json: fencedBest.json, parsed: fencedBest.parsed };
-
+  const fencedCandidates = [...candidates];
+  candidates.length = 0;
   scanBalancedObjects(raw, 0);
-  const rawBest = pickBest(candidates);
-  if (!rawBest) return null;
-  return { json: rawBest.json, parsed: rawBest.parsed };
+  const rawCandidates = [...candidates];
+
+  const best =
+    pickLast(fencedCandidates.filter((c) => hasReviewSchemaKey(c.parsed))) ??
+    pickLast(rawCandidates.filter((c) => hasReviewSchemaKey(c.parsed))) ??
+    pickLast(fencedCandidates) ??
+    pickLast(rawCandidates);
+  if (!best) return null;
+  return { json: best.json, parsed: best.parsed };
 }
 
 /**
@@ -1423,7 +1426,7 @@ export function buildToolPolicyBinDirs(
       "raw=\"$(cat | tr '\\n' ' ')\"",
       "cmd=\"$(printf '%s' \"$raw\" | sed -n 's/.*\"command\"[[:space:]]*:[[:space:]]*\"\\(\\([^\"\\\\]\\|\\\\.\\)*\\)\".*/\\1/p' | head -n 1 | sed -e 's/\\\\n/ ; /g' -e 's/\\\\t/ /g' -e 's/\\\\\"/\"/g')\"",
       'if [ -z "$cmd" ]; then cmd="$raw"; fi',
-      "BLOCKED_RE='(^|[;&|[:space:]])((/usr/bin/|/usr/lib/git-core/)?git([[:space:]]+(-[a-zA-Z0-9._/=:-]+|--[a-zA-Z0-9._/=:-]+|-C[[:space:]]+[^[:space:]]+|-c[[:space:]]+[^[:space:]]+))*[[:space:]]+(blame|checkout|worktree|reset|clean|commit|apply|am|cherry-pick)|(/usr/local/bin/)?bun([[:space:]]+--?[a-zA-Z0-9_./=-]+)*[[:space:]]+(test|run|-e|--eval|eval|[./a-zA-Z0-9_-]+\\.(c|m)?(j|t)sx?)|(/usr/local/bin/)?bunx|npx|npm[[:space:]]+(test|run)|pnpm[[:space:]]+(test|run)|yarn[[:space:]]+(test|run)|tsc([[:space:]]|$)|eslint([[:space:]]|$)|biome([[:space:]]|$)|vitest|jest|pytest|(/usr/bin/)?python3(\\.[0-9]+)?[[:space:]]|(/usr/bin/)?python[[:space:]]|(/usr/local/bin/|/usr/bin/)?node[[:space:]])'",
+      "BLOCKED_RE='(^|[;&|[:space:]])((/usr/bin/|/usr/lib/git-core/)?git-blame([[:space:]]|$)|(/usr/bin/|/usr/lib/git-core/)?git([[:space:]]+(-[a-zA-Z0-9._/=:-]+|--[a-zA-Z0-9._/=:-]+|-C[[:space:]]+[^[:space:]]+|-c[[:space:]]+[^[:space:]]+))*[[:space:]]+(blame|checkout|worktree|reset|clean|commit|apply|am|cherry-pick)|(/usr/local/bin/)?bun([[:space:]]+--?[a-zA-Z0-9_./=-]+)*[[:space:]]+(test|run|-e|--eval|eval|[./a-zA-Z0-9_-]+\\.(c|m)?(j|t)sx?)|(/usr/local/bin/)?bunx|npx|npm[[:space:]]+(test|run)|pnpm[[:space:]]+(test|run)|yarn[[:space:]]+(test|run)|tsc([[:space:]]|$)|eslint([[:space:]]|$)|biome([[:space:]]|$)|vitest|jest|pytest|(/usr/bin/)?python3(\\.[0-9]+)?[[:space:]]|(/usr/bin/)?python[[:space:]]|(/usr/local/bin/|/usr/bin/)?node[[:space:]])'",
       "while IFS= read -r seg; do",
       '  seg="$(printf "%s" "$seg" | sed -e "s/#.*$//" -e "s/^[[:space:]]*//" | tr -d "\\042\\047")"',
       '  [ -z "$seg" ] && continue',
@@ -1473,7 +1476,7 @@ export function buildContainerPath(armId: MatrixArmId): string {
 }
 
 const SEGMENT_VERIFICATION_RE =
-  /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+)*)(?:(?:env|command|exec)\s+)*(?:eval-run-(?:tests|typecheck|lint)|eval-git-blame|(?:\/usr\/bin\/|\/usr\/lib\/git-core\/)?git(?:\s+(?:-[a-zA-Z0-9._/=:-]+|--[a-zA-Z0-9._/=:-]+|-C\s+\S+|-c\s+\S+))*\s+blame\b|(?:\/usr\/local\/bin\/)?bun(?:\s+--?[a-zA-Z0-9_./=-]+)*\s+(?:test\b|run\b|-e\b|--eval\b|eval\b|[./a-zA-Z0-9_-]+\.(?:c|m)?[jt]sx?\b)|bunx\b|(?:\/usr\/local\/bin\/)?tsc(?:\s|$)|(?:\.\/node_modules\/\.bin\/)?(?:tsc|eslint|biome|vitest|jest|ava|uvu|tsx)(?:\s|$)|eslint(?:\s|$)|biome(?:\s|$)|vitest\b|jest\b|pytest\b|npm\s+(?:test|run)|pnpm\s+(?:test|run)|yarn\s+(?:test|run)|npx\b|(?:\/usr\/local\/bin\/|\/usr\/bin\/)?node\s+(?!-(?:v|-version)\b)|(?:\/usr\/bin\/)?python(?:3(?:\.\d+)?)?\s+(?!-(?:V|-version)\b))/i;
+  /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+)*)(?:(?:env|command|exec)\s+)*(?:eval-run-(?:tests|typecheck|lint)|eval-git-blame|(?:\/usr\/bin\/|\/usr\/lib\/git-core\/)?git-blame\b|(?:\/usr\/bin\/|\/usr\/lib\/git-core\/)?git(?:\s+(?:-[a-zA-Z0-9._/=:-]+|--[a-zA-Z0-9._/=:-]+|-C\s+\S+|-c\s+\S+))*\s+blame\b|(?:\/usr\/local\/bin\/)?bun(?:\s+--?[a-zA-Z0-9_./=-]+)*\s+(?:test\b|run\b|-e\b|--eval\b|eval\b|[./a-zA-Z0-9_-]+\.(?:c|m)?[jt]sx?\b)|bunx\b|(?:\/usr\/local\/bin\/)?tsc(?:\s|$)|(?:\.\/node_modules\/\.bin\/)?(?:tsc|eslint|biome|vitest|jest|ava|uvu|tsx)(?:\s|$)|eslint(?:\s|$)|biome(?:\s|$)|vitest\b|jest\b|pytest\b|npm\s+(?:test|run)|pnpm\s+(?:test|run)|yarn\s+(?:test|run)|npx\b|(?:\/usr\/local\/bin\/|\/usr\/bin\/)?node\s+(?!-(?:v|-version)\b)|(?:\/usr\/bin\/)?python(?:3(?:\.\d+)?)?\s+(?!-(?:V|-version)\b))/i;
 const SEGMENT_GSTACK_BUN_RE =
   new RegExp("^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*)(?:\\/usr\\/local\\/bin\\/)?bun(?:\\s+--?(?:no-env-file|no-install|config=(?:\\/dev\\/null|NUL)))*\\s+" + CONTAINER_AGENT_HOME.replace(/\//g, "\\/") + "\\/(?:\\.claude|\\.codex|\\.local\\/share)\\/gstack\\/[^\\s]+$", "i");
 const SEGMENT_READONLY_SEARCH_RE = /^(?:rg|grep|egrep|fgrep|cat|head|tail|sed|nl|ls|find|which|command\s+-v|echo|printf)\b/i;

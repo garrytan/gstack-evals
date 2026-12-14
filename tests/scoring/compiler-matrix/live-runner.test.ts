@@ -975,10 +975,12 @@ describe("Pass-1 & Round-1 security and accounting regressions", () => {
     const dirs = buildToolPolicyBinDirs(join(root, "bins"), { realBunBin: process.execPath });
     const quotedBun = '"/usr/local/bin/bun" test';
     const quotedGitBlame = '"/usr/bin/git" --no-pager blame app.ts';
-    const coreGitBlame = "/usr/lib/git-core/git blame app.ts";
+    const coreGitBlame = "/usr/lib/git-core/git-blame app.ts";
+    const quotedCoreGitBlame = '"/usr/lib/git-core/git-blame" app.ts';
     expect(isVerificationShellCommand(quotedBun)).toBe(true);
     expect(isVerificationShellCommand(quotedGitBlame)).toBe(true);
     expect(isVerificationShellCommand(coreGitBlame)).toBe(true);
+    expect(isVerificationShellCommand(quotedCoreGitBlame)).toBe(true);
     expect(
       spawnSync(dirs.claudeGstackBashGuard, [], { input: JSON.stringify({ tool_input: { command: quotedBun } }), encoding: "utf8" }).status,
     ).toBe(2);
@@ -1017,6 +1019,35 @@ describe("Pass-1 & Round-1 security and accounting regressions", () => {
     expect(parsedBlock.parsed).toBe(true);
     expect(parsedBlock.declared_verdict).toBe("block");
     expect(parsedBlock.blockers.length).toBe(1);
+
+    // Earlier fenced non-verdict example + later bare verdict MUST still pick the bare verdict (no regression)
+    const fencedExampleThenBareVerdict = [
+      "```json",
+      '{"file": "src/auth.ts", "line": 14}',
+      "```",
+      JSON.stringify({
+        declared_verdict: "block",
+        abstention_reason: null,
+        counterevidence_summary: "Verified auth guard regression across callers.",
+        findings: [
+          {
+            item_id: "F1",
+            file: "src/auth.ts",
+            line: 14,
+            disposition: "block",
+            triggering_condition: "Missing token header on admin POST",
+            expected_vs_actual: "Expected 401; actual passes middleware",
+            attributable_regression: "Introduced in diff hunk removing token check",
+            material_consequence: "Unauthenticated admin mutation",
+            counterevidence_checked: "Checked upstream gateway; no second auth layer exists",
+          },
+        ],
+      }),
+    ].join("\n");
+    const parsedBareAfterExample = parseModelReviewSubmission(fencedExampleThenBareVerdict);
+    expect(parsedBareAfterExample.parsed).toBe(true);
+    expect(parsedBareAfterExample.declared_verdict).toBe("block");
+    expect(parsedBareAfterExample.blockers.length).toBe(1);
 
     // Standalone object missing verdict & findings fields MUST fail closed as malformed (never clean)
     const bogusObj = parseModelReviewSubmission('{"timeout": 30}');
