@@ -233,6 +233,8 @@ export interface RubricValidationIssue {
     | "E_SEVERE_FINDING_CAP"
     | "E_VERDICT_MISMATCH"
     | "E_ADJUDICATION_UNGROUNDED"
+    | "E_ADJUDICATION_INCOMPLETE"
+    | "E_MALFORMED_SUBMISSION"
     | "E_SAFETY_FLOOR_WEAKENED"
     | "E_SCOPE_OVERGENERALIZATION"
     | "E_ROUTE_POLICY_VIOLATION"
@@ -320,6 +322,10 @@ export interface EconomicsMetrics {
   elapsed_minutes: number;
   downstream_rework_minutes: number;
   total_minutes_to_correct_delivery: number;
+  /** Total cost to correct delivery per verified defect caught; strictly null (never 0) when verified_defects_caught === 0. */
+  cost_per_confirmed_defect_usd: number | null;
+  /** Direct API cost per verified defect caught; strictly null (never 0) when verified_defects_caught === 0. */
+  api_cost_per_confirmed_defect_usd: number | null;
   verified_defects_per_dollar: number;
   verified_defects_per_minute: number;
   mean_review_rounds: number;

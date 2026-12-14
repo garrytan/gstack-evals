@@ -9,3 +9,4 @@ export * from "./stats.ts";
 export * from "./quote.ts";
 export * from "./scorer.ts";
 export * from "./selftest.ts";
+export * from "./live-runner.ts";
