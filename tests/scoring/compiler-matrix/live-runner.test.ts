@@ -35,6 +35,8 @@ import {
   inspectDotGitSafety,
   isBenignOpenRouterDateSuffixNormalization,
   isVerificationShellCommand,
+  loadAllPersistedSessions,
+  loadCompletedSessions,
   parseModelReviewSubmission,
   reconcileExactlyOnceExposure,
   reconcileProxyJournalByMeter,
@@ -949,5 +951,77 @@ describe("Pass-1 & Round-1 security and accounting regressions", () => {
     expect(res.status).toBe(1);
     expect(res.stderr).toContain("E_LEDGER_MISSING");
     expect(existsSync(join(rdir, "merged-journal.ndjson"))).toBe(false);
+  });
+
+  test("Round-2 regressions: loadAllPersistedSessions retains abstentions, quoted commands are blocked/classified, and trailing JSON fragments do not override fenced verdicts", () => {
+    // 1. loadAllPersistedSessions preserves abstained rows while loadCompletedSessions filters them for --resume
+    const sdir = makeTmp("cm3x5-r2-sess-");
+    const spath = join(sdir, "sessions.ndjson");
+    writeFileSync(
+      spath,
+      [
+        JSON.stringify({ session_id: "s_ok", trial: { declared_verdict: "clean" }, telemetry: { meter_id: "m1" } }),
+        JSON.stringify({ session_id: "s_abstain", trial: { declared_verdict: "abstain" }, telemetry: { meter_id: "m2", read_only_clean: false } }),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    expect(loadAllPersistedSessions(spath).size).toBe(2);
+    expect(loadAllPersistedSessions(spath).has("s_abstain")).toBe(true);
+    expect(loadCompletedSessions(spath).size).toBe(1);
+    expect(loadCompletedSessions(spath).has("s_abstain")).toBe(false);
+
+    // 2. Quoted command binaries and /usr/lib/git-core/git are blocked by Claude Bash guards AND classified as verification
+    const root = makeTmp("cm3x5-r2-quote-");
+    const dirs = buildToolPolicyBinDirs(join(root, "bins"), { realBunBin: process.execPath });
+    const quotedBun = '"/usr/local/bin/bun" test';
+    const quotedGitBlame = '"/usr/bin/git" --no-pager blame app.ts';
+    const coreGitBlame = "/usr/lib/git-core/git blame app.ts";
+    expect(isVerificationShellCommand(quotedBun)).toBe(true);
+    expect(isVerificationShellCommand(quotedGitBlame)).toBe(true);
+    expect(isVerificationShellCommand(coreGitBlame)).toBe(true);
+    expect(
+      spawnSync(dirs.claudeGstackBashGuard, [], { input: JSON.stringify({ tool_input: { command: quotedBun } }), encoding: "utf8" }).status,
+    ).toBe(2);
+    expect(
+      spawnSync(dirs.claudeReadonlyBashGuard, [], { input: JSON.stringify({ tool_input: { command: quotedGitBlame } }), encoding: "utf8" }).status,
+    ).toBe(2);
+    expect(
+      spawnSync(dirs.claudeReadonlyBashGuard, [], { input: JSON.stringify({ tool_input: { command: coreGitBlame } }), encoding: "utf8" }).status,
+    ).toBe(2);
+
+    // 3. Trailing prose JSON fragment {} or {"timeout": 30} MUST NOT override a fenced block verdict as clean
+    const fencedPlusTrailing = [
+      "```json",
+      JSON.stringify({
+        declared_verdict: "block",
+        abstention_reason: null,
+        counterevidence_summary: "Verified auth guard regression across callers.",
+        findings: [
+          {
+            item_id: "F1",
+            file: "src/auth.ts",
+            line: 14,
+            disposition: "block",
+            triggering_condition: "Missing token header on admin POST",
+            expected_vs_actual: "Expected 401; actual passes middleware",
+            attributable_regression: "Introduced in diff hunk removing token check",
+            material_consequence: "Unauthenticated admin mutation",
+            counterevidence_checked: "Checked upstream gateway; no second auth layer exists",
+          },
+        ],
+      }),
+      "```",
+      "Note: config fragment {\"timeout\": 30} was unchanged.",
+    ].join("\n");
+    const parsedBlock = parseModelReviewSubmission(fencedPlusTrailing);
+    expect(parsedBlock.parsed).toBe(true);
+    expect(parsedBlock.declared_verdict).toBe("block");
+    expect(parsedBlock.blockers.length).toBe(1);
+
+    // Standalone object missing verdict & findings fields MUST fail closed as malformed (never clean)
+    const bogusObj = parseModelReviewSubmission('{"timeout": 30}');
+    expect(bogusObj.parsed).toBe(false);
+    expect(bogusObj.declared_verdict).toBe("abstain");
+    expect(bogusObj.abstention_reason).toBe("malformed");
   });
 });

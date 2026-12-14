@@ -13,7 +13,7 @@ import {
   DEFAULT_STAGE0_CONCURRENCY,
   STAGE0_STRICT_HARD_CAP_USD,
   evaluateCompilerStage0Gates,
-  loadCompletedSessions,
+  loadAllPersistedSessions,
   reconcileExactlyOnceExposure,
   reconcileProxyJournalByMeter,
   runCompilerMatrixStage0,
@@ -259,7 +259,7 @@ export async function main(argv: string[]): Promise<number> {
           journals.map((j) => readFileSync(j, "utf8").trim()).filter(Boolean).join("\n") + "\n",
           "utf8",
         );
-        const byId = loadCompletedSessions(sessionsPath);
+        const byId = loadAllPersistedSessions(sessionsPath);
         const sessions: PersistedSessionRecord[] = [...byId.values()];
         const abortedMeters = new Set<string>();
         for (const r of sessions) {

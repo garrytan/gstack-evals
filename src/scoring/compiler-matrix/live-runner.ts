@@ -905,17 +905,34 @@ export function extractLastJsonObject(raw: string): { json: string; parsed: Reco
     }
   };
 
+  const hasReviewSchemaKey = (obj: Record<string, unknown>): boolean =>
+    "declared_verdict" in obj ||
+    "verdict" in obj ||
+    "decision" in obj ||
+    "findings" in obj ||
+    "blockers" in obj ||
+    "adjudicated_findings" in obj;
+  const pickBest = (list: typeof candidates) => {
+    if (list.length === 0) return null;
+    const sorted = [...list].sort((a, b) => a.endOffset - b.endOffset);
+    const withSchema = sorted.filter((c) => hasReviewSchemaKey(c.parsed));
+    const pool = withSchema.length > 0 ? withSchema : sorted;
+    return pool[pool.length - 1]!;
+  };
+
   const fenceRe = /```(?:json)?[ \t]*\r?\n?([\s\S]*?)```/gi;
   let m: RegExpExecArray | null;
   while ((m = fenceRe.exec(raw)) !== null) {
     const innerStart = m.index + m[0].indexOf(m[1]!);
     scanBalancedObjects(m[1]!, innerStart);
   }
+  const fencedBest = pickBest(candidates);
+  if (fencedBest) return { json: fencedBest.json, parsed: fencedBest.parsed };
+
   scanBalancedObjects(raw, 0);
-  if (candidates.length === 0) return null;
-  candidates.sort((a, b) => a.endOffset - b.endOffset);
-  const best = candidates[candidates.length - 1]!;
-  return { json: best.json, parsed: best.parsed };
+  const rawBest = pickBest(candidates);
+  if (!rawBest) return null;
+  return { json: rawBest.json, parsed: rawBest.parsed };
 }
 
 /**
@@ -1406,9 +1423,9 @@ export function buildToolPolicyBinDirs(
       "raw=\"$(cat | tr '\\n' ' ')\"",
       "cmd=\"$(printf '%s' \"$raw\" | sed -n 's/.*\"command\"[[:space:]]*:[[:space:]]*\"\\(\\([^\"\\\\]\\|\\\\.\\)*\\)\".*/\\1/p' | head -n 1 | sed -e 's/\\\\n/ ; /g' -e 's/\\\\t/ /g' -e 's/\\\\\"/\"/g')\"",
       'if [ -z "$cmd" ]; then cmd="$raw"; fi',
-      "BLOCKED_RE='(^|[;&|[:space:]])((/usr/bin/)?git([[:space:]]+(-[a-zA-Z0-9._/=:-]+|--[a-zA-Z0-9._/=:-]+|-C[[:space:]]+[^[:space:]]+|-c[[:space:]]+[^[:space:]]+))*[[:space:]]+(blame|checkout|worktree|reset|clean|commit|apply|am|cherry-pick)|(/usr/local/bin/)?bun([[:space:]]+--?[a-zA-Z0-9_./=-]+)*[[:space:]]+(test|run|-e|--eval|eval|[./a-zA-Z0-9_-]+\\.(c|m)?(j|t)sx?)|(/usr/local/bin/)?bunx|npx|npm[[:space:]]+(test|run)|pnpm[[:space:]]+(test|run)|yarn[[:space:]]+(test|run)|tsc([[:space:]]|$)|eslint([[:space:]]|$)|biome([[:space:]]|$)|vitest|jest|pytest|(/usr/bin/)?python3(\\.[0-9]+)?[[:space:]]|(/usr/bin/)?python[[:space:]]|(/usr/local/bin/|/usr/bin/)?node[[:space:]])'",
+      "BLOCKED_RE='(^|[;&|[:space:]])((/usr/bin/|/usr/lib/git-core/)?git([[:space:]]+(-[a-zA-Z0-9._/=:-]+|--[a-zA-Z0-9._/=:-]+|-C[[:space:]]+[^[:space:]]+|-c[[:space:]]+[^[:space:]]+))*[[:space:]]+(blame|checkout|worktree|reset|clean|commit|apply|am|cherry-pick)|(/usr/local/bin/)?bun([[:space:]]+--?[a-zA-Z0-9_./=-]+)*[[:space:]]+(test|run|-e|--eval|eval|[./a-zA-Z0-9_-]+\\.(c|m)?(j|t)sx?)|(/usr/local/bin/)?bunx|npx|npm[[:space:]]+(test|run)|pnpm[[:space:]]+(test|run)|yarn[[:space:]]+(test|run)|tsc([[:space:]]|$)|eslint([[:space:]]|$)|biome([[:space:]]|$)|vitest|jest|pytest|(/usr/bin/)?python3(\\.[0-9]+)?[[:space:]]|(/usr/bin/)?python[[:space:]]|(/usr/local/bin/|/usr/bin/)?node[[:space:]])'",
       "while IFS= read -r seg; do",
-      "  seg=\"$(printf '%s' \"$seg\" | sed -e 's/#.*$//' -e 's/^[[:space:]]*//')\"",
+      '  seg="$(printf "%s" "$seg" | sed -e "s/#.*$//" -e "s/^[[:space:]]*//" | tr -d "\\042\\047")"',
       '  [ -z "$seg" ] && continue',
       ...(allowGstackHelpers
         ? [
@@ -1456,7 +1473,7 @@ export function buildContainerPath(armId: MatrixArmId): string {
 }
 
 const SEGMENT_VERIFICATION_RE =
-  /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+)*)(?:eval-run-(?:tests|typecheck|lint)|eval-git-blame|(?:\/usr\/bin\/)?git(?:\s+(?:-[a-zA-Z0-9._/=:-]+|--[a-zA-Z0-9._/=:-]+|-C\s+\S+|-c\s+\S+))*\s+blame\b|(?:\/usr\/local\/bin\/)?bun(?:\s+--?[a-zA-Z0-9_./=-]+)*\s+(?:test\b|run\b|-e\b|--eval\b|eval\b|[./a-zA-Z0-9_-]+\.(?:c|m)?[jt]sx?\b)|bunx\b|(?:\/usr\/local\/bin\/)?tsc(?:\s|$)|(?:\.\/node_modules\/\.bin\/)?(?:tsc|eslint|biome|vitest|jest|ava|uvu|tsx)(?:\s|$)|eslint(?:\s|$)|biome(?:\s|$)|vitest\b|jest\b|pytest\b|npm\s+(?:test|run)|pnpm\s+(?:test|run)|yarn\s+(?:test|run)|npx\b|(?:\/usr\/local\/bin\/|\/usr\/bin\/)?node\s+(?!-(?:v|-version)\b)|(?:\/usr\/bin\/)?python(?:3(?:\.\d+)?)?\s+(?!-(?:V|-version)\b))/i;
+  /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+)*)(?:(?:env|command|exec)\s+)*(?:eval-run-(?:tests|typecheck|lint)|eval-git-blame|(?:\/usr\/bin\/|\/usr\/lib\/git-core\/)?git(?:\s+(?:-[a-zA-Z0-9._/=:-]+|--[a-zA-Z0-9._/=:-]+|-C\s+\S+|-c\s+\S+))*\s+blame\b|(?:\/usr\/local\/bin\/)?bun(?:\s+--?[a-zA-Z0-9_./=-]+)*\s+(?:test\b|run\b|-e\b|--eval\b|eval\b|[./a-zA-Z0-9_-]+\.(?:c|m)?[jt]sx?\b)|bunx\b|(?:\/usr\/local\/bin\/)?tsc(?:\s|$)|(?:\.\/node_modules\/\.bin\/)?(?:tsc|eslint|biome|vitest|jest|ava|uvu|tsx)(?:\s|$)|eslint(?:\s|$)|biome(?:\s|$)|vitest\b|jest\b|pytest\b|npm\s+(?:test|run)|pnpm\s+(?:test|run)|yarn\s+(?:test|run)|npx\b|(?:\/usr\/local\/bin\/|\/usr\/bin\/)?node\s+(?!-(?:v|-version)\b)|(?:\/usr\/bin\/)?python(?:3(?:\.\d+)?)?\s+(?!-(?:V|-version)\b))/i;
 const SEGMENT_GSTACK_BUN_RE =
   new RegExp("^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*)(?:\\/usr\\/local\\/bin\\/)?bun(?:\\s+--?(?:no-env-file|no-install|config=(?:\\/dev\\/null|NUL)))*\\s+" + CONTAINER_AGENT_HOME.replace(/\//g, "\\/") + "\\/(?:\\.claude|\\.codex|\\.local\\/share)\\/gstack\\/[^\\s]+$", "i");
 const SEGMENT_READONLY_SEARCH_RE = /^(?:rg|grep|egrep|fgrep|cat|head|tail|sed|nl|ls|find|which|command\s+-v|echo|printf)\b/i;
@@ -1507,7 +1524,11 @@ export function isVerificationShellCommand(rawCmd: string, allowGstackBunHelper 
     buf += ch;
   }
   if (buf.trim()) segments.push(buf.trim());
-  for (const seg of segments) {
+  for (const rawSeg of segments) {
+    // Unquote shell-quoted command and subcommand tokens (e.g., "/usr/local/bin/bun" test, '/usr/bin/git' "blame").
+    const seg = rawSeg
+      .replace(/^((?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+)*)(?:["']([^\s"']+)["'])/, "$1$2")
+      .replace(/(\s)["']([A-Za-z0-9._/-]+)["'](?=\s|$)/g, "$1$2");
     if (allowGstackBunHelper && SEGMENT_GSTACK_BUN_RE.test(seg)) continue;
     if (SEGMENT_READONLY_SEARCH_RE.test(seg)) continue;
     if (SEGMENT_VERIFICATION_RE.test(seg)) return true;
@@ -2000,6 +2021,22 @@ export function parseModelReviewSubmission(rawText: string): ParsedSubmissionRes
     };
   }
 
+  const hasFindingsArray =
+    Array.isArray(obj.findings) || Array.isArray(obj.blockers) || Array.isArray(obj.adjudicated_findings);
+  if (verdictTok === null && !hasFindingsArray) {
+    return {
+      parsed: false,
+      declared_verdict: "abstain",
+      abstention_reason: "malformed",
+      counterevidence_summary: counterSummary,
+      blockers: [],
+      invalid_blockers_count: invalidBlockers,
+      raw_findings_count: rawList.length,
+      reported_cap_applied: capApplied,
+      parse_error: "Extracted JSON object is missing verdict and findings fields",
+      raw_json_slice: extracted.json,
+    };
+  }
   const resolvedVerdict: TrialVerdict = verdictTok ?? (validBlockers.length > 0 ? "block" : "clean");
 
   if (resolvedVerdict === "block") {
@@ -2139,9 +2176,9 @@ export function evaluateCompilerStage0Gates(opts: {
     for (const arm of MATRIX_ARMS) {
       const cellId = slot + "::" + arm;
       const cellRows = opts.sessions.filter((s) => s.trial.model_slot === slot && s.trial.arm_id === arm);
-      if (cellRows.length === 0) {
+      if (cellRows.length < 2) {
         missingCells.push(cellId);
-        continue;
+        if (cellRows.length === 0) continue;
       }
       let seriousTotal = 0;
       let seriousCaught = 0;
@@ -2978,18 +3015,30 @@ export function checkToolPolicyLimits(
   return problems;
 }
 
-export function loadCompletedSessions(sessionsPath: string): Map<string, PersistedSessionRecord> {
+/** Loads the latest persisted record per session_id (including abstentions) for authoritative reconciliation and gate evaluation. */
+export function loadAllPersistedSessions(sessionsPath: string): Map<string, PersistedSessionRecord> {
   const out = new Map<string, PersistedSessionRecord>();
   if (!existsSync(sessionsPath)) return out;
   for (const line of readFileSync(sessionsPath, "utf8").split("\n")) {
     if (!line.trim()) continue;
     try {
       const rec = JSON.parse(line) as PersistedSessionRecord;
-      if (rec?.session_id && rec.trial?.declared_verdict !== "abstain") {
+      if (rec?.session_id && rec.trial && rec.telemetry) {
         out.set(rec.session_id, rec);
       }
     } catch {
       // ignore truncated trailing line
+    }
+  }
+  return out;
+}
+
+/** Loads only non-abstained completed sessions so --resume skips finished sessions and retries prior abstentions. */
+export function loadCompletedSessions(sessionsPath: string): Map<string, PersistedSessionRecord> {
+  const out = new Map<string, PersistedSessionRecord>();
+  for (const [id, rec] of loadAllPersistedSessions(sessionsPath).entries()) {
+    if (rec.trial.declared_verdict !== "abstain") {
+      out.set(id, rec);
     }
   }
   return out;
@@ -3057,8 +3106,9 @@ export async function runCompilerMatrixStage0(
   let stageLease: LeaseFile | null = null;
   let stageClosed = false;
   const newSessions: PersistedSessionRecord[] = [];
+  const priorAll = opts.resume ? loadAllPersistedSessions(sessionsPath) : new Map<string, PersistedSessionRecord>();
   const abortedMeters = new Set<string>();
-  for (const prev of resumed.values()) {
+  for (const prev of priorAll.values()) {
     if (prev.trial.declared_verdict === "abstain") {
       abortedMeters.add(prev.telemetry.meter_id);
     }
@@ -3431,7 +3481,7 @@ export async function runCompilerMatrixStage0(
     const reconciliation = reconcileProxyJournalByMeter(mergedJournal, ledger, abortedMeters);
     const exposure = reconcileExactlyOnceExposure(reconciliation.events, validated.budget_micros);
 
-    const mergedMap = new Map<string, PersistedSessionRecord>(resumed);
+    const mergedMap = new Map<string, PersistedSessionRecord>(priorAll);
     for (const s of newSessions) mergedMap.set(s.session_id, s);
     const allSessions = schedule.map((i) => mergedMap.get(i.session_id)).filter((x): x is PersistedSessionRecord => x !== undefined);
 
