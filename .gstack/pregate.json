@@ -953,6 +953,9 @@
       "timeout_s": 1800
     }
   ],
+  "empty_lanes": [
+    "CITATION.cff"
+  ],
   "strays": {
     "allow": [
       "lanes",
@@ -961,7 +964,8 @@
       "tasks",
       "coverage",
       "spikes",
-      "docker"
+      "docker",
+      "CITATION.cff"
     ]
   },
   "run_profiles": {
