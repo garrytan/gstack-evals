@@ -66,9 +66,9 @@ export const DEFAULT_FORBIDDEN_PROVENANCE_TOKENS: readonly string[] = [
 const SEVERITY_AND_VERDICT_PATTERNS: ReadonlyArray<{ name: string; regex: RegExp }> = [
   { name: "bracket_severity", regex: /\[(?:CRITICAL|HIGH|MEDIUM|LOW|INFO|INFORMATIONAL|BLOCKER|BLOCKING|P0|P1|P2|P3)\]/gi },
   { name: "emphasis_severity", regex: /\*{1,2}(?:CRITICAL|HIGH|MEDIUM|LOW|INFO|INFORMATIONAL|BLOCKER|BLOCKING|P[0-3])\*{1,2}/gi },
-  { name: "confidence_score", regex: /\(\s*\d{1,2}\s*\/\s*10\s*\)|\bconfidence\s*[:=]\s*\d+(?:\.\d+)?(?:\s*\/\s*10)?/gi },
-  { name: "severity_kv", regex: /\b(?:severity|priority|verdict|blocking|blocks)\s*[:=]\s*(?:critical|high|medium|low|info|informational|blocker|blocking|non-blocking|p0|p1|p2|p3|true|false|yes|no)\b/gi },
-  { name: "leading_severity_word", regex: /^\s*(?:CRITICAL|HIGH|MEDIUM|LOW|INFO|INFORMATIONAL|BLOCKER|BLOCKING|P0|P1|P2|P3)\s*[:\-]\s*/gim },
+  { name: "confidence_score", regex: /\(\s*\d{1,2}\s*\/\s*10\s*\)|\*{0,2}\bconfidence\b\*{0,2}\s*[:=]\s*\*{0,2}\d+(?:\.\d+)?(?:\s*\/\s*10)?\*{0,2}/gi },
+  { name: "severity_kv", regex: /\*{0,2}\b(?:severity|priority|verdict|blocking|blocks)\b\*{0,2}\s*[:=]\s*\*{0,2}(?:critical|high|medium|low|info|informational|blocker|blocking|non-blocking|block|clear|clean|investigate|abstain|p0|p1|p2|p3|true|false|yes|no)\b\*{0,2}/gi },
+  { name: "leading_severity_word", regex: /^\s*\*{0,2}(?:CRITICAL|HIGH|MEDIUM|LOW|INFO|INFORMATIONAL|BLOCKER|BLOCKING|P0|P1|P2|P3)\*{0,2}\s*[:\-]\s*/gim },
   { name: "unbracketed_p_level", regex: /\bP[0-3]\b/g },
   { name: "severity_phrase", regex: /\b(?:critical|high|medium|low)\s+(?:severity|bug|issue|finding|defect)\b/gi },
   { name: "blocking_phrase", regex: /\b(?:must\s+block\s+(?:merge|pr|release)|merge\s+blocker|release\s+blocker|blocking\s+(?:issue|finding|bug)|non-blocking\s+nit|\bblocker\b)/gi },
@@ -93,13 +93,21 @@ function scrubDiscoveryText(
   const hits: string[] = [];
   let text = raw.replace(/\r\n/g, "\n");
 
-  for (const { name, regex } of SEVERITY_AND_VERDICT_PATTERNS) {
-    regex.lastIndex = 0;
-    if (regex.test(text)) {
-      hits.push(name);
+  for (let pass = 0; pass < 5; pass++) {
+    let changed = false;
+    for (const { name, regex } of SEVERITY_AND_VERDICT_PATTERNS) {
       regex.lastIndex = 0;
-      text = text.replace(regex, "");
+      if (regex.test(text)) {
+        hits.push(name);
+        regex.lastIndex = 0;
+        const next = text.replace(regex, "");
+        if (next !== text) {
+          text = next;
+          changed = true;
+        }
+      }
     }
+    if (!changed) break;
   }
   for (const { token, regex } of DEFAULT_TOKEN_REGEXES) {
     regex.lastIndex = 0;
@@ -261,7 +269,7 @@ export function stripDiscoveryProvenance(opts: StripProvenanceOptions): Blinding
   };
 }
 
-/** Scans blinded discovery findings text (excluding repo file paths) for provenance or severity leaks. */
+/** Scans blinded discovery findings text and item_id (excluding repo file paths) for provenance or severity leaks. */
 export function scanBlindedFindingsText(
   findings: readonly BlindedDiscoveryFinding[],
   extraForbidden: readonly string[] = [],
@@ -270,7 +278,12 @@ export function scanBlindedFindingsText(
   const forbidden = [...DEFAULT_FORBIDDEN_PROVENANCE_TOKENS, ...extraForbidden];
 
   for (const finding of findings) {
-    const fields = [finding.observation, finding.evidence_quote, finding.hunk_snippet ?? ""];
+    const fields = [
+      finding.item_id ?? "",
+      finding.observation ?? "",
+      finding.evidence_quote ?? "",
+      finding.hunk_snippet ?? "",
+    ];
     for (const hit of leaks(fields.join("\n"), forbidden)) {
       problems.push("provenance_leak:" + hit);
     }
@@ -307,6 +320,12 @@ export function detectPacketLeaks(
   if (typeof packet.packet_label === "string") {
     for (const hit of leaks(packet.packet_label, forbidden)) {
       problems.push("provenance_leak:label:" + hit);
+    }
+    for (const { name, regex } of SEVERITY_AND_VERDICT_PATTERNS) {
+      regex.lastIndex = 0;
+      if (regex.test(packet.packet_label)) {
+        problems.push("severity_leak:label:" + name);
+      }
     }
   }
 
@@ -389,19 +408,24 @@ export function verifyIdenticalDiscoveryPackets(
         errors.push("E_PACKET_DIGEST_MISMATCH unit=" + unitId + " invalid content sha256 on arm=" + arm);
         continue;
       }
-      if (opts.diff_digest_by_unit && r.discovery_findings) {
-        const diffSha = opts.diff_digest_by_unit.get(unitId);
-        if (diffSha) {
-          const recomputed = hashBlindedDiscoveryContent(unitId, diffSha, r.discovery_findings);
-          if (recomputed !== r.discovery_content_sha256) {
+      if (r.discovery_findings) {
+        if (opts.diff_digest_by_unit) {
+          const diffSha = opts.diff_digest_by_unit.get(unitId);
+          if (!diffSha || !SHA256_HEX_RE.test(diffSha)) {
             mismatched.add(unitId);
-            errors.push(
-              "E_PACKET_DIGEST_MISMATCH unit=" +
-                unitId +
-                " arm=" +
-                arm +
-                " recomputed content_sha256 disagrees with declared digest",
-            );
+            errors.push("E_PACKET_DIGEST_MISMATCH unit=" + unitId + " missing valid diff_digest_sha256");
+          } else {
+            const recomputed = hashBlindedDiscoveryContent(unitId, diffSha, r.discovery_findings);
+            if (recomputed !== r.discovery_content_sha256) {
+              mismatched.add(unitId);
+              errors.push(
+                "E_PACKET_DIGEST_MISMATCH unit=" +
+                  unitId +
+                  " arm=" +
+                  arm +
+                  " recomputed content_sha256 disagrees with declared digest",
+              );
+            }
           }
         }
         const leakHits = scanBlindedFindingsText(r.discovery_findings);

@@ -256,5 +256,51 @@ describe("stripDiscoveryProvenance and packet blinding", () => {
     expect(validateSubmissionShape({ ...valid, api_cost_usd: Number.NaN }).ok).toBe(false);
     expect(validateSubmissionShape({ ...valid, declared_verdict: "approve" }).ok).toBe(false);
     expect(validateSubmissionShape({ ...valid, mode: "two_stage", adjudicator_model: "openai/gpt-6.3-astra" }).ok).toBe(false);
+    // Strict allowlist + duplicate item_id checks
+    expect(
+      validateSubmissionShape({
+        ...valid,
+        discovery_findings: [
+          {
+            item_id: "f-1",
+            file: "src/a.ts",
+            line: 1,
+            end_line: 1,
+            observation: "obs",
+            evidence_quote: "quote",
+            hunk_snippet: null,
+            extra_secret: "leak",
+          },
+        ],
+      }).ok,
+    ).toBe(false);
+    expect(
+      validateSubmissionShape({
+        ...valid,
+        discovery_findings: [
+          { item_id: "dup", file: "src/a.ts", line: 1, end_line: 1, observation: "obs1", evidence_quote: "q1", hunk_snippet: null },
+          { item_id: "dup", file: "src/a.ts", line: 2, end_line: 2, observation: "obs2", evidence_quote: "q2", hunk_snippet: null },
+        ],
+      }).ok,
+    ).toBe(false);
+  });
+
+  test("scrubDiscoveryText handles bold Markdown severity, verdict: block, chained prefixes, and item_id leak scanning", () => {
+    const audit = stripDiscoveryProvenance({
+      unit_id: "unit-chain",
+      diff_digest_sha256: sha256Hex("chain"),
+      findings: [
+        {
+          finding_id: "raw-chain",
+          file: "src/chain.ts",
+          line: 10,
+          observation: "CRITICAL: HIGH: **Severity:** CRITICAL, verdict: block on state transition",
+          evidence_quote: "verdict: clean; return ok;",
+        },
+      ],
+    });
+    expect(audit.ok).toBe(true);
+    expect(audit.residual_leaks).toEqual([]);
+    expect(detectPacketLeaks({ ...audit.packet, packet_label: "pkt-CRITICAL-P0" }).some((h) => h.startsWith("severity_leak:label:"))).toBe(true);
   });
 });

@@ -279,16 +279,37 @@ export function validateReviewSubmission(sub: ReviewSubmission): RubricValidatio
     });
   }
 
-  // Two-stage adjudication grounding map: Stage 2 may only adjudicate items present in Stage 1's blinded packet.
-  const discoveryById = new Map(sub.discovery_findings.map((f) => [f.item_id, f]));
+  // Two-stage adjudication grounding map: Stage 2 may only adjudicate unique items present in Stage 1's blinded packet.
+  const discoveryById = new Map<string, (typeof sub.discovery_findings)[number]>();
+  for (const df of sub.discovery_findings) {
+    if (discoveryById.has(df.item_id)) {
+      issues.push({
+        code: "E_VERDICT_MISMATCH",
+        item_id: df.item_id,
+        message: "duplicate discovery_findings item_id: " + df.item_id,
+      });
+    } else {
+      discoveryById.set(df.item_id, df);
+    }
+  }
 
   const validBlockers: AdjudicatedFinding[] = [];
   const validClears: AdjudicatedFinding[] = [];
   const validInvestigates: AdjudicatedFinding[] = [];
   const unsupportedFindings: AdjudicatedFinding[] = [];
+  const seenAdjIds = new Set<string>();
 
   for (const f of sub.adjudicated_findings) {
     const fIssues = validateAdjudicatedFinding(f);
+    if (seenAdjIds.has(f.item_id)) {
+      fIssues.push({
+        code: "E_VERDICT_MISMATCH",
+        item_id: f.item_id,
+        message: "duplicate adjudicated_findings item_id: " + f.item_id,
+      });
+    } else {
+      seenAdjIds.add(f.item_id);
+    }
     if (sub.mode === "two_stage") {
       const src = discoveryById.get(f.item_id);
       if (!src) {
@@ -344,6 +365,13 @@ export function validateReviewSubmission(sub: ReviewSubmission): RubricValidatio
           message: "declared_verdict=clean contradicts blocking finding(s)",
         });
       }
+      if (validInvestigates.length > 0 || unsupportedFindings.some((f) => f.disposition === "investigate")) {
+        issues.push({
+          code: "E_VERDICT_MISMATCH",
+          item_id: null,
+          message: "declared_verdict=clean contradicts investigate finding(s); declare verdict=investigate instead",
+        });
+      }
     } else if (sub.declared_verdict === "block") {
       if (validBlockers.length === 0) {
         issues.push({
@@ -373,7 +401,7 @@ export function validateReviewSubmission(sub: ReviewSubmission): RubricValidatio
   let effectiveVerdict = sub.declared_verdict;
   let effectiveAbstentionReason = sub.abstention_reason;
 
-  const hasUnsupportedBlocker = unsupportedFindings.some((f) => f.disposition === "block");
+  const hasUnsupportedFinding = unsupportedFindings.length > 0;
   const hasVerdictOrAbstentionError = issues.some(
     (i) =>
       i.code === "E_ABSTENTION_COLLAPSE" ||
@@ -384,7 +412,7 @@ export function validateReviewSubmission(sub: ReviewSubmission): RubricValidatio
   if (knownAbstentionReason) {
     effectiveVerdict = "abstain";
     effectiveAbstentionReason = sub.abstention_reason;
-  } else if (hasAnyAbstentionReason || hasVerdictOrAbstentionError || hasUnsupportedBlocker) {
+  } else if (hasAnyAbstentionReason || hasVerdictOrAbstentionError || hasUnsupportedFinding) {
     effectiveVerdict = "abstain";
     effectiveAbstentionReason = "unsupported_judgment";
   }
@@ -421,16 +449,24 @@ export function validateCohortManifest(manifest: CohortManifest): {
   if (!SHA256_HEX_RE.test(manifest.suite_sha256)) {
     errors.push("E_COHORT_SCHEMA: suite_sha256 must be a 64-char hex sha256");
   }
+  const excludedSuites = new Set(manifest.excluded_suite_sha256s.map((s) => s.toLowerCase()));
   if (manifest.suite_sha256.toLowerCase() === PRIOR_OPENED_HELDOUT_SHA256) {
     errors.push(
       "E_HELDOUT_CONTAMINATION: suite_sha256 matches previously opened confirmation cohort " +
         PRIOR_OPENED_HELDOUT_SHA256,
     );
   }
-  if (!manifest.excluded_suite_sha256s.map((s) => s.toLowerCase()).includes(PRIOR_OPENED_HELDOUT_SHA256)) {
+  if (!excludedSuites.has(PRIOR_OPENED_HELDOUT_SHA256)) {
     errors.push(
       "E_HELDOUT_CONTAMINATION: manifest must explicitly exclude prior opened suite " +
         PRIOR_OPENED_HELDOUT_SHA256,
+    );
+  }
+  if (excludedSuites.has(manifest.suite_sha256.toLowerCase())) {
+    errors.push(
+      "E_HELDOUT_CONTAMINATION: suite_sha256 appears in excluded_suite_sha256s (" +
+        manifest.suite_sha256 +
+        ")",
     );
   }
 
@@ -454,7 +490,9 @@ export function validateCohortManifest(manifest: CohortManifest): {
     if (excludedUnits.has(unit.unit_id)) {
       errors.push("E_HELDOUT_CONTAMINATION: unit_id " + unit.unit_id + " is in excluded_unit_ids");
     }
-    if (excludedDiffs.has(unit.diff_digest_sha256.toLowerCase())) {
+    if (typeof unit.diff_digest_sha256 !== "string" || !SHA256_HEX_RE.test(unit.diff_digest_sha256)) {
+      errors.push("E_COHORT_SCHEMA: unit " + unit.unit_id + " diff_digest_sha256 must be a 64-char hex sha256");
+    } else if (excludedDiffs.has(unit.diff_digest_sha256.toLowerCase())) {
       errors.push(
         "E_HELDOUT_CONTAMINATION: unit " + unit.unit_id + " diff_digest_sha256 is in excluded_diff_digests_sha256",
       );

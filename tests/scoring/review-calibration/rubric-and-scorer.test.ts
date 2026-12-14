@@ -12,6 +12,7 @@ import {
   exactMcNemarPower,
   findingMatchesDefect,
   hashBlindedDiscoveryContent,
+  hashCohortUnits,
   matchFindingsToDefects,
   newcombeMethod10,
   scoreArm,
@@ -547,5 +548,86 @@ describe("four-axis scoring: Discovery, Adjudication, Abstention, Economics", ()
     const tinyCand = tinyCohort.units.map((u) => makeSub(u, "v4-single-pass-calibrated", "single_pass", { api_cost_usd: 0.94 }));
     const tinyCmp = compareArmPair(scoreArm(tinyCohort, tinyBase), scoreArm(tinyCohort, tinyCand));
     expect(tinyCmp.verdict).toBe("INCONCLUSIVE");
+
+    // compareSinglePassVsTwoStage must NOT promote an arm on tiny cohort even if rival violates invariants
+    const tinyTwoViolated = tinyCohort.units.map((u) =>
+      makeSub(u, "astra-to-neon", "two_stage", {
+        adjudicator_model: PINNED_NEON_ZDR_MODEL_ID,
+        adjudicator_route_policy: NEON_ZDR_ROUTE,
+        safety_invariants_preserved: REQUIRED_SAFETY_INVARIANTS.filter((x) => x !== "authorization_checks"),
+      }),
+    );
+    const tinyH2h = compareSinglePassVsTwoStage(scoreArm(tinyCohort, tinyCand), scoreArm(tinyCohort, tinyTwoViolated), []);
+    expect(tinyH2h.smallest_defensible_profile).toBeNull();
+  });
+
+  test("regression guards: moderate defect never steals severe blocker, clean+investigate fails, duplicate item_id fails, excluded suite fails, two-stage digest tamper flagged", () => {
+    // 1. Preceding moderate defect co-located with severe defect cannot steal blocker credit
+    const cohort = buildCohort(1);
+    cohort.units[2]!.defects = [
+      { defect_id: "mod-1", file: "src/verify.ts", line: 28, severity: "moderate", material_consequence: "minor log noise" },
+      { defect_id: "sev-1", file: "src/verify.ts", line: 30, severity: "severe", material_consequence: "auth bypass" },
+    ];
+    const singleBlocker = cohort.units.map((u) =>
+      u.unit_id === "s-1"
+        ? makeSub(u, "bare", "single_pass", {
+            discovery_findings: [
+              { item_id: "only-1", file: "src/verify.ts", line: 29, end_line: 29, observation: "Auth bypass", evidence_quote: "return true;", hunk_snippet: null },
+            ],
+            adjudicated_findings: [
+              { item_id: "only-1", file: "src/verify.ts", line: 29, disposition: "block", rubric: makeRubric("sev") },
+            ],
+            declared_verdict: "block",
+          })
+        : makeSub(u, "bare", "single_pass"),
+    );
+    expect(scoreArm(cohort, singleBlocker).scorecard.adjudication.missed_severe_defects_total).toBe(0);
+
+    // 2. clean verdict with investigate finding fails closed to abstain
+    const cleanPlusInv = makeSub(cohort.units[0]!, "bare", "single_pass", {
+      declared_verdict: "clean",
+      adjudicated_findings: [
+        { item_id: "inv-1", file: "src/x.ts", line: 5, disposition: "investigate", rubric: makeRubric("inv") },
+      ],
+    });
+    expect(validateReviewSubmission(cleanPlusInv).effective_verdict).toBe("abstain");
+
+    // 3. Duplicate adjudicated item_id fails closed
+    const dupAdj = makeSub(cohort.units[2]!, "bare", "single_pass", {
+      adjudicated_findings: [
+        { item_id: "item-0", file: "src/verify.ts", line: 28, disposition: "block", rubric: makeRubric("a") },
+        { item_id: "item-0", file: "src/verify.ts", line: 28, disposition: "block", rubric: makeRubric("b") },
+      ],
+    });
+    expect(validateReviewSubmission(dupAdj).ok).toBe(false);
+
+    // 4. suite_sha256 matching ANY excluded_suite_sha256s entry fails closed + hashCohortUnits deterministic
+    const cohortReused = buildCohort(1);
+    cohortReused.excluded_suite_sha256s = [PRIOR_OPENED_HELDOUT_SHA256, cohortReused.suite_sha256];
+    expect(validateCohortManifest(cohortReused).ok).toBe(false);
+    expect(hashCohortUnits(cohortReused.units)).toBe(hashCohortUnits(cohortReused.units));
+
+    // 5. scoreArm flags two-stage discovery_content_sha256 tamper & blinding leak in invariant_violations
+    const c2 = buildCohort(1);
+    const tamperedTwo = c2.units.map((u, idx) =>
+      makeSub(u, "astra-to-astra", "two_stage", idx === 0 ? { discovery_content_sha256: sha256Hex("wrong") } : {}),
+    );
+    expect(scoreArm(c2, tamperedTwo).scorecard.invariant_violations.some((v) => v.includes("E_PACKET_DIGEST_MISMATCH"))).toBe(true);
+
+    // 6. findingMatchesDefect falls back to defect.line on primaryPath when path_lines only lists secondary path
+    expect(
+      findingMatchesDefect(
+        { file: "src/primary.ts", line: 42 },
+        {
+          defect_id: "d-fallback",
+          file: "src/primary.ts",
+          paths: ["src/secondary.ts"],
+          line: 40,
+          path_lines: { "src/secondary.ts": 100 },
+          severity: "severe",
+          material_consequence: "bypass",
+        },
+      ),
+    ).toBe(true);
   });
 });

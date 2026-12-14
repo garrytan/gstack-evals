@@ -4,7 +4,12 @@
 
 import { cohenKappa, rawAgreement } from "../agreement.ts";
 import { pairObservations, type Observation, type PairedItem } from "../../runner/stats/paired.ts";
-import { normalizeRepoPath, verifyIdenticalDiscoveryPackets } from "./blinding.ts";
+import {
+  hashBlindedDiscoveryContent,
+  normalizeRepoPath,
+  scanBlindedFindingsText,
+  verifyIdenticalDiscoveryPackets,
+} from "./blinding.ts";
 import { validateSubmissionShape } from "./contract.ts";
 import { validateCohortManifest, validateReviewSubmission } from "./rubric.ts";
 import {
@@ -89,9 +94,15 @@ export function findingMatchesDefect(
       normalizedMap.set(nk, [...(normalizedMap.get(nk) ?? []), ...list]);
     }
     const anchors = normalizedMap.get(fPath);
-    if (!anchors || anchors.length === 0) return false;
-    if (finding.line === null || !Number.isFinite(finding.line)) return false;
-    return anchors.some((a) => lineMatchesAnchor(finding.line!, a, lineWindow));
+    if (anchors && anchors.length > 0) {
+      if (finding.line === null || !Number.isFinite(finding.line)) return false;
+      return anchors.some((a) => lineMatchesAnchor(finding.line!, a, lineWindow));
+    }
+    if (fPath === primaryPath && defect.line !== null && Number.isFinite(defect.line)) {
+      if (finding.line === null || !Number.isFinite(finding.line)) return false;
+      return Math.abs(finding.line - defect.line) <= lineWindow;
+    }
+    return false;
   }
 
   if (defect.line !== null && Number.isFinite(defect.line)) {
@@ -300,6 +311,27 @@ export function scoreArm(
       throw new Error("E_DUPLICATE_UNIT: duplicate submission for unit_id: " + sub.unit_id);
     }
 
+    if (sub.mode === "two_stage") {
+      if (sub.discovery_content_sha256) {
+        const expectedContent = hashBlindedDiscoveryContent(
+          unit.unit_id,
+          unit.diff_digest_sha256,
+          sub.discovery_findings,
+        );
+        if (expectedContent !== sub.discovery_content_sha256) {
+          invariantViolations.push(
+            sub.unit_id + ":E_PACKET_DIGEST_MISMATCH:discovery_content_sha256 disagrees with discovery_findings",
+          );
+        }
+      }
+      const leakHits = scanBlindedFindingsText(sub.discovery_findings);
+      if (leakHits.length > 0) {
+        invariantViolations.push(
+          sub.unit_id + ":E_PACKET_BLINDING_LEAK:" + leakHits.join(","),
+        );
+      }
+    }
+
     const validation = validateReviewSubmission(sub);
     for (const iss of validation.issues) {
       if (
@@ -355,19 +387,30 @@ export function scoreArm(
       }
     }
 
-    // Measurement 2: Adjudication (strictly non-abstained units; one-to-one bipartite credit)
+    // Measurement 2: Adjudication (strictly non-abstained units; severe-first 1-to-1 bipartite matching so a moderate defect never steals credit from a co-located severe defect)
     const activeBlockers = isAbstain ? [] : validation.valid_blockers;
     const activeInvestigates = isAbstain ? [] : validation.valid_investigates;
-    const adjMatch = matchFindingsToDefects(activeBlockers, unit.defects, lineWindow);
+    const orderedDefectIdx = [
+      ...severeIndices,
+      ...unit.defects.map((d, i) => (d.severity !== "severe" ? i : -1)).filter((i) => i >= 0),
+    ];
+    const orderedDefects = orderedDefectIdx.map((i) => unit.defects[i]!);
+    const adjMatchOrdered = matchFindingsToDefects(activeBlockers, orderedDefects, lineWindow);
+    const severeOnlyMatch = matchFindingsToDefects(
+      activeBlockers,
+      severeIndices.map((i) => unit.defects[i]!),
+      lineWindow,
+    );
     const invMatch = matchFindingsToDefects(activeInvestigates, unit.defects, lineWindow);
-    const unitTrueBlocks = adjMatch.bipartite_pairs;
+    const unitTrueBlocks = adjMatchOrdered.bipartite_pairs;
     const unitFalseBlocks = activeBlockers.length - unitTrueBlocks;
     const unitInvestigateCount = activeInvestigates.length;
 
     let unitBlockedSevere = 0;
     let unitClearedDiscoveredSevere = 0;
-    for (const i of severeIndices) {
-      const blocked = adjMatch.bipartite_defect_indices.has(i);
+    for (let sPos = 0; sPos < severeIndices.length; sPos++) {
+      const i = severeIndices[sPos]!;
+      const blocked = severeOnlyMatch.bipartite_defect_indices.has(sPos);
       const discovered = discMatch.matched_defect_indices.has(i);
       const investigated = invMatch.matched_defect_indices.has(i);
       if (blocked) unitBlockedSevere++;
@@ -406,7 +449,7 @@ export function scoreArm(
     investigateCount += unitInvestigateCount;
 
     // Measurement 4: Economics (one-to-one bipartite verified defects + downstream rework)
-    const unitVerifiedDefects = isAbstain ? 0 : adjMatch.bipartite_pairs;
+    const unitVerifiedDefects = isAbstain ? 0 : adjMatchOrdered.bipartite_pairs;
     verifiedDefectsCaught += unitVerifiedDefects;
     apiCostUsd += sub.api_cost_usd;
     elapsedSecondsSum += sub.elapsed_seconds;
@@ -967,30 +1010,36 @@ export function compareSinglePassVsTwoStage(
     chosen = null;
     summary = "Both single-pass and two-stage arms have invariant violations; hold current control.";
   } else if (singleViolated && !twoViolated) {
-    if (twoVsSingle.verdict !== "REJECT_HARM") {
+    if (twoVsSingle.verdict === "CANDIDATE_WINS") {
       winner = "TWO_STAGE";
       chosen = bestTwoStage;
       summary =
-        "Single-pass arm failed safety/rubric invariants; invariant-clean two-stage (" +
+        "Single-pass arm failed safety/rubric invariants and two-stage (" +
         bestTwoStage.scorecard.arm_id +
-        ") stands.";
+        ") passed harm-exclusion and cluster floors.";
     } else {
-      winner = "HOLD_CONTROL";
+      winner = twoVsSingle.verdict === "REJECT_HARM" ? "HOLD_CONTROL" : "INCONCLUSIVE";
       chosen = null;
-      summary = "Single-pass violated invariants and two-stage failed harm bounds; hold control.";
+      summary =
+        "Single-pass violated invariants and two-stage did not clear harm-exclusion/cluster floors (" +
+        twoVsSingle.verdict +
+        "); hold control.";
     }
   } else if (twoViolated && !singleViolated) {
-    if (singleVsTwo.verdict !== "REJECT_HARM") {
+    if (singleVsTwo.verdict === "CANDIDATE_WINS") {
       winner = "SINGLE_PASS";
       chosen = bestSinglePass;
       summary =
-        "Two-stage arm failed safety/rubric invariants; invariant-clean single-pass (" +
+        "Two-stage arm failed safety/rubric invariants and single-pass (" +
         bestSinglePass.scorecard.arm_id +
-        ") stands.";
+        ") passed harm-exclusion and cluster floors.";
     } else {
-      winner = "HOLD_CONTROL";
+      winner = singleVsTwo.verdict === "REJECT_HARM" ? "HOLD_CONTROL" : "INCONCLUSIVE";
       chosen = null;
-      summary = "Two-stage violated invariants and single-pass failed harm bounds; hold control.";
+      summary =
+        "Two-stage violated invariants and single-pass did not clear harm-exclusion/cluster floors (" +
+        singleVsTwo.verdict +
+        "); hold control.";
     }
   } else if (singleVsTwo.verdict === "CANDIDATE_WINS" && twoVsSingle.verdict !== "CANDIDATE_WINS") {
     winner = "SINGLE_PASS";
@@ -1010,28 +1059,15 @@ export function compareSinglePassVsTwoStage(
       ") beats single-pass (" +
       bestSinglePass.scorecard.arm_id +
       ") with 95%-CI improvement while excluding unacceptable harm.";
-  } else if (twoVsSingle.verdict === "REJECT_HARM" && singleVsTwo.verdict !== "REJECT_HARM") {
-    winner = "SINGLE_PASS";
-    chosen = bestSinglePass;
-    summary =
-      "Two-stage rejected for harm (" +
-      twoVsSingle.reasons.join("; ") +
-      "); retain single-pass (" +
-      bestSinglePass.scorecard.arm_id +
-      ").";
-  } else if (singleVsTwo.verdict === "REJECT_HARM" && twoVsSingle.verdict !== "REJECT_HARM") {
-    winner = "TWO_STAGE";
-    chosen = bestTwoStage;
-    summary =
-      "Single-pass rejected for harm (" +
-      singleVsTwo.reasons.join("; ") +
-      "); retain two-stage (" +
-      bestTwoStage.scorecard.arm_id +
-      ").";
   } else if (singleVsTwo.verdict === "REJECT_HARM" && twoVsSingle.verdict === "REJECT_HARM") {
     winner = "HOLD_CONTROL";
     chosen = null;
     summary = "Both candidate arms failed harm/invariant bounds; hold current control.";
+  } else if (twoVsSingle.verdict === "REJECT_HARM" || singleVsTwo.verdict === "REJECT_HARM") {
+    winner = "INCONCLUSIVE";
+    chosen = null;
+    summary =
+      "One arm failed harm bounds while the other did not pass harm-exclusion/cluster floors; hold control until powered confirmation.";
   } else {
     winner = "INCONCLUSIVE";
     chosen = null;

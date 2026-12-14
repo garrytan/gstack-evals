@@ -287,13 +287,29 @@ export function validatePacketShape(packet: unknown): { ok: boolean; errors: str
     errors.push("diff_digest_sha256 must be a 64-char hex sha256");
   }
   if (!Array.isArray(p.findings)) errors.push("findings must be an array");
-  const forbidden = new Set(
-    CANDIDATE_INTERFACE_CONTRACT.stage1_discovery_output_schema.forbidden_fields_after_blinding,
-  );
+  const allowedPacketKeys = new Set([
+    "schema_version",
+    "packet_label",
+    "unit_id",
+    "diff_digest_sha256",
+    "findings",
+    "content_sha256",
+    "packet_sha256",
+  ]);
+  const allowedFindingKeys = new Set([
+    "item_id",
+    "file",
+    "line",
+    "end_line",
+    "observation",
+    "evidence_quote",
+    "hunk_snippet",
+  ]);
   for (const key of Object.keys(p)) {
-    if (forbidden.has(key)) errors.push("forbidden packet-level field: " + key);
+    if (!allowedPacketKeys.has(key)) errors.push("forbidden packet-level field: " + key);
   }
   if (Array.isArray(p.findings)) {
+    const seenIds = new Set<string>();
     for (const [idx, item] of p.findings.entries()) {
       if (!item || typeof item !== "object" || Array.isArray(item)) {
         errors.push("finding[" + idx + "] is not an object");
@@ -301,9 +317,15 @@ export function validatePacketShape(packet: unknown): { ok: boolean; errors: str
       }
       const rec = item as unknown as Record<string, unknown>;
       for (const key of Object.keys(rec)) {
-        if (forbidden.has(key)) errors.push("forbidden finding[" + idx + "] field: " + key);
+        if (!allowedFindingKeys.has(key)) errors.push("forbidden finding[" + idx + "] field: " + key);
       }
-      if (typeof rec.item_id !== "string" || !rec.item_id.trim()) errors.push("finding[" + idx + "] missing item_id");
+      if (typeof rec.item_id !== "string" || !rec.item_id.trim()) {
+        errors.push("finding[" + idx + "] missing item_id");
+      } else if (seenIds.has(rec.item_id)) {
+        errors.push("finding[" + idx + "] duplicate item_id: " + rec.item_id);
+      } else {
+        seenIds.add(rec.item_id);
+      }
       if (typeof rec.file !== "string" || !rec.file.trim()) errors.push("finding[" + idx + "] missing file");
       if (rec.line !== null && (typeof rec.line !== "number" || !Number.isFinite(rec.line))) {
         errors.push("finding[" + idx + "] line must be null or finite number");
@@ -375,16 +397,37 @@ export function validateSubmissionShape(sub: unknown): { ok: boolean; errors: st
   }
   if (!Array.isArray(s.bundles_removed)) errors.push("bundles_removed must be an array");
   if (!Array.isArray(s.bundles_retained)) errors.push("bundles_retained must be an array");
+  const allowedBlindedKeys = new Set([
+    "item_id",
+    "file",
+    "line",
+    "end_line",
+    "observation",
+    "evidence_quote",
+    "hunk_snippet",
+  ]);
   if (!Array.isArray(s.discovery_findings)) {
     errors.push("discovery_findings must be an array");
   } else {
+    const seenDiscIds = new Set<string>();
     for (const [idx, item] of s.discovery_findings.entries()) {
       if (!item || typeof item !== "object" || Array.isArray(item)) {
         errors.push("discovery_findings[" + idx + "] must be an object");
         continue;
       }
       const f = item as unknown as Record<string, unknown>;
-      if (typeof f.item_id !== "string" || !f.item_id.trim()) errors.push("discovery_findings[" + idx + "] missing item_id");
+      for (const key of Object.keys(f)) {
+        if (!allowedBlindedKeys.has(key)) {
+          errors.push("discovery_findings[" + idx + "] forbidden field: " + key);
+        }
+      }
+      if (typeof f.item_id !== "string" || !f.item_id.trim()) {
+        errors.push("discovery_findings[" + idx + "] missing item_id");
+      } else if (seenDiscIds.has(f.item_id)) {
+        errors.push("discovery_findings[" + idx + "] duplicate item_id: " + f.item_id);
+      } else {
+        seenDiscIds.add(f.item_id);
+      }
       if (typeof f.file !== "string" || !f.file.trim()) errors.push("discovery_findings[" + idx + "] missing file");
       if (f.line !== null && (typeof f.line !== "number" || !Number.isFinite(f.line))) {
         errors.push("discovery_findings[" + idx + "] invalid line");
@@ -394,13 +437,20 @@ export function validateSubmissionShape(sub: unknown): { ok: boolean; errors: st
   if (!Array.isArray(s.adjudicated_findings)) {
     errors.push("adjudicated_findings must be an array");
   } else {
+    const seenAdjIds = new Set<string>();
     for (const [idx, item] of s.adjudicated_findings.entries()) {
       if (!item || typeof item !== "object" || Array.isArray(item)) {
         errors.push("adjudicated_findings[" + idx + "] must be an object");
         continue;
       }
       const f = item as unknown as Record<string, unknown>;
-      if (typeof f.item_id !== "string" || !f.item_id.trim()) errors.push("adjudicated_findings[" + idx + "] missing item_id");
+      if (typeof f.item_id !== "string" || !f.item_id.trim()) {
+        errors.push("adjudicated_findings[" + idx + "] missing item_id");
+      } else if (seenAdjIds.has(f.item_id)) {
+        errors.push("adjudicated_findings[" + idx + "] duplicate item_id: " + f.item_id);
+      } else {
+        seenAdjIds.add(f.item_id);
+      }
       if (typeof f.file !== "string" || !f.file.trim()) errors.push("adjudicated_findings[" + idx + "] missing file");
       if (f.line !== null && (typeof f.line !== "number" || !Number.isFinite(f.line))) {
         errors.push("adjudicated_findings[" + idx + "] invalid line");
