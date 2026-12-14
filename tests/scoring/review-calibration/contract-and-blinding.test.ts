@@ -285,7 +285,7 @@ describe("stripDiscoveryProvenance and packet blinding", () => {
     ).toBe(false);
   });
 
-  test("scrubDiscoveryText handles bold Markdown severity, verdict: block, chained prefixes, and item_id leak scanning", () => {
+  test("scrubDiscoveryText handles bold Markdown severity/confidence, verdict: block, chained prefixes, item_id leaks, and non-string hunk_snippet rejection", () => {
     const audit = stripDiscoveryProvenance({
       unit_id: "unit-chain",
       diff_digest_sha256: sha256Hex("chain"),
@@ -294,13 +294,28 @@ describe("stripDiscoveryProvenance and packet blinding", () => {
           finding_id: "raw-chain",
           file: "src/chain.ts",
           line: 10,
-          observation: "CRITICAL: HIGH: **Severity:** CRITICAL, verdict: block on state transition",
+          observation: "**CRITICAL:** HIGH: **Severity:** CRITICAL **Confidence:** 9/10, **Verdict:** block on state transition",
           evidence_quote: "verdict: clean; return ok;",
         },
       ],
     });
     expect(audit.ok).toBe(true);
     expect(audit.residual_leaks).toEqual([]);
+    const scrubbed = audit.packet.findings[0]!;
+    expect(scrubbed.observation).not.toMatch(/Severity|CRITICAL|HIGH|Confidence|9\/10|Verdict|\*\*/i);
+    expect(scrubbed.evidence_quote).not.toMatch(/verdict:\s*clean/i);
     expect(detectPacketLeaks({ ...audit.packet, packet_label: "pkt-CRITICAL-P0" }).some((h) => h.startsWith("severity_leak:label:"))).toBe(true);
+    expect(
+      detectPacketLeaks({
+        ...audit.packet,
+        findings: [{ ...scrubbed, item_id: "f-gpt-6.3-astra" }],
+      }).some((h) => h.includes("gpt-6.3-astra")),
+    ).toBe(true);
+    expect(
+      validatePacketShape({
+        ...audit.packet,
+        findings: [{ ...scrubbed, hunk_snippet: { model: "gpt-6.3-astra" } as unknown as string }],
+      }).ok,
+    ).toBe(false);
   });
 });

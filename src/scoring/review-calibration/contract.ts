@@ -286,6 +286,12 @@ export function validatePacketShape(packet: unknown): { ok: boolean; errors: str
   if (typeof p.diff_digest_sha256 !== "string" || !SHA256_HEX_RE.test(p.diff_digest_sha256)) {
     errors.push("diff_digest_sha256 must be a 64-char hex sha256");
   }
+  if (typeof p.content_sha256 !== "string" || !SHA256_HEX_RE.test(p.content_sha256)) {
+    errors.push("content_sha256 must be a 64-char hex sha256");
+  }
+  if (typeof p.packet_sha256 !== "string" || !SHA256_HEX_RE.test(p.packet_sha256)) {
+    errors.push("packet_sha256 must be a 64-char hex sha256");
+  }
   if (!Array.isArray(p.findings)) errors.push("findings must be an array");
   const allowedPacketKeys = new Set([
     "schema_version",
@@ -330,11 +336,21 @@ export function validatePacketShape(packet: unknown): { ok: boolean; errors: str
       if (rec.line !== null && (typeof rec.line !== "number" || !Number.isFinite(rec.line))) {
         errors.push("finding[" + idx + "] line must be null or finite number");
       }
+      if (
+        rec.end_line !== undefined &&
+        rec.end_line !== null &&
+        (typeof rec.end_line !== "number" || !Number.isFinite(rec.end_line))
+      ) {
+        errors.push("finding[" + idx + "] end_line must be null or finite number");
+      }
       if (typeof rec.observation !== "string" || !rec.observation.trim()) {
         errors.push("finding[" + idx + "] missing observation");
       }
       if (typeof rec.evidence_quote !== "string" || !rec.evidence_quote.trim()) {
         errors.push("finding[" + idx + "] missing evidence_quote");
+      }
+      if (rec.hunk_snippet !== undefined && rec.hunk_snippet !== null && typeof rec.hunk_snippet !== "string") {
+        errors.push("finding[" + idx + "] hunk_snippet must be null or string");
       }
     }
   }
@@ -431,6 +447,22 @@ export function validateSubmissionShape(sub: unknown): { ok: boolean; errors: st
       if (typeof f.file !== "string" || !f.file.trim()) errors.push("discovery_findings[" + idx + "] missing file");
       if (f.line !== null && (typeof f.line !== "number" || !Number.isFinite(f.line))) {
         errors.push("discovery_findings[" + idx + "] invalid line");
+      }
+      if (
+        f.end_line !== undefined &&
+        f.end_line !== null &&
+        (typeof f.end_line !== "number" || !Number.isFinite(f.end_line))
+      ) {
+        errors.push("discovery_findings[" + idx + "] invalid end_line");
+      }
+      if (typeof f.observation !== "string" || !f.observation.trim()) {
+        errors.push("discovery_findings[" + idx + "] missing observation");
+      }
+      if (typeof f.evidence_quote !== "string" || !f.evidence_quote.trim()) {
+        errors.push("discovery_findings[" + idx + "] missing evidence_quote");
+      }
+      if (f.hunk_snippet !== undefined && f.hunk_snippet !== null && typeof f.hunk_snippet !== "string") {
+        errors.push("discovery_findings[" + idx + "] hunk_snippet must be null or string");
       }
     }
   }

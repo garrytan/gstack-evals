@@ -741,10 +741,27 @@ export function compareArmPair(
       (missedSeverePerPr.ci95 !== null && missedSeverePerPr.ci95[0] > 0) ||
       (costToCorrectDelivery.ci95 !== null && costToCorrectDelivery.ci95[0] > 0);
 
+    const baselineAbstentionHarm =
+      abstentionRate.ci95 !== null && -abstentionRate.ci95[0] > bounds.max_abstention_increase;
+
     if (confirmedHarm) {
       verdict = "REJECT_HARM";
       reasons.push("95% CI confirms unacceptable harm above pre-stated harm bounds");
-    } else if (baselineImproved && !candidateImproved && baseline.scorecard.invariant_violations.length === 0) {
+    } else if (tooFewClusters) {
+      verdict = "INCONCLUSIVE";
+      reasons.push(
+        "cluster count (" +
+          missedSeverePerPr.n_clusters +
+          ") below minimum (" +
+          bounds.min_clusters_for_harm_exclusion +
+          ") to declare a winner or exclude unacceptable harm",
+      );
+    } else if (
+      baselineImproved &&
+      !candidateImproved &&
+      !baselineAbstentionHarm &&
+      baseline.scorecard.invariant_violations.length === 0
+    ) {
       verdict = "BASELINE_WINS";
       reasons.push("baseline outperforms candidate with statistically significant 95% CI");
     } else if (cannotExcludeHarm) {
@@ -847,6 +864,9 @@ export function scoreCrossJudgeBlindedComparison(
         const val = validateReviewSubmission(s);
         verdictA.set(s.unit_id, val.effective_verdict);
         if (val.effective_verdict !== "abstain") {
+          for (const df of s.discovery_findings) {
+            mapA.set(s.unit_id + "::" + df.item_id, "clear");
+          }
           for (const f of [...val.valid_blockers, ...val.valid_clears, ...val.valid_investigates]) {
             mapA.set(s.unit_id + "::" + f.item_id, f.disposition);
           }
@@ -856,6 +876,9 @@ export function scoreCrossJudgeBlindedComparison(
         const val = validateReviewSubmission(s);
         verdictB.set(s.unit_id, val.effective_verdict);
         if (val.effective_verdict !== "abstain") {
+          for (const df of s.discovery_findings) {
+            mapB.set(s.unit_id + "::" + df.item_id, "clear");
+          }
           for (const f of [...val.valid_blockers, ...val.valid_clears, ...val.valid_investigates]) {
             mapB.set(s.unit_id + "::" + f.item_id, f.disposition);
           }

@@ -601,18 +601,54 @@ describe("four-axis scoring: Discovery, Adjudication, Abstention, Economics", ()
     });
     expect(validateReviewSubmission(dupAdj).ok).toBe(false);
 
-    // 4. suite_sha256 matching ANY excluded_suite_sha256s entry fails closed + hashCohortUnits deterministic
+    // 4. suite_sha256 matching ANY excluded_suite_sha256s entry fails closed + hashCohortUnits is content-sensitive
     const cohortReused = buildCohort(1);
     cohortReused.excluded_suite_sha256s = [PRIOR_OPENED_HELDOUT_SHA256, cohortReused.suite_sha256];
     expect(validateCohortManifest(cohortReused).ok).toBe(false);
-    expect(hashCohortUnits(cohortReused.units)).toBe(hashCohortUnits(cohortReused.units));
+    const mutatedUnits = cohortReused.units.map((u, i) => (i === 0 ? { ...u, diff_lines: u.diff_lines + 1 } : u));
+    expect(hashCohortUnits(cohortReused.units)).not.toBe(hashCohortUnits(mutatedUnits));
 
-    // 5. scoreArm flags two-stage discovery_content_sha256 tamper & blinding leak in invariant_violations
+    // 5. scoreArm flags both two-stage discovery_content_sha256 tamper AND E_PACKET_BLINDING_LEAK
     const c2 = buildCohort(1);
     const tamperedTwo = c2.units.map((u, idx) =>
       makeSub(u, "astra-to-astra", "two_stage", idx === 0 ? { discovery_content_sha256: sha256Hex("wrong") } : {}),
     );
     expect(scoreArm(c2, tamperedTwo).scorecard.invariant_violations.some((v) => v.includes("E_PACKET_DIGEST_MISMATCH"))).toBe(true);
+    const leakedTwo = c2.units.map((u, idx) =>
+      idx === 2
+        ? makeSub(u, "astra-to-astra", "two_stage", {
+            discovery_findings: [
+              { item_id: "item-0", file: "src/verify.ts", line: 28, end_line: 28, observation: "gpt-6.3-astra saw [CRITICAL] leak", evidence_quote: "x", hunk_snippet: null },
+            ],
+          })
+        : makeSub(u, "astra-to-astra", "two_stage"),
+    );
+    expect(scoreArm(c2, leakedTwo).scorecard.invariant_violations.some((v) => v.includes("E_PACKET_BLINDING_LEAK"))).toBe(true);
+
+    // 6. Symmetric underpowered cluster floor: BASELINE_WINS also blocked when n_clusters < 6
+    const tiny = buildCohort(1);
+    const cheap = scoreArm(tiny, tiny.units.map((u) => makeSub(u, "v4-single-pass-calibrated", "single_pass", { api_cost_usd: 0.94 })));
+    const dear = scoreArm(tiny, tiny.units.map((u) => makeSub(u, "current-full", "single_pass", { api_cost_usd: 1.88 })));
+    expect(compareArmPair(cheap, dear).verdict).toBe("INCONCLUSIVE");
+
+    // 7. Cross-judge kappa counts omitted discovery item as implicit clear rather than dropping it
+    const c3 = buildCohort(1);
+    const jA = c3.units.map((u) => makeSub(u, "astra-to-astra", "two_stage"));
+    const jB = c3.units.map((u) =>
+      u.unit_id === "l-1"
+        ? makeSub(u, "astra-to-opus", "two_stage", {
+            adjudicator_model: "anthropic/claude-opus-5-5",
+            adjudicator_route_policy: OPUS_ROUTE,
+            adjudicated_findings: [makeSub(u, "astra-to-opus", "two_stage").adjudicated_findings[0]!],
+          })
+        : makeSub(u, "astra-to-opus", "two_stage", {
+            adjudicator_model: "anthropic/claude-opus-5-5",
+            adjudicator_route_policy: OPUS_ROUTE,
+          }),
+    );
+    const xj = scoreCrossJudgeBlindedComparison(c3, [jA, jB]);
+    expect(xj.pairwise_blocker_kappa[0]!.items_compared).toBe(3);
+    expect(xj.pairwise_blocker_kappa[0]!.raw_agreement).toBeLessThan(1);
 
     // 6. findingMatchesDefect falls back to defect.line on primaryPath when path_lines only lists secondary path
     expect(

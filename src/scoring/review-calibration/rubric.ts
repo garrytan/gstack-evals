@@ -381,11 +381,11 @@ export function validateReviewSubmission(sub: ReviewSubmission): RubricValidatio
         });
       }
     } else if (sub.declared_verdict === "investigate") {
-      if (validBlockers.length > 0) {
+      if (validBlockers.length > 0 || unsupportedFindings.some((f) => f.disposition === "block")) {
         issues.push({
           code: "E_VERDICT_MISMATCH",
           item_id: null,
-          message: "declared_verdict=investigate contradicts " + validBlockers.length + " blocking finding(s)",
+          message: "declared_verdict=investigate contradicts blocking finding(s)",
         });
       }
       if (validInvestigates.length === 0) {

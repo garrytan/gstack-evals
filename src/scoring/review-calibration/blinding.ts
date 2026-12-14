@@ -66,9 +66,9 @@ export const DEFAULT_FORBIDDEN_PROVENANCE_TOKENS: readonly string[] = [
 const SEVERITY_AND_VERDICT_PATTERNS: ReadonlyArray<{ name: string; regex: RegExp }> = [
   { name: "bracket_severity", regex: /\[(?:CRITICAL|HIGH|MEDIUM|LOW|INFO|INFORMATIONAL|BLOCKER|BLOCKING|P0|P1|P2|P3)\]/gi },
   { name: "emphasis_severity", regex: /\*{1,2}(?:CRITICAL|HIGH|MEDIUM|LOW|INFO|INFORMATIONAL|BLOCKER|BLOCKING|P[0-3])\*{1,2}/gi },
-  { name: "confidence_score", regex: /\(\s*\d{1,2}\s*\/\s*10\s*\)|\*{0,2}\bconfidence\b\*{0,2}\s*[:=]\s*\*{0,2}\d+(?:\.\d+)?(?:\s*\/\s*10)?\*{0,2}/gi },
-  { name: "severity_kv", regex: /\*{0,2}\b(?:severity|priority|verdict|blocking|blocks)\b\*{0,2}\s*[:=]\s*\*{0,2}(?:critical|high|medium|low|info|informational|blocker|blocking|non-blocking|block|clear|clean|investigate|abstain|p0|p1|p2|p3|true|false|yes|no)\b\*{0,2}/gi },
-  { name: "leading_severity_word", regex: /^\s*\*{0,2}(?:CRITICAL|HIGH|MEDIUM|LOW|INFO|INFORMATIONAL|BLOCKER|BLOCKING|P0|P1|P2|P3)\*{0,2}\s*[:\-]\s*/gim },
+  { name: "confidence_score", regex: /\(\s*\d{1,2}\s*\/\s*10\s*\)|\*{0,2}\bconfidence\b\s*\*{0,2}\s*[:=]\s*\*{0,2}\s*\*{0,2}\d+(?:\.\d+)?(?:\s*\/\s*10)?\*{0,2}/gi },
+  { name: "severity_kv", regex: /\*{0,2}\b(?:severity|priority|verdict|blocking|blocks)\b\s*\*{0,2}\s*[:=]\s*\*{0,2}\s*\*{0,2}(?:critical|high|medium|low|info|informational|blocker|blocking|non-blocking|block|clear|clean|investigate|abstain|p0|p1|p2|p3|true|false|yes|no)\b\*{0,2}/gi },
+  { name: "leading_severity_word", regex: /^\s*\*{0,2}(?:CRITICAL|HIGH|MEDIUM|LOW|INFO|INFORMATIONAL|BLOCKER|BLOCKING|P0|P1|P2|P3)\s*\*{0,2}\s*[:\-]\s*\*{0,2}\s*/gim },
   { name: "unbracketed_p_level", regex: /\bP[0-3]\b/g },
   { name: "severity_phrase", regex: /\b(?:critical|high|medium|low)\s+(?:severity|bug|issue|finding|defect)\b/gi },
   { name: "blocking_phrase", regex: /\b(?:must\s+block\s+(?:merge|pr|release)|merge\s+blocker|release\s+blocker|blocking\s+(?:issue|finding|bug)|non-blocking\s+nit|\bblocker\b)/gi },
