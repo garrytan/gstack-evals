@@ -358,7 +358,8 @@ export function scoreArm(
         iss.code === "E_ROUTE_POLICY_VIOLATION" ||
         iss.code === "E_PACKET_DIGEST_MISSING" ||
         iss.code === "E_VERDICT_MISMATCH" ||
-        iss.code === "E_ADJUDICATION_UNGROUNDED"
+        iss.code === "E_ADJUDICATION_UNGROUNDED" ||
+        iss.code === "E_MALFORMED_SUBMISSION"
       ) {
         invariantViolations.push(sub.unit_id + ":" + iss.code + ":" + iss.message);
       }
@@ -410,13 +411,34 @@ export function scoreArm(
     }
 
     // Measurement 2: Adjudication (strictly non-abstained units; severe-first 1-to-1 Kuhn bipartite matching)
+    // In two_stage mode, anchor adjudicated items to their Stage-1 discovery_findings coordinates by item_id
+    // so Stage 2 cannot drift file/line to mask a cleared Stage-1 finding or claim credit for an undiscovered defect.
+    const discById = new Map(sub.discovery_findings.map((f) => [f.item_id, f]));
+    const anchorForMatching = <T extends { item_id: string; file: string; line: number | null }>(
+      items: readonly T[],
+    ): LocatableFinding[] => {
+      if (sub.mode !== "two_stage") return [...items];
+      const anchored: LocatableFinding[] = [];
+      for (const item of items) {
+        const src = discById.get(item.item_id);
+        if (src) anchored.push({ file: src.file, line: src.line });
+      }
+      return anchored;
+    };
     const activeBlockers = isAbstain ? [] : validation.valid_blockers;
     const activeInvestigates = isAbstain ? [] : validation.valid_investigates;
-    const adjMatchOrdered = matchFindingsToDefects(activeBlockers, orderedDefects, lineWindow);
-    const severeOnlyMatch = matchFindingsToDefects(activeBlockers, severeDefects, lineWindow);
-    const coveredSevereMatch = matchFindingsToDefects(
-      [...activeBlockers, ...activeInvestigates],
-      severeDefects,
+    const anchoredBlockers = anchorForMatching(activeBlockers);
+    const anchoredInvestigates = anchorForMatching(activeInvestigates);
+    const adjMatchOrdered = matchFindingsToDefects(anchoredBlockers, orderedDefects, lineWindow);
+    const severeOnlyMatch = matchFindingsToDefects(anchoredBlockers, severeDefects, lineWindow);
+    // Match preserved findings (block or investigate) strictly against the exact subset of severe defects
+    // that Stage-1 / discovery actually found, preventing cross-defect cancellation on multi-defect PRs.
+    const discoveredSevereDefects = [...discSevereMatch.bipartite_defect_indices].map(
+      (i) => severeDefects[i]!,
+    );
+    const preservedDiscoveredSevereMatch = matchFindingsToDefects(
+      [...anchoredBlockers, ...anchoredInvestigates],
+      discoveredSevereDefects,
       lineWindow,
     );
     const unitTrueBlocks = adjMatchOrdered.bipartite_pairs;
@@ -427,7 +449,7 @@ export function scoreArm(
     // Only non-abstained sessions that dropped/cleared discovered severe defects (neither blocked nor investigate) count as false clears
     const unitClearedDiscoveredSevere = isAbstain
       ? 0
-      : Math.max(0, unitDiscoveredSevere - coveredSevereMatch.bipartite_pairs);
+      : Math.max(0, discoveredSevereDefects.length - preservedDiscoveredSevereMatch.bipartite_pairs);
     const unitMissedSevere = severeIndices.length - unitBlockedSevere;
 
     if (severeIndices.length > 0) {
@@ -580,6 +602,10 @@ export function scoreArm(
     elapsed_minutes: elapsedMinutes,
     downstream_rework_minutes: downstreamReworkMinutes,
     total_minutes_to_correct_delivery: totalMinutes,
+    cost_per_confirmed_defect_usd:
+      verifiedDefectsCaught > 0 ? totalCostUsd / verifiedDefectsCaught : null,
+    api_cost_per_confirmed_defect_usd:
+      verifiedDefectsCaught > 0 ? apiCostUsd / verifiedDefectsCaught : null,
     verified_defects_per_dollar: totalCostUsd > 0 ? verifiedDefectsCaught / totalCostUsd : 0,
     verified_defects_per_minute: totalMinutes > 0 ? verifiedDefectsCaught / totalMinutes : 0,
     mean_review_rounds: reviewRoundsSum / n,
@@ -872,9 +898,6 @@ export function scoreCrossJudgeBlindedComparison(
         const val = validateReviewSubmission(s);
         verdictA.set(s.unit_id, val.effective_verdict);
         if (val.effective_verdict !== "abstain") {
-          for (const df of s.discovery_findings) {
-            mapA.set(s.unit_id + "::" + df.item_id, "clear");
-          }
           for (const f of [...val.valid_blockers, ...val.valid_clears, ...val.valid_investigates]) {
             mapA.set(s.unit_id + "::" + f.item_id, f.disposition);
           }
@@ -884,9 +907,6 @@ export function scoreCrossJudgeBlindedComparison(
         const val = validateReviewSubmission(s);
         verdictB.set(s.unit_id, val.effective_verdict);
         if (val.effective_verdict !== "abstain") {
-          for (const df of s.discovery_findings) {
-            mapB.set(s.unit_id + "::" + df.item_id, "clear");
-          }
           for (const f of [...val.valid_blockers, ...val.valid_clears, ...val.valid_investigates]) {
             mapB.set(s.unit_id + "::" + f.item_id, f.disposition);
           }
