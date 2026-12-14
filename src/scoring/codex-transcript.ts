@@ -30,7 +30,7 @@ import type { Rec } from "../../quick/laneb/l1/probes.ts";
 export type CodexTranscript = { recs: Rec[]; unreadable_items: number; threads: number; cwd: string | null };
 
 /** Calls that run no command and write no file, so the stream leaves them out. */
-const NO_EFFECT = new Set(["spawn_agent", "wait_agent", "send_input", "close_agent", "resume_agent", "update_plan", "request_user_input", "request_user_input_async", "view_image", "exec"]);
+const NO_EFFECT = new Set(["spawn_agent", "wait_agent", "send_input", "close_agent", "resume_agent", "list_agents", "send_message", "followup_task", "update_plan", "request_user_input", "request_user_input_async", "view_image", "exec"]);
 const SHELLS = /^(?:\/(?:usr\/)?bin\/)?(?:ba|z|da)?sh$/;
 const shq = (s: string) => (/^[\w./-]+$/.test(s) ? s : "'" + s.replace(/'/g, "'\\''") + "'");
 
