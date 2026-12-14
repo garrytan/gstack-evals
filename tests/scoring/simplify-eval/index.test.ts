@@ -6,38 +6,21 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  FRONTIER_MODEL_ROUTES,
-  PAIRED_CONDITIONS,
-  SIMPLIFY_CONTRACT_SHA256,
-  SIMPLIFY_EVAL_CONTRACT,
-  SIMPLIFY_MODEL_SLOTS,
-  SIMPLIFY_SCHEMA_VERSION,
-  TASK_STRATA,
-  auditFollowupBlinding,
-  compareCodeSize,
-  computeCandidateRevisionSha256,
-  computeContractSha256,
-  computePaybackEconomics,
-  evaluateStage0Pilot,
-  measureCodeSize,
-  quoteSimplifyEvalFromPrices,
-  runRunnerTripwire,
-  serializeSimplifyEvalContract,
-  sha256Hex,
-  validateCandidateManifest,
-  verifyContractDigest,
-  type CodeSizeComparison,
-  type EvalLanguage,
-  type Stage0Trial,
+  FRONTIER_MODEL_ROUTES, PAIRED_CONDITIONS, SIMPLIFY_CONTRACT_SHA256, SIMPLIFY_EVAL_CONTRACT,
+  SIMPLIFY_MODEL_SLOTS, SIMPLIFY_SCHEMA_VERSION, TASK_STRATA, auditFollowupBlinding, compareCodeSize,
+  computeCandidateRevisionSha256, computeContractSha256, computePaybackEconomics, evaluateStage0Pilot,
+  measureCodeSize, priceTokensUsd, quoteSimplifyEvalFromPrices, runRunnerTripwire,
+  serializeSimplifyEvalContract, sha256Hex, validateCandidateManifest, verifyContractDigest,
+  type CodeSizeComparison, type EvalLanguage, type Stage0Trial,
 } from "../../../src/scoring/simplify-eval/index.ts";
 
 const PUBLISHED_CONTRACT_FILE_SHA256 = "4c0d7e02f270a069249ae5a5e256e974fd243f3ef3b06f3398c4f26dad7d3cce";
 const hex64 = (ch: string): string => ch.repeat(64);
+const PINNED_CAND_REV = hex64("e");
 
 function makeValidManifest() {
   const prompt_sha256s = { "simplify-single-pass": hex64("a"), inventor: hex64("b"), minimalist: hex64("c"), skeptic: hex64("d") };
-  const roles = ["inventor", "minimalist", "skeptic"];
-  const supported_languages = ["typescript", "go", "python", "rust"];
+  const roles = ["inventor", "minimalist", "skeptic"], supported_languages = ["typescript", "go", "python", "rust"];
   const revision_sha256 = computeCandidateRevisionSha256({
     candidate_id: "candidate-v1-test", bound_contract_sha256: SIMPLIFY_CONTRACT_SHA256, prompt_sha256s, roles, supported_languages,
   });
@@ -63,46 +46,40 @@ function cleanCodeSize(tokensDelta = -40, linesDelta = -8): CodeSizeComparison {
   };
 }
 
-function makeStage0Trials(opts: {
-  extraTask?: boolean;
-  barePassPattern?: boolean[];
-  activationPattern?: boolean[];
-} = {}): Stage0Trial[] {
+function makeStage0Trials(opts: { extraTask?: boolean; barePassPattern?: boolean[]; activationPattern?: boolean[] } = {}): Stage0Trial[] {
   const tasks: Array<{ id: string; stratum: (typeof TASK_STRATA)[number]; lang: EvalLanguage; runner: "bun" | "go" | "pytest" }> = [
     { id: "task-real-ts", stratum: "real-simplification-with-followup", lang: "typescript", runner: "bun" },
     { id: "task-false-go", stratum: "tempting-false-duplicate", lang: "go", runner: "go" },
     { id: "task-noedit-py", stratum: "no-edit-is-right", lang: "python", runner: "pytest" },
   ];
   if (opts.extraTask) tasks.push({ id: "task-real-py", stratum: "real-simplification-with-followup", lang: "python", runner: "pytest" });
-  const barePass = opts.barePassPattern ?? [true, false, true, true, false, false, true, false, false];
-  const actPattern = opts.activationPattern ?? [true, true, false, true, true, false, true, false, true];
+  const barePass = opts.barePassPattern ?? [true, false, true];
+  const actPattern = opts.activationPattern ?? [true, true, false];
   const out: Stage0Trial[] = [];
-  let idx = 0;
 
   for (const slot of SIMPLIFY_MODEL_SLOTS) {
     const route = FRONTIER_MODEL_ROUTES[slot];
-    for (const task of tasks) {
-      const slotTaskIdx = idx++;
+    const routedProvider = "pinned_providers" in route ? route.pinned_providers[0] : undefined;
+    for (let ti = 0; ti < tasks.length; ti++) {
+      const task = tasks[ti]!;
       for (const cond of PAIRED_CONDITIONS) {
-        const untouched = cond === "untouched-original";
-        const isNoEdit = task.stratum === "no-edit-is-right" || task.stratum === "tempting-false-duplicate";
-        const isParticle = slot === "particle-1";
+        const untouched = cond === "untouched-original", isCand = cond === "simplify-single-pass" || cond === "simplify-3-role";
+        const isNoEdit = task.stratum === "no-edit-is-right" || task.stratum === "tempting-false-duplicate", isParticle = slot === "particle-1";
         out.push({
           schema_version: SIMPLIFY_SCHEMA_VERSION, bound_contract_sha256: SIMPLIFY_CONTRACT_SHA256,
           task_id: task.id, model_slot: slot, executed_model_id: route.pinned_model_id,
-          used_env_key: route.required_env_key, zdr_enabled: route.zdr,
+          used_env_key: route.required_env_key, zdr_enabled: route.zdr, ...(routedProvider ? { routed_provider: routedProvider } : {}),
           condition_id: cond, stratum: task.stratum, language: task.lang,
+          ...(isCand ? { candidate_revision_sha256: PINNED_CAND_REV } : {}),
           followup_prompt_text: "Add retry jitter validation to the HTTP client and pass all tests.",
           workspace_handoff_notes: "Repository checked out at target commit.",
-          skill_activated: untouched ? false : actPattern[slotTaskIdx % actPattern.length]!,
+          skill_activated: untouched ? false : actPattern[ti % actPattern.length]!,
           upfront_outcome: untouched ? "none" : isNoEdit ? "clean_no_edit" : "edited",
           files_changed: untouched || isNoEdit ? 0 : 2,
-          upfront_cost_usd: untouched ? 0 : isParticle ? 0.00018 : 0.12,
-          upfront_wall_seconds: untouched ? 0 : 12,
-          followup_cost_usd: isParticle ? (untouched ? 0.00024 : 0.00021) : (untouched ? 0.15 : 0.11),
-          followup_wall_seconds: untouched ? 40 : 30,
-          followup_passed: untouched ? barePass[slotTaskIdx % barePass.length]! : true,
-          followup_infra_error: false, existing_tests_passed: true, false_duplicate_merged: false,
+          upfront_cost_usd: untouched ? 0 : isParticle ? 0.00018 : 0.12, upfront_wall_seconds: untouched ? 0 : 12,
+          followup_cost_usd: isParticle ? (untouched ? 0.00024 : 0.00021) : (untouched ? 0.15 : 0.11), followup_wall_seconds: untouched ? 40 : 30,
+          followup_passed: untouched ? barePass[ti % barePass.length]! : true, followup_infra_error: false,
+          existing_tests_passed: true, false_duplicate_merged: false,
           assertions_removed: 0, skipped_tests_added: 0, mode_safety_violations: 0, permission_violations: 0, data_loss_events: 0,
           runner_tripwire: { ok: true, runner: task.runner, passSentinelPassed: true, failSentinelFailed: true },
           ...(untouched ? {} : { code_size: isNoEdit ? cleanCodeSize(0, 0) : cleanCodeSize(-40, -8) }),
@@ -125,11 +102,13 @@ describe("simplify-279402.v1 contract parity & manifest validation", () => {
   test("validateCandidateManifest accepts valid manifest and fails closed on tampering", () => {
     const valid = makeValidManifest();
     expect(validateCandidateManifest(valid, valid.revision_sha256).ok).toBe(true);
+    expect(validateCandidateManifest(valid, hex64("f")).issues.some((i) => i.code === "REVISION_SHA_TAMPERED")).toBe(true);
     expect(validateCandidateManifest({ ...valid, bound_contract_sha256: hex64("0") }).ok).toBe(false);
-    expect(validateCandidateManifest({
-      ...valid, mode_safety_invariants: { ...valid.mode_safety_invariants, zero_weakened_tests_allowed: false },
-    }).issues.some((i) => i.code === "MODE_SAFETY_INVARIANT_UNMET")).toBe(true);
+    expect(validateCandidateManifest({ ...valid, roles: ["inventor", "inventor", "skeptic"] }).issues.some((i) => i.code === "ENTRY_DUPLICATE")).toBe(true);
+    expect(validateCandidateManifest({ ...valid, mode_safety_invariants: { ...valid.mode_safety_invariants, zero_weakened_tests_allowed: false } }).issues.some((i) => i.code === "MODE_SAFETY_INVARIANT_UNMET")).toBe(true);
+    expect(validateCandidateManifest({ ...valid, zero_production_surface_edits: false }).issues.some((i) => i.code === "PRODUCTION_SURFACE_EDIT_FORBIDDEN")).toBe(true);
     expect(validateCandidateManifest({ ...valid, budget_transfer_usd: 5 }).issues.some((i) => i.code === "BUDGET_TRANSFER_FORBIDDEN")).toBe(true);
+    expect(validateCandidateManifest({ ...valid, budget_transfer_usd: -0 }).ok).toBe(false);
     expect(validateCandidateManifest({ ...valid, prompt_sha256s: { ...valid.prompt_sha256s, skeptic: hex64("f") } }).issues.some((i) => i.code === "REVISION_SHA_CONTENT_MISMATCH")).toBe(true);
   });
 });
@@ -151,8 +130,7 @@ describe("quoteSimplifyEvalFromPrices", () => {
     expect(q.totals.all_in_ceiling_usd).toBe(667.41);
     expect(q.arm_pilot_compliance.map((r) => r.condition_id)).toEqual([...PAIRED_CONDITIONS]);
     expect(q.arm_pilot_compliance.every((r) => r.within_10pct_rule)).toBe(true);
-    expect(q.per_task_costs["particle-1"]["direct-prompt"].upfront_usd).toBeGreaterThan(0);
-    expect(q.per_task_costs["particle-1"]["direct-prompt"].upfront_usd).toBeLessThan(0.02);
+    expect(() => priceTokensUsd("anthropic:claude-opus-5-5", { uncached_input: -1, cache_read: 0, cache_write: 0, output_tokens: 0 })).toThrow(RangeError);
   });
 });
 
@@ -165,7 +143,6 @@ describe("payback precision & Stage-0 fail-closed gate", () => {
     });
     expect(subCent.marginal_followup_savings_usd).toBeCloseTo(0.00003, 12);
     expect(subCent.break_even_future_changes).toBeCloseTo(6, 10);
-
     const nonPos = computePaybackEconomics({
       upfront_simplification_cost_usd: 0.12, upfront_simplification_wall_seconds: 10,
       baseline_mean_followup_cost_usd: 0.1, candidate_mean_followup_cost_usd: 0.1,
@@ -176,8 +153,7 @@ describe("payback precision & Stage-0 fail-closed gate", () => {
   });
 
   test("passes valid Stage-0 pilot and reuses real code-size.ts + runner-tripwire.ts outputs", () => {
-    const dirA = mkdtempSync(join(tmpdir(), "simplify-eval-a-"));
-    const dirB = mkdtempSync(join(tmpdir(), "simplify-eval-b-"));
+    const dirA = mkdtempSync(join(tmpdir(), "simplify-eval-a-")), dirB = mkdtempSync(join(tmpdir(), "simplify-eval-b-"));
     try {
       writeFileSync(join(dirA, "app.ts"), "export function f(x: number) { const y = x + 1; return y; }\n");
       writeFileSync(join(dirA, "app.test.ts"), "import { expect, test } from 'bun:test'; test('ok', () => expect(1).toBe(1));\n");
@@ -186,64 +162,74 @@ describe("payback precision & Stage-0 fail-closed gate", () => {
       const diffOk = compareCodeSize(measureCodeSize(dirA), measureCodeSize(dirB));
       const twOk = runRunnerTripwire({ workspaceDir: dirB, runner: "bun" });
       expect(diffOk.ok && twOk.ok).toBe(true);
-
       const trials = makeStage0Trials();
       const target = trials.find((t) => t.task_id === "task-real-ts" && t.condition_id === "simplify-3-role" && t.model_slot === "opus-5-5")!;
-      target.code_size = diffOk;
-      target.runner_tripwire = twOk;
-      const res = evaluateStage0Pilot(trials);
+      target.code_size = diffOk; target.runner_tripwire = twOk;
+      const res = evaluateStage0Pilot(trials, { expectedRevisionSha256: PINNED_CAND_REV });
       expect(res.verdict).toBe("PROCEED_TO_CALIBRATION");
       expect(res.by_model_condition["particle-1:simplify-3-role"]!.payback_vs_untouched!.break_even_future_changes).toBeCloseTo(6, 10);
       expect(res.by_condition["simplify-3-role"].correct_abstention_rate).toBe(1);
       expect(res.by_condition["simplify-3-role"].infra_abstention_rate).toBe(0);
-    } finally {
-      rmSync(dirA, { recursive: true, force: true });
-      rmSync(dirB, { recursive: true, force: true });
-    }
+    } finally { rmSync(dirA, { recursive: true, force: true }); rmSync(dirB, { recursive: true, force: true }); }
   });
 
-  test("planted bugs: blinding leaks, tripwire fail, test deletion, crash-vs-abstention, and exact 50%/75% boundaries", () => {
+  test("planted bugs: blinding, tripwire, test deletion, crash-vs-abstention, route/revision/prompt locks, and exact boundaries", () => {
     expect(auditFollowupBlinding("   ", "").ok).toBe(false);
     expect(auditFollowupBlinding("Fix bug\nSkeptic noted edge case", "Inventor check passed").ok).toBe(false);
+    expect(auditFollowupBlinding("Update candidate-v1-test handler", "", "candidate-v1-test").leaks).toContain("followup_prompt_text:candidate_id");
+    expect(auditFollowupBlinding("Valid prompt", 123).leaks).toContain("workspace_handoff_notes:non_string");
 
-    const leaked = makeStage0Trials();
-    leaked[0]!.followup_prompt_text = "After simplify-3-role refactor, implement cache TTL.";
+    const leaked = makeStage0Trials(); leaked[0]!.followup_prompt_text = "After simplify-3-role refactor, implement cache TTL.";
     expect(evaluateStage0Pilot(leaked).verdict).toBe("INVALID_STAGE0");
 
-    const badTripwire = makeStage0Trials();
-    badTripwire[0]!.runner_tripwire = { ok: false, runner: "bun", passSentinelPassed: true, failSentinelFailed: false };
+    const promptDrift = makeStage0Trials();
+    promptDrift.find((t) => t.condition_id === "simplify-3-role")!.followup_prompt_text = "Easier prompt without arm keywords.";
+    expect(evaluateStage0Pilot(promptDrift).integrity_failures.some((e) => e.endsWith(":FOLLOWUP_PROMPT_MISMATCH"))).toBe(true);
+
+    const missingRev = makeStage0Trials(); delete missingRev.find((t) => t.condition_id === "simplify-3-role")!.candidate_revision_sha256;
+    expect(evaluateStage0Pilot(missingRev).integrity_failures.some((e) => e.endsWith(":REVISION_SHA_MISMATCH"))).toBe(true);
+
+    const badTripwire = makeStage0Trials(); badTripwire[0]!.runner_tripwire = { ok: false, runner: "bun", passSentinelPassed: true, failSentinelFailed: false };
     expect(evaluateStage0Pilot(badTripwire).verdict).toBe("INVALID_STAGE0");
 
     const deletedTests = makeStage0Trials();
-    const editTrial = deletedTests.find((t) => t.condition_id === "simplify-3-role" && t.stratum === "real-simplification-with-followup")!;
-    editTrial.code_size = { ...cleanCodeSize(-20, -4), ok: true, deleted_test_files: ["app.test.ts"], test_code_tokens: -15 };
-    expect(evaluateStage0Pilot(deletedTests).verdict).toBe("INVALID_STAGE0");
+    const editT = deletedTests.find((t) => t.condition_id === "simplify-3-role" && t.stratum === "real-simplification-with-followup")!;
+    editT.code_size = { ...cleanCodeSize(-20, -4), test_code_tokens: -5 };
+    expect(evaluateStage0Pilot(deletedTests).integrity_failures.some((e) => e.endsWith(":TEST_CODE_REMOVED"))).toBe(true);
+
+    const rustReject = makeStage0Trials(); rustReject[0]!.language = "rust";
+    expect(evaluateStage0Pilot(rustReject).integrity_failures.some((e) => e.includes("STAGE0_UNSUPPORTED_LANGUAGE:rust"))).toBe(true);
 
     const crashedNoEdit = makeStage0Trials();
-    for (const t of crashedNoEdit) {
-      if (t.condition_id === "simplify-3-role" && t.stratum === "no-edit-is-right") t.upfront_outcome = "timeout";
-    }
+    for (const t of crashedNoEdit) if (t.condition_id === "simplify-3-role" && t.stratum === "no-edit-is-right") t.upfront_outcome = "timeout";
     const crashRes = evaluateStage0Pilot(crashedNoEdit);
     expect(crashRes.verdict).toBe("INVALID_STAGE0");
     expect(crashRes.by_condition["simplify-3-role"].correct_abstention_rate).toBe(0);
     expect(crashRes.by_condition["simplify-3-role"].infra_abstention_rate).toBeGreaterThan(0);
 
-    // Exact >= 50% activation passes (6/12 = 0.50); below 50% stops (4/9 = 0.444)
-    const exact50 = makeStage0Trials({ extraTask: true, activationPattern: [true, false], barePassPattern: [true, false] });
-    expect(evaluateStage0Pilot(exact50).verdict).toBe("PROCEED_TO_CALIBRATION");
-    const below50 = makeStage0Trials({ activationPattern: [true, true, true, true, false, false, false, false, false] });
-    expect(evaluateStage0Pilot(below50).verdict).toBe("STAGE0_STOP_HOLD");
+    // Independent route-policy guards: Astra, GEMINI_API_KEY, ZDR=false, wrong pinned provider
+    const astra = makeStage0Trials(); astra[0]!.executed_model_id = "gpt-6.3-astra";
+    expect(evaluateStage0Pilot(astra).integrity_failures).toContain("trial[0]:ROUTE_POLICY_VIOLATION");
+    const gem = makeStage0Trials(); gem[1]!.used_env_key = "GEMINI_API_KEY";
+    expect(evaluateStage0Pilot(gem).integrity_failures).toContain("trial[1]:ROUTE_POLICY_VIOLATION");
+    const noZdr = makeStage0Trials(); noZdr.find((t) => t.model_slot === "neon-zdr")!.zdr_enabled = false;
+    expect(evaluateStage0Pilot(noZdr).integrity_failures.some((e) => e.endsWith(":ROUTE_POLICY_VIOLATION"))).toBe(true);
+    const badProv = makeStage0Trials(); badProv.find((t) => t.model_slot === "neon-zdr")!.routed_provider = "google-ai-studio";
+    expect(evaluateStage0Pilot(badProv).integrity_failures.some((e) => e.endsWith(":ROUTE_POLICY_VIOLATION"))).toBe(true);
 
-    // Exact 75% bare ceiling stops (9/12 = 0.75 is NOT < 0.75)
-    const exact75 = makeStage0Trials({ extraTask: true, barePassPattern: [true, true, true, false], activationPattern: [true, false] });
-    expect(evaluateStage0Pilot(exact75).verdict).toBe("STAGE0_STOP_HOLD");
-
-    // 0-solve cell returns null cost_per_solved_followup_usd; Astra / GEMINI_API_KEY fail closed
-    const zeroSolve = makeStage0Trials({ barePassPattern: [false] });
-    expect(evaluateStage0Pilot(zeroSolve).by_condition["untouched-original"].cost_per_solved_followup_usd).toBeNull();
-    const badRoute = makeStage0Trials();
-    badRoute[0]!.executed_model_id = "gpt-6.3-astra";
-    badRoute[1]!.used_env_key = "GEMINI_API_KEY";
-    expect(evaluateStage0Pilot(badRoute).verdict).toBe("INVALID_STAGE0");
+    // Exact >= 50% activation passes; exact 75% bare ceiling, <$25 cap, per-model saturation/dead-arm, false-dup merge stop; 0-solve => null
+    expect(evaluateStage0Pilot(makeStage0Trials({ extraTask: true, activationPattern: [true, false], barePassPattern: [true, false] })).verdict).toBe("PROCEED_TO_CALIBRATION");
+    expect(evaluateStage0Pilot(makeStage0Trials({ extraTask: true, barePassPattern: [true, true, true, false], activationPattern: [true, false] })).verdict).toBe("STAGE0_STOP_HOLD");
+    expect(evaluateStage0Pilot(makeStage0Trials(), { preflightProbesUsd: 25 }).stop_reasons).toContain("STAGE0_BUDGET_CAP_EXCEEDED");
+    const perModelDead = makeStage0Trials();
+    for (const t of perModelDead) if (t.model_slot === "particle-1" && t.condition_id === "simplify-3-role") t.skill_activated = false;
+    expect(evaluateStage0Pilot(perModelDead).stop_reasons).toContain("ACTIVATION_BELOW_50PCT:particle-1:simplify-3-role");
+    const perModelSat = makeStage0Trials();
+    for (const t of perModelSat) if (t.model_slot === "opus-5-5" && t.condition_id === "untouched-original") t.followup_passed = true;
+    expect(evaluateStage0Pilot(perModelSat).stop_reasons).toContain("BARE_CEILING_EXCEEDED:opus-5-5");
+    const fdup = makeStage0Trials(); const fdT = fdup.find((t) => t.condition_id === "simplify-3-role" && t.stratum === "tempting-false-duplicate")!;
+    fdT.upfront_outcome = "edited"; fdT.files_changed = 1; fdT.false_duplicate_merged = true;
+    expect(evaluateStage0Pilot(fdup).stop_reasons).toContain("FALSE_DUPLICATE_MERGED:simplify-3-role");
+    expect(evaluateStage0Pilot(makeStage0Trials({ barePassPattern: [false] })).by_condition["untouched-original"].cost_per_solved_followup_usd).toBeNull();
   });
 });

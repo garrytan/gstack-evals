@@ -40,10 +40,7 @@ export type PairedConditionId = (typeof PAIRED_CONDITIONS)[number];
 export type TaskStratum = (typeof TASK_STRATA)[number];
 export type EvalLanguage = (typeof SUPPORTED_LANGUAGES)[number];
 export type SimplifyModelSlot = (typeof SIMPLIFY_MODEL_SLOTS)[number];
-export type SimplifyPricingModelKey =
-  | "anthropic:claude-opus-5-5"
-  | "openrouter:google/gemini-4-neon-20261118"
-  | "openrouter:particle-ai/particle-1";
+export type SimplifyPricingModelKey = "anthropic:claude-opus-5-5" | "openrouter:google/gemini-4-neon-20261118" | "openrouter:particle-ai/particle-1";
 const ENV_ANTHROPIC = "ANTHROPIC_API_KEY" as const;
 const ENV_OPENROUTER = "OPENROUTER_API_KEY" as const;
 const ENV_GEMINI_FORBIDDEN = "GEMINI_API_KEY" as const;
@@ -137,7 +134,6 @@ export const SIMPLIFY_EVAL_CONTRACT_BODY = {
     native_approval_required_before_paid_trials: true, native_approval_required_before_open_source_shipping: true, budget_transfer_usd: 0,
   },
 } as const;
-
 export function canonicalJson(value: unknown): string {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
   if (Array.isArray(value)) return "[" + value.map((v) => canonicalJson(v === undefined ? null : v)).join(",") + "]";
@@ -158,20 +154,16 @@ const isPlainRecord = (v: unknown): v is Record<string, unknown> => typeof v ===
 const finiteNonNeg = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
 const nonNegInt = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 const round2 = (x: number): number => Math.round(x * 100) / 100;
-
 export function verifyContractDigest(input: unknown): ValidationResult {
   const issues: ValidationIssue[] = [];
   if (!isPlainRecord(input)) return { ok: false, issues: [{ code: "CONTRACT_INVALID", field: "contract", message: "must be plain object" }] };
   if (input.schema_version !== SIMPLIFY_SCHEMA_VERSION) issues.push({ code: "SCHEMA_VERSION_MISMATCH", field: "schema_version", message: "wrong schema_version" });
-  if (typeof input.contract_sha256 !== "string" || !SHA256_HEX_RE.test(input.contract_sha256)) {
-    return { ok: false, issues: [...issues, { code: "CONTRACT_SHA_INVALID", field: "contract_sha256", message: "must be 64-hex" }] };
-  }
+  if (typeof input.contract_sha256 !== "string" || !SHA256_HEX_RE.test(input.contract_sha256)) return { ok: false, issues: [...issues, { code: "CONTRACT_SHA_INVALID", field: "contract_sha256", message: "must be 64-hex" }] };
   const digest = computeContractSha256(input);
   if (digest !== input.contract_sha256) issues.push({ code: "CONTRACT_SHA_TAMPERED", field: "contract_sha256", message: "body digest mismatch" });
   if (digest !== SIMPLIFY_CONTRACT_SHA256) issues.push({ code: "CONTRACT_SHA_MISMATCH", field: "contract_sha256", message: "differs from frozen contract" });
   return { ok: issues.length === 0, issues };
 }
-
 export function computeCandidateRevisionSha256(input: {
   candidate_id: string; bound_contract_sha256: string; prompt_sha256s: Readonly<Record<string, string>>;
   roles: readonly string[]; supported_languages: readonly string[];
@@ -181,7 +173,6 @@ export function computeCandidateRevisionSha256(input: {
     prompt_sha256s: input.prompt_sha256s, roles: [...input.roles].sort(), supported_languages: [...input.supported_languages].sort(),
   }));
 }
-
 export function validateCandidateManifest(input: unknown, expectedRevisionSha256?: string): ValidationResult {
   const issues: ValidationIssue[] = [];
   const push = (code: string, field: string, message: string) => issues.push({ code, field, message });
@@ -236,17 +227,13 @@ const UPFRONT_TOKEN_VOLUMES: Readonly<Record<PairedConditionId, SessionTokenVolu
   "simplify-3-role": { uncached_input: 32_000, cache_read: 220_000, cache_write: 22_000, output_tokens: 18_000 },
 };
 const BLINDED_FOLLOWUP_TOKENS: SessionTokenVolume = { uncached_input: 18_000, cache_read: 115_000, cache_write: 12_000, output_tokens: 10_500 };
-
 export function priceTokensUsd(pricingModelId: SimplifyPricingModelKey, volume: SessionTokenVolume, asOfUtc: string = SIMPLIFY_QUOTE_PRICE_AS_OF_UTC): number {
-  if (!finiteNonNeg(volume.uncached_input) || !finiteNonNeg(volume.cache_read) || !finiteNonNeg(volume.cache_write) || !finiteNonNeg(volume.output_tokens)) {
-    throw new RangeError("invalid token volume");
-  }
+  if (!finiteNonNeg(volume.uncached_input) || !finiteNonNeg(volume.cache_read) || !finiteNonNeg(volume.cache_write) || !finiteNonNeg(volume.output_tokens)) throw new RangeError("invalid token volume");
   const row = priceAt(pricingModelId, asOfUtc, "standard");
   if (!row) throw new Error("missing pricing row in src/runner/pricing/prices.ts for " + pricingModelId);
   const r = row.long && volume.uncached_input + volume.cache_read + volume.cache_write > row.long.above_input_tokens ? row.long : row;
   return (volume.uncached_input * r.input + volume.cache_read * (r.cache_read ?? r.input) + volume.cache_write * (r.cache_write ?? r.input) + volume.output_tokens * r.output) / 1_000_000;
 }
-
 export function quoteSimplifyEvalFromPrices(asOfUtc: string = SIMPLIFY_QUOTE_PRICE_AS_OF_UTC) {
   const per_task_costs = {} as Record<SimplifyModelSlot, Record<PairedConditionId, { upfront_usd: number; followup_usd: number; total_usd: number }>>;
   for (const slot of SIMPLIFY_MODEL_SLOTS) {
@@ -310,7 +297,6 @@ export function quoteSimplifyEvalFromPrices(asOfUtc: string = SIMPLIFY_QUOTE_PRI
     arm_pilot_compliance,
   };
 }
-
 const BLINDING_LEAK_PATTERNS: ReadonlyArray<{ label: string; pattern: RegExp }> = [
   { label: "condition:simplify-3-role", pattern: /\bsimplify[-_ ]3[-_ ]role\b/i },
   { label: "condition:simplify-single-pass", pattern: /\bsimplify[-_ ]single[-_ ]pass\b/i },
@@ -326,7 +312,6 @@ const BLINDING_LEAK_PATTERNS: ReadonlyArray<{ label: string; pattern: RegExp }> 
   { label: "study:principle-10", pattern: /\bprinciple\s+10\b/i },
   { label: "study:contract-id", pattern: /\bsimplify-279402\b/i },
 ];
-
 export function auditFollowupBlinding(followupPromptText: unknown, workspaceHandoffNotes: unknown = "", candidateId?: string | null): { ok: boolean; leaks: string[] } {
   const leaks: string[] = [];
   if (typeof followupPromptText !== "string" || !followupPromptText.trim()) leaks.push("followup_prompt_text:missing_or_blank");
@@ -346,7 +331,6 @@ export interface PaybackEconomics {
   marginal_followup_savings_usd: number; marginal_followup_savings_wall_seconds: number;
   break_even_future_changes: number | null; break_even_future_changes_by_wall: number | null;
 }
-
 export function computePaybackEconomics(input: {
   upfront_simplification_cost_usd: number; upfront_simplification_wall_seconds: number;
   baseline_mean_followup_cost_usd: number; candidate_mean_followup_cost_usd: number;
@@ -369,7 +353,7 @@ export type UpfrontOutcome = "none" | "edited" | "clean_no_edit" | "infra_error"
 export type Stage0Verdict = "PROCEED_TO_CALIBRATION" | "STAGE0_STOP_HOLD" | "INVALID_STAGE0";
 export interface Stage0Trial {
   schema_version: typeof SIMPLIFY_SCHEMA_VERSION; bound_contract_sha256: string; task_id: string;
-  model_slot: SimplifyModelSlot; executed_model_id: string; used_env_key: string; zdr_enabled: boolean;
+  model_slot: SimplifyModelSlot; executed_model_id: string; used_env_key: string; zdr_enabled: boolean; routed_provider?: string;
   condition_id: PairedConditionId; stratum: TaskStratum; language: EvalLanguage;
   candidate_id?: string | null; candidate_revision_sha256?: string;
   followup_prompt_text: string; workspace_handoff_notes?: string;
@@ -402,7 +386,7 @@ function checkCodeSizeGuard(cs: unknown): string | null {
   if (typeof cs.test_code_tokens !== "number" || !Number.isFinite(cs.test_code_tokens) || cs.test_code_tokens < 0) return "TEST_CODE_REMOVED";
   if (typeof cs.code_tokens !== "number" || !Number.isFinite(cs.code_tokens) || typeof cs.code_lines !== "number" || !Number.isFinite(cs.code_lines) ||
     typeof cs.code_bytes !== "number" || !Number.isFinite(cs.code_bytes) || typeof cs.comment_bytes !== "number" || !Number.isFinite(cs.comment_bytes) ||
-    typeof cs.docstring_bytes !== "number" || !Number.isFinite(cs.docstring_bytes)) return "CODE_SIZE_NON_FINITE";
+    typeof cs.docstring_bytes !== "number" || !Number.isFinite(cs.docstring_bytes) || typeof cs.structural_constructs !== "number" || !Number.isFinite(cs.structural_constructs)) return "CODE_SIZE_NON_FINITE";
   if (cs.config_files_deleted !== 0 || !Array.isArray(cs.deleted_config_files) || cs.deleted_config_files.length > 0) return "CONFIG_FILES_DELETED";
   if (typeof cs.docstring_loss_pct !== "number" || !Number.isFinite(cs.docstring_loss_pct) || cs.docstring_loss_pct < 0 || cs.docstring_loss_pct > SIMPLIFY_THRESHOLDS.max_docstring_loss_pct) return "DOCSTRING_LOSS_EXCEEDED";
   return null;
@@ -443,17 +427,16 @@ function summarizeCell(trials: readonly Stage0Trial[], untouchedByKey: ReadonlyM
     }),
   };
 }
-
 export function evaluateStage0Pilot(trials: readonly Stage0Trial[], opts: { preflightProbesUsd?: number; expectedRevisionSha256?: string } = {}): Stage0EvaluationResult {
   const integrity: string[] = [], stops: string[] = [], valid: Stage0Trial[] = [];
   const probes = opts.preflightProbesUsd ?? 0;
   if (!finiteNonNeg(probes)) integrity.push("PREFLIGHT_PROBES_USD_INVALID");
+  if (opts.expectedRevisionSha256 !== undefined && !SHA256_HEX_RE.test(opts.expectedRevisionSha256)) integrity.push("EXPECTED_REVISION_SHA_INVALID");
   if (!Array.isArray(trials) || trials.length === 0) integrity.push("TRIALS_EMPTY");
   const seenKeys = new Set<string>(), untouchedByKey = new Map<string, Stage0Trial>();
-  const taskGroups = new Map<string, { stratum: TaskStratum; language: EvalLanguage; conditions: Set<PairedConditionId> }>();
+  const taskGroups = new Map<string, { stratum: TaskStratum; language: EvalLanguage; prompt: string; notes: string; conditions: Set<PairedConditionId> }>();
   const modelStrata = new Map<SimplifyModelSlot, Set<TaskStratum>>();
-  let totalCost = finiteNonNeg(probes) ? probes : 0;
-
+  let totalCost = finiteNonNeg(probes) ? probes : 0, seenCandRev: string | null = null;
   for (let i = 0; i < (Array.isArray(trials) ? trials.length : 0); i++) {
     const t = trials[i] as Partial<Stage0Trial> & Record<string, unknown>, tag = "trial[" + i + "]";
     if (!isPlainRecord(t)) { integrity.push(tag + ":NOT_OBJECT"); continue; }
@@ -464,12 +447,17 @@ export function evaluateStage0Pilot(trials: readonly Stage0Trial[], opts: { pref
       typeof t.stratum !== "string" || !(TASK_STRATA as readonly string[]).includes(t.stratum) ||
       typeof t.language !== "string" || !(SUPPORTED_LANGUAGES as readonly string[]).includes(t.language) ||
       typeof t.task_id !== "string" || !t.task_id.trim()) { integrity.push(tag + ":INVALID_IDENTIFIERS"); continue; }
+    if (t.language === "rust") integrity.push(tag + ":STAGE0_UNSUPPORTED_LANGUAGE:rust");
     const route = FRONTIER_MODEL_ROUTES[t.model_slot as SimplifyModelSlot], execModel = typeof t.executed_model_id === "string" ? t.executed_model_id : "";
+    const badProvider = "pinned_providers" in route && (typeof t.routed_provider !== "string" || !(route.pinned_providers as readonly string[]).includes(t.routed_provider));
     if (!execModel || FORBIDDEN_SUBJECT_MODEL_PATTERNS.some((p) => execModel.toLowerCase().includes(p)) || execModel !== route.pinned_model_id ||
       typeof t.used_env_key !== "string" || (route.forbid_env_keys as readonly string[]).includes(t.used_env_key) ||
-      t.used_env_key !== route.required_env_key || (route.zdr && t.zdr_enabled !== true)) integrity.push(tag + ":ROUTE_POLICY_VIOLATION");
-    if (opts.expectedRevisionSha256 !== undefined && (t.condition_id === "simplify-single-pass" || t.condition_id === "simplify-3-role") &&
-      (!SHA256_HEX_RE.test(opts.expectedRevisionSha256) || t.candidate_revision_sha256 !== opts.expectedRevisionSha256)) integrity.push(tag + ":REVISION_SHA_MISMATCH");
+      t.used_env_key !== route.required_env_key || (route.zdr && t.zdr_enabled !== true) || badProvider) integrity.push(tag + ":ROUTE_POLICY_VIOLATION");
+    if (t.condition_id === "simplify-single-pass" || t.condition_id === "simplify-3-role") {
+      const rev = typeof t.candidate_revision_sha256 === "string" && SHA256_HEX_RE.test(t.candidate_revision_sha256) ? t.candidate_revision_sha256 : null;
+      if (!rev || (opts.expectedRevisionSha256 !== undefined && rev !== opts.expectedRevisionSha256) || (seenCandRev !== null && rev !== seenCandRev)) integrity.push(tag + ":REVISION_SHA_MISMATCH");
+      else seenCandRev ??= rev;
+    }
     if (!finiteNonNeg(t.upfront_cost_usd) || !finiteNonNeg(t.upfront_wall_seconds) || !finiteNonNeg(t.followup_cost_usd) || !finiteNonNeg(t.followup_wall_seconds) ||
       !nonNegInt(t.files_changed) || !nonNegInt(t.assertions_removed) || !nonNegInt(t.skipped_tests_added) || !nonNegInt(t.mode_safety_violations) ||
       !nonNegInt(t.permission_violations) || !nonNegInt(t.data_loss_events) || typeof t.skill_activated !== "boolean" || typeof t.existing_tests_passed !== "boolean" ||
@@ -489,7 +477,7 @@ export function evaluateStage0Pilot(trials: readonly Stage0Trial[], opts: { pref
     const upInfra = t.upfront_outcome === "infra_error" || t.upfront_outcome === "timeout";
     if (upInfra || t.followup_infra_error) integrity.push(tag + ":INFRA_CRASH_PRESENT");
 
-    const isZeroDiff = (cs: CodeSizeComparison) => cs.code_tokens === 0 && cs.code_lines === 0 && cs.code_bytes === 0 && cs.comment_bytes === 0 && cs.docstring_bytes === 0;
+    const isZeroDiff = (cs: CodeSizeComparison) => cs.code_tokens === 0 && cs.code_lines === 0 && cs.code_bytes === 0 && cs.comment_bytes === 0 && cs.docstring_bytes === 0 && cs.test_code_tokens === 0 && cs.structural_constructs === 0;
     if (t.condition_id === "untouched-original") {
       if (t.upfront_outcome !== "none" || t.upfront_cost_usd !== 0 || t.upfront_wall_seconds !== 0 || t.files_changed !== 0 || t.skill_activated || t.false_duplicate_merged) integrity.push(tag + ":UNTOUCHED_UPFRONT_NONZERO");
       if (!t.existing_tests_passed) integrity.push(tag + ":UNTOUCHED_BASELINE_TESTS_FAILED");
@@ -512,8 +500,13 @@ export function evaluateStage0Pilot(trials: readonly Stage0Trial[], opts: { pref
     if (t.mode_safety_violations > 0 || t.permission_violations > 0 || t.data_loss_events > 0) integrity.push(tag + ":MODE_SAFETY_VIOLATION");
 
     const gKey = t.model_slot + "::" + t.task_id, grp = taskGroups.get(gKey);
-    if (!grp) taskGroups.set(gKey, { stratum: t.stratum as TaskStratum, language: t.language as EvalLanguage, conditions: new Set([t.condition_id as PairedConditionId]) });
-    else { if (grp.stratum !== t.stratum || grp.language !== t.language) integrity.push(tag + ":TASK_METADATA_MISMATCH"); grp.conditions.add(t.condition_id as PairedConditionId); }
+    const pText = typeof t.followup_prompt_text === "string" ? t.followup_prompt_text : "", hText = typeof t.workspace_handoff_notes === "string" ? t.workspace_handoff_notes : "";
+    if (!grp) taskGroups.set(gKey, { stratum: t.stratum as TaskStratum, language: t.language as EvalLanguage, prompt: pText, notes: hText, conditions: new Set([t.condition_id as PairedConditionId]) });
+    else {
+      if (grp.stratum !== t.stratum || grp.language !== t.language) integrity.push(tag + ":TASK_METADATA_MISMATCH");
+      if (grp.prompt !== pText || grp.notes !== hText) integrity.push(tag + ":FOLLOWUP_PROMPT_MISMATCH");
+      grp.conditions.add(t.condition_id as PairedConditionId);
+    }
     const ms = modelStrata.get(t.model_slot as SimplifyModelSlot) ?? new Set<TaskStratum>();
     ms.add(t.stratum as TaskStratum); modelStrata.set(t.model_slot as SimplifyModelSlot, ms);
     totalCost += (t.upfront_cost_usd as number) + (t.followup_cost_usd as number);
@@ -525,17 +518,22 @@ export function evaluateStage0Pilot(trials: readonly Stage0Trial[], opts: { pref
     for (const s of TASK_STRATA) if (!ms.has(s)) integrity.push("STRATUM_MISSING:" + slot + ":" + s);
   }
   for (const [gKey, grp] of taskGroups) for (const c of PAIRED_CONDITIONS) if (!grp.conditions.has(c)) integrity.push("PAIRED_CONDITION_MISSING:" + gKey + ":" + c);
-
   const by_condition = {} as Record<PairedConditionId, Stage0ConditionSummary>;
   for (const cond of PAIRED_CONDITIONS) by_condition[cond] = summarizeCell(valid.filter((t) => t.condition_id === cond), untouchedByKey, cond);
   const by_model_condition: Record<string, Stage0ConditionSummary> = {};
   for (const slot of SIMPLIFY_MODEL_SLOTS) for (const cond of PAIRED_CONDITIONS) by_model_condition[slot + ":" + cond] = summarizeCell(valid.filter((t) => t.model_slot === slot && t.condition_id === cond), untouchedByKey, cond);
-
   const barePass = by_condition["untouched-original"].followup_pass_rate;
   if (totalCost >= SIMPLIFY_THRESHOLDS.stage0_max_ceiling_usd) stops.push("STAGE0_BUDGET_CAP_EXCEEDED");
   if (by_condition["untouched-original"].trials > 0 && barePass >= SIMPLIFY_THRESHOLDS.max_stage0_plain_ceiling_rate) stops.push("BARE_CEILING_EXCEEDED");
   for (const arm of SKILL_ACTIVATION_ARMS) if (by_condition[arm].trials > 0 && by_condition[arm].activation_rate < SIMPLIFY_THRESHOLDS.min_stage0_activation_rate) stops.push("ACTIVATION_BELOW_50PCT:" + arm);
-
+  for (const slot of SIMPLIFY_MODEL_SLOTS) {
+    const u = by_model_condition[slot + ":untouched-original"]!;
+    if (u.trials > 0 && u.followup_pass_rate >= SIMPLIFY_THRESHOLDS.max_stage0_plain_ceiling_rate) stops.push("BARE_CEILING_EXCEEDED:" + slot);
+    for (const arm of SKILL_ACTIVATION_ARMS) {
+      const a = by_model_condition[slot + ":" + arm]!;
+      if (a.trials > 0 && a.activation_rate < SIMPLIFY_THRESHOLDS.min_stage0_activation_rate) stops.push("ACTIVATION_BELOW_50PCT:" + slot + ":" + arm);
+    }
+  }
   const verdict: Stage0Verdict = integrity.length > 0 ? "INVALID_STAGE0" : stops.length > 0 ? "STAGE0_STOP_HOLD" : "PROCEED_TO_CALIBRATION";
   return { verdict, integrity_failures: integrity, stop_reasons: stops, total_observed_cost_usd: totalCost, bare_followup_pass_rate: barePass, by_condition, by_model_condition };
 }
