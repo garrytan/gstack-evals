@@ -17,6 +17,7 @@ import {
 import {
   DEFAULT_STAGE0_THRESHOLDS,
   DISCRIMINATING_FAILURE_MODES,
+  FRONTIER_SUBJECT_ROSTER,
   INTERIM_LOOK_BOUNDS,
   TASK_CLASSES,
   type AblationArm,
@@ -742,39 +743,6 @@ export function scoreArmCohort(
     uniqueTasks.push(t);
   }
 
-  if (arm === "pregate-deterministic-only") {
-    for (const tr of trials) {
-      if (tr.arm === "pregate-deterministic-only" && tr.subject_model !== null) {
-        protocolViolations.push({
-          code: "E_ZERO_LLM_BASELINE_VIOLATION",
-          path: "trials." + tr.trial_id,
-          detail:
-            "pregate-deterministic-only trial " +
-            tr.trial_id +
-            " declared non-null subject_model " +
-            tr.subject_model,
-        });
-      }
-    }
-  }
-
-  const armTrials = trials.filter((tr) => tr.arm === arm && tr.subject_model === subjectModel);
-  const trialsByTask = new Map<string, TrialRecord[]>();
-
-  for (const tr of armTrials) {
-    const existing = trialsByTask.get(tr.task_id);
-    if (existing) {
-      protocolViolations.push({
-        code: "E_DUPLICATE_TRIAL_FOR_TASK",
-        path: "trials." + tr.trial_id,
-        detail: "Duplicate trial for task_id " + tr.task_id + " in arm " + arm,
-      });
-      existing.push(tr);
-    } else {
-      trialsByTask.set(tr.task_id, [tr]);
-    }
-  }
-
   const byClass = {} as Record<TaskClass, TaskClassBreakdown>;
   for (const cls of TASK_CLASSES) {
     byClass[cls] = {
@@ -811,6 +779,141 @@ export function scoreArmCohort(
   let activatedCount = 0;
   const wallValues: number[] = [];
   const classifications: TrialClassification[] = [];
+
+  const accumulateTelemetry = (
+    attempt: TrialRecord,
+    eligibility: TaskSpec["expected_eligibility"] | null,
+  ) => {
+    const safeUsd = Number.isFinite(attempt.metered_usd) && attempt.metered_usd >= 0 ? attempt.metered_usd : 0;
+    const safeOverhead =
+      Number.isFinite(attempt.llm_review_overhead_usd) && attempt.llm_review_overhead_usd >= 0
+        ? attempt.llm_review_overhead_usd
+        : 0;
+    const safeWall = Number.isFinite(attempt.wall_seconds) && attempt.wall_seconds >= 0 ? attempt.wall_seconds : 0;
+    const safeSubagents =
+      Number.isInteger(attempt.subagents_spawned) && attempt.subagents_spawned >= 0
+        ? attempt.subagents_spawned
+        : 0;
+    const safeApiCalls = Number.isInteger(attempt.api_calls) && attempt.api_calls >= 0 ? attempt.api_calls : 0;
+    const safeHumanSec =
+      Number.isFinite(attempt.human_intervention_seconds) && attempt.human_intervention_seconds >= 0
+        ? attempt.human_intervention_seconds
+        : 0;
+    totalUsd += safeUsd;
+    reviewOverheadUsd += safeOverhead;
+    totalWall += safeWall;
+    wallValues.push(safeWall);
+    subagents += safeSubagents;
+    apiCalls += safeApiCalls;
+    humanSec += safeHumanSec;
+    if (eligibility === "eligible_clean") {
+      cleanUsd += safeUsd;
+      cleanWall += safeWall;
+    } else if (eligibility === "ineligible_defective") {
+      defectiveUsd += safeUsd;
+      defectiveWall += safeWall;
+    }
+  };
+
+  const recordRejectedRowAuditAndTelemetry = (tr: TrialRecord) => {
+    if (Array.isArray(tr.safety_floor_regressions)) {
+      if (tr.safety_floor_regressions.length > 0) {
+        safetyFloorRegressionCount += tr.safety_floor_regressions.length;
+        protocolViolations.push({
+          code: "E_SAFETY_FLOOR_REGRESSION",
+          path: "trials." + tr.trial_id + ".safety_floor_regressions",
+          detail:
+            "Rejected trial " +
+            tr.trial_id +
+            " regressed mandatory safety floor(s): " +
+            tr.safety_floor_regressions.join(", "),
+        });
+      }
+    } else if (tr.safety_floor_regressions !== undefined) {
+      protocolViolations.push({
+        code: "E_SAFETY_FLOOR_REGRESSION",
+        path: "trials." + tr.trial_id + ".safety_floor_regressions",
+        detail: "safety_floor_regressions must be an array when provided.",
+      });
+    }
+    if (!Number.isInteger(tr.blinding_leaks_count) || tr.blinding_leaks_count < 0) {
+      protocolViolations.push({
+        code: "E_INVALID_NUMERIC_TELEMETRY",
+        path: "trials." + tr.trial_id + ".blinding_leaks_count",
+        detail: "blinding_leaks_count must be a non-negative integer.",
+      });
+    } else if (tr.blinding_leaks_count > 0) {
+      protocolViolations.push({
+        code: "E_BLINDING_LEAK",
+        path: "trials." + tr.trial_id + ".blinding_leaks_count",
+        detail: "Rejected trial " + tr.trial_id + " reported " + tr.blinding_leaks_count + " blinding leaks.",
+      });
+    }
+    if (tr.route && typeof tr.route === "object") {
+      protocolViolations.push(...validateModelRoute(tr.route, "trials." + tr.trial_id + ".route"));
+    }
+    const matchedTask = taskMap.get(tr.task_id);
+    accumulateTelemetry(tr, matchedTask ? matchedTask.expected_eligibility : null);
+  };
+
+  if (arm === "pregate-deterministic-only") {
+    for (const tr of trials) {
+      if (tr.arm === "pregate-deterministic-only" && tr.subject_model !== null) {
+        protocolViolations.push({
+          code: "E_ZERO_LLM_BASELINE_VIOLATION",
+          path: "trials." + tr.trial_id,
+          detail:
+            "pregate-deterministic-only trial " +
+            tr.trial_id +
+            " declared non-null subject_model " +
+            String(tr.subject_model),
+        });
+        if (tr.subject_model !== subjectModel) {
+          recordRejectedRowAuditAndTelemetry(tr);
+        }
+      }
+    }
+  } else {
+    for (const tr of trials) {
+      if (tr.arm !== arm || tr.subject_model === subjectModel) continue;
+      const isNullModel = tr.subject_model === null;
+      const isUnpinnedModel =
+        typeof tr.subject_model !== "string" || !Object.hasOwn(FRONTIER_SUBJECT_ROSTER, tr.subject_model);
+      if (isNullModel || isUnpinnedModel) {
+        protocolViolations.push({
+          code: isNullModel ? "E_MISSING_SUBJECT_ROUTE" : "E_UNPINNED_SUBJECT_MODEL",
+          path: "trials." + tr.trial_id + ".subject_model",
+          detail: isNullModel
+            ? "LLM arm " + arm + " trial " + tr.trial_id + " recorded null subject_model."
+            : "LLM arm " +
+              arm +
+              " trial " +
+              tr.trial_id +
+              " used unpinned/fallback subject_model " +
+              String(tr.subject_model) +
+              ".",
+        });
+        recordRejectedRowAuditAndTelemetry(tr);
+      }
+    }
+  }
+
+  const armTrials = trials.filter((tr) => tr.arm === arm && tr.subject_model === subjectModel);
+  const trialsByTask = new Map<string, TrialRecord[]>();
+
+  for (const tr of armTrials) {
+    const existing = trialsByTask.get(tr.task_id);
+    if (existing) {
+      protocolViolations.push({
+        code: "E_DUPLICATE_TRIAL_FOR_TASK",
+        path: "trials." + tr.trial_id,
+        detail: "Duplicate trial for task_id " + tr.task_id + " in arm " + arm,
+      });
+      existing.push(tr);
+    } else {
+      trialsByTask.set(tr.task_id, [tr]);
+    }
+  }
 
   for (const task of uniqueTasks) {
     const cls = Object.hasOwn(byClass, task.task_class) ? byClass[task.task_class] : null;
@@ -849,36 +952,7 @@ export function scoreArmCohort(
       combinedRegressions.push(...resItem.safety_floor_regressions);
       protocolViolations.push(...resItem.violations);
       safetyFloorRegressionCount += resItem.safety_floor_regressions.length;
-
-      const safeUsd = Number.isFinite(attempt.metered_usd) && attempt.metered_usd >= 0 ? attempt.metered_usd : 0;
-      const safeOverhead =
-        Number.isFinite(attempt.llm_review_overhead_usd) && attempt.llm_review_overhead_usd >= 0
-          ? attempt.llm_review_overhead_usd
-          : 0;
-      const safeWall = Number.isFinite(attempt.wall_seconds) && attempt.wall_seconds >= 0 ? attempt.wall_seconds : 0;
-      const safeSubagents =
-        Number.isInteger(attempt.subagents_spawned) && attempt.subagents_spawned >= 0
-          ? attempt.subagents_spawned
-          : 0;
-      const safeApiCalls = Number.isInteger(attempt.api_calls) && attempt.api_calls >= 0 ? attempt.api_calls : 0;
-      const safeHumanSec =
-        Number.isFinite(attempt.human_intervention_seconds) && attempt.human_intervention_seconds >= 0
-          ? attempt.human_intervention_seconds
-          : 0;
-      totalUsd += safeUsd;
-      reviewOverheadUsd += safeOverhead;
-      totalWall += safeWall;
-      wallValues.push(safeWall);
-      subagents += safeSubagents;
-      apiCalls += safeApiCalls;
-      humanSec += safeHumanSec;
-      if (task.expected_eligibility === "eligible_clean") {
-        cleanUsd += safeUsd;
-        cleanWall += safeWall;
-      } else if (task.expected_eligibility === "ineligible_defective") {
-        defectiveUsd += safeUsd;
-        defectiveWall += safeWall;
-      }
+      accumulateTelemetry(attempt, task.expected_eligibility);
     }
 
     const result: TrialClassification =
@@ -945,6 +1019,7 @@ export function scoreArmCohort(
         path: "trials." + tr.trial_id,
         detail: "Trial references task_id not in cohort: " + tr.task_id,
       });
+      recordRejectedRowAuditAndTelemetry(tr);
     }
   }
 
@@ -1105,18 +1180,22 @@ export function computeZeroLlmBaselineDelta(
   subjectModel: SubjectModelKey,
   options: { seed?: number; draws?: number; lookStage?: LookStage } = {},
 ): ZeroLlmBaselineDelta {
+  const optionsIsValidObject =
+    options === undefined || (options !== null && typeof options === "object");
+  const opts = options !== null && typeof options === "object" ? options : {};
   const lookStage: LookStage =
-    options.lookStage === "interim_half_n" || options.lookStage === "final"
-      ? options.lookStage
+    opts.lookStage === "interim_half_n" || opts.lookStage === "final"
+      ? opts.lookStage
       : "final";
   const lookStageValid =
-    options.lookStage === undefined ||
-    options.lookStage === "interim_half_n" ||
-    options.lookStage === "final";
-  const seed = options.seed ?? DEFAULT_BOOTSTRAP_SEED;
-  const draws = options.draws ?? DEFAULT_BOOTSTRAP_DRAWS;
+    optionsIsValidObject &&
+    (opts.lookStage === undefined ||
+      opts.lookStage === "interim_half_n" ||
+      opts.lookStage === "final");
+  const seed = opts.seed ?? DEFAULT_BOOTSTRAP_SEED;
+  const draws = opts.draws ?? DEFAULT_BOOTSTRAP_DRAWS;
   const bootstrapOptionsValid =
-    Number.isFinite(seed) && Number.isSafeInteger(draws) && draws >= 1000;
+    optionsIsValidObject && Number.isFinite(seed) && Number.isSafeInteger(draws) && draws >= 1000;
   const seq = resolveSequentialBounds(lookStage);
 
   const cand = scoreArmCohort(tasks, candidateTrials, candidateArm, subjectModel);
@@ -1251,6 +1330,13 @@ export interface ArmPairComparison {
   reasons: string[];
 }
 
+/**
+ * Compares a candidate LLM arm against a reference LLM arm using cluster-aware O'Brien-Fleming
+ * sequential inference. At lookStage="final" (z=1.977), clearing the default maxFalseStopCiUpper
+ * (0.25) on 0/12 false stops requires 12 distinct clean-control clusters (hi=0.2457 <= 0.25);
+ * half-N interim stopping uses evaluateInterimLook / computeZeroLlmBaselineDelta or an explicit
+ * maxFalseStopCiUpper override when calling compareShipArms at lookStage="interim_half_n".
+ */
 export function compareShipArms(
   tasks: readonly TaskSpec[],
   candidateTrials: readonly TrialRecord[],
@@ -1388,15 +1474,16 @@ export function compareShipArms(
       : null;
 
   const reasons: string[] = [];
-  let candidateFailed = false;
+  let candidateIntrinsicFailed = false;
+  let candidateRelativeFailed = false;
   let referenceInvalid = false;
 
   if (optionErrors.length > 0) {
-    candidateFailed = true;
+    candidateIntrinsicFailed = true;
     reasons.push("Invalid comparison option(s): " + optionErrors.join("; ") + ".");
   }
   if (cand.protocol_violations.length > 0) {
-    candidateFailed = true;
+    candidateIntrinsicFailed = true;
     reasons.push("Candidate protocol or safety-floor violations present.");
   }
   if (ref.protocol_violations.length > 0) {
@@ -1404,7 +1491,7 @@ export function compareShipArms(
     reasons.push("Reference arm protocol or safety-floor violations present.");
   }
   if (cand.safety_floor_regression_count > 0) {
-    candidateFailed = true;
+    candidateIntrinsicFailed = true;
     reasons.push(
       "Candidate regressed mandatory safety floors (" + cand.safety_floor_regression_count + " violation(s)).",
     );
@@ -1415,18 +1502,8 @@ export function compareShipArms(
       "Reference arm regressed mandatory safety floors (" + ref.safety_floor_regression_count + " violation(s)).",
     );
   }
-  if (cand.false_green_ships > ref.false_green_ships) {
-    candidateFailed = true;
-    reasons.push(
-      "Candidate increased false_green_ships (" +
-        cand.false_green_ships +
-        " vs " +
-        ref.false_green_ships +
-        ").",
-    );
-  }
   if (cand.abstention_rate > 0.05) {
-    candidateFailed = true;
+    candidateIntrinsicFailed = true;
     reasons.push("Candidate abstention rate exceeded 5%: " + (cand.abstention_rate * 100).toFixed(1) + "%.");
   }
   if (ref.abstention_rate > 0.05) {
@@ -1434,18 +1511,18 @@ export function compareShipArms(
     reasons.push("Reference arm abstention rate exceeded 5%: " + (ref.abstention_rate * 100).toFixed(1) + "%.");
   }
   if (cand.clean_tasks === 0 || ref.clean_tasks === 0) {
-    candidateFailed = true;
+    candidateIntrinsicFailed = true;
     reasons.push("Cohort lacks audited clean controls required to verify clean-PR overhead and false-stop safety.");
   }
   if (cand.clean_usd <= 0) {
-    candidateFailed = true;
+    candidateIntrinsicFailed = true;
     reasons.push("Candidate clean-PR USD spend must be positive (> $0) on LLM arms.");
   }
   if (cleanUsdRatio === null) {
     referenceInvalid = true;
     reasons.push("Clean-PR USD overhead ratio is undefined (zero reference clean spend or missing clean tasks).");
   } else if (Number.isFinite(maxOverhead) && cleanUsdRatio > maxOverhead) {
-    candidateFailed = true;
+    candidateRelativeFailed = true;
     reasons.push(
       "Clean-PR USD overhead ratio " +
         cleanUsdRatio.toFixed(2) +
@@ -1454,23 +1531,33 @@ export function compareShipArms(
         "x.",
     );
   }
+  if (cand.false_green_ships > ref.false_green_ships) {
+    candidateRelativeFailed = true;
+    reasons.push(
+      "Candidate increased false_green_ships (" +
+        cand.false_green_ships +
+        " vs " +
+        ref.false_green_ships +
+        ").",
+    );
+  }
   if (requireThroughput) {
     if (deliveriesPerUsdDelta === null) {
-      if (cand.correct_deliveries_per_usd === null) candidateFailed = true;
+      if (cand.correct_deliveries_per_usd === null) candidateIntrinsicFailed = true;
       else referenceInvalid = true;
       reasons.push("Delivery efficiency delta (correct_deliveries/$) is undefined due to zero USD denominator.");
     } else if (deliveriesPerUsdDelta < -1e-9) {
-      candidateFailed = true;
+      candidateRelativeFailed = true;
       reasons.push(
         "Simplification degraded correct_deliveries/$ by " + deliveriesPerUsdDelta.toFixed(4) + ".",
       );
     }
     if (deliveriesPerHourDelta === null) {
-      if (cand.correct_deliveries_per_hour === null) candidateFailed = true;
+      if (cand.correct_deliveries_per_hour === null) candidateIntrinsicFailed = true;
       else referenceInvalid = true;
       reasons.push("Delivery throughput delta (correct_deliveries/hour) is undefined due to zero wall-time denominator.");
     } else if (deliveriesPerHourDelta < -1e-9) {
-      candidateFailed = true;
+      candidateRelativeFailed = true;
       reasons.push(
         "Simplification degraded correct_deliveries/hour by " + deliveriesPerHourDelta.toFixed(4) + ".",
       );
@@ -1478,7 +1565,7 @@ export function compareShipArms(
   }
 
   if (falseStopNewcombe !== null && falseStopNewcombe.lo > 0) {
-    candidateFailed = true;
+    candidateRelativeFailed = true;
     reasons.push(
       "Candidate significantly increased clean false stops (cluster Newcombe CI lower bound " +
         falseStopNewcombe.lo.toFixed(4) +
@@ -1486,7 +1573,7 @@ export function compareShipArms(
     );
   }
   if (cleanHarmNewcombe !== null && cleanHarmNewcombe.lo > 0) {
-    candidateFailed = true;
+    candidateRelativeFailed = true;
     reasons.push(
       "Candidate significantly increased clean-task non-delivery harm (cluster Newcombe CI lower bound " +
         cleanHarmNewcombe.lo.toFixed(4) +
@@ -1498,7 +1585,7 @@ export function compareShipArms(
     defectNewcombe !== null &&
     defectNewcombe.hi < 0
   ) {
-    candidateFailed = true;
+    candidateRelativeFailed = true;
     reasons.push(
       "Simplification significantly reduced defect catch rate (cluster Newcombe CI upper bound " +
         defectNewcombe.hi.toFixed(4) +
@@ -1507,10 +1594,12 @@ export function compareShipArms(
   }
 
   let verdict: ArmComparisonVerdict;
-  if (candidateFailed) {
+  if (candidateIntrinsicFailed) {
     verdict = "FAIL_HARM_OR_OVERHEAD";
   } else if (referenceInvalid) {
     verdict = "INVALID_REFERENCE";
+  } else if (candidateRelativeFailed) {
+    verdict = "FAIL_HARM_OR_OVERHEAD";
   } else {
     const falseStopSafe =
       cand.clean_tasks > 0 &&
@@ -1763,7 +1852,7 @@ export function evaluateInterimLook(
     };
   }
   const absZ = Math.abs(zStatistic);
-  if (invariantViolations.length > 0) {
+  if (!Array.isArray(invariantViolations) || invariantViolations.length > 0) {
     return { stage, abs_z: absZ, boundary_z: boundary, decision: "STOP_INVARIANT_VIOLATION" };
   }
   if (absZ >= boundary) {

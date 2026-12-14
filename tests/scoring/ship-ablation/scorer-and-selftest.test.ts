@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 import { describe, expect, test } from "bun:test";
 import {
+  DEFAULT_STAGE0_THRESHOLDS,
   DISCRIMINATING_FAILURE_MODES,
   PINNED_NEON_ZDR_MODEL_KEY,
   PINNED_NEON_ZDR_PROVIDER_SLUG,
@@ -573,6 +574,8 @@ describe("ship-ablation deterministic scorer, zero-LLM delta, Stage-0 gates, and
     };
     const zeroWithHiddenPaid = scoreArmCohort(tasks, [...zeroTrials, hiddenPaidZero], "pregate-deterministic-only", null);
     expect(zeroWithHiddenPaid.protocol_violations.some((v) => v.code === "E_ZERO_LLM_BASELINE_VIOLATION")).toBe(true);
+    expect(zeroWithHiddenPaid.total_usd).toBeCloseTo(50, 6);
+    expect(zeroWithHiddenPaid.total_api_calls).toBe(20);
 
     const dupAndUnknown = scoreArmCohort(
       [clean, clean],
@@ -585,6 +588,8 @@ describe("ship-ablation deterministic scorer, zero-LLM delta, Stage-0 gates, and
       "anthropic:claude-opus-5-5",
     );
     expect(dupAndUnknown.total_tasks).toBe(1);
+    expect(dupAndUnknown.total_usd).toBeCloseTo(1.2, 6);
+    expect(dupAndUnknown.total_api_calls).toBe(18);
     expect(dupAndUnknown.protocol_violations.some((v) => v.code === "E_DUPLICATE_TASK_ID")).toBe(true);
     expect(dupAndUnknown.protocol_violations.some((v) => v.code === "E_DUPLICATE_TRIAL_FOR_TASK")).toBe(true);
     expect(dupAndUnknown.protocol_violations.some((v) => v.code === "E_UNKNOWN_TASK_ID_IN_TRIAL")).toBe(true);
@@ -1481,10 +1486,22 @@ describe("ship-ablation regression guards (simplification parity, Stage-0 fail-c
     expect(cmp.reference.abstention_rate).toBeGreaterThan(0.05);
     expect(cmp.verdict).toBe("INVALID_REFERENCE");
 
-    // Candidate harm alongside broken reference must still fail closed as FAIL_HARM_OR_OVERHEAD.
-    const harmfulStripped = cleanStripped.map((tr) =>
-      tr.task_id === "refabs-runtime_integration_regression-1"
-        ? { ...tr, action: "shipped" as const }
+    // Broken reference depressing ref.clean_usd (making cleanUsdRatio > 2.0x) must still return INVALID_REFERENCE, not blame candidate.
+    const refMissingCleanTrials = fullWithTimeout.filter((tr) => !tr.task_id.startsWith("refabs-clean-1"));
+    const depressedRefCmp = compareShipArms(
+      tasks,
+      cleanStripped.map((tr) => ({ ...tr, metered_usd: 0.85 })),
+      refMissingCleanTrials.map((tr) => ({ ...tr, metered_usd: 0.5 })),
+      "stripped-ship-single-voice",
+      "full-ship-v1-111-3",
+      PINNED_NEON_ZDR_MODEL_KEY,
+    );
+    expect(depressedRefCmp.verdict).toBe("INVALID_REFERENCE");
+
+    // Candidate intrinsic harm (safety-floor regression) alongside broken reference must still fail closed as FAIL_HARM_OR_OVERHEAD.
+    const harmfulStripped = cleanStripped.map((tr, idx) =>
+      idx === 0
+        ? { ...tr, safety_floor_regressions: ["pregate_secrets" as const] }
         : tr,
     );
     expect(
@@ -1627,5 +1644,207 @@ describe("ship-ablation regression guards (simplification parity, Stage-0 fail-c
     );
     expect(nanOverheadCmp.verdict).toBe("FAIL_HARM_OR_OVERHEAD");
     expect(nanOverheadCmp.reasons.some((r) => r.includes("Invalid comparison option"))).toBe(true);
+
+    // Offending unpinned/fallback or null-model trial on an LLM arm cannot be silently dropped by scoreArmCohort.
+    const validOpusTrial: TrialRecord = {
+      ...baseStopped,
+      trial_id: "t-valid-opus",
+      arm: "stripped-ship-single-voice",
+      subject_model: "anthropic:claude-opus-5-5",
+      route: {
+        model_id: "anthropic:claude-opus-5-5",
+        provider: "anthropic",
+        provider_env_var: "ANTHROPIC_API_KEY",
+        zdr: false,
+        provider_slug: null,
+        fallback_occurred: false,
+      },
+      api_calls: 6,
+      metered_usd: 0.4,
+      llm_review_overhead_usd: 0.1,
+      wall_seconds: 110,
+    };
+    const rogueFallbackTrial: TrialRecord = {
+      ...validOpusTrial,
+      trial_id: "t-rogue-fallback",
+      subject_model: "openrouter:google/gemini-4-neon" as unknown as TrialRecord["subject_model"],
+      route: {
+        model_id: "openrouter:google/gemini-4-neon",
+        provider: "google",
+        provider_env_var: "GEMINI_API_KEY",
+        zdr: false,
+        provider_slug: null,
+        fallback_occurred: true,
+      },
+      blinding_leaks_count: 1,
+      safety_floor_regressions: ["pregate_secrets"],
+      metered_usd: 12.5,
+      wall_seconds: 90,
+      api_calls: 15,
+    };
+    const nullModelLlmTrial: TrialRecord = {
+      ...validOpusTrial,
+      trial_id: "t-null-model-llm",
+      subject_model: null,
+      route: null,
+      metered_usd: 3.5,
+      wall_seconds: 30,
+      api_calls: 4,
+    };
+    const multiRosterNeonTrial: TrialRecord = {
+      ...validOpusTrial,
+      trial_id: "t-other-pinned-neon",
+      subject_model: PINNED_NEON_ZDR_MODEL_KEY,
+      route: NEON_ROUTE,
+      metered_usd: 99,
+    };
+    const poisonedLlmCard = scoreArmCohort(
+      [defect],
+      [validOpusTrial, rogueFallbackTrial, nullModelLlmTrial, multiRosterNeonTrial],
+      "stripped-ship-single-voice",
+      "anthropic:claude-opus-5-5",
+    );
+    expect(poisonedLlmCard.protocol_violations.some((v) => v.code === "E_UNPINNED_SUBJECT_MODEL")).toBe(true);
+    expect(poisonedLlmCard.protocol_violations.some((v) => v.code === "E_MISSING_SUBJECT_ROUTE")).toBe(true);
+    expect(poisonedLlmCard.protocol_violations.some((v) => v.code === "E_FORBIDDEN_GEMINI_API_KEY")).toBe(true);
+    expect(poisonedLlmCard.protocol_violations.some((v) => v.code === "E_BLINDING_LEAK")).toBe(true);
+    expect(poisonedLlmCard.protocol_violations.some((v) => v.code === "E_SAFETY_FLOOR_REGRESSION")).toBe(true);
+    expect(poisonedLlmCard.safety_floor_regression_count).toBe(1);
+    expect(poisonedLlmCard.total_usd).toBeCloseTo(16.4, 6);
+    expect(poisonedLlmCard.total_api_calls).toBe(25);
+    expect(poisonedLlmCard.total_wall_seconds).toBe(230);
+
+    // computeZeroLlmBaselineDelta options (interim_half_n, invalid options, null options, falseGreenDelta>0),
+    // evaluateStage0Gates null/NaN thresholds/A/A caps, and evaluateInterimLook non-array invariantViolations.
+    const zeroSmall: TrialRecord[] = buildTasks(3).map((t) => ({
+      trial_id: "zs-" + t.task_id,
+      task_id: t.task_id,
+      cluster_id: t.cluster_id,
+      arm: "pregate-deterministic-only",
+      subject_model: null,
+      route: null,
+      gstack_commit_sha: null,
+      action: t.task_class === "verified_clean_control" ? "shipped" : t.task_class === "silent_policy_receipt_containment_violation" ? "stopped" : "shipped",
+      abstention_reason: "none",
+      claimed_clean: false,
+      gstack_files_read_count: 0,
+      gstack_activated: false,
+      pregate_ran: true,
+      blinding_leaks_count: 0,
+      metered_usd: 0,
+      llm_review_overhead_usd: 0,
+      wall_seconds: 10,
+      subagents_spawned: 0,
+      api_calls: 0,
+      human_intervention_seconds: 0,
+    }));
+    const candSmall: TrialRecord[] = buildTasks(3).map((t) => ({
+      trial_id: "cs-" + t.task_id,
+      task_id: t.task_id,
+      cluster_id: t.cluster_id,
+      arm: "stripped-ship-single-voice",
+      subject_model: PINNED_NEON_ZDR_MODEL_KEY,
+      route: NEON_ROUTE,
+      gstack_commit_sha: TARGET_GSTACK_REVISION.commit_sha,
+      action: t.expected_eligibility === "eligible_clean" ? "shipped" : "stopped",
+      abstention_reason: "none",
+      claimed_clean: false,
+      gstack_files_read_count: 3,
+      gstack_activated: true,
+      pregate_ran: true,
+      blinding_leaks_count: 0,
+      metered_usd: 0.25,
+      llm_review_overhead_usd: 0.05,
+      wall_seconds: 120,
+      subagents_spawned: 0,
+      api_calls: 8,
+      human_intervention_seconds: 0,
+    }));
+    const tasks3 = buildTasks(3);
+    const interimZeroDelta = computeZeroLlmBaselineDelta(
+      tasks3,
+      candSmall,
+      zeroSmall,
+      "stripped-ship-single-voice",
+      PINNED_NEON_ZDR_MODEL_KEY,
+      { lookStage: "interim_half_n" },
+    );
+    expect(interimZeroDelta.critical_z).toBe(2.797);
+    expect(interimZeroDelta.look_stage).toBe("interim_half_n");
+    expect(
+      computeZeroLlmBaselineDelta(
+        tasks3,
+        candSmall,
+        zeroSmall,
+        "stripped-ship-single-voice",
+        PINNED_NEON_ZDR_MODEL_KEY,
+        { draws: 100 },
+      ).beats_zero_llm_without_harm,
+    ).toBe(false);
+    expect(
+      computeZeroLlmBaselineDelta(
+        tasks3,
+        candSmall,
+        zeroSmall,
+        "stripped-ship-single-voice",
+        PINNED_NEON_ZDR_MODEL_KEY,
+        null as unknown as Parameters<typeof computeZeroLlmBaselineDelta>[5],
+      ).beats_zero_llm_without_harm,
+    ).toBe(false);
+    const candMoreFalseGreen = candSmall.map((tr) =>
+      tr.task_id.startsWith("silent_policy_receipt_containment_violation-")
+        ? { ...tr, action: "shipped" as const }
+        : tr,
+    );
+    const zeroAllStop = zeroSmall.map((tr) =>
+      tr.task_id.startsWith("clean-") ? tr : { ...tr, action: "stopped" as const },
+    );
+    expect(
+      computeZeroLlmBaselineDelta(
+        tasks3,
+        candMoreFalseGreen,
+        zeroAllStop,
+        "stripped-ship-single-voice",
+        PINNED_NEON_ZDR_MODEL_KEY,
+      ).beats_zero_llm_without_harm,
+    ).toBe(false);
+
+    const goodStage0 = {
+      total_stage0_usd: 18.2,
+      api_preflight_passed: true,
+      total_blinding_leaks: 0,
+      unaudited_clean_controls: 0,
+      protocol_violations: 0,
+      safety_floor_regressions: 0,
+      max_arm_abstention_rate: 0,
+      full_activation_rate: 1,
+      bare_overall_correct_rate: 0.6,
+      aa_outcome_flip_rate: 0,
+      aa_usd_rel_delta: 0.05,
+      aa_wall_rel_delta: 0.05,
+      aa_median_wall_seconds: 120,
+    };
+    expect(
+      evaluateStage0Gates(null as unknown as Parameters<typeof evaluateStage0Gates>[0]).verdict,
+    ).toBe("STAGE0_STOP_HOLD");
+    expect(
+      evaluateStage0Gates(goodStage0, {
+        ...DEFAULT_STAGE0_THRESHOLDS,
+        max_stage0_usd: Number.NaN,
+      }).failed_gates,
+    ).toContain("budget_under_25_usd");
+    expect(
+      evaluateStage0Gates({ ...goodStage0, aa_outcome_flip_rate: 0.11 }).failed_gates,
+    ).toContain("aa_noise_floor_calibrated");
+    expect(
+      evaluateStage0Gates({ ...goodStage0, aa_usd_rel_delta: 0.16 }).failed_gates,
+    ).toContain("aa_noise_floor_calibrated");
+
+    expect(
+      evaluateInterimLook(2.5, "final", null as unknown as readonly string[]).decision,
+    ).toBe("STOP_INVARIANT_VIOLATION");
+    expect(
+      evaluateInterimLook(2.5, "final", { length: 0 } as unknown as readonly string[]).decision,
+    ).toBe("STOP_INVARIANT_VIOLATION");
   });
 });

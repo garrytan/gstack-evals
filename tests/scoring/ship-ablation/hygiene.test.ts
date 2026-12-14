@@ -47,6 +47,21 @@ describe("ship-ablation public hygiene and offline network isolation", () => {
     expect(auditPublicTextHygiene("Bad " + "GEVA" + "-999")).toContain(
       "internal_thread_or_issue_code_found",
     );
+    expect(auditPublicTextHygiene("Bad " + "IMPACT" + "-123456")).toContain(
+      "internal_campaign_code_found",
+    );
+    expect(auditPublicTextHygiene("Path /" + "home/" + "user/secret.txt")).toContain(
+      "local_or_drive_path_found",
+    );
+    expect(auditPublicTextHygiene("Marker " + "SEALED" + ": answer")).toContain(
+      "sealed_marker_found",
+    );
+    expect(auditPublicTextHygiene("Key " + "holdout_" + "seed=42")).toContain(
+      "seed_marker_found",
+    );
+    expect(auditPublicTextHygiene("Policy R" + "152 baseline")).toContain(
+      "internal_rule_number_found",
+    );
   });
 
   test("offline source modules make zero live network or provider API calls", () => {

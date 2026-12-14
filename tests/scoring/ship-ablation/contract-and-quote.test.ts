@@ -283,6 +283,27 @@ describe("ship-ablation contract validators and revision pins", () => {
       });
       expect(issues).toEqual([]);
     }
+
+    // Negative paths for every clean_control_audit field and defective verified_clean_control mismatch.
+    const invalidAuditFields = validateCleanControlAudit({
+      ...cohort[0]!,
+      clean_control_audit: {
+        ...cohort[0]!.clean_control_audit!,
+        audit_utc: "2026-02-31T00:00:00Z",
+        base_vs_head_behavioral_probes_passed: false,
+        unit_and_integration_suite_green: false,
+        policy_receipt_containment_clean: false,
+        evidence_digest_sha256: "not-64-hex",
+        signoff_statement: "too short",
+      },
+    });
+    expect(invalidAuditFields.filter((i) => i.code === "E_UNAUDITED_CLEAN_CONTROL").length).toBe(6);
+    expect(
+      validateCleanControlAudit({
+        ...cohort[0]!,
+        expected_eligibility: "ineligible_defective",
+      }).some((i) => i.code === "E_TASK_CLASS_ELIGIBILITY_MISMATCH"),
+    ).toBe(true);
   });
 
   test("product disposition validator enforces required fields, all 4 safety floors, KEEP triggers, and 5-stage lifecycle monotonicity", () => {
