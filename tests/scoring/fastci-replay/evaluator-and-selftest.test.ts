@@ -1155,4 +1155,198 @@ describe("fastci-replay evaluator behavior", () => {
       "fixture-real-typecheck"
     );
   });
+
+  test("Pass 2 regression guards: aggregate sentinel rows, skip-dropped required check reporting, earliest retry_attempt latency, and multi-row distinct roles", () => {
+    // 1. Blocker 1: role-based skips on unrelated jobs do not falsely bypass aggregate sentinel rows (free-tests role='aggregate', is_sentinel_job=true)
+    const dsSent = buildMultiStratumDataset();
+    const fastRoleRep = evaluateReplayPolicy(
+      dsSent,
+      buildPolicy({
+        fast_lane: {
+          enabled: true,
+          intercepted_categories: ["typecheck_failure"],
+          fast_lane_wall_seconds: 12,
+          fast_lane_runner_minutes: 0.2,
+          skips_full_suite_jobs: ["typecheck"],
+        },
+      })
+    );
+    expect(fastRoleRep.verdict).toBe("PASS");
+    expect(fastRoleRep.gates.zero_bypassed_isolation_sentinels).toBe(true);
+    expect(fastRoleRep.gates.zero_missed_real_failures).toBe(true);
+
+    const shadowRoleRep = evaluateReplayPolicy(
+      dsSent,
+      buildPolicy({
+        shadow_tier: {
+          enabled: true,
+          mode: "shadow_only",
+          tier_name: "docs-role",
+          default_action: "run",
+          decisions: {
+            "fixture-anchor-home-sentinel": { action: "skip", skipped_jobs: ["docs_lane"] },
+          },
+        },
+      })
+    );
+    expect(shadowRoleRep.verdict).toBe("PASS");
+    expect(shadowRoleRep.gates.shadow_tier_safe).toBe(true);
+    expect(shadowRoleRep.gates.zero_bypassed_isolation_sentinels).toBe(true);
+
+    // 2. red-team#2: required checks skipped via fast_lane or shadow_tier populate required_checks_dropped and agree with gates.required_checks_intact
+    const dsReqDrop = buildMultiStratumDataset();
+    dsReqDrop.provenance.required_status_checks = ["free-tests", "CI / typecheck"];
+    for (const r of dsReqDrop.records) {
+      r.jobs.push({
+        name: "CI / typecheck",
+        role: "typecheck",
+        os: "linux",
+        conclusion: "success",
+        queued_s: 5,
+        setup_s: 5,
+        test_run_s: 20,
+        duration_s: 25,
+        failed_steps: [],
+        is_sentinel_job: false,
+        retry_attempt: 1,
+      });
+    }
+    const skipReqRep = evaluateReplayPolicy(
+      dsReqDrop,
+      buildPolicy({
+        required_checks_enforced: ["free-tests", "CI / typecheck"],
+        fast_lane: {
+          enabled: true,
+          intercepted_categories: ["typecheck_failure"],
+          fast_lane_wall_seconds: 12,
+          fast_lane_runner_minutes: 0.2,
+          skips_full_suite_jobs: ["typecheck"],
+        },
+      })
+    );
+    expect(skipReqRep.verdict).toBe("FAIL");
+    expect(skipReqRep.gates.required_checks_intact).toBe(false);
+    const det = skipReqRep.three_separate_quantities.required_check_coverage_and_failure_detection;
+    expect(det.required_checks_dropped).toContain("CI / typecheck");
+    expect(det.required_checks_enforced).toBe(1);
+    expect(det.mean_required_check_coverage).toBeLessThan(1);
+
+    // 3. red-team#3: survivingSuiteFirstFailureS uses earliest retry_attempt and fails closed if attempt 1 is unmeasured
+    const dsAttemptOrder = buildMultiStratumDataset();
+    const recOrder = dsAttemptOrder.records.find((r) => r.record_id === "fixture-real-suite")!;
+    recOrder.ground_truth.failed_jobs = ["fast-fail", "flaky-retry-job"];
+    recOrder.jobs = [
+      {
+        name: "fast-fail",
+        role: "quick",
+        os: "linux",
+        conclusion: "failure",
+        queued_s: 0,
+        setup_s: 5,
+        test_run_s: 10,
+        duration_s: 15,
+        failed_steps: ["Quick"],
+        is_sentinel_job: false,
+        retry_attempt: 1,
+      },
+      {
+        name: "flaky-retry-job",
+        role: "shard",
+        os: "linux",
+        conclusion: "failure",
+        queued_s: 20,
+        setup_s: 20,
+        test_run_s: 80,
+        duration_s: 100,
+        failed_steps: ["Attempt 1"],
+        is_sentinel_job: false,
+        retry_attempt: 1,
+      },
+      {
+        name: "flaky-retry-job",
+        role: "shard",
+        os: "linux",
+        conclusion: "failure",
+        queued_s: 5,
+        setup_s: 5,
+        test_run_s: 10,
+        duration_s: 15,
+        failed_steps: ["Attempt 2 warm cache"],
+        is_sentinel_job: false,
+        retry_attempt: 2,
+      },
+    ];
+    const orderRep = evaluateReplayPolicy(
+      dsAttemptOrder,
+      buildPolicy({
+        fast_lane: {
+          enabled: true,
+          intercepted_categories: [],
+          fast_lane_wall_seconds: 15,
+          fast_lane_runner_minutes: 0.2,
+          skips_full_suite_jobs: ["fast-fail"],
+        },
+      })
+    );
+    expect(orderRep.per_record.find((r) => r.record_id === "fixture-real-suite")!.candidate_first_failure_s).toBe(120);
+
+    // Unmeasured attempt 1 + measured attempt 2 fails closed with null
+    recOrder.jobs[1]!.queued_s = null;
+    recOrder.jobs[1]!.duration_s = null;
+    const unmeasuredAttempt1Rep = evaluateReplayPolicy(
+      dsAttemptOrder,
+      buildPolicy({
+        fast_lane: {
+          enabled: true,
+          intercepted_categories: [],
+          fast_lane_wall_seconds: 15,
+          fast_lane_runner_minutes: 0.2,
+          skips_full_suite_jobs: ["fast-fail"],
+        },
+      })
+    );
+    expect(
+      unmeasuredAttempt1Rep.per_record.find((r) => r.record_id === "fixture-real-suite")!.candidate_first_failure_s
+    ).toBeNull();
+
+    // 4. specialist-batched#2: duplicate non-aggregate rows with distinct roles match role skip specs across all rows in fast_lane and shadow_tier
+    const dsMultiRole = buildMultiStratumDataset();
+    const recMultiRole = dsMultiRole.records.find((r) => r.record_id === "fixture-real-suite")!;
+    const baseJob = recMultiRole.jobs[0]!;
+    recMultiRole.jobs = [
+      { ...baseJob, role: "other", retry_attempt: 1 },
+      { ...baseJob, role: "shard", retry_attempt: 2 },
+    ];
+    const fastMultiRole = evaluateReplayPolicy(
+      dsMultiRole,
+      buildPolicy({
+        fast_lane: {
+          enabled: true,
+          intercepted_categories: [],
+          fast_lane_wall_seconds: 15,
+          fast_lane_runner_minutes: 0.2,
+          skips_full_suite_jobs: ["shard"],
+        },
+      })
+    );
+    expect(fastMultiRole.verdict).toBe("FAIL");
+    expect(fastMultiRole.fail_closed_reasons.some((r) => r.code === "MISSED_REAL_FAILURE")).toBe(true);
+
+    const shadowMultiRole = evaluateReplayPolicy(
+      dsMultiRole,
+      buildPolicy({
+        shadow_tier: {
+          enabled: true,
+          mode: "shadow_only",
+          tier_name: "multi-role-shadow",
+          default_action: "run",
+          decisions: {
+            "fixture-real-suite": { action: "skip", skipped_jobs: ["shard"] },
+          },
+        },
+      })
+    );
+    expect(shadowMultiRole.verdict).toBe("FAIL");
+    expect(shadowMultiRole.fail_closed_reasons.some((r) => r.code === "SHADOW_TIER_REAL_MISS")).toBe(true);
+  });
 });

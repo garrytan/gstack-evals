@@ -33,6 +33,73 @@ export function isFailingJobConclusion(conclusion: string | null | undefined): b
   return typeof conclusion === "string" && FAILING_JOB_CONCLUSIONS.has(conclusion);
 }
 
+export function jobMatchesSkipSpec(
+  jobName: string,
+  jobRole: string,
+  skipSpecs: readonly string[]
+): boolean {
+  const nameLower = jobName.trim().toLowerCase();
+  const roleLower = jobRole.trim().toLowerCase();
+  for (const rawSpec of skipSpecs) {
+    const spec = rawSpec.trim().toLowerCase();
+    if (spec.length === 0) continue;
+    if (spec === "*" || spec === nameLower) return true;
+    if (roleLower.length > 0 && spec === roleLower) return true;
+    if (spec.endsWith("*") && spec.length > 1 && nameLower.startsWith(spec.slice(0, -1))) {
+      return true;
+    }
+    if (spec === "free-suite" && /^free-suite\b/i.test(jobName)) return true;
+  }
+  return false;
+}
+
+export function findRequiredChecksTargetedBySkipSpecs(
+  skipSpecs: readonly string[],
+  requiredStatusChecks: readonly string[],
+  records: readonly ReplayRunRecord[]
+): string[] {
+  const nonWildcardSpecs = skipSpecs.filter((s) => s.trim() !== "*" && s.trim().length > 0);
+  if (nonWildcardSpecs.length === 0 || requiredStatusChecks.length === 0) return [];
+
+  const reqCheckRoles = new Map<string, Set<string>>();
+  for (const ctx of requiredStatusChecks) {
+    const lower = ctx.trim().toLowerCase();
+    if (!reqCheckRoles.has(lower)) {
+      reqCheckRoles.set(lower, new Set());
+    }
+  }
+
+  for (const r of records) {
+    if (!isPlainObject(r) || !Array.isArray(r.jobs)) continue;
+    for (const j of r.jobs) {
+      if (!isPlainObject(j) || typeof j.name !== "string" || typeof j.role !== "string") continue;
+      if (j.role === "aggregate") continue;
+      const roleSet = reqCheckRoles.get(j.name.trim().toLowerCase());
+      if (roleSet && j.role.trim().length > 0) {
+        roleSet.add(j.role.trim());
+      }
+    }
+  }
+
+  const targeted: string[] = [];
+  for (const ctx of requiredStatusChecks) {
+    const roles = reqCheckRoles.get(ctx.trim().toLowerCase());
+    let matched = jobMatchesSkipSpec(ctx, "", nonWildcardSpecs);
+    if (!matched && roles && roles.size > 0) {
+      for (const role of roles) {
+        if (jobMatchesSkipSpec(ctx, role, nonWildcardSpecs)) {
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (matched) {
+      targeted.push(ctx);
+    }
+  }
+  return targeted;
+}
+
 export function normalizeCheckName(name: string): string {
   return name.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
 }
@@ -702,29 +769,27 @@ export function validateCandidatePolicy(
       }
     }
   }
-  const matchesSkipTarget = (spec: string, target: string): boolean => {
-    const s = spec.toLowerCase();
-    const t = target.toLowerCase();
-    if (s === t) return true;
-    if (s.endsWith("*") && s.length > 1 && t.startsWith(s.slice(0, -1))) return true;
-    return false;
-  };
   const checkSkipSpecsForAggregateOrRequired = (specs: readonly string[], fieldLabel: string): void => {
-    for (const spec of specs) {
+    for (const rawSpec of specs) {
+      const spec = rawSpec.trim();
       if (spec.toLowerCase() === "aggregate") {
         issues.push({
           code: "INVALID_POLICY",
           message: `${fieldLabel} cannot target "aggregate" summary jobs.`,
         });
-      } else if (
-        spec !== "*" &&
-        (reqStatusChecks.some((c) => matchesSkipTarget(spec, c)) ||
-          [...aggregateJobNames].some((a) => matchesSkipTarget(spec, a)))
-      ) {
-        issues.push({
-          code: "REQUIRED_CHECK_DROPPED",
-          message: `${fieldLabel} cannot skip required status check or aggregate summary job "${spec}".`,
-        });
+      } else if (spec !== "*") {
+        const targetedRequired = findRequiredChecksTargetedBySkipSpecs([spec], reqStatusChecks, safeRecords);
+        if (targetedRequired.length > 0) {
+          issues.push({
+            code: "REQUIRED_CHECK_DROPPED",
+            message: `${fieldLabel} cannot skip required status check(s) (${targetedRequired.join(", ")}) via "${spec}".`,
+          });
+        } else if ([...aggregateJobNames].some((a) => jobMatchesSkipSpec(a, "", [spec]))) {
+          issues.push({
+            code: "INVALID_POLICY",
+            message: `${fieldLabel} cannot target aggregate summary job "${spec}".`,
+          });
+        }
       }
     }
   };

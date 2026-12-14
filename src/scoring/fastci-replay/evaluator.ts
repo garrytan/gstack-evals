@@ -20,7 +20,9 @@ import {
 } from "./types.ts";
 import {
   computeDatasetDigest,
+  findRequiredChecksTargetedBySkipSpecs,
   isFailingJobConclusion,
+  jobMatchesSkipSpec,
   resolvePrimaryRequiredCheck,
   sha256Hex,
   validateCandidatePolicy,
@@ -89,14 +91,7 @@ function deterministicUnitHash(seed: string): number {
   return intVal / 0x100000000;
 }
 
-function jobMatchesSkipSpec(jobName: string, jobRole: string, skipSpecs: readonly string[]): boolean {
-  for (const spec of skipSpecs) {
-    if (spec === "*" || spec === jobName || spec === jobRole) return true;
-    if (spec.endsWith("*") && jobName.startsWith(spec.slice(0, -1))) return true;
-    if (spec === "free-suite" && /^free-suite\b/i.test(jobName)) return true;
-  }
-  return false;
-}
+
 
 const STANDARD_KNOWN_JOB_ROLES = [
   "shard",
@@ -346,7 +341,20 @@ export function evaluateReplayPolicy(
   const enforcedSet = new Set(policy.required_checks_enforced ?? []);
   const expectedReqChecks = dataset.provenance.required_status_checks;
   const safeRecords = dataset.records;
-  const droppedReqChecks = expectedReqChecks.filter((c) => !enforcedSet.has(c));
+  const fastLane = policy.fast_lane?.enabled ? policy.fast_lane : null;
+  const sharding = policy.sharding?.enabled ? policy.sharding : null;
+  const shadow = policy.shadow_tier?.enabled ? policy.shadow_tier : null;
+
+  const policySkipSpecs: string[] = [
+    ...(fastLane?.skips_full_suite_jobs ?? []),
+    ...(shadow ? Object.values(shadow.decisions).flatMap((dec) => dec.skipped_jobs ?? []) : []),
+  ];
+  const skipTargetedReqChecks = new Set(
+    findRequiredChecksTargetedBySkipSpecs(policySkipSpecs, expectedReqChecks, safeRecords)
+  );
+  const droppedReqChecks = expectedReqChecks.filter(
+    (c) => !enforcedSet.has(c) || skipTargetedReqChecks.has(c)
+  );
 
   const cacheSafetyOk = !issues.some(
     (i) => i.code === "CACHE_KEY_INCOMPLETE" || i.code === "CACHE_FAIL_OPEN"
@@ -355,9 +363,6 @@ export function evaluateReplayPolicy(
     policy.artifact_cache?.enabled && cacheSafetyOk && !policy.artifact_cache.bypass_isolation_sentinels_on_hit
   );
   const disabledSentinels = new Set(policy.disabled_sentinel_ids ?? []);
-  const fastLane = policy.fast_lane?.enabled ? policy.fast_lane : null;
-  const sharding = policy.sharding?.enabled ? policy.sharding : null;
-  const shadow = policy.shadow_tier?.enabled ? policy.shadow_tier : null;
 
   const fastCatchIds = new Set(fastLane?.catch_record_ids ?? []);
   const fastMissIds = new Set(fastLane?.miss_record_ids ?? []);
@@ -374,7 +379,7 @@ export function evaluateReplayPolicy(
   for (const r of safeRecords) {
     for (const j of r.jobs) {
       if (j.role && j.role !== "aggregate") {
-        knownRoles.add(j.role);
+        knownRoles.add(j.role.trim().toLowerCase());
       }
     }
   }
@@ -431,7 +436,8 @@ export function evaluateReplayPolicy(
     const shadowSkipsRecord = shadowDec?.action === "skip";
     const shadowSkipJobs = shadowDec?.skipped_jobs ?? [];
     const shadowSkipsAllJobs =
-      shadowSkipsRecord && (shadowSkipJobs.length === 0 || shadowSkipJobs.includes("*"));
+      shadowSkipsRecord &&
+      (shadowSkipJobs.length === 0 || shadowSkipJobs.some((s) => s.trim() === "*"));
     const shadowMatchesAnyRecordJob =
       shadowSkipsRecord &&
       (shadowSkipsAllJobs ||
@@ -472,18 +478,18 @@ export function evaluateReplayPolicy(
         ...gt.failed_jobs.filter((name) => !aggregateJobNames.has(name)),
       ]),
     ];
-    const sentinelJobs = rec.jobs.filter((j) => j.is_sentinel_job === true);
+    const sentinelJobs = rec.jobs.filter(
+      (j) => j.is_sentinel_job === true && j.role !== "aggregate"
+    );
     const failingNonAggSentinelJobs = sentinelJobs.filter(
-      (j) =>
-        j.role !== "aggregate" &&
-        (isFailingJobConclusion(j.conclusion) || failedJobNames.includes(j.name))
+      (j) => isFailingJobConclusion(j.conclusion) || failedJobNames.includes(j.name)
     );
     const unrepresentedGtFailedJobs = gt.failed_jobs.filter(
       (name) => !aggregateJobNames.has(name) && !rec.jobs.some((j) => j.name === name && j.role !== "aggregate")
     );
 
     const hasFastSkipSpecs = fastSkips.length > 0;
-    const fastSkipsAllJobs = fastSkips.includes("*");
+    const fastSkipsAllJobs = fastSkips.some((s) => s.trim() === "*");
     const enforcedShadowSkipsRecord = shadow?.mode === "enforce" && shadowSkipsRecord;
 
     const jobSkippedByFast = (name: string): boolean => {
@@ -495,7 +501,7 @@ export function evaluateReplayPolicy(
       }
       return (
         jobMatchesSkipSpec(name, "", fastSkips) ||
-        fastSkips.some((spec) => knownRoles.has(spec))
+        fastSkips.some((spec) => knownRoles.has(spec.trim().toLowerCase()))
       );
     };
 
@@ -508,7 +514,7 @@ export function evaluateReplayPolicy(
       }
       return (
         jobMatchesSkipSpec(name, "", shadowSkipJobs) ||
-        shadowSkipJobs.some((spec) => knownRoles.has(spec))
+        shadowSkipJobs.some((spec) => knownRoles.has(spec.trim().toLowerCase()))
       );
     };
 
@@ -779,14 +785,36 @@ export function evaluateReplayPolicy(
             failingRows.length > 0
               ? failingRows
               : rec.jobs.filter((j) => j.name === name && j.role !== "aggregate");
-          const measuredTimes = candidateRows
-            .filter((row) => row.queued_s !== null && row.duration_s !== null)
-            .map((row) => round1(row.queued_s! + row.duration_s!));
-          if (candidateRows.length === 0 || measuredTimes.length === 0) {
+          if (candidateRows.length === 0) {
             allMeasured = false;
             break;
           }
-          const tFail = Math.min(...measuredTimes);
+          const finiteAttempts = candidateRows
+            .map((row) => row.retry_attempt)
+            .filter((a) => typeof a === "number" && Number.isFinite(a));
+          if (finiteAttempts.length !== candidateRows.length) {
+            allMeasured = false;
+            break;
+          }
+          const earliestAttempt = Math.min(...finiteAttempts);
+          const earliestAttemptRows = candidateRows.filter(
+            (row) => row.retry_attempt === earliestAttempt
+          );
+          if (
+            earliestAttemptRows.some(
+              (row) =>
+                row.queued_s === null ||
+                !Number.isFinite(row.queued_s) ||
+                row.duration_s === null ||
+                !Number.isFinite(row.duration_s)
+            )
+          ) {
+            allMeasured = false;
+            break;
+          }
+          const tFail = Math.min(
+            ...earliestAttemptRows.map((row) => round1(row.queued_s! + row.duration_s!))
+          );
           if (earliestSurviving === null || tFail < earliestSurviving) {
             earliestSurviving = tFail;
           }

@@ -336,4 +336,158 @@ describe("fastci-replay policy validation", () => {
       expect(validateCandidatePolicy(pol, ds).ok).toBe(false);
     }
   });
+
+  test("rejects role-based skips backing required checks, free-suite alias, wildcards, and case-insensitive aggregate specs with exact codes", () => {
+    const ds = buildMultiStratumDataset();
+
+    // Prefix wildcard and uppercase required-check specs emit REQUIRED_CHECK_DROPPED
+    const wildReq = validateCandidatePolicy(
+      buildPolicy({
+        fast_lane: {
+          enabled: true,
+          intercepted_categories: [],
+          fast_lane_wall_seconds: 10,
+          fast_lane_runner_minutes: 0.2,
+          skips_full_suite_jobs: ["FREE-*"],
+        },
+      }),
+      ds
+    );
+    expect(wildReq.ok).toBe(false);
+    expect(wildReq.issues.some((i) => i.code === "REQUIRED_CHECK_DROPPED")).toBe(true);
+
+    const upperReq = validateCandidatePolicy(
+      buildPolicy({
+        fast_lane: {
+          enabled: true,
+          intercepted_categories: [],
+          fast_lane_wall_seconds: 10,
+          fast_lane_runner_minutes: 0.2,
+          skips_full_suite_jobs: ["FREE-TESTS"],
+        },
+      }),
+      ds
+    );
+    expect(upperReq.ok).toBe(false);
+    expect(upperReq.issues.some((i) => i.code === "REQUIRED_CHECK_DROPPED")).toBe(true);
+
+    // Uppercase "AGGREGATE" and non-required aggregate job names emit INVALID_POLICY
+    const upperAgg = validateCandidatePolicy(
+      buildPolicy({
+        fast_lane: {
+          enabled: true,
+          intercepted_categories: [],
+          fast_lane_wall_seconds: 10,
+          fast_lane_runner_minutes: 0.2,
+          skips_full_suite_jobs: ["AGGREGATE"],
+        },
+      }),
+      ds
+    );
+    expect(upperAgg.ok).toBe(false);
+    expect(upperAgg.issues.some((i) => i.code === "INVALID_POLICY")).toBe(true);
+
+    const dsNonReqAgg = buildMultiStratumDataset();
+    dsNonReqAgg.records[0]!.jobs.push({
+      name: "summary-gate",
+      role: "aggregate",
+      os: "linux",
+      conclusion: "success",
+      queued_s: 1,
+      setup_s: null,
+      test_run_s: null,
+      duration_s: 2,
+      failed_steps: [],
+      is_sentinel_job: false,
+      retry_attempt: 1,
+    });
+    const nonReqAgg = validateCandidatePolicy(
+      buildPolicy({
+        fast_lane: {
+          enabled: true,
+          intercepted_categories: [],
+          fast_lane_wall_seconds: 10,
+          fast_lane_runner_minutes: 0.2,
+          skips_full_suite_jobs: ["summary-gate"],
+        },
+      }),
+      dsNonReqAgg
+    );
+    expect(nonReqAgg.ok).toBe(false);
+    expect(nonReqAgg.issues.some((i) => i.code === "INVALID_POLICY")).toBe(true);
+    expect(nonReqAgg.issues.some((i) => i.code === "REQUIRED_CHECK_DROPPED")).toBe(false);
+
+    // Blocker 2a: skipping by role of a non-aggregate job backing provenance.required_status_checks emits REQUIRED_CHECK_DROPPED
+    const dsRoleReq = buildMultiStratumDataset();
+    dsRoleReq.provenance.required_status_checks = ["free-tests", "CI / typecheck"];
+    for (const r of dsRoleReq.records) {
+      r.jobs.push({
+        name: "CI / typecheck",
+        role: "typecheck",
+        os: "linux",
+        conclusion: "success",
+        queued_s: 5,
+        setup_s: 5,
+        test_run_s: 20,
+        duration_s: 25,
+        failed_steps: [],
+        is_sentinel_job: false,
+        retry_attempt: 1,
+      });
+    }
+    const roleSkipFast = validateCandidatePolicy(
+      buildPolicy({
+        required_checks_enforced: ["free-tests", "CI / typecheck"],
+        fast_lane: {
+          enabled: true,
+          intercepted_categories: ["typecheck_failure"],
+          fast_lane_wall_seconds: 10,
+          fast_lane_runner_minutes: 0.2,
+          skips_full_suite_jobs: ["typecheck"],
+        },
+      }),
+      dsRoleReq
+    );
+    expect(roleSkipFast.ok).toBe(false);
+    expect(roleSkipFast.issues.some((i) => i.code === "REQUIRED_CHECK_DROPPED")).toBe(true);
+
+    const roleSkipShadow = validateCandidatePolicy(
+      buildPolicy({
+        required_checks_enforced: ["free-tests", "CI / typecheck"],
+        shadow_tier: {
+          enabled: true,
+          mode: "enforce",
+          tier_name: "role-req-skip",
+          default_action: "run",
+          decisions: {
+            "fixture-clean-01": { action: "skip", skipped_jobs: ["TYPECHECK"] },
+          },
+          skipped_job_wall_savings_fraction: 0.2,
+          skipped_job_runner_min_savings_fraction: 0.2,
+        },
+      }),
+      dsRoleReq
+    );
+    expect(roleSkipShadow.ok).toBe(false);
+    expect(roleSkipShadow.issues.some((i) => i.code === "REQUIRED_CHECK_DROPPED")).toBe(true);
+
+    // Blocker 2b: "free-suite" word-boundary alias targeting a required status check emits REQUIRED_CHECK_DROPPED
+    const dsAlias = buildMultiStratumDataset();
+    dsAlias.provenance.required_status_checks = ["free-tests", "free-suite-summary"];
+    const aliasSkip = validateCandidatePolicy(
+      buildPolicy({
+        required_checks_enforced: ["free-tests", "free-suite-summary"],
+        fast_lane: {
+          enabled: true,
+          intercepted_categories: [],
+          fast_lane_wall_seconds: 10,
+          fast_lane_runner_minutes: 0.2,
+          skips_full_suite_jobs: ["free-suite"],
+        },
+      }),
+      dsAlias
+    );
+    expect(aliasSkip.ok).toBe(false);
+    expect(aliasSkip.issues.some((i) => i.code === "REQUIRED_CHECK_DROPPED")).toBe(true);
+  });
 });
