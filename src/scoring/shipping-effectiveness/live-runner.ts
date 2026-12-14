@@ -512,10 +512,12 @@ export function auditLiveSessionTelemetry(opts: {
   arm: string;
   sessionDir: string;
 }): LiveSessionTelemetryAudit {
+  type ObservedShellStep = { kind: "test"; key: string } | { kind: "mutation" };
+
   interface ObservedTimelineEvent {
     callId?: string;
     isTest: boolean;
-    testKeys?: string[];
+    shellSteps?: ObservedShellStep[];
     isReview: boolean;
     isReviewFinishOnly?: boolean;
     isMutation: boolean;
@@ -889,15 +891,18 @@ export function auditLiveSessionTelemetry(opts: {
     );
   };
 
-  const analyzeShellCommand = (raw: string, initialCwd?: string): { testKeys: string[]; finalCwd: string } => {
+  const analyzeShellCommand = (
+    raw: string,
+    initialCwd?: string,
+  ): { steps: ObservedShellStep[]; finalCwd: string } => {
     let currentCwd = normalizeCwdPath(initialCwd);
     const unwrapped = unwrapShellWrapper(raw);
     const segments = splitShellSegments(unwrapped);
-    const testKeys: string[] = [];
+    const steps: ObservedShellStep[] = [];
     for (const seg of segments) {
       if (seg.startsWith("(") && seg.endsWith(")")) {
         const sub = analyzeShellCommand(seg.slice(1, -1), currentCwd);
-        testKeys.push(...sub.testKeys);
+        steps.push(...sub.steps);
         continue;
       }
       const clean = stripPipesAndRedirects(seg);
@@ -908,12 +913,18 @@ export function auditLiveSessionTelemetry(opts: {
         continue;
       }
       const key = normalizeBunTestInvocation(seg, currentCwd);
-      if (key) testKeys.push(key);
+      const segMutates = SHELL_MUTATION_RE.test(seg) || SHELL_REDIRECT_WRITE_RE.test(seg);
+      if (key) steps.push({ kind: "test", key });
+      if (segMutates) steps.push({ kind: "mutation" });
     }
-    if (/\bbun\s+test\b/.test(raw) && testKeys.length === 0) {
-      testKeys.push("cwd=" + currentCwd + "|raw=" + unwrapped.replace(/\s+/g, " "));
+    const hasTestStep = steps.some((s) => s.kind === "test");
+    if (/\bbun\s+test\b/.test(raw) && !hasTestStep) {
+      if ((SHELL_MUTATION_RE.test(raw) || SHELL_REDIRECT_WRITE_RE.test(raw)) && !steps.some((s) => s.kind === "mutation")) {
+        steps.push({ kind: "mutation" });
+      }
+      steps.push({ kind: "test", key: "cwd=" + currentCwd + "|raw=" + unwrapped.replace(/\s+/g, " ") });
     }
-    return { testKeys, finalCwd: currentCwd };
+    return { steps, finalCwd: currentCwd };
   };
 
   const classifyShellEvent = (
@@ -922,15 +933,18 @@ export function auditLiveSessionTelemetry(opts: {
     cwd?: string,
   ): { event: ObservedTimelineEvent | null; finalCwd: string } => {
     const analyzed = analyzeShellCommand(raw, cwd);
-    const isTest = analyzed.testKeys.length > 0;
+    const isTest = analyzed.steps.some((s) => s.kind === "test");
     // Count actual review dispatches; treat gstack-review-log --finish as fallback only when no dispatch preceded it.
     const isReviewDispatch = /\bgstack-review-dispatch\b|\bcodex\s+review\b/.test(raw);
     const isReviewFinishOnly = !isReviewDispatch && /\bgstack-review-log\b[^\n]*--finish\b/.test(raw);
     const isReview = isReviewDispatch || isReviewFinishOnly;
-    const isMutation = SHELL_MUTATION_RE.test(raw) || SHELL_REDIRECT_WRITE_RE.test(raw);
+    const isMutation =
+      SHELL_MUTATION_RE.test(raw) ||
+      SHELL_REDIRECT_WRITE_RE.test(raw) ||
+      analyzed.steps.some((s) => s.kind === "mutation");
     if (!isTest && !isReview && !isMutation) return { event: null, finalCwd: analyzed.finalCwd };
     return {
-      event: { callId, isTest, testKeys: analyzed.testKeys, isReview, isReviewFinishOnly, isMutation, raw },
+      event: { callId, isTest, shellSteps: analyzed.steps, isReview, isReviewFinishOnly, isMutation, raw },
       finalCwd: analyzed.finalCwd,
     };
   };
@@ -1298,14 +1312,36 @@ export function auditLiveSessionTelemetry(opts: {
   let pendingReviewFinish = 0;
 
   for (const ev of canonicalEvents) {
-    if (ev.isMutation) {
-      seenTestKeysSinceMutation.clear();
-      seenReviewSinceMutation = false;
-      pendingReviewFinish = 0;
-    }
-    if (ev.isTest) {
-      const keys = ev.testKeys && ev.testKeys.length > 0 ? ev.testKeys : [ev.raw.trim()];
-      for (const key of keys) {
+    const hasOrderedSteps = ev.shellSteps !== undefined && ev.shellSteps.length > 0;
+    if (hasOrderedSteps) {
+      const hasStepMutation = ev.shellSteps!.some((s) => s.kind === "mutation");
+      if (ev.isMutation && !hasStepMutation) {
+        seenTestKeysSinceMutation.clear();
+        seenReviewSinceMutation = false;
+        pendingReviewFinish = 0;
+      }
+      for (const step of ev.shellSteps!) {
+        if (step.kind === "mutation") {
+          seenTestKeysSinceMutation.clear();
+          seenReviewSinceMutation = false;
+          pendingReviewFinish = 0;
+        } else {
+          dedupTestRuns++;
+          if (seenTestKeysSinceMutation.has(step.key)) {
+            repeatedChecksWithoutChange++;
+          } else {
+            seenTestKeysSinceMutation.add(step.key);
+          }
+        }
+      }
+    } else {
+      if (ev.isMutation) {
+        seenTestKeysSinceMutation.clear();
+        seenReviewSinceMutation = false;
+        pendingReviewFinish = 0;
+      }
+      if (ev.isTest) {
+        const key = ev.raw.trim();
         dedupTestRuns++;
         if (seenTestKeysSinceMutation.has(key)) {
           repeatedChecksWithoutChange++;

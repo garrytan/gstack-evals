@@ -2849,6 +2849,54 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       const callsCwdAudit = auditLiveSessionTelemetry({ arm: "full", sessionDir: callsCwdDir });
       expect(callsCwdAudit.test_runs_observed).toBe(3);
       expect(callsCwdAudit.repeated_checks_without_change).toBe(1);
+
+      // Same-command test-mutate-test resets repeated-check identity between segments,
+      // while same-command test-then-test without mutation still counts as a repeat.
+      const sameCmdDir = join(root, "same-cmd-mutation");
+      mkdirSync(sameCmdDir, { recursive: true });
+      writeFileSync(
+        join(sameCmdDir, "transcript.ndjson"),
+        [
+          JSON.stringify({
+            type: "item.completed",
+            item: {
+              id: "s1",
+              type: "command_execution",
+              command: "bun test tests/a.test.ts && sed -i 's/x/y/' src/a.ts && bun test tests/a.test.ts",
+            },
+          }),
+          JSON.stringify({
+            type: "item.completed",
+            item: {
+              id: "s2",
+              type: "command_execution",
+              command: "bun test tests/b.test.ts && sed -i 's/a/b/' src/b.ts",
+            },
+          }),
+          JSON.stringify({
+            type: "item.completed",
+            item: {
+              id: "s3",
+              type: "command_execution",
+              command: "bun test tests/b.test.ts",
+            },
+          }),
+          JSON.stringify({
+            type: "item.completed",
+            item: {
+              id: "s4",
+              type: "command_execution",
+              command: "bun test tests/c.test.ts && bun test tests/c.test.ts",
+            },
+          }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const sameCmdAudit = auditLiveSessionTelemetry({ arm: "full", sessionDir: sameCmdDir });
+      // s1: 2 runs, 0 repeats (sed -i between them); s2+s3: 2 runs, 0 repeats (trailing sed -i clears before s3);
+      // s4: 2 runs, 1 repeat (identical back-to-back without mutation) -> 6 runs, 1 repeat total
+      expect(sameCmdAudit.test_runs_observed).toBe(6);
+      expect(sameCmdAudit.repeated_checks_without_change).toBe(1);
     } finally {
       if (prevKey !== undefined) process.env.OPENAI_API_KEY = prevKey;
       rmSync(root, { recursive: true, force: true });
