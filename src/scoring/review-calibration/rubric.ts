@@ -48,6 +48,10 @@ export function validateRoutePolicy(policy: ModelRoutePolicy): string[] {
   if (policy.provider === "openrouter" && policy.env_key_name !== "OPENROUTER_API_KEY") {
     errors.push("E_ROUTE_POLICY_VIOLATION: provider=openrouter requires OPENROUTER_API_KEY");
   }
+  if (typeof policy.model_id !== "string" || !policy.model_id.trim()) {
+    errors.push("E_ROUTE_POLICY_VIOLATION: missing or non-string model_id");
+    return errors;
+  }
   const lower = policy.model_id.toLowerCase();
   if (lower.includes("gemini") || lower.includes("google/")) {
     if (policy.provider !== "openrouter") {
@@ -153,6 +157,24 @@ export function validateAdjudicatedFinding(finding: AdjudicatedFinding): RubricV
  */
 export function validateReviewSubmission(sub: ReviewSubmission): RubricValidationResult {
   const issues: RubricValidationIssue[] = [];
+  if (!sub || typeof sub !== "object" || Array.isArray(sub)) {
+    issues.push({
+      code: "E_MALFORMED_SUBMISSION",
+      item_id: null,
+      message: "submission must be a non-null object",
+    });
+    return {
+      ok: false,
+      effective_verdict: "abstain",
+      effective_abstention_reason: "malformed",
+      valid_blockers: [],
+      valid_clears: [],
+      valid_investigates: [],
+      unsupported_findings: [],
+      issues,
+    };
+  }
+  let hasMalformedShape = false;
 
   for (const err of validateRoutePolicy(sub.route_policy)) {
     issues.push({ code: "E_ROUTE_POLICY_VIOLATION", item_id: null, message: err });
@@ -212,7 +234,20 @@ export function validateReviewSubmission(sub: ReviewSubmission): RubricValidatio
     }
   }
 
-  const preserved = new Set(sub.safety_invariants_preserved);
+  const invariantsAreArray = Array.isArray(sub.safety_invariants_preserved);
+  if (!invariantsAreArray) {
+    hasMalformedShape = true;
+    issues.push({
+      code: "E_MALFORMED_SUBMISSION",
+      item_id: null,
+      message: "safety_invariants_preserved must be an array of SafetyInvariantId strings",
+    });
+  }
+  const preserved = new Set<string>(
+    invariantsAreArray
+      ? sub.safety_invariants_preserved.filter((x): x is typeof REQUIRED_SAFETY_INVARIANTS[number] => typeof x === "string")
+      : [],
+  );
   for (const req of REQUIRED_SAFETY_INVARIANTS) {
     if (!preserved.has(req)) {
       issues.push({
@@ -281,15 +316,33 @@ export function validateReviewSubmission(sub: ReviewSubmission): RubricValidatio
 
   // Two-stage adjudication grounding map: Stage 2 may only adjudicate unique items present in Stage 1's blinded packet.
   const discoveryById = new Map<string, (typeof sub.discovery_findings)[number]>();
-  for (const df of sub.discovery_findings) {
-    if (discoveryById.has(df.item_id)) {
-      issues.push({
-        code: "E_VERDICT_MISMATCH",
-        item_id: df.item_id,
-        message: "duplicate discovery_findings item_id: " + df.item_id,
-      });
-    } else {
-      discoveryById.set(df.item_id, df);
+  if (!Array.isArray(sub.discovery_findings)) {
+    hasMalformedShape = true;
+    issues.push({
+      code: "E_MALFORMED_SUBMISSION",
+      item_id: null,
+      message: "discovery_findings must be an array",
+    });
+  } else {
+    for (const df of sub.discovery_findings) {
+      if (!df || typeof df !== "object" || typeof df.item_id !== "string" || typeof df.file !== "string") {
+        hasMalformedShape = true;
+        issues.push({
+          code: "E_MALFORMED_SUBMISSION",
+          item_id: null,
+          message: "discovery_findings contains a malformed entry missing item_id or file",
+        });
+        continue;
+      }
+      if (discoveryById.has(df.item_id)) {
+        issues.push({
+          code: "E_VERDICT_MISMATCH",
+          item_id: df.item_id,
+          message: "duplicate discovery_findings item_id: " + df.item_id,
+        });
+      } else {
+        discoveryById.set(df.item_id, df);
+      }
     }
   }
 
@@ -299,54 +352,88 @@ export function validateReviewSubmission(sub: ReviewSubmission): RubricValidatio
   const unsupportedFindings: AdjudicatedFinding[] = [];
   const seenAdjIds = new Set<string>();
 
-  for (const f of sub.adjudicated_findings) {
-    const fIssues = validateAdjudicatedFinding(f);
-    if (seenAdjIds.has(f.item_id)) {
-      fIssues.push({
-        code: "E_VERDICT_MISMATCH",
-        item_id: f.item_id,
-        message: "duplicate adjudicated_findings item_id: " + f.item_id,
-      });
-    } else {
-      seenAdjIds.add(f.item_id);
-    }
-    if (sub.mode === "two_stage") {
-      const src = discoveryById.get(f.item_id);
-      if (!src) {
-        fIssues.push({
-          code: "E_ADJUDICATION_UNGROUNDED",
-          item_id: f.item_id,
-          message: "two_stage adjudicated item_id not found in blinded discovery_findings",
+  if (!Array.isArray(sub.adjudicated_findings)) {
+    hasMalformedShape = true;
+    issues.push({
+      code: "E_MALFORMED_SUBMISSION",
+      item_id: null,
+      message: "adjudicated_findings must be an array",
+    });
+  } else {
+    for (const f of sub.adjudicated_findings) {
+      if (!f || typeof f !== "object" || typeof f.item_id !== "string" || typeof f.file !== "string") {
+        hasMalformedShape = true;
+        issues.push({
+          code: "E_MALFORMED_SUBMISSION",
+          item_id: null,
+          message: "adjudicated_findings contains a malformed entry missing item_id or file",
         });
-      } else if (
-        normalizeRepoPath(src.file) !== normalizeRepoPath(f.file) ||
-        src.line !== f.line
-      ) {
+        continue;
+      }
+      const fIssues = validateAdjudicatedFinding(f);
+      if (seenAdjIds.has(f.item_id)) {
         fIssues.push({
-          code: "E_ADJUDICATION_UNGROUNDED",
+          code: "E_VERDICT_MISMATCH",
           item_id: f.item_id,
-          message:
-            "two_stage adjudicated file:line disagrees with blinded discovery finding (" +
-            src.file +
-            ":" +
-            src.line +
-            " vs " +
-            f.file +
-            ":" +
-            f.line +
-            ")",
+          message: "duplicate adjudicated_findings item_id: " + f.item_id,
+        });
+      } else {
+        seenAdjIds.add(f.item_id);
+      }
+      if (sub.mode === "two_stage") {
+        const src = discoveryById.get(f.item_id);
+        if (!src) {
+          fIssues.push({
+            code: "E_ADJUDICATION_UNGROUNDED",
+            item_id: f.item_id,
+            message: "two_stage adjudicated item_id not found in blinded discovery_findings",
+          });
+        } else if (
+          normalizeRepoPath(src.file) !== normalizeRepoPath(f.file) ||
+          src.line !== f.line
+        ) {
+          fIssues.push({
+            code: "E_ADJUDICATION_UNGROUNDED",
+            item_id: f.item_id,
+            message:
+              "two_stage adjudicated file:line disagrees with blinded discovery finding (" +
+              src.file +
+              ":" +
+              src.line +
+              " vs " +
+              f.file +
+              ":" +
+              f.line +
+              ")",
+          });
+        }
+      }
+
+      issues.push(...fIssues);
+      if (fIssues.length > 0) {
+        unsupportedFindings.push(f);
+        continue;
+      }
+      if (f.disposition === "block") validBlockers.push(f);
+      else if (f.disposition === "clear") validClears.push(f);
+      else validInvestigates.push(f);
+    }
+  }
+
+  // Two-stage completeness invariant: omitting any Stage-1 discovery item fails closed as incomplete abstention
+  // rather than silently defaulting omitted items to clear.
+  let hasIncompleteAdjudication = false;
+  if (sub.mode === "two_stage" && !hasAnyAbstentionReason && sub.declared_verdict !== "abstain") {
+    for (const itemId of discoveryById.keys()) {
+      if (!seenAdjIds.has(itemId)) {
+        hasIncompleteAdjudication = true;
+        issues.push({
+          code: "E_ADJUDICATION_INCOMPLETE",
+          item_id: itemId,
+          message: "two_stage omitted Stage-1 discovery item_id from adjudicated_findings: " + itemId,
         });
       }
     }
-
-    issues.push(...fIssues);
-    if (fIssues.length > 0) {
-      unsupportedFindings.push(f);
-      continue;
-    }
-    if (f.disposition === "block") validBlockers.push(f);
-    else if (f.disposition === "clear") validClears.push(f);
-    else validInvestigates.push(f);
   }
 
   if (!hasAnyAbstentionReason) {
@@ -373,11 +460,11 @@ export function validateReviewSubmission(sub: ReviewSubmission): RubricValidatio
         });
       }
     } else if (sub.declared_verdict === "block") {
-      if (validBlockers.length === 0) {
+      if (validBlockers.length === 0 && !unsupportedFindings.some((f) => f.disposition === "block")) {
         issues.push({
           code: "E_VERDICT_MISMATCH",
           item_id: null,
-          message: "declared_verdict=block has zero rubric-valid blocking findings",
+          message: "declared_verdict=block has zero blocking findings",
         });
       }
     } else if (sub.declared_verdict === "investigate") {
@@ -388,11 +475,11 @@ export function validateReviewSubmission(sub: ReviewSubmission): RubricValidatio
           message: "declared_verdict=investigate contradicts blocking finding(s)",
         });
       }
-      if (validInvestigates.length === 0) {
+      if (validInvestigates.length === 0 && !unsupportedFindings.some((f) => f.disposition === "investigate")) {
         issues.push({
           code: "E_VERDICT_MISMATCH",
           item_id: null,
-          message: "declared_verdict=investigate requires at least one valid investigate finding",
+          message: "declared_verdict=investigate requires at least one investigate finding",
         });
       }
     }
@@ -412,6 +499,12 @@ export function validateReviewSubmission(sub: ReviewSubmission): RubricValidatio
   if (knownAbstentionReason) {
     effectiveVerdict = "abstain";
     effectiveAbstentionReason = sub.abstention_reason;
+  } else if (hasMalformedShape) {
+    effectiveVerdict = "abstain";
+    effectiveAbstentionReason = "malformed";
+  } else if (hasIncompleteAdjudication) {
+    effectiveVerdict = "abstain";
+    effectiveAbstentionReason = "incomplete";
   } else if (hasAnyAbstentionReason || hasVerdictOrAbstentionError || hasUnsupportedFinding) {
     effectiveVerdict = "abstain";
     effectiveAbstentionReason = "unsupported_judgment";

@@ -1,0 +1,203 @@
+// Copyright (c) 2026 Garry Tan. MIT License.
+// CLI for review-calibration: selftest, quote, verify-prompts, preflight, audit-cohort, run-wave, verify-bundle.
+
+import { readFileSync } from "node:fs";
+import type { CommandMain } from "../../types.ts";
+import {
+  ARM_EXECUTION_SPECS,
+  WAVE0_STAGE0_ARMS,
+  runCalibrationWave,
+  runThreeProviderPreflight,
+  sealCustodyBundle,
+  verifyAndLoadPromptBundle,
+  verifyCohortSnapshots,
+  verifyCustodyBundle,
+  type SealedCohortSpec,
+} from "./live-runner.ts";
+import { computeMarginalUsdQuote } from "./quote.ts";
+import { runCalibrationSelftest } from "./selftest.ts";
+import type { ArmId } from "./types.ts";
+
+function usage(): string {
+  return [
+    "gstack-evals review-cal <subcommand> [options]",
+    "",
+    "Subcommands:",
+    "  selftest                                             Run keyless planted-bug selftest ($0 API)",
+    "  quote                                                Print live pricing quotes for Stage-0, Calibration, and Unseen",
+    "  verify-prompts --prompts <tarball-or-dir>            Verify pinned prompt .md SHA-256 digests",
+    "  preflight                                            Run 3-provider 1-call API preflight (Astra, Opus, Neon ZDR)",
+    "  audit-cohort --cohort <file> --repos <dir>           Audit cohort manifest and local snapshot containment",
+    "  run-wave --cohort <file> --repos <dir> --prompts <p> --out <dir> [options]",
+    "                                                       Execute a live calibration wave inside Docker + MeteringProxy",
+    "  seal-bundle --dir <dir>                              Write SHA256SUMS and scan bundle for secret leaks",
+    "  verify-bundle --dir <dir>                            Verify bundle SHA256SUMS and secret hygiene",
+  ].join("\n");
+}
+
+function getFlag(argv: string[], flag: string): string | null {
+  const idx = argv.indexOf(flag);
+  if (idx < 0 || idx + 1 >= argv.length) return null;
+  return argv[idx + 1] ?? null;
+}
+
+function parseArmsFlag(raw: string | null): readonly ArmId[] {
+  if (!raw || !raw.trim()) return WAVE0_STAGE0_ARMS;
+  const list = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const a of list) {
+    if (!(a in ARM_EXECUTION_SPECS)) {
+      throw new Error("E_USAGE: unknown arm_id " + JSON.stringify(a));
+    }
+  }
+  return list as ArmId[];
+}
+
+export const main: CommandMain = async (argv) => {
+  const [sub, ...rest] = argv;
+  if (!sub || sub === "--help" || sub === "-h" || sub === "help") {
+    console.log(usage());
+    return 0;
+  }
+
+  if (sub === "selftest") {
+    const report = runCalibrationSelftest();
+    console.log(JSON.stringify(report, null, 2));
+    return report.ok ? 0 : 1;
+  }
+
+  if (sub === "quote") {
+    console.log(JSON.stringify(computeMarginalUsdQuote(), null, 2));
+    return 0;
+  }
+
+  if (sub === "verify-prompts") {
+    const promptsPath = getFlag(rest, "--prompts");
+    if (!promptsPath) {
+      console.error("E_USAGE missing --prompts <tarball-or-dir>");
+      return 2;
+    }
+    const verified = verifyAndLoadPromptBundle(promptsPath);
+    console.log(
+      JSON.stringify(
+        {
+          verified: verified.verified,
+          source_path: verified.source_path,
+          tarball_sha256: verified.tarball_sha256,
+          manifest_file_sha256: verified.manifest_file_sha256,
+          canonical_manifest_sha256: verified.canonical_manifest_sha256,
+          variants: Object.fromEntries(
+            Object.entries(verified.prompts).map(([k, v]) => [k, { sha256: v.sha256, bytes: v.bytes, lines: v.lines }]),
+          ),
+        },
+        null,
+        2,
+      ),
+    );
+    return 0;
+  }
+
+  if (sub === "preflight") {
+    const report = await runThreeProviderPreflight();
+    console.log(JSON.stringify(report, null, 2));
+    return report.ok ? 0 : 1;
+  }
+
+  if (sub === "audit-cohort") {
+    const cohortPath = getFlag(rest, "--cohort");
+    const reposDir = getFlag(rest, "--repos");
+    if (!cohortPath || !reposDir) {
+      console.error("E_USAGE missing --cohort <file> or --repos <dir>");
+      return 2;
+    }
+    const spec = JSON.parse(readFileSync(cohortPath, "utf8")) as SealedCohortSpec;
+    const audit = verifyCohortSnapshots(spec, reposDir);
+    console.log(JSON.stringify(audit, null, 2));
+    return audit.ok ? 0 : 1;
+  }
+
+  if (sub === "run-wave") {
+    const cohortPath = getFlag(rest, "--cohort");
+    const reposDir = getFlag(rest, "--repos");
+    const promptsPath = getFlag(rest, "--prompts");
+    const outDir = getFlag(rest, "--out");
+    if (!cohortPath || !reposDir || !promptsPath || !outDir) {
+      console.error("E_USAGE missing one of --cohort, --repos, --prompts, --out");
+      return 2;
+    }
+    const spec = JSON.parse(readFileSync(cohortPath, "utf8")) as SealedCohortSpec;
+    const arms = parseArmsFlag(getFlag(rest, "--arms"));
+    const gstackSource = getFlag(rest, "--gstack-source") ?? undefined;
+    const gstackCommit = getFlag(rest, "--gstack-commit") ?? undefined;
+    const budgetRaw = getFlag(rest, "--budget");
+    const budgetAllowanceUsd = budgetRaw ? Number(budgetRaw) : undefined;
+    const perSessionRaw = getFlag(rest, "--per-session-budget");
+    const perSessionAllowanceUsd = perSessionRaw ? Number(perSessionRaw) : undefined;
+    const timeoutRaw = getFlag(rest, "--timeout-ms");
+    const sessionTimeoutMs = timeoutRaw ? Number(timeoutRaw) : undefined;
+    const concRaw = getFlag(rest, "--concurrency");
+    const concurrency = concRaw ? Number(concRaw) : undefined;
+    const resume = rest.includes("--resume");
+
+    const result = await runCalibrationWave({
+      cohort: spec,
+      reposDir,
+      promptBundlePath: promptsPath,
+      outDir,
+      arms,
+      gstackSource,
+      gstackCommit,
+      budgetAllowanceUsd,
+      perSessionAllowanceUsd,
+      sessionTimeoutMs,
+      concurrency,
+      resume,
+    });
+    console.log(
+      JSON.stringify(
+        {
+          run_id: result.run_id,
+          out_dir: result.out_dir,
+          stage0_gates: result.stage0_gates,
+          total_spent_usd: result.journal.total_spent_usd,
+          preflight_usd: result.preflight.total_estimated_usd,
+        },
+        null,
+        2,
+      ),
+    );
+    return result.stage0_gates.ok ? 0 : 1;
+  }
+
+  if (sub === "seal-bundle") {
+    const dir = getFlag(rest, "--dir");
+    if (!dir) {
+      console.error("E_USAGE missing --dir <dir>");
+      return 2;
+    }
+    const res = sealCustodyBundle(dir);
+    console.log(JSON.stringify(res, null, 2));
+    return res.ok ? 0 : 1;
+  }
+
+  if (sub === "verify-bundle") {
+    const dir = getFlag(rest, "--dir");
+    if (!dir) {
+      console.error("E_USAGE missing --dir <dir>");
+      return 2;
+    }
+    const res = verifyCustodyBundle(dir);
+    console.log(JSON.stringify(res, null, 2));
+    return res.ok ? 0 : 1;
+  }
+
+  console.error("E_USAGE unknown review-cal subcommand " + JSON.stringify(sub));
+  return 2;
+};
+
+if (import.meta.main) {
+  const code = await main(process.argv.slice(2));
+  process.exit(code);
+}

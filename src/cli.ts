@@ -66,6 +66,7 @@ export const COMMANDS: Command[] = [
   { name: "panel", summary: "The R131/R138 judge check: a blind model panel (core four less the judge's family and any excluded families, backfilled from Grok 4.7, DeepSeek V4 Pro and Muse Spark 1.3 to at least 3 provider families) labels items by family-weighted majority (1.0 vote per provider family, <=15% cant_tell cap) and checks the judge's kappa with a 95% CI (plan a-e15ecb9ef31f).", module: "src/judge/cli.ts", owner: "Workbench step 2, GST-4294" },
   { name: "dtu", summary: "Digital-twin and behavior-first testing benchmark: check --example, admit, transplant, stage0, pilot, run, score and dryrun.", module: "lanes/dtu-e2e/cli.ts", owner: "U20" },
   { name: "shipping-eff", summary: "End-to-end shipping effectiveness harness on pinned openai/gpt-6.3-astra in Codex CLI 0.170.0: selftest, preflight, capture, stage0, aa, verify-bundle, and verify-aa.", module: "src/scoring/shipping-effectiveness/cli.ts", owner: "shipping-eff" },
+  { name: "review-cal", summary: "Astra /review ablation and two-stage blinded adjudication harness: selftest, quote, verify-prompts, preflight, audit-cohort, run-wave, seal-bundle, and verify-bundle.", module: "src/scoring/review-calibration/cli.ts", owner: "review-cal" },
   { name: "seal", summary: "Seal a held-out set: digests and metadata into sealed/<set>/MANIFEST.json.", module: "src/runner/seal.ts", owner: "v1.1" },
 ];
 

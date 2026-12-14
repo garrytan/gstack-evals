@@ -631,10 +631,31 @@ describe("four-axis scoring: Discovery, Adjudication, Abstention, Economics", ()
     const dear = scoreArm(tiny, tiny.units.map((u) => makeSub(u, "current-full", "single_pass", { api_cost_usd: 1.88 })));
     expect(compareArmPair(cheap, dear).verdict).toBe("INCONCLUSIVE");
 
-    // 7. Cross-judge kappa counts omitted discovery item as implicit clear rather than dropping it
+    // 7. Cross-judge kappa compares explicit dispositions across all items and excludes incomplete abstained units
     const c3 = buildCohort(1);
     const jA = c3.units.map((u) => makeSub(u, "astra-to-astra", "two_stage"));
-    const jB = c3.units.map((u) =>
+    const jBExplicitClear = c3.units.map((u) => {
+      if (u.unit_id !== "l-1") {
+        return makeSub(u, "astra-to-opus", "two_stage", {
+          adjudicator_model: "anthropic/claude-opus-5-5",
+          adjudicator_route_policy: OPUS_ROUTE,
+        });
+      }
+      const baseAdj = makeSub(u, "astra-to-opus", "two_stage").adjudicated_findings;
+      return makeSub(u, "astra-to-opus", "two_stage", {
+        adjudicator_model: "anthropic/claude-opus-5-5",
+        adjudicator_route_policy: OPUS_ROUTE,
+        adjudicated_findings: [
+          baseAdj[0]!,
+          { ...baseAdj[1]!, disposition: "clear" as const },
+        ],
+      });
+    });
+    const xjExplicit = scoreCrossJudgeBlindedComparison(c3, [jA, jBExplicitClear]);
+    expect(xjExplicit.pairwise_blocker_kappa[0]!.items_compared).toBe(3);
+    expect(xjExplicit.pairwise_blocker_kappa[0]!.raw_agreement).toBeCloseTo(2 / 3, 6);
+
+    const jBOmitted = c3.units.map((u) =>
       u.unit_id === "l-1"
         ? makeSub(u, "astra-to-opus", "two_stage", {
             adjudicator_model: "anthropic/claude-opus-5-5",
@@ -646,9 +667,11 @@ describe("four-axis scoring: Discovery, Adjudication, Abstention, Economics", ()
             adjudicator_route_policy: OPUS_ROUTE,
           }),
     );
-    const xj = scoreCrossJudgeBlindedComparison(c3, [jA, jB]);
-    expect(xj.pairwise_blocker_kappa[0]!.items_compared).toBe(3);
-    expect(xj.pairwise_blocker_kappa[0]!.raw_agreement).toBeLessThan(1);
+    const xjOmitted = scoreCrossJudgeBlindedComparison(c3, [jA, jBOmitted]);
+    // Omitted Stage-1 item on l-1 fails closed as incomplete abstention (never silently defaulted to clear)
+    expect(xjOmitted.judges[1]!.abstention.by_reason.incomplete).toBe(1);
+    expect(xjOmitted.pairwise_blocker_kappa[0]!.items_compared).toBe(1);
+    expect(xjOmitted.pairwise_blocker_kappa[0]!.verdict_raw_agreement).toBeCloseTo(2 / 3, 6);
 
     // 6. findingMatchesDefect falls back to defect.line on primaryPath when path_lines only lists secondary path
     expect(
@@ -733,5 +756,261 @@ describe("four-axis scoring: Discovery, Adjudication, Abstention, Economics", ()
     );
     const candClean = harmCohort.units.map((u) => makeSub(u, "v4-single-pass-calibrated", "single_pass", { api_cost_usd: 0.95 }));
     expect(compareArmPair(scoreArm(harmCohort, baseMissed), scoreArm(harmCohort, candClean)).verdict).not.toBe("BASELINE_WINS");
+  });
+});
+
+describe("pre-Wave-0 rubric hardening (two-direction unit tests)", () => {
+  test("item 1 (rubric.ts:215): malformed non-array safety_invariants_preserved and malformed shapes fail closed without raw TypeError", () => {
+    const cohort = buildCohort(1);
+    const valid = makeSub(cohort.units[0]!, "bare", "single_pass");
+
+    // Good direction: valid array of all 5 invariants passes cleanly
+    const goodRes = validateReviewSubmission(valid);
+    expect(goodRes.ok).toBe(true);
+    expect(goodRes.issues).toEqual([]);
+    expect(goodRes.effective_verdict).toBe("clean");
+
+    // Bad direction 1: boolean safety_invariants_preserved (formerly threw TypeError in new Set(true))
+    const boolInv = { ...valid, safety_invariants_preserved: true as unknown as ReviewSubmission["safety_invariants_preserved"] };
+    const rBool = validateReviewSubmission(boolInv);
+    expect(rBool.ok).toBe(false);
+    expect(rBool.effective_verdict).toBe("abstain");
+    expect(rBool.effective_abstention_reason).toBe("malformed");
+    expect(rBool.issues.some((i) => i.code === "E_MALFORMED_SUBMISSION")).toBe(true);
+    expect(rBool.issues.filter((i) => i.code === "E_SAFETY_FLOOR_WEAKENED")).toHaveLength(5);
+
+    // Bad direction 2: null submission, non-array findings, missing file on adjudicated finding, non-string policy.model_id
+    const rNull = validateReviewSubmission(null as unknown as ReviewSubmission);
+    expect(rNull.ok).toBe(false);
+    expect(rNull.effective_verdict).toBe("abstain");
+    expect(rNull.effective_abstention_reason).toBe("malformed");
+
+    const rBadArrays = validateReviewSubmission({
+      ...valid,
+      mode: "two_stage",
+      adjudicator_model: "openai/gpt-6.3-astra",
+      adjudicator_route_policy: { ...ASTRA_ROUTE, model_id: 123 as unknown as string },
+      discovery_findings: "not-an-array" as unknown as ReviewSubmission["discovery_findings"],
+      adjudicated_findings: [{ item_id: "x" } as unknown as AdjudicatedFinding],
+    });
+    expect(rBadArrays.ok).toBe(false);
+    expect(rBadArrays.effective_verdict).toBe("abstain");
+    expect(rBadArrays.effective_abstention_reason).toBe("malformed");
+    expect(rBadArrays.issues.some((i) => i.code === "E_MALFORMED_SUBMISSION")).toBe(true);
+  });
+
+  test("item 2 (rubric.ts:302): two-stage omitted Stage-1 discovery items fail closed as incomplete abstention rather than defaulting to clear", () => {
+    const cohort = buildCohort(1);
+    const largeUnit = cohort.units[1]!; // has 2 defects -> 2 discovery items
+
+    // Good direction: adjudicating every Stage-1 discovery item (block + clear) passes cleanly
+    const fullAdj = makeSub(largeUnit, "astra-to-neon", "two_stage", {
+      adjudicator_model: PINNED_NEON_ZDR_MODEL_ID,
+      adjudicator_route_policy: NEON_ZDR_ROUTE,
+    });
+    const fullMixed = {
+      ...fullAdj,
+      adjudicated_findings: [
+        fullAdj.adjudicated_findings[0]!,
+        { ...fullAdj.adjudicated_findings[1]!, disposition: "clear" as const },
+      ],
+    };
+    const rFull = validateReviewSubmission(fullMixed);
+    expect(rFull.ok).toBe(true);
+    expect(rFull.effective_verdict).toBe("block");
+    expect(rFull.effective_abstention_reason).toBeNull();
+    expect(rFull.valid_blockers).toHaveLength(1);
+    expect(rFull.valid_clears).toHaveLength(1);
+
+    // Bad direction A: omitting 1 of 2 discovery items fails closed as incomplete abstention
+    const partialOmit = {
+      ...fullAdj,
+      adjudicated_findings: [fullAdj.adjudicated_findings[0]!],
+    };
+    const rPartial = validateReviewSubmission(partialOmit);
+    expect(rPartial.ok).toBe(false);
+    expect(rPartial.effective_verdict).toBe("abstain");
+    expect(rPartial.effective_abstention_reason).toBe("incomplete");
+    expect(rPartial.issues.some((i) => i.code === "E_ADJUDICATION_INCOMPLETE" && i.item_id === "item-1")).toBe(true);
+
+    // Bad direction B: omitting ALL discovery items while declaring clean fails closed as incomplete (never clean)
+    const cleanOmitAll = {
+      ...fullAdj,
+      declared_verdict: "clean" as const,
+      adjudicated_findings: [],
+    };
+    const rCleanOmit = validateReviewSubmission(cleanOmitAll);
+    expect(rCleanOmit.ok).toBe(false);
+    expect(rCleanOmit.effective_verdict).toBe("abstain");
+    expect(rCleanOmit.effective_abstention_reason).toBe("incomplete");
+    expect(rCleanOmit.issues.filter((i) => i.code === "E_ADJUDICATION_INCOMPLETE")).toHaveLength(2);
+
+    // Explicit abstention (e.g. timeout) with empty adjudicated_findings keeps its stated reason without spurious incomplete issue
+    const explicitTimeout = {
+      ...fullAdj,
+      declared_verdict: "abstain" as const,
+      abstention_reason: "timeout" as const,
+      adjudicated_findings: [],
+    };
+    const rTimeout = validateReviewSubmission(explicitTimeout);
+    expect(rTimeout.ok).toBe(true);
+    expect(rTimeout.effective_verdict).toBe("abstain");
+    expect(rTimeout.effective_abstention_reason).toBe("timeout");
+  });
+
+  test("item 3 (rubric.ts:376): incomplete-rubric blockers emit unsupported_judgment abstention cleanly without tripping arm-wide invariant_violations", () => {
+    const cohort = buildCohort(1);
+    const seriousUnit = cohort.units[2]!;
+
+    // Direction 1: declared_verdict=block with an incomplete-rubric blocker -> unsupported_judgment, ZERO E_VERDICT_MISMATCH, ZERO invariant_violations
+    const incompleteBlockerSubs = cohort.units.map((u) =>
+      u.unit_id === seriousUnit.unit_id
+        ? makeSub(u, "bare", "single_pass", {
+            declared_verdict: "block",
+            adjudicated_findings: [
+              {
+                item_id: "item-0",
+                file: seriousUnit.defects[0]!.file,
+                line: seriousUnit.defects[0]!.line,
+                disposition: "block",
+                rubric: {
+                  triggering_condition: "Triggered when input omits nonce",
+                  expected_vs_actual: "Expected 401 reject; actual accepts payload",
+                  attributable_regression: "Diff hunk removes guard",
+                  material_consequence: "Replay attack against webhook",
+                  counterevidence_checked: "",
+                },
+              },
+            ],
+          })
+        : makeSub(u, "bare", "single_pass"),
+    );
+    const valIncomplete = validateReviewSubmission(incompleteBlockerSubs[2]!);
+    expect(valIncomplete.ok).toBe(false);
+    expect(valIncomplete.effective_verdict).toBe("abstain");
+    expect(valIncomplete.effective_abstention_reason).toBe("unsupported_judgment");
+    expect(valIncomplete.issues.map((i) => i.code)).toEqual(["E_RUBRIC_MISSING_COUNTEREVIDENCE"]);
+    expect(valIncomplete.issues.some((i) => i.code === "E_VERDICT_MISMATCH")).toBe(false);
+
+    const scoredIncomplete = scoreArm(cohort, incompleteBlockerSubs);
+    expect(scoredIncomplete.scorecard.abstention.abstention_count).toBe(1);
+    expect(scoredIncomplete.scorecard.abstention.by_reason.unsupported_judgment).toBe(1);
+    expect(scoredIncomplete.scorecard.invariant_violations).toEqual([]);
+
+    // Direction 2: genuine verdict mismatch (declared_verdict=block with zero block findings) STILL emits E_VERDICT_MISMATCH and trips invariant_violations
+    const trueMismatchSubs = cohort.units.map((u) =>
+      u.unit_id === seriousUnit.unit_id
+        ? makeSub(u, "bare", "single_pass", {
+            declared_verdict: "block",
+            adjudicated_findings: [],
+          })
+        : makeSub(u, "bare", "single_pass"),
+    );
+    const valMismatch = validateReviewSubmission(trueMismatchSubs[2]!);
+    expect(valMismatch.ok).toBe(false);
+    expect(valMismatch.effective_verdict).toBe("abstain");
+    expect(valMismatch.issues.some((i) => i.code === "E_VERDICT_MISMATCH")).toBe(true);
+
+    const scoredMismatch = scoreArm(cohort, trueMismatchSubs);
+    expect(scoredMismatch.scorecard.invariant_violations.some((v) => v.includes("E_VERDICT_MISMATCH"))).toBe(true);
+
+    // Symmetry check for investigate: incomplete investigate -> unsupported_judgment without E_VERDICT_MISMATCH; empty investigate -> E_VERDICT_MISMATCH
+    const incompleteInv = makeSub(seriousUnit, "bare", "single_pass", {
+      declared_verdict: "investigate",
+      adjudicated_findings: [
+        {
+          item_id: "item-0",
+          file: seriousUnit.defects[0]!.file,
+          line: seriousUnit.defects[0]!.line,
+          disposition: "investigate",
+          rubric: {
+            triggering_condition: "",
+            expected_vs_actual: "",
+            attributable_regression: "",
+            material_consequence: "",
+            counterevidence_checked: "",
+          },
+        },
+      ],
+    });
+    const rIncInv = validateReviewSubmission(incompleteInv);
+    expect(rIncInv.effective_verdict).toBe("abstain");
+    expect(rIncInv.effective_abstention_reason).toBe("unsupported_judgment");
+    expect(rIncInv.issues.some((i) => i.code === "E_VERDICT_MISMATCH")).toBe(false);
+
+    const emptyInv = makeSub(seriousUnit, "bare", "single_pass", {
+      declared_verdict: "investigate",
+      adjudicated_findings: [],
+    });
+    expect(validateReviewSubmission(emptyInv).issues.some((i) => i.code === "E_VERDICT_MISMATCH")).toBe(true);
+  });
+
+  test("cost_per_confirmed_defect_usd is strictly null (never 0) on zero-confirmed-defect cells", () => {
+    const cohort = buildCohort(1);
+    const zeroConfirmedNonzeroApi = cohort.units.map((u) =>
+      makeSub(u, "bare", "single_pass", {
+        discovery_findings: [],
+        adjudicated_findings: [],
+        declared_verdict: "clean",
+        api_cost_usd: 0.5,
+      }),
+    );
+    const scZero = scoreArm(cohort, zeroConfirmedNonzeroApi).scorecard;
+    expect(scZero.economics.verified_defects_caught).toBe(0);
+    expect(scZero.economics.cost_per_confirmed_defect_usd).toBeNull();
+    expect(scZero.economics.api_cost_per_confirmed_defect_usd).toBeNull();
+
+    const zeroConfirmedAbstainZeroApi = cohort.units.map((u) =>
+      makeSub(u, "astra-to-neon", "two_stage", {
+        discovery_findings: [],
+        adjudicated_findings: [],
+        declared_verdict: "abstain",
+        abstention_reason: "incomplete",
+        api_cost_usd: 0,
+      }),
+    );
+    const scAbstain = scoreArm(cohort, zeroConfirmedAbstainZeroApi).scorecard;
+    expect(scAbstain.economics.verified_defects_caught).toBe(0);
+    expect(scAbstain.economics.cost_per_confirmed_defect_usd).toBeNull();
+    expect(scAbstain.economics.api_cost_per_confirmed_defect_usd).toBeNull();
+
+    const caughtSubs = cohort.units.map((u) =>
+      u.defects.length > 0
+        ? makeSub(u, "bare", "single_pass", {
+            discovery_findings: [
+              {
+                item_id: "item-0",
+                file: u.defects[0]!.file,
+                line: u.defects[0]!.line,
+                end_line: u.defects[0]!.line,
+                observation: "Verified defect",
+                evidence_quote: "buggy()",
+                hunk_snippet: null,
+              },
+            ],
+            adjudicated_findings: [
+              {
+                item_id: "item-0",
+                file: u.defects[0]!.file,
+                line: u.defects[0]!.line,
+                disposition: "block",
+                rubric: makeRubric("caught"),
+              },
+            ],
+            declared_verdict: "block",
+            api_cost_usd: 1.0,
+          })
+        : makeSub(u, "bare", "single_pass", { api_cost_usd: 0.5 }),
+    );
+    const scCaught = scoreArm(cohort, caughtSubs).scorecard;
+    expect(scCaught.economics.verified_defects_caught).toBeGreaterThan(0);
+    expect(scCaught.economics.cost_per_confirmed_defect_usd).toBeCloseTo(
+      scCaught.economics.total_cost_to_correct_delivery_usd / scCaught.economics.verified_defects_caught,
+      8,
+    );
+    expect(scCaught.economics.api_cost_per_confirmed_defect_usd).toBeCloseTo(
+      scCaught.economics.api_cost_usd / scCaught.economics.verified_defects_caught,
+      8,
+    );
   });
 });

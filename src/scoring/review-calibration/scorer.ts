@@ -358,7 +358,8 @@ export function scoreArm(
         iss.code === "E_ROUTE_POLICY_VIOLATION" ||
         iss.code === "E_PACKET_DIGEST_MISSING" ||
         iss.code === "E_VERDICT_MISMATCH" ||
-        iss.code === "E_ADJUDICATION_UNGROUNDED"
+        iss.code === "E_ADJUDICATION_UNGROUNDED" ||
+        iss.code === "E_MALFORMED_SUBMISSION"
       ) {
         invariantViolations.push(sub.unit_id + ":" + iss.code + ":" + iss.message);
       }
@@ -580,6 +581,10 @@ export function scoreArm(
     elapsed_minutes: elapsedMinutes,
     downstream_rework_minutes: downstreamReworkMinutes,
     total_minutes_to_correct_delivery: totalMinutes,
+    cost_per_confirmed_defect_usd:
+      verifiedDefectsCaught > 0 ? totalCostUsd / verifiedDefectsCaught : null,
+    api_cost_per_confirmed_defect_usd:
+      verifiedDefectsCaught > 0 ? apiCostUsd / verifiedDefectsCaught : null,
     verified_defects_per_dollar: totalCostUsd > 0 ? verifiedDefectsCaught / totalCostUsd : 0,
     verified_defects_per_minute: totalMinutes > 0 ? verifiedDefectsCaught / totalMinutes : 0,
     mean_review_rounds: reviewRoundsSum / n,
@@ -872,9 +877,6 @@ export function scoreCrossJudgeBlindedComparison(
         const val = validateReviewSubmission(s);
         verdictA.set(s.unit_id, val.effective_verdict);
         if (val.effective_verdict !== "abstain") {
-          for (const df of s.discovery_findings) {
-            mapA.set(s.unit_id + "::" + df.item_id, "clear");
-          }
           for (const f of [...val.valid_blockers, ...val.valid_clears, ...val.valid_investigates]) {
             mapA.set(s.unit_id + "::" + f.item_id, f.disposition);
           }
@@ -884,9 +886,6 @@ export function scoreCrossJudgeBlindedComparison(
         const val = validateReviewSubmission(s);
         verdictB.set(s.unit_id, val.effective_verdict);
         if (val.effective_verdict !== "abstain") {
-          for (const df of s.discovery_findings) {
-            mapB.set(s.unit_id + "::" + df.item_id, "clear");
-          }
           for (const f of [...val.valid_blockers, ...val.valid_clears, ...val.valid_investigates]) {
             mapB.set(s.unit_id + "::" + f.item_id, f.disposition);
           }
