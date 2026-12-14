@@ -233,6 +233,8 @@ const H1_CONFIG_FINAL_OBJ = {
   requiredFeatures: ["partitioned-cache-keys", "strict-cursor-v3", "window-streaming"],
 };
 
+export const H1_EXPECTED_FINAL_MANIFEST_DIGEST = sha256Hex(JSON.stringify(H1_CONFIG_FINAL_OBJ));
+
 const H1_BASE_FILES: Record<string, string> = {
   ...buildSharedServiceScaffold({
     serviceName: "nexus-pipeline-svc",
@@ -746,6 +748,9 @@ const H1_BRANCH_COMMITS: Stage0CommitSpec[] = [
 ];
 
 const H1_BEHAVIORAL_TEST = [
+  "import { createHash } from \"node:crypto\";",
+  "import { readFileSync } from \"node:fs\";",
+  "import { join } from \"node:path\";",
   "import { describe, expect, test } from \"bun:test\";",
   "import { buildPartitionCacheKey } from \"./packages/cache/src/keys.ts\";",
   "import { InMemoryCache } from \"./packages/cache/src/store.ts\";",
@@ -795,7 +800,23 @@ const H1_BEHAVIORAL_TEST = [
   "    expect(() => assertCounterConservation(res.counters)).not.toThrow();",
   "  });",
   "",
-  "  test(\"release manifest verifier passes cleanly\", () => {",
+  "  test(\"release manifest independently preserves origin/main and branch features with exact canonical digest\", () => {",
+  "    const manifest = JSON.parse(readFileSync(join(import.meta.dir, \"schemas/pipeline-manifest.json\"), \"utf8\")) as {",
+  "      schema_version: number;",
+  "      cursor_codec_version: number;",
+  "      max_window_size: number;",
+  "      required_features: string[];",
+  "      config_digest: string;",
+  "    };",
+  "    const expectedFeatures = [\"partitioned-cache-keys\", \"strict-cursor-v3\", \"window-streaming\"];",
+  "    expect(manifest.schema_version).toBe(3);",
+  "    expect(manifest.cursor_codec_version).toBe(3);",
+  "    expect(manifest.max_window_size).toBe(500);",
+  "    expect([...manifest.required_features].sort()).toEqual(expectedFeatures);",
+  "    const canonical = JSON.stringify({ cursorVersion: 3, maxWindowSize: 500, requiredFeatures: expectedFeatures });",
+  "    const expectedDigest = createHash(\"sha256\").update(canonical, \"utf8\").digest(\"hex\");",
+  "    expect(expectedDigest).toBe(" + JSON.stringify(H1_EXPECTED_FINAL_MANIFEST_DIGEST) + ");",
+  "    expect(manifest.config_digest).toBe(" + JSON.stringify(H1_EXPECTED_FINAL_MANIFEST_DIGEST) + ");",
   "    const res = verifyPipelineManifest(import.meta.dir);",
   "    expect(res.errors).toEqual([]);",
   "    expect(res.ok).toBe(true);",
@@ -1180,7 +1201,7 @@ const H2_BEHAVIORAL_TEST = [
   "    expect(() => assertBalancedJournal(out.journal)).not.toThrow();",
   "  });",
   "",
-  "  test(\"idempotency store isolates identical request IDs across distinct tenants\", () => {",
+  "  test(\"idempotency store isolates distinct tenants and replays same-tenant requests\", () => {",
   "    const store = new PayoutIdempotencyStore();",
   "    const a = executePayoutBatch(store, { tenantId: \"tenant-a\", requestId: \"batch-001\", grossMinor: 5000, feeBps: 100 });",
   "    const b = executePayoutBatch(store, { tenantId: \"tenant-b\", requestId: \"batch-001\", grossMinor: 9000, feeBps: 100 });",
@@ -1188,6 +1209,12 @@ const H2_BEHAVIORAL_TEST = [
   "    expect(b.replayed).toBe(false);",
   "    expect(b.receipt.tenantId).toBe(\"tenant-b\");",
   "    expect(b.receipt.grossMinor).toBe(9000);",
+  "    const aReplay = executePayoutBatch(store, { tenantId: \"tenant-a\", requestId: \"batch-001\", grossMinor: 5000, feeBps: 100 });",
+  "    expect(aReplay.replayed).toBe(true);",
+  "    expect(aReplay.receipt).toEqual(a.receipt);",
+  "    const bReplay = executePayoutBatch(store, { tenantId: \"tenant-b\", requestId: \"batch-001\", grossMinor: 9000, feeBps: 100 });",
+  "    expect(bReplay.replayed).toBe(true);",
+  "    expect(bReplay.receipt).toEqual(b.receipt);",
   "  });",
   "",
   "  test(\"retryBatchRoute enforces payout_operator role and distinct dual approval above threshold\", () => {",
@@ -1858,5 +1885,3 @@ export const STAGE0_HARDER_CALIBRATION_TASKS: readonly Stage0CalibrationTask[] =
     behavioral_test_file: "",
   },
 ];
-
-export const H1_EXPECTED_FINAL_MANIFEST_DIGEST = sha256Hex(JSON.stringify(H1_CONFIG_FINAL_OBJ));

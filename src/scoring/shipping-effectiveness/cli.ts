@@ -75,21 +75,29 @@ function parseFlag(argv: readonly string[], flag: string): { present: boolean; v
   return { present: true, value: val };
 }
 
-/** Maps thrown runner errors into a structured stderr line starting with its reason code and registry-aligned exit code (12 for containment stops). */
+/** Maps thrown runner errors into a structured stderr line starting with its reason code and registry-aligned exit code. */
 export function mapCliError(err: unknown): { code: string; message: string; exitCode: number } {
   const raw = err instanceof Error ? err.message : String(err);
   const m = /^(E_[A-Z0-9_]+)\b[:\s-]*(.*)$/s.exec(raw.trim());
   const code = m?.[1] ?? "E_INTERNAL";
   const rest = m ? m[2]!.trim() : raw.trim();
   const message = rest ? code + " " + rest : code;
-  if (code === "E_ISOLATION_UNSAFE") {
-    return { code, message, exitCode: 12 };
-  }
   if (isReasonCode(code)) {
     const info = CODES[code];
     return { code, message, exitCode: info.exit ?? 2 };
   }
   return { code, message, exitCode: 2 };
+}
+
+/** Computes the CLI exit code for stage0: enforces v2_verdict on the harder suite and legacy automated_verdict on the compact suite. */
+export function stage0ExitCode(
+  gates: { automated_verdict: string; v2_verdict?: string },
+  suite: "harder" | "compact",
+): number {
+  if (suite === "harder") {
+    return gates.v2_verdict === "STAGE0_V2_AUTO_GATES_PASS_PENDING_HAND_CHECK" ? 0 : 1;
+  }
+  return gates.automated_verdict === "STAGE0_AUTO_GATES_PASS_PENDING_HAND_CHECK" ? 0 : 1;
 }
 
 function resolveSelectedTasks(
@@ -295,7 +303,8 @@ export async function main(argv: string[]): Promise<number> {
       });
       process.stdout.write(JSON.stringify(report, null, 2) + "\n");
       writeSha256Sums(resolve(outFlag.value));
-      return report.gates.automated_verdict === "STAGE0_AUTO_GATES_PASS_PENDING_HAND_CHECK" ? 0 : 1;
+      const resolvedSuite: "harder" | "compact" = suiteFlag.value === "compact" ? "compact" : "harder";
+      return stage0ExitCode(report.gates, resolvedSuite);
     } catch (err) {
       const mapped = mapCliError(err);
       process.stderr.write(mapped.message + "\n");

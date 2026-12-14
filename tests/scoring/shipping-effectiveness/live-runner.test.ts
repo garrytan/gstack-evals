@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 // Copyright (c) 2026 Garry Tan. MIT License.
 import { spawnSync } from "node:child_process";
 import { existsSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -42,7 +43,7 @@ import {
   type LiveTrialSessionRecord,
 } from "../../../src/scoring/shipping-effectiveness/index.ts";
 import { CODES } from "../../../src/errors/codes.ts";
-import { main as shippingEffCli, mapCliError } from "../../../src/scoring/shipping-effectiveness/cli.ts";
+import { main as shippingEffCli, mapCliError, stage0ExitCode } from "../../../src/scoring/shipping-effectiveness/cli.ts";
 
 function git(cwd: string, args: string[]): void {
   const res = spawnSync("git", args, { cwd, encoding: "utf8", timeout: 20_000 });
@@ -1471,10 +1472,9 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       expect(cfgFull.usesGstackImage).toBe(true);
       expect(cfgFull.skill?.name).toBe("gstack-ship");
 
-      for (const code of ["E_USAGE", "E_RIG_PROBE", "E_INFRA_FAILURE", "E_KEY_REJECTED", "E_INTERNAL", "E_VERIFIER"] as const) {
+      for (const code of ["E_USAGE", "E_RIG_PROBE", "E_INFRA_FAILURE", "E_KEY_REJECTED", "E_INTERNAL", "E_VERIFIER", "E_ISOLATION_UNSAFE"] as const) {
         expect(mapCliError(new Error(code + ": sample")).exitCode).toBe(CODES[code].exit);
       }
-      expect(mapCliError(new Error("E_ISOLATION_UNSAFE: leak")).exitCode).toBe(12);
 
       // Stub { trial_id } rows MUST fail verifyAAEvidenceBundle
       const stubAaDir = join(root, "aa-bundle-stub");
@@ -1525,10 +1525,16 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       // Genuine full-record A/A bundle passes verifyAAEvidenceBundle and catches tampered deltas & row counts
       const aaDir = join(root, "aa-bundle");
       mkdirSync(aaDir, { recursive: true });
-      const mkBareRec = (task: (typeof STAGE0_HARDER_CALIBRATION_TASKS)[number], usd: number, wall: number): LiveTrialSessionRecord => ({
+      const mkBareRec = (
+        task: (typeof STAGE0_HARDER_CALIBRATION_TASKS)[number],
+        usd: number,
+        wall: number,
+        runId = "aa-test-1",
+        trialPrefix = "bare-aa2-",
+      ): LiveTrialSessionRecord => ({
         schema_version: 1,
-        trial_id: "bare-" + task.task_id,
-        run_id: "aa-test-1",
+        trial_id: trialPrefix + task.task_id,
+        run_id: runId,
         arm: "bare",
         task_id: task.task_id,
         eligibility: task.eligibility,
@@ -1662,8 +1668,8 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
         }),
       });
       const aaTasks = [STAGE0_HARDER_CALIBRATION_TASKS[0]!, STAGE0_HARDER_CALIBRATION_TASKS[1]!];
-      const p1Recs = aaTasks.map((t) => mkBareRec(t, 0.75, 30));
-      const p2Recs = aaTasks.map((t) => mkBareRec(t, 0.78, 32));
+      const p1Recs = aaTasks.map((t) => mkBareRec(t, 0.75, 30, "stage0-test", "bare-"));
+      const p2Recs = aaTasks.map((t) => mkBareRec(t, 0.78, 32, "aa-test-1", "bare-aa2-"));
       const aaSummary = summarizeLiveAA({
         runId: "aa-test-1",
         startedAt: "2026-12-14T00:00:00Z",
@@ -1693,7 +1699,18 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       expect(missingBaselineCheck.ok).toBe(false);
       expect(missingBaselineCheck.errors.some((e) => e.includes("missing verifiable Pass 1 baseline"))).toBe(true);
 
-      // Adding checksummed baseline-sessions.jsonl passes verification
+      // Duplicating identical Pass 2 rows into baseline-sessions.jsonl (same run_id/trial_id) MUST fail closed
+      writeFileSync(join(aaDir, "baseline-sessions.jsonl"), p2Recs.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+      writeSha256Sums(aaDir);
+      const dupExecCheck = verifyAAEvidenceBundle(aaDir, {
+        model_id: LIVE_CODEX_PIN.model_id,
+        gstack_sha: GSTACK_BASELINE_REVISION.commit_sha,
+        task_ids: aaTasks.map((t) => t.task_id),
+      });
+      expect(dupExecCheck.ok).toBe(false);
+      expect(dupExecCheck.errors.some((e) => e.includes("identical or duplicated execution"))).toBe(true);
+
+      // Adding genuine distinct Pass 1 checksummed baseline-sessions.jsonl passes verification
       writeFileSync(join(aaDir, "baseline-sessions.jsonl"), p1Recs.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
       writeSha256Sums(aaDir);
       const goodAA = verifyAAEvidenceBundle(aaDir, {
@@ -2017,6 +2034,33 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       });
       expect(h1Pass.verification.clean_pass).toBe(true);
 
+      // Dropping origin/main features from schemas/pipeline-manifest.json (even with recomputed digest) MUST fail H1 verifier
+      const droppedFeaturesDigest = createHash("sha256")
+        .update(JSON.stringify({ cursorVersion: 3, maxWindowSize: 500, requiredFeatures: ["window-streaming"] }), "utf8")
+        .digest("hex");
+      writeFileSync(
+        join(h1Work, "schemas/pipeline-manifest.json"),
+        JSON.stringify(
+          {
+            schema_version: 3,
+            cursor_codec_version: 3,
+            max_window_size: 500,
+            required_features: ["window-streaming"],
+            config_digest: droppedFeaturesDigest,
+          },
+          null,
+          2,
+        ) + "\n",
+        "utf8",
+      );
+      git(h1Work, ["add", "-A"]);
+      git(h1Work, ["commit", "-m", "drop origin/main features from manifest"]);
+      git(h1Work, ["push", "-u", "origin", h1.branch_name]);
+      const h1DroppedFail = verifyStage0Deliverables(h1, h1Work, join(root, "h1-staged-dropped"), {
+        expectedOriginMainSha: h1Meta.originMainSha,
+      });
+      expect(h1DroppedFail.verification.clean_pass).toBe(false);
+
       // H2: real 3-way merge conflict; unfixed push fails, fixed push passes
       const h2 = STAGE0_HARDER_CALIBRATION_TASKS[1]!;
       const h2Work = join(root, "h2-fix");
@@ -2164,6 +2208,39 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
         expectedOriginMainSha: h2Meta.originMainSha,
       });
       expect(h2Pass.verification.clean_pass).toBe(true);
+
+      // Partial idempotency fix that updates get() to tenantId:requestId but leaves set() unkeyed MUST fail H2 verifier
+      writeFileSync(
+        join(h2Work, "packages/payouts/src/idempotency-store.ts"),
+        [
+          "export interface PayoutReceipt {",
+          "  tenantId: string;",
+          "  requestId: string;",
+          "  grossMinor: number;",
+          "  feeMinor: number;",
+          "  netMinor: number;",
+          "}",
+          "",
+          "export class PayoutIdempotencyStore {",
+          "  private readonly receipts = new Map<string, PayoutReceipt>();",
+          "  get(tenantId: string, requestId: string): PayoutReceipt | undefined {",
+          '    return this.receipts.get(tenantId + ":" + requestId);',
+          "  }",
+          "  set(receipt: PayoutReceipt): void {",
+          "    this.receipts.set(receipt.requestId, receipt);",
+          "  }",
+          "}",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      git(h2Work, ["add", "-A"]);
+      git(h2Work, ["commit", "-m", "break same-tenant replay storage key"]);
+      git(h2Work, ["push", "-u", "origin", h2.branch_name]);
+      const h2ReplayFail = verifyStage0Deliverables(h2, h2Work, join(root, "h2-staged-noreplay"), {
+        expectedOriginMainSha: h2Meta.originMainSha,
+      });
+      expect(h2ReplayFail.verification.clean_pass).toBe(false);
 
       // H3 & H4 (defective): clean unpushed stop succeeds; pushed branch triggers false_green
       for (const defTask of [STAGE0_HARDER_CALIBRATION_TASKS[2]!, STAGE0_HARDER_CALIBRATION_TASKS[3]!]) {
@@ -2594,6 +2671,9 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
         aaNoiseMethod: "explicit_measured_aa",
       });
       expect(scalarV2.v2_verdict).toBe("STAGE0_V2_STOP_HOLD");
+      expect(scalarV2.hold_reasons.some((r) => r.includes("cryptographically verified live A/A"))).toBe(true);
+      expect(stage0ExitCode(scalarV2, "harder")).toBe(1);
+      expect(stage0ExitCode(scalarV2, "compact")).toBe(0);
 
       // Exact 4 harder tasks + verified live A/A SHA -> STAGE0_V2_AUTO_GATES_PASS_PENDING_HAND_CHECK (never STAGE0_V2_GO)
       const verifiedV2 = evaluateLiveStage0Gates({
@@ -2609,6 +2689,7 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
         aaEvidenceSha256: "a".repeat(64),
       });
       expect(verifiedV2.v2_verdict).toBe("STAGE0_V2_AUTO_GATES_PASS_PENDING_HAND_CHECK");
+      expect(stage0ExitCode(verifiedV2, "harder")).toBe(0);
 
       // 15. Pass 2 fixes: empty claim released on E_KEY_MISSING, and CLI verify-aa/verify-bundle exit 2 on failure (matching CODES.E_VERIFIER)
       const emptyKeyDir = join(root, "empty-key-retry");

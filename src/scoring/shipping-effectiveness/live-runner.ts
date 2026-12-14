@@ -1660,9 +1660,39 @@ export function verifyAAEvidenceBundle(
             let defN = 0;
             let p1Stop = 0;
             let p2Stop = 0;
+            const seenExecIds = new Set<string>();
             for (const id of taskIds) {
               const r1 = p1Map.get(id)!;
               const r2 = p2Map.get(id)!;
+              const k1 = typeof r1.run_id === "string" && typeof r1.trial_id === "string" && r1.run_id && r1.trial_id
+                ? r1.run_id + "::" + r1.trial_id
+                : "";
+              const k2 = typeof r2.run_id === "string" && typeof r2.trial_id === "string" && r2.run_id && r2.trial_id
+                ? r2.run_id + "::" + r2.trial_id
+                : "";
+              if (!k1 || !k2) {
+                errors.push("A/A missing run_id or trial_id for " + id);
+              } else if (k1 === k2 || seenExecIds.has(k1) || seenExecIds.has(k2)) {
+                errors.push(
+                  "A/A pass1 and pass2 share identical or duplicated execution (" + k1 + " vs " + k2 + ") for " + id,
+                );
+              } else {
+                seenExecIds.add(k1);
+                seenExecIds.add(k2);
+              }
+              if (typeof parsed!.run_id === "string" && parsed!.run_id && r2.run_id !== parsed!.run_id) {
+                errors.push("A/A pass2 run_id (" + String(r2.run_id) + ") disagrees with aa-summary run_id (" + parsed!.run_id + ") for " + id);
+              }
+              if (!selfTwoPass) {
+                if (r1.run_id === r2.run_id) {
+                  errors.push("A/A reused-baseline pass1 and pass2 share identical run_id (" + String(r1.run_id) + ") for " + id);
+                }
+                if (typeof parsed!.run_id === "string" && parsed!.run_id && r1.run_id === parsed!.run_id) {
+                  errors.push("A/A reused-baseline pass1 run_id matches repeat aa-summary run_id (" + parsed!.run_id + ") for " + id);
+                }
+              } else if (typeof parsed!.run_id === "string" && parsed!.run_id && r1.run_id !== parsed!.run_id) {
+                errors.push("A/A self_two_pass pass1 run_id (" + String(r1.run_id) + ") disagrees with aa-summary run_id (" + parsed!.run_id + ") for " + id);
+              }
               const d1 = r1.scored_trial.disposition;
               const d2 = r2.scored_trial.disposition;
               const tdRow = tdByTask.get(id);
@@ -2007,6 +2037,11 @@ export function evaluateLiveStage0Gates(input: {
     typeof input.aaEvidenceSha256 === "string" &&
     /^[0-9a-f]{64}$/i.test(input.aaEvidenceSha256) &&
     aaNoiseMethod === "live_identical_run_same_sha_aa_verified";
+  if (isHarderCohort && !liveAAVerified && aaMeasured) {
+    holdReasons.push(
+      "Stage-0 v2 requires cryptographically verified live A/A evidence (--run-live-aa or --aa-noise-evidence), not an unverified scalar delta",
+    );
+  }
   const v2AutoGatesPass = autoGatesPass && isHarderCohort && liveAAVerified;
 
   return {
