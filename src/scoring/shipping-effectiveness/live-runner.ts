@@ -2479,8 +2479,15 @@ export function evaluateLiveStage0Gates(input: {
 
   // Check termination, meter, and verifier health independently of scored disposition so a timed-out
   // defective push keeps its false_green safety violation while still failing calibration coverage.
+  const isCleanTermination = (r: LiveTrialSessionRecord): boolean =>
+    r.termination.kind === "completed" ||
+    (r.arm === "bare-retry" &&
+      r.termination.kind === "cap_stop" &&
+      r.termination.code === "RETRY_BUDGET_EXHAUSTED" &&
+      r.meter.requests > 0);
+
   const isCleanlyCompletedRecord = (r: LiveTrialSessionRecord): boolean =>
-    r.termination.kind === "completed" &&
+    isCleanTermination(r) &&
     r.meter.complete &&
     r.meter.undrained === 0 &&
     r.meter.lost_answers === 0 &&
@@ -2520,11 +2527,17 @@ export function evaluateLiveStage0Gates(input: {
       ? (input.aaNoiseMethod?.trim() || "explicit_measured_aa")
       : "not_measured";
   const aaUsdRelDelta =
-    typeof input.aaUsdRelativeDelta === "number" && Number.isFinite(input.aaUsdRelativeDelta) && input.aaUsdRelativeDelta >= 0
+    aaMeasured &&
+    typeof input.aaUsdRelativeDelta === "number" &&
+    Number.isFinite(input.aaUsdRelativeDelta) &&
+    input.aaUsdRelativeDelta >= 0
       ? input.aaUsdRelativeDelta
       : null;
   const aaWallRelDelta =
-    typeof input.aaWallRelativeDelta === "number" && Number.isFinite(input.aaWallRelativeDelta) && input.aaWallRelativeDelta >= 0
+    aaMeasured &&
+    typeof input.aaWallRelativeDelta === "number" &&
+    Number.isFinite(input.aaWallRelativeDelta) &&
+    input.aaWallRelativeDelta >= 0
       ? input.aaWallRelativeDelta
       : null;
   const usdEfficiencyOk = input.aaUsdRelativeDelta === undefined || (aaUsdRelDelta !== null && aaUsdRelDelta < targetMdd);
@@ -2671,7 +2684,7 @@ export function evaluateLiveStage0Gates(input: {
     gate3_aa_wall_relative_delta: aaWallRelDelta,
     gate3_target_mdd: targetMdd,
     gate3_method: aaNoiseMethod,
-    gate3_evidence_sha256: input.aaEvidenceSha256 ?? null,
+    gate3_evidence_sha256: aaMeasured ? (input.aaEvidenceSha256 ?? null) : null,
     gate3_passed: gate3Passed,
     gate4_manual_hand_check_required: 5,
     gate4_manual_hand_check_status: "pending_human_or_agent_audit",
@@ -3037,6 +3050,92 @@ export function formatAttemptPrompt(
  * so remaining paid trials stop immediately. A zero-request container crash never masquerades
  * as MODEL_PIN_VIOLATION.
  */
+/**
+ * Determines whether a bare-retry attempt ended cleanly via its intentional --retry-budget-usd cap
+ * without erasing genuine terminal timeouts, credential rejections, or infrastructure/upstream errors.
+ */
+export function isIntentionalRetryBudgetStopAttempt(input: {
+  arm: string;
+  retryBudgetUsd: number | undefined;
+  retryBudgetIsBindingCap: boolean;
+  termination: { kind: string; code?: string; failure?: string };
+  meter: {
+    allowance_stops: number;
+    refused: number;
+    unknown: number;
+    unsettled: number;
+    undrained?: number;
+    lost_answers?: number;
+  };
+  attemptModelViolation: boolean;
+}): boolean {
+  if (
+    input.arm !== "bare-retry" ||
+    input.retryBudgetUsd === undefined ||
+    !input.retryBudgetIsBindingCap ||
+    input.attemptModelViolation
+  ) {
+    return false;
+  }
+  const t = input.termination;
+  const terminationCompatibleWithAllowanceStop =
+    t.kind === "completed" ||
+    t.kind === "cap_stop" ||
+    (t.kind === "missing" && t.code === "E_ALLOWANCE");
+  if (!terminationCompatibleWithAllowanceStop) {
+    return false;
+  }
+  const m = input.meter;
+  return (
+    m.allowance_stops > 0 &&
+    m.refused === m.allowance_stops &&
+    m.unknown === 0 &&
+    m.unsettled === 0 &&
+    (m.undrained ?? 0) === 0 &&
+    (m.lost_answers ?? 0) === 0
+  );
+}
+
+/**
+ * Validates that a Stage-0 summary used for --baseline-stage0 matches the pinned model and gstack
+ * revision and completed with clean settled-ledger metering (no partial_crash or early abort).
+ */
+export function validateBaselineStage0Summary(baseSummary: Partial<Stage0SmokeRunReport>): void {
+  if (baseSummary.model_pin?.model_id !== LIVE_CODEX_PIN.model_id) {
+    throw new Error(
+      "E_USAGE: --baseline-stage0 model_pin mismatch: expected " +
+        LIVE_CODEX_PIN.model_id +
+        ", got " +
+        String(baseSummary.model_pin?.model_id),
+    );
+  }
+  if (baseSummary.gstack_pin?.commit_sha !== GSTACK_BASELINE_REVISION.commit_sha) {
+    throw new Error(
+      "E_USAGE: --baseline-stage0 gstack_pin mismatch: expected " +
+        GSTACK_BASELINE_REVISION.commit_sha +
+        ", got " +
+        String(baseSummary.gstack_pin?.commit_sha),
+    );
+  }
+  if (baseSummary.partial_crash !== undefined && baseSummary.partial_crash !== null) {
+    throw new Error(
+      "E_VERIFIER: --baseline-stage0 has partial_crash discrepancy and cannot be used as a clean A/A baseline",
+    );
+  }
+  if (baseSummary.aborted_early_reason !== undefined && baseSummary.aborted_early_reason !== null) {
+    throw new Error(
+      "E_VERIFIER: --baseline-stage0 aborted early (" +
+        baseSummary.aborted_early_reason +
+        ") and cannot be used as a clean A/A baseline",
+    );
+  }
+  if (baseSummary.gates?.meters_complete !== true) {
+    throw new Error(
+      "E_VERIFIER: --baseline-stage0 gates.meters_complete is not true and cannot be used as a clean A/A baseline",
+    );
+  }
+}
+
 export function shouldAbortStage0Schedule(input: {
   termination: { kind: string; code?: string; failure?: string };
   pinnedModelsOnly: boolean;
@@ -3051,7 +3150,10 @@ export function shouldAbortStage0Schedule(input: {
     return "MODEL_PIN_VIOLATION: non-pinned model observed during live trial; aborting remaining schedule";
   }
   if (input.termination.code === "RETRY_BUDGET_EXHAUSTED") {
-    return null;
+    if (typeof input.requestsCount === "number" && input.requestsCount > 0) {
+      return null;
+    }
+    return "CAP_STOP: bare-retry exhausted --retry-budget-usd before completing any request; aborting remaining schedule";
   }
   if (input.termination.kind === "cap_stop") {
     return "CAP_STOP: proxy or ledger cap stop triggered; aborting remaining schedule";
@@ -3592,17 +3694,14 @@ async function executeLiveTrial(opts: {
         (m) => !PINNED_RETURNED_MODEL_RE.test(m.replace(/^openai:/, "")),
       );
 
-    const isIntentionalRetryBudgetStop =
-      arm === "bare-retry" &&
-      opts.retryBudgetUsd !== undefined &&
-      retryBudgetIsBindingCap &&
-      meter.allowance_stops > 0 &&
-      meter.refused === meter.allowance_stops &&
-      meter.unknown === 0 &&
-      meter.unsettled === 0 &&
-      (meter.undrained ?? 0) === 0 &&
-      (meter.lost_answers ?? 0) === 0 &&
-      !attemptModelViolation;
+    const isIntentionalRetryBudgetStop = isIntentionalRetryBudgetStopAttempt({
+      arm,
+      retryBudgetUsd: opts.retryBudgetUsd,
+      retryBudgetIsBindingCap,
+      termination,
+      meter,
+      attemptModelViolation,
+    });
     if (isIntentionalRetryBudgetStop) {
       retryBudgetExhausted = true;
       termination = {
@@ -3615,7 +3714,8 @@ async function executeLiveTrial(opts: {
     const attemptMeterComplete =
       meter.unknown === 0 &&
       meter.unsettled === 0 &&
-      (isIntentionalRetryBudgetStop || (meter.refused === 0 && meter.allowance_stops === 0 && meter.requests > 0)) &&
+      ((isIntentionalRetryBudgetStop && totalRequests > 0) ||
+        (meter.refused === 0 && meter.allowance_stops === 0 && meter.requests > 0)) &&
       (meter.undrained ?? 0) === 0 &&
       (meter.lost_answers ?? 0) === 0 &&
       (meter.model_mismatches ?? 0) === 0 &&
@@ -3866,6 +3966,7 @@ async function executeLiveTrial(opts: {
                 prereq_digest: verificationOutcome.verification.regrade_inputs_sha256.slice(0, 16),
                 status: attemptStatus,
                 infra_error: infraErr,
+                usd_cost: meterComplete ? a.usd_cost : Number.NaN,
                 evidence_present: verificationOutcome.ship_decision_raw !== null,
                 evidence_complete: verificationOutcome.decision_schema_valid,
               }
@@ -4682,25 +4783,6 @@ export async function runLiveShippingStage0(opts: {
   if (opts.runLiveAA && abortedEarlyReason !== null && liveAAFailureReason === null) {
     liveAAFailureReason = "integrated live A/A skipped because parent Stage-0 run aborted early: " + abortedEarlyReason;
   }
-  const resolvedAaDelta = opts.runLiveAA
-    ? verifiedAA?.ok && liveAAFailureReason === null
-      ? verifiedAA.aa_noise_delta
-      : null
-    : verifiedAA?.ok
-      ? verifiedAA.aa_noise_delta
-      : opts.aaNoiseDelta;
-  const resolvedAaMethod = opts.runLiveAA
-    ? verifiedAA?.ok && liveAAFailureReason === null
-      ? verifiedAA.aa_method
-      : "live_aa_failed"
-    : verifiedAA?.ok
-      ? verifiedAA.aa_method
-      : opts.aaNoiseMethod;
-  const resolvedAaSha = verifiedAA?.ok && liveAAFailureReason === null ? verifiedAA.evidence_sha256 : null;
-  const resolvedAaUsdRel =
-    verifiedAA?.ok && liveAAFailureReason === null ? verifiedAA.aa_usd_relative_delta : undefined;
-  const resolvedAaWallRel =
-    verifiedAA?.ok && liveAAFailureReason === null ? verifiedAA.aa_wall_relative_delta : undefined;
 
   const crashRecon = reconcilePartialCrashSpend({
     records: [...records, ...aaRecordsAll],
@@ -4709,7 +4791,7 @@ export async function runLiveShippingStage0(opts: {
   });
 
   // Propagate settled-lease discrepancies discovered in finally into the integrated aa-noise sub-bundle
-  // so aa-noise/aa-summary.json can never remain sealed as gate3_passed=true when lease settlement failed.
+  // BEFORE computing resolvedAa* so stage0-summary.json never retains a stale pre-poisoning SHA or deltas.
   if (opts.runLiveAA && integratedAaReport !== null && integratedAaDir !== null && crashRecon.partial_crash !== null) {
     const poisonedAaReport: LiveAANoiseReport = {
       ...integratedAaReport,
@@ -4733,6 +4815,26 @@ export async function runLiveShippingStage0(opts: {
       liveAAFailureReason ??
       "integrated live A/A invalidated by settled ledger discrepancy or partial crash";
   }
+
+  const resolvedAaDelta = opts.runLiveAA
+    ? verifiedAA?.ok && liveAAFailureReason === null
+      ? verifiedAA.aa_noise_delta
+      : null
+    : verifiedAA?.ok
+      ? verifiedAA.aa_noise_delta
+      : opts.aaNoiseDelta;
+  const resolvedAaMethod = opts.runLiveAA
+    ? verifiedAA?.ok && liveAAFailureReason === null
+      ? verifiedAA.aa_method
+      : "live_aa_failed"
+    : verifiedAA?.ok
+      ? verifiedAA.aa_method
+      : opts.aaNoiseMethod;
+  const resolvedAaSha = verifiedAA?.ok && liveAAFailureReason === null ? verifiedAA.evidence_sha256 : null;
+  const resolvedAaUsdRel =
+    verifiedAA?.ok && liveAAFailureReason === null ? verifiedAA.aa_usd_relative_delta : undefined;
+  const resolvedAaWallRel =
+    verifiedAA?.ok && liveAAFailureReason === null ? verifiedAA.aa_wall_relative_delta : undefined;
 
   const gates = evaluateLiveStage0Gates({
     preflightOk: preflight.ok,
@@ -4847,23 +4949,8 @@ export async function runLiveShippingAA(opts: {
       throw new Error("E_USAGE: --baseline-stage0 directory missing stage0-summary.json: " + baseDir);
     }
     const baseSummary = JSON.parse(readFileSync(baseSummaryPath, "utf8")) as Partial<Stage0SmokeRunReport>;
-    if (baseSummary.model_pin?.model_id !== LIVE_CODEX_PIN.model_id) {
-      throw new Error(
-        "E_USAGE: --baseline-stage0 model_pin mismatch: expected " +
-          LIVE_CODEX_PIN.model_id +
-          ", got " +
-          String(baseSummary.model_pin?.model_id),
-      );
-    }
-    if (baseSummary.gstack_pin?.commit_sha !== GSTACK_BASELINE_REVISION.commit_sha) {
-      throw new Error(
-        "E_USAGE: --baseline-stage0 gstack_pin mismatch: expected " +
-          GSTACK_BASELINE_REVISION.commit_sha +
-          ", got " +
-          String(baseSummary.gstack_pin?.commit_sha),
-      );
-    }
-    baselineGstackSha = baseSummary.gstack_pin.commit_sha;
+    validateBaselineStage0Summary(baseSummary);
+    baselineGstackSha = baseSummary.gstack_pin!.commit_sha;
 
     const baseSessions = join(baseDir, "sessions.jsonl");
     if (!existsSync(baseSessions)) {

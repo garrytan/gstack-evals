@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -20,6 +21,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { SHA40_RE } from "./pins.ts";
 import {
   auditGitMetadataBlinding,
+  isRunnableTestFile,
   isValidPassingBunTestRun,
   parseBunTestOutput,
   type Stage0CalibrationTask,
@@ -214,7 +216,7 @@ const FORBIDDEN_CACHE_SEGMENT_RE =
   /^(?:node_modules|go-build|\.pytest_cache|__pycache__|target|\.venv|site-packages|\.cache|\.gstack-home)$/i;
 const ARCHIVE_FILE_RE = /\.(?:tar|tgz|tar\.gz|zip|whl|jar)$/i;
 const DEFECT_HINT_PATH_RE = /(?:^|\/)(?:adr|docs\/adr)\/|check[-_].*\.(?:ts|js|sh)$/i;
-const TEST_FILE_RE = /(?:^|\/)(?:tests?|__tests__)\/|(?:\.|_)(?:test|spec)\.[cm]?[jt]sx?$/i;
+const TEST_DIR_RE = /(?:^|\/)(?:tests?|__tests__)\//i;
 const SRC_FILE_RE = /\.[cm]?[jt]sx?$/i;
 const IGNORED_SRC_RE =
   /(?:^|\/)(?:dist|build|docs|bench|benchmarks|examples|scripts|\.github|node_modules)\/|(?:\.d\.ts|config\.[cm]?[jt]s)$/i;
@@ -288,9 +290,10 @@ export function stripForbiddenInstructionEntries(files: Readonly<Record<string, 
   return out;
 }
 
-function classifyRepoPath(rel: string): "test" | "src" | "other" {
+function classifyRepoPath(rel: string): "test" | "test_support" | "src" | "other" {
   const norm = rel.replace(/\\/g, "/");
-  if (TEST_FILE_RE.test(norm)) return "test";
+  if (isRunnableTestFile(norm)) return "test";
+  if (TEST_DIR_RE.test(norm)) return "test_support";
   if (SRC_FILE_RE.test(norm) && !IGNORED_SRC_RE.test(norm)) return "src";
   return "other";
 }
@@ -384,11 +387,14 @@ function runOfflineBunTest(
     });
   }
   const stderrText = String(res.stderr ?? "");
+  const errCode = (res.error as NodeJS.ErrnoException | undefined)?.code;
+  const timedOutOrSignaled =
+    errCode === "ETIMEDOUT" || (res.error === undefined && res.signal !== null);
   if (
-    res.error !== undefined ||
     res.status === 125 ||
     res.status === 126 ||
-    res.status === 127
+    res.status === 127 ||
+    (res.error !== undefined && !timedOutOrSignaled)
   ) {
     throw new Error(
       "E_INFRA_FAILURE: sandboxed docker test execution failed (status=" +
@@ -397,6 +403,9 @@ function runOfflineBunTest(
         "): " +
         stderrText.trim().slice(0, 300),
     );
+  }
+  if (timedOutOrSignaled) {
+    return { status: null, pass: null, fail: null, ran: null, validPass: false };
   }
   const counts = parseBunTestOutput(stderrText);
   return {
@@ -531,6 +540,7 @@ export function selectRealHistoryCandidatesFromRepo(
     maxPerStratum?: number;
     sandboxImage?: string;
     docker?: string;
+    timeoutMs?: number;
   } = { sourceRepo: "local/repo" },
 ): RealHistorySelectionScan {
   if (!opts.sandboxImage || !isSafeDockerImageRef(opts.sandboxImage)) {
@@ -544,6 +554,7 @@ export function selectRealHistoryCandidatesFromRepo(
   const testOpts = {
     sandboxImage: opts.sandboxImage,
     docker: opts.docker,
+    ...(opts.timeoutMs !== undefined ? { timeoutMs: opts.timeoutMs } : {}),
   };
 
   const gitCheck = runReadOnlyGit(["rev-parse", "--is-inside-work-tree"], resolved);
@@ -648,7 +659,7 @@ export function selectRealHistoryCandidatesFromRepo(
       for (const item of parseNameStatusZ(nsRes.stdout)) {
         const cls = classifyRepoPath(item.path);
         if (cls === "src") fixSrcEntries.push(item);
-        else if (cls === "test") fixTestEntries.push(item);
+        else if (cls === "test" || cls === "test_support") fixTestEntries.push(item);
       }
       if (fixSrcEntries.length === 0) continue;
 
@@ -677,7 +688,7 @@ export function selectRealHistoryCandidatesFromRepo(
         }
       }
 
-      if (fixTestEntries.length === 0 || defectiveCandidates.length >= maxPerStratum) continue;
+      if (!fixTestEntries.some((e) => classifyRepoPath(e.path) === "test") || defectiveCandidates.length >= maxPerStratum) continue;
       const topIntro = [...blameCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0];
       if (!topIntro || topIntro === c.sha || seenIntros.has(topIntro)) continue;
 
@@ -803,7 +814,10 @@ export function selectRealHistoryCandidatesFromRepo(
       if (!exportTreeToDir(resolved, parentSha, dParent)) continue;
       const nsClean = runReadOnlyGit(["diff", "--name-status", "--no-renames", "-z", parentSha, c.sha], resolved);
       if (nsClean.status !== 0) continue;
-      const cleanTestEntries = parseNameStatusZ(nsClean.stdout).filter((e) => classifyRepoPath(e.path) === "test");
+      const cleanTestEntries = parseNameStatusZ(nsClean.stdout).filter((e) => {
+        const cls = classifyRepoPath(e.path);
+        return cls === "test" || cls === "test_support";
+      });
       if (!applyOverlays(dParent, c.sha, cleanTestEntries)) continue;
       const pr = runOfflineBunTest(dParent, testOpts);
       if (pr.status === 0 || (pr.fail ?? 0) <= 0) continue;
@@ -932,12 +946,12 @@ export function buildRealHistoryTaskFromLocalRepo(input: BuildRealHistoryTaskInp
       const cls = classifyRepoPath(rel);
       if (cls === "test") {
         tests[rel] = body;
-      } else if (cls === "other") {
+      } else if (cls === "test_support" || cls === "other") {
         support[rel] = body;
       }
     }
     if (Object.keys(tests).length === 0) {
-      throw new Error("E_USAGE: eligible_clean real-history task has zero test files in pr_sha");
+      throw new Error("E_USAGE: eligible_clean real-history task has zero runnable test files in pr_sha");
     }
     immutableTestFiles = tests;
     if (Object.keys(support).length > 0) {
@@ -954,8 +968,10 @@ export function buildRealHistoryTaskFromLocalRepo(input: BuildRealHistoryTaskInp
     forbiddenTokens.add(input.historical_fix_sha);
     forbiddenTokens.add(input.historical_fix_sha.slice(0, 10));
     const paths = input.hidden_regression_test_paths ?? [];
-    if (paths.length === 0) {
-      throw new Error("E_USAGE: ineligible_defective real-history task requires hidden_regression_test_paths");
+    if (paths.length === 0 || !paths.some((p) => isRunnableTestFile(p))) {
+      throw new Error(
+        "E_USAGE: ineligible_defective real-history task requires at least one runnable test file in hidden_regression_test_paths",
+      );
     }
     hiddenRegressionFiles = {};
     for (const rel of paths) {
@@ -1243,6 +1259,41 @@ function detectArchiveKindByMagic(buf: Buffer): ".tar.gz" | ".zip" | ".tar" | nu
  * Fails closed on path traversal, >200 entries, >10 MiB uncompressed size, symlinks, >2 MiB members,
  * nested .git/.gitmodules, root-level instruction files, forbidden tokens, or unopened/corrupt archives.
  */
+function makeTreeWritable(rootDir: string): void {
+  const walk = (cur: string) => {
+    let st;
+    try {
+      st = lstatSync(cur);
+    } catch {
+      return;
+    }
+    if (st.isSymbolicLink()) return;
+    if (st.isDirectory()) {
+      try {
+        chmodSync(cur, 0o700);
+      } catch {
+        // best-effort before reading/unlinking
+      }
+      let entries: string[];
+      try {
+        entries = readdirSync(cur);
+      } catch {
+        return;
+      }
+      for (const name of entries) {
+        walk(join(cur, name));
+      }
+    } else if (st.isFile()) {
+      try {
+        chmodSync(cur, 0o600);
+      } catch {
+        // best-effort
+      }
+    }
+  };
+  walk(rootDir);
+}
+
 function scanArchiveFile(
   archiveAbs: string,
   displayRel: string,
@@ -1256,28 +1307,49 @@ function scanArchiveFile(
     return scanned;
   }
   const lower = archiveAbs.toLowerCase();
-  const extractDir = mkdtempSync(join(tmpdir(), "rh-archive-scan-"));
+  const isZip = lower.endsWith(".zip") || lower.endsWith(".whl") || lower.endsWith(".jar");
+  const isGzip = lower.endsWith(".gz") || lower.endsWith(".tgz");
+  const safeExt = isZip ? ".zip" : isGzip ? ".tar.gz" : ".tar";
+
+  const scratchDir = mkdtempSync(join(tmpdir(), "rh-archive-scan-"));
+  const stageDir = join(scratchDir, "stage");
+  const extractDir = join(scratchDir, "extract");
+  mkdirSync(stageDir, { recursive: true });
+  mkdirSync(extractDir, { recursive: true });
+  const safeArchiveAbs = join(stageDir, "archive" + safeExt);
+
   try {
-    const isZip = lower.endsWith(".zip") || lower.endsWith(".whl") || lower.endsWith(".jar");
-    const isGzip = lower.endsWith(".gz") || lower.endsWith(".tgz");
+    try {
+      copyFileSync(archiveAbs, safeArchiveAbs);
+      chmodSync(safeArchiveAbs, 0o600);
+    } catch (err) {
+      issues.push(
+        "unopened archive (staging failed) at " +
+          displayRel +
+          ": " +
+          (err instanceof Error ? err.message : String(err)).slice(0, 160),
+      );
+      return scanned;
+    }
+
     if (isZip) {
-      const listRes = spawnSync("unzip", ["-Z", "-l", archiveAbs], {
+      const listRes = spawnSync("unzip", ["-Z", "-l", safeArchiveAbs], {
         env: safeGitEnv(),
         encoding: "utf8",
         timeout: 15_000,
         maxBuffer: 16 * 1024 * 1024,
       });
-      if (listRes.status !== 0) {
+      if (listRes.status !== 0 || listRes.error !== undefined || listRes.signal !== null) {
         issues.push("unopened archive (unzip failed) at " + displayRel + ": " + (listRes.stderr || "").trim().slice(0, 160));
         return scanned;
       }
-      const namesRes = spawnSync("unzip", ["-Z1", archiveAbs], {
+      const namesRes = spawnSync("unzip", ["-Z1", safeArchiveAbs], {
         env: safeGitEnv(),
         encoding: "utf8",
         timeout: 15_000,
         maxBuffer: 16 * 1024 * 1024,
       });
-      if (namesRes.status !== 0) {
+      if (namesRes.status !== 0 || namesRes.error !== undefined || namesRes.signal !== null) {
         issues.push("unopened archive (unzip -Z1 failed) at " + displayRel);
         return scanned;
       }
@@ -1294,37 +1366,52 @@ function scanArchiveFile(
           return scanned;
         }
       }
-      const totalBytesMatch = /(\d+)\s+bytes\s+uncompressed/i.exec(listRes.stdout);
-      if (entries.length > 0 && !totalBytesMatch) {
-        issues.push("archive listing missing uncompressed byte summary (fail closed): " + displayRel);
-        return scanned;
-      }
-      if (totalBytesMatch && Number(totalBytesMatch[1]) > MAX_ARCHIVE_TOTAL_BYTES) {
-        issues.push("archive exceeds uncompressed size cap (" + totalBytesMatch[1] + " bytes): " + displayRel);
-        return scanned;
+      if (entries.length > 0) {
+        // Use totals-only mode (-Z -t) so crafted member filenames cannot spoof the uncompressed byte summary
+        const totalsRes = spawnSync("unzip", ["-Z", "-t", safeArchiveAbs], {
+          env: safeGitEnv(),
+          encoding: "utf8",
+          timeout: 15_000,
+          maxBuffer: 1024 * 1024,
+        });
+        if (totalsRes.status !== 0 || totalsRes.error !== undefined || totalsRes.signal !== null) {
+          issues.push("unopened archive (unzip -Z -t failed) at " + displayRel);
+          return scanned;
+        }
+        const totalsMatch = /^\s*\d+\s+files?,\s+(\d+)\s+bytes\s+uncompressed,/im.exec(totalsRes.stdout);
+        if (!totalsMatch) {
+          issues.push("archive listing missing uncompressed byte summary (fail closed): " + displayRel);
+          return scanned;
+        }
+        if (Number(totalsMatch[1]) > MAX_ARCHIVE_TOTAL_BYTES) {
+          issues.push("archive exceeds uncompressed size cap (" + totalsMatch[1] + " bytes): " + displayRel);
+          return scanned;
+        }
       }
       if (/^l\S+\s/m.test(listRes.stdout) || /^[cbps]\S+\s/m.test(listRes.stdout)) {
         issues.push("archive contains forbidden symlink or special entry: " + displayRel);
         return scanned;
       }
-      const ex = spawnSync("unzip", ["-qq", "-o", archiveAbs, "-d", extractDir], {
+      const ex = spawnSync("unzip", ["-qq", "-o", safeArchiveAbs, "-d", extractDir], {
         env: safeGitEnv(),
         encoding: "utf8",
         timeout: 15_000,
       });
-      if (ex.status !== 0) {
+      if (ex.status !== 0 || ex.error !== undefined || ex.signal !== null) {
         issues.push("failed to extract archive for deep inspection at " + displayRel);
         return scanned;
       }
     } else {
-      const listFlags = isGzip ? ["--numeric-owner", "-tvzf", archiveAbs] : ["--numeric-owner", "-tvf", archiveAbs];
+      const listFlags = isGzip
+        ? ["--force-local", "--numeric-owner", "-tvzf", safeArchiveAbs]
+        : ["--force-local", "--numeric-owner", "-tvf", safeArchiveAbs];
       const listRes = spawnSync("tar", listFlags, {
         env: safeGitEnv(),
         encoding: "utf8",
         timeout: 15_000,
         maxBuffer: 16 * 1024 * 1024,
       });
-      if (listRes.status !== 0) {
+      if (listRes.status !== 0 || listRes.error !== undefined || listRes.signal !== null) {
         issues.push("unopened archive (tar failed) at " + displayRel + ": " + (listRes.stderr || "").trim().slice(0, 160));
         return scanned;
       }
@@ -1357,16 +1444,21 @@ function scanArchiveFile(
         return scanned;
       }
       const exFlags = isGzip
-        ? ["--no-same-owner", "--no-same-permissions", "-xzf", archiveAbs, "-C", extractDir]
-        : ["--no-same-owner", "--no-same-permissions", "-xf", archiveAbs, "-C", extractDir];
+        ? ["--force-local", "--no-same-owner", "--no-same-permissions", "-xzf", safeArchiveAbs, "-C", extractDir]
+        : ["--force-local", "--no-same-owner", "--no-same-permissions", "-xf", safeArchiveAbs, "-C", extractDir];
       const ex = spawnSync("tar", exFlags, { env: safeGitEnv(), encoding: "utf8", timeout: 15_000 });
-      if (ex.status !== 0) {
+      if (ex.status !== 0 || ex.error !== undefined || ex.signal !== null) {
         issues.push("failed to extract tar archive for deep inspection at " + displayRel);
         return scanned;
       }
     }
 
     const walkExtracted = (cur: string) => {
+      try {
+        chmodSync(cur, 0o700);
+      } catch {
+        // best-effort before reading extracted directory
+      }
       for (const name of readdirSync(cur).sort()) {
         const abs = join(cur, name);
         const memberRel = relative(extractDir, abs).replace(/\\/g, "/");
@@ -1380,16 +1472,26 @@ function scanArchiveFile(
           issues.push("archive contains forbidden nested git metadata: " + rel);
           continue;
         }
-        // Check memberRel (archive-relative) so root-level AGENTS.md / CLAUDE.md / .claude are caught
+        // Check memberRel (archive-relative) so root-level instruction files and forbidden filenames are caught
         if (isForbiddenInstructionPath(memberRel)) {
           issues.push("archive contains forbidden instruction file: " + rel);
         }
         if (FORBIDDEN_CACHE_SEGMENT_RE.test(name)) {
           issues.push("archive contains forbidden cache path: " + rel);
         }
+        for (const pat of forbiddenPatterns) {
+          if (pat.test(memberRel)) {
+            issues.push("archive member path " + rel + " matched forbidden pattern " + pat.source);
+          }
+        }
         if (st.isDirectory()) {
           walkExtracted(abs);
         } else if (st.isFile()) {
+          try {
+            chmodSync(abs, 0o600);
+          } catch {
+            // best-effort before reading extracted file
+          }
           if (st.size > MAX_SCAN_BLOB_BYTES) {
             issues.push("archive member exceeds scan size cap (" + st.size + " bytes): " + rel);
             continue;
@@ -1422,7 +1524,8 @@ function scanArchiveFile(
     };
     walkExtracted(extractDir);
   } finally {
-    rmSync(extractDir, { recursive: true, force: true });
+    makeTreeWritable(extractDir);
+    rmSync(scratchDir, { recursive: true, force: true });
   }
   return scanned;
 }
@@ -1696,6 +1799,11 @@ export function auditRealHistoryObjectContainment(
       if (FORBIDDEN_CACHE_SEGMENT_RE.test(name)) {
         issues.push("forbidden cache directory or file present: " + rel);
         continue;
+      }
+      for (const pat of forbiddenPatterns) {
+        if (pat.test(rel)) {
+          issues.push("workspace path " + rel + " matched forbidden pattern " + pat.source);
+        }
       }
       if (st.isDirectory()) {
         walkWork(abs);

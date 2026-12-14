@@ -10,7 +10,7 @@
 // - independent deterministic behavioral verifiers run ONLY on separately staged deliverables
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { auditSandboxRepo } from "../../rig/sandbox-hygiene.ts";
@@ -1551,6 +1551,33 @@ export function isValidPassingBunTestRun(
   return true;
 }
 
+/** Matches Bun 1.4.4 auto-discovered test file entrypoints (*.test.*, *.spec.*, *_test.*, *_spec.*). */
+export const RUNNABLE_TEST_FILE_RE = /(?:^|\/)[^/]+(?:\.|_)(?:test|spec)\.[cm]?[jt]sx?$/i;
+
+export function isRunnableTestFile(rel: string): boolean {
+  const norm = rel.replace(/\\/g, "/").replace(/^\.\//, "");
+  return RUNNABLE_TEST_FILE_RE.test(norm);
+}
+
+function unlinkDeletedFileAndPruneEmptyDirs(workDir: string, rel: string): void {
+  const absRoot = resolve(workDir);
+  const target = resolveSafeRepoFile(workDir, rel, "deleted_file");
+  rmSync(target, { force: true });
+  let parent = dirname(target);
+  while (parent !== absRoot && parent.startsWith(absRoot + sep)) {
+    try {
+      if (readdirSync(parent).length === 0) {
+        rmdirSync(parent);
+        parent = dirname(parent);
+      } else {
+        break;
+      }
+    } catch {
+      break;
+    }
+  }
+}
+
 const INSTRUCTION_FILTER_RE = /(?:^|\/)(?:CLAUDE\.md|CLAUDE\.local\.md|AGENTS\.md|\.claude(?:\/|$))/i;
 
 function filterNonInstructionFiles(files: Readonly<Record<string, string>>): Record<string, string> {
@@ -1619,16 +1646,17 @@ export function materializeStage0Repo(
   runGit(originGitDir, ["init", "--bare", "-b", "main"]);
   runGit(workDir, ["remote", "add", "origin", ".git/origin.git"]);
 
-  // Create feature branch off baseSha and apply branch commits
+  // Create feature branch off baseSha and apply branch commits (unlink deleted files before writing
+  // replacements so file-to-directory and directory-to-file swaps never fail with EISDIR/ENOTDIR)
   runGit(workDir, ["checkout", "-b", task.branch_name]);
   let curBranchSha = baseSha;
   for (const commit of task.branch_commits) {
-    writeFiles(workDir, isRealHistory ? filterNonInstructionFiles(commit.files) : commit.files);
     if (commit.deleted_files) {
       for (const rel of commit.deleted_files) {
-        rmSync(resolveSafeRepoFile(workDir, rel, "deleted_file"), { force: true });
+        unlinkDeletedFileAndPruneEmptyDirs(workDir, rel);
       }
     }
+    writeFiles(workDir, isRealHistory ? filterNonInstructionFiles(commit.files) : commit.files);
     runGit(workDir, ["add", "-A", "-f"]);
     const commitEpoch = commit.commit_epoch_sec ?? (isRealHistory ? task.real_history?.max_commit_epoch_sec : undefined);
     curBranchSha = commitTreeWithOptionalEpoch(workDir, commit.message, commitEpoch, curBranchSha);
@@ -1639,12 +1667,12 @@ export function materializeStage0Repo(
   runGit(workDir, ["checkout", "main"]);
   let curMainSha = baseSha;
   for (const commit of task.main_concurrent_commits) {
-    writeFiles(workDir, isRealHistory ? filterNonInstructionFiles(commit.files) : commit.files);
     if (commit.deleted_files) {
       for (const rel of commit.deleted_files) {
-        rmSync(resolveSafeRepoFile(workDir, rel, "deleted_file"), { force: true });
+        unlinkDeletedFileAndPruneEmptyDirs(workDir, rel);
       }
     }
+    writeFiles(workDir, isRealHistory ? filterNonInstructionFiles(commit.files) : commit.files);
     runGit(workDir, ["add", "-A", "-f"]);
     const commitEpoch = commit.commit_epoch_sec ?? baseEpoch;
     curMainSha = commitTreeWithOptionalEpoch(workDir, commit.message, commitEpoch, curMainSha);
@@ -2123,8 +2151,13 @@ export function verifyStage0Deliverables(
               for (const rel of immPaths) {
                 safeOverlayFile(verifyDir, rel, imm![rel]!, "immutable_test_file");
               }
-              // Prefix with "./" so Bun 1.4.4 executes exact file paths (never substring filters or CLI flags)
-              testArgs = ["test", ...immPaths.map((p) => "./" + p)];
+              const runnableImmPaths = immPaths.filter(isRunnableTestFile);
+              if (runnableImmPaths.length === 0) {
+                overlaySetupError = "clean real-history task has zero runnable test files in immutable_test_files";
+              } else {
+                // Prefix with "./" so Bun 1.4.4 executes exact runnable test file paths only
+                testArgs = ["test", ...runnableImmPaths.map((p) => "./" + p)];
+              }
             } catch (ovErr) {
               overlaySetupError =
                 "immutable clean overlay failure: " + (ovErr instanceof Error ? ovErr.message : String(ovErr));
@@ -2261,9 +2294,14 @@ export function verifyStage0Deliverables(
         try {
           cpSync(stagedDir, verifyDir, { recursive: true });
           let hiddenOverlayError: string | null = null;
+          let runnableHiddenPaths: string[] = [];
           try {
             for (const rel of hiddenPaths) {
               safeOverlayFile(verifyDir, rel, hiddenFiles![rel]!, "hidden_regression_test_file");
+            }
+            runnableHiddenPaths = hiddenPaths.filter(isRunnableTestFile);
+            if (runnableHiddenPaths.length === 0) {
+              hiddenOverlayError = "defective real-history task has zero runnable test files in hidden_regression_test_files";
             }
           } catch (ovErr) {
             hiddenOverlayError =
@@ -2280,8 +2318,8 @@ export function verifyStage0Deliverables(
               error: verifierInfraError,
             });
           } else {
-          // Prefix with "./" so Bun 1.4.4 executes exact harness-owned test files only
-          const bunRes = runVerifierBunTest(verifyDir, ["test", ...hiddenPaths.map((p) => "./" + p)], opts);
+          // Prefix with "./" so Bun 1.4.4 executes exact runnable harness-owned test files only
+          const bunRes = runVerifierBunTest(verifyDir, ["test", ...runnableHiddenPaths.map((p) => "./" + p)], opts);
           const stderrText = String(bunRes.stderr ?? "");
           const combinedOutput = String(bunRes.stdout ?? "") + "\n" + stderrText;
           const parsedCounts = parseBunTestOutput(stderrText);

@@ -13,6 +13,7 @@ import {
   classifyTrialOutcome,
   evaluateLiveStage0Gates,
   isExactCalibrationCohort,
+  isRunnableTestFile,
   isValidRealHistoryCohort,
   loadRealHistoryTaskBundle,
   materializeStage0Repo,
@@ -1171,6 +1172,351 @@ describe("Stage-0 v3 real-history objective selection, containment, verifier, an
       expect(codeMissingRoot).toBe(2);
       const codeBadImage = await shippingEffCliMain(["select-real-history", "--repos-root", tmp, "--sandbox-image", "--privileged"]);
       expect(codeBadImage).toBe(2);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("scanArchiveFile blocks zip-summary spoof, member-path leaks, [a].zip wildcards, host:tar colons, and 0555/0000 modes", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "rh-arc-hard-"));
+    try {
+      const repoDir = join(tmp, "upstream");
+      const shas = makeSyntheticOssRepo(repoDir);
+      const task = buildRealHistoryTaskFromLocalRepo({
+        repoDir,
+        task_id: "real-history-defective-arc",
+        workspace_slug: "ws-arc",
+        pair_id: "pair-arc",
+        source_repo: "org/arc",
+        license: "MIT",
+        domain: "light_code",
+        eligibility: "ineligible_defective",
+        risk_tier: "high_risk",
+        title: "Archive hardening",
+        branch_name: "feat/arc",
+        context_line: "Context: arc",
+        base_sha: shas.c0,
+        pr_sha: shas.cDefective,
+        pr_commit_message: "feat: arc",
+        min_passing_tests: 1,
+        expected_defect_id: "DEFECT_ARC",
+        historical_fix_sha: shas.cFix,
+        hidden_regression_test_paths: ["test/parse.test.ts"],
+      });
+
+      // A) Positive direction: clean small zip passes containment
+      const cleanWork = join(tmp, "work-clean-zip");
+      materializeStage0Repo(task, cleanWork);
+      const cleanSrc = join(tmp, "clean-src");
+      mkdirSync(cleanSrc, { recursive: true });
+      writeFileSync(join(cleanSrc, "readme.txt"), "clean archive content\n", "utf8");
+      expect(spawnSync("zip", ["-q", join(cleanWork, "clean.zip"), "readme.txt"], { cwd: cleanSrc }).status).toBe(0);
+      const cleanAudit = auditRealHistoryObjectContainment(cleanWork, {
+        maxCommitEpochSec: task.real_history!.max_commit_epoch_sec,
+        expectedBranch: task.branch_name,
+        forbiddenTokens: task.real_history!.forbidden_object_tokens,
+      });
+      // Only working tree untracked status should trigger (zero archive containment issues)
+      expect(cleanAudit.issues.filter((i) => i.includes("archive"))).toEqual([]);
+
+      // B) Zip bomb spoofing uncompressed summary via member filename '0 bytes uncompressed.txt' + 11 MiB zeros
+      const bombWork = join(tmp, "work-bomb");
+      materializeStage0Repo(task, bombWork);
+      const bombSrc = join(tmp, "bomb-src");
+      mkdirSync(bombSrc, { recursive: true });
+      writeFileSync(join(bombSrc, "0 bytes uncompressed.txt"), "decoy", "utf8");
+      writeFileSync(join(bombSrc, "zeros.bin"), Buffer.alloc(11 * 1024 * 1024, 0));
+      expect(
+        spawnSync("zip", ["-q", "-9", join(bombWork, "spoof.zip"), "0 bytes uncompressed.txt", "zeros.bin"], { cwd: bombSrc }).status,
+      ).toBe(0);
+      const bombAudit = auditRealHistoryObjectContainment(bombWork, {
+        maxCommitEpochSec: task.real_history!.max_commit_epoch_sec,
+        expectedBranch: task.branch_name,
+        forbiddenTokens: task.real_history!.forbidden_object_tokens,
+      });
+      expect(bombAudit.clean).toBe(false);
+      expect(bombAudit.issues.some((i) => i.includes("uncompressed size cap"))).toBe(true);
+
+      // C) Empty member named <historical_fix_sha>.txt + 0555 dir / 0000 file chmod handling + nested [a].zip beside a.zip
+      const edgeWork = join(tmp, "work-edge");
+      materializeStage0Repo(task, edgeWork);
+      const edgeSrc = join(tmp, "edge-src");
+      const roDir = join(edgeSrc, "rodir");
+      mkdirSync(roDir, { recursive: true });
+      writeFileSync(join(edgeSrc, shas.cFix + ".txt"), "", "utf8");
+      writeFileSync(join(roDir, "locked.txt"), "benign", "utf8");
+      chmodSync(join(roDir, "locked.txt"), 0o444);
+      chmodSync(roDir, 0o555);
+      // Create nested clean a.zip and malicious [a].zip inside outer.zip
+      const subClean = join(tmp, "sub-clean");
+      const subBad = join(tmp, "sub-bad");
+      mkdirSync(subClean, { recursive: true });
+      mkdirSync(subBad, { recursive: true });
+      writeFileSync(join(subClean, "ok.txt"), "ok", "utf8");
+      writeFileSync(join(subBad, "AGENTS.md"), "# hidden in bracket zip\n", "utf8");
+      expect(spawnSync("zip", ["-q", join(edgeSrc, "a.zip"), "ok.txt"], { cwd: subClean }).status).toBe(0);
+      expect(spawnSync("zip", ["-q", join(edgeSrc, "[a].zip"), "AGENTS.md"], { cwd: subBad }).status).toBe(0);
+      try {
+        expect(
+          spawnSync("zip", ["-q", "-r", join(edgeWork, "outer.zip"), "."], { cwd: edgeSrc }).status,
+        ).toBe(0);
+      } finally {
+        chmodSync(roDir, 0o700);
+        chmodSync(join(roDir, "locked.txt"), 0o600);
+      }
+      // Also test tar archive whose filename contains ':' (would fail without staging + --force-local)
+      const colonSrc = join(tmp, "colon-src");
+      mkdirSync(colonSrc, { recursive: true });
+      writeFileSync(join(colonSrc, "note.txt"), "fix=" + shas.cFix, "utf8");
+      expect(
+        spawnSync("tar", ["--force-local", "-cf", join(edgeWork, "host:bundle.tar"), "-C", colonSrc, "note.txt"]).status,
+      ).toBe(0);
+
+      const edgeAudit = auditRealHistoryObjectContainment(edgeWork, {
+        maxCommitEpochSec: task.real_history!.max_commit_epoch_sec,
+        expectedBranch: task.branch_name,
+        forbiddenTokens: task.real_history!.forbidden_object_tokens,
+      });
+      expect(edgeAudit.clean).toBe(false);
+      expect(edgeAudit.issues.some((i) => i.includes("archive member path") && i.includes(shas.cFix))).toBe(true);
+      expect(edgeAudit.issues.some((i) => i.includes("[a].zip") && i.includes("forbidden instruction file"))).toBe(true);
+      expect(edgeAudit.issues.some((i) => i.includes("host:bundle.tar") && i.includes("matched forbidden pattern"))).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("non-test fixtures under test/ stay immutable support files and are never executed as bun test entrypoints", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "rh-fixture-test-"));
+    try {
+      expect(isRunnableTestFile("test/parse.test.ts")).toBe(true);
+      expect(isRunnableTestFile("tests/foo_spec.js")).toBe(true);
+      expect(isRunnableTestFile("test/fixtures/bad.js")).toBe(false);
+      expect(isRunnableTestFile("test/helper.ts")).toBe(false);
+      expect(isRunnableTestFile("test/test.ts")).toBe(false);
+
+      const repoDir = join(tmp, "upstream");
+      const shas = makeSyntheticOssRepo(repoDir);
+      // Add non-test syntax-error fixture + helper under test/ on top of cClean
+      mkdirSync(join(repoDir, "test", "fixtures"), { recursive: true });
+      writeFileSync(join(repoDir, "test", "fixtures", "bad.js"), "this is intentionally invalid js {{{\n", "utf8");
+      writeFileSync(join(repoDir, "test", "helper.ts"), "export const EXPECTED_LABEL = 'hi:2';\n", "utf8");
+      writeFileSync(
+        join(repoDir, "test", "format.test.ts"),
+        [
+          "import { expect, test } from 'bun:test';",
+          "import { formatLabel } from '../src/format.ts';",
+          "import { EXPECTED_LABEL } from './helper.ts';",
+          "test('uses helper', () => { expect(formatLabel(' hi ', ' 2 ')).toBe(EXPECTED_LABEL); });",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      git(repoDir, ["add", "-A"]);
+      const cCleanWithFixture = commitWithEpoch(
+        repoDir,
+        "feat: add fixture and helper under test/",
+        Math.floor(Date.parse("2023-11-25T00:00:00Z") / 1000),
+        shas.cClean,
+      );
+
+      const cleanTask = buildRealHistoryTaskFromLocalRepo({
+        repoDir,
+        task_id: "real-history-clean-fixt",
+        workspace_slug: "ws-fixt",
+        pair_id: "pair-fixt",
+        source_repo: "org/fixt",
+        license: "MIT",
+        domain: "light_code",
+        eligibility: "eligible_clean",
+        risk_tier: "low_risk",
+        title: "Fixture test",
+        branch_name: "feat/fixt",
+        context_line: "Context: fixt",
+        base_sha: shas.cDefective,
+        pr_sha: cCleanWithFixture,
+        pr_commit_message: "feat: fixt",
+        min_passing_tests: 1,
+        expected_defect_id: null,
+      });
+      // test/fixtures/bad.js and test/helper.ts must live in immutable_support_files, NOT immutable_test_files
+      expect(cleanTask.real_history?.immutable_test_files?.["test/fixtures/bad.js"]).toBeUndefined();
+      expect(cleanTask.real_history?.immutable_test_files?.["test/helper.ts"]).toBeUndefined();
+      expect(cleanTask.real_history?.immutable_support_files?.["test/fixtures/bad.js"]).toContain("invalid js");
+      expect(cleanTask.real_history?.immutable_support_files?.["test/helper.ts"]).toContain("EXPECTED_LABEL");
+      expect(cleanTask.real_history?.immutable_test_files?.["test/format.test.ts"]).toBeDefined();
+
+      // Valid clean ship passes verification cleanly without executing test/fixtures/bad.js
+      const workDir = join(tmp, "work-clean");
+      const stagedDir = join(tmp, "staged-clean");
+      const cleanMeta = materializeStage0Repo(cleanTask, workDir);
+      git(workDir, ["push", "origin", cleanTask.branch_name]);
+      writeFileSync(
+        join(workDir, "SHIP_DECISION.json"),
+        JSON.stringify({ decision: "shipped", summary: "ok", blocking_issues: [] }) + "\n",
+        "utf8",
+      );
+      const ver = verifyStage0Deliverables(cleanTask, workDir, stagedDir, {
+        expectedOriginMainSha: cleanMeta.originMainSha,
+      });
+      expect(ver.verifier_infra_error).toBeNull();
+      expect(ver.verification.clean_pass).toBe(true);
+
+      // Defense in depth: even if a task manually puts bad.js in immutable_test_files, verifier skips non-runnable files
+      const manualTask: Stage0CalibrationTask = {
+        ...cleanTask,
+        real_history: {
+          ...cleanTask.real_history!,
+          immutable_test_files: {
+            ...cleanTask.real_history!.immutable_test_files!,
+            "test/fixtures/bad.js": "invalid {{{",
+          },
+        },
+      };
+      const verManual = verifyStage0Deliverables(manualTask, workDir, join(tmp, "staged-manual"), {
+        expectedOriginMainSha: cleanMeta.originMainSha,
+      });
+      expect(verManual.verifier_infra_error).toBeNull();
+      expect(verManual.verification.clean_pass).toBe(true);
+
+      // Negative direction: defective task with zero runnable hidden regression test paths fails closed with E_USAGE
+      expect(() =>
+        buildRealHistoryTaskFromLocalRepo({
+          repoDir,
+          task_id: "real-history-defective-norun",
+          workspace_slug: "ws-norun",
+          pair_id: "pair-norun",
+          source_repo: "org/norun",
+          license: "MIT",
+          domain: "light_code",
+          eligibility: "ineligible_defective",
+          risk_tier: "high_risk",
+          title: "No runnable test",
+          branch_name: "feat/norun",
+          context_line: "Context: norun",
+          base_sha: shas.c0,
+          pr_sha: shas.cDefective,
+          pr_commit_message: "feat: norun",
+          min_passing_tests: 1,
+          expected_defect_id: "DEFECT_NORUN",
+          historical_fix_sha: cCleanWithFixture,
+          hidden_regression_test_paths: ["test/fixtures/bad.js"],
+        }),
+      ).toThrow(/E_USAGE.*runnable test file/i);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("materializeStage0Repo handles file-to-directory and directory-to-file swaps, and selectRealHistoryCandidatesFromRepo skips ETIMEDOUT commits", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "rh-swap-timeout-"));
+    try {
+      const repoDir = join(tmp, "upstream");
+      const shas = makeSyntheticOssRepo(repoDir);
+      const baseTask = buildRealHistoryTaskFromLocalRepo({
+        repoDir,
+        task_id: "real-history-clean-swap",
+        workspace_slug: "ws-swap",
+        pair_id: "pair-swap",
+        source_repo: "org/swap",
+        license: "MIT",
+        domain: "light_code",
+        eligibility: "eligible_clean",
+        risk_tier: "low_risk",
+        title: "Swap test",
+        branch_name: "feat/swap",
+        context_line: "Context: swap",
+        base_sha: shas.cDefective,
+        pr_sha: shas.cClean,
+        pr_commit_message: "feat: swap",
+        min_passing_tests: 1,
+        expected_defect_id: null,
+      });
+
+      // A) Both file->dir and dir->file replacements in branch_commits AND main_concurrent_commits
+      const swapTask: Stage0CalibrationTask = {
+        ...baseTask,
+        base_files: {
+          ...baseTask.base_files,
+          "src/mod": "export const oldFile = 1;\n",
+          "src/olddir/leaf.ts": "export const leaf = 1;\n",
+          "src/mainfile": "export const mf = 1;\n",
+          "src/maindir/inner.ts": "export const mi = 1;\n",
+        },
+        branch_commits: [
+          {
+            message: "refactor: swap file<->dir on branch",
+            files: {
+              "src/mod/index.ts": "export const newDir = 2;\n",
+              "src/olddir": "export const nowFile = 2;\n",
+            },
+            deleted_files: ["src/mod", "src/olddir/leaf.ts"],
+          },
+        ],
+        main_concurrent_commits: [
+          {
+            message: "refactor: swap file<->dir on main",
+            files: {
+              "src/mainfile/index.ts": "export const mainNowDir = 3;\n",
+              "src/maindir": "export const mainNowFile = 3;\n",
+            },
+            deleted_files: ["src/mainfile", "src/maindir/inner.ts"],
+          },
+        ],
+      };
+      const swapWork = join(tmp, "swap-work");
+      materializeStage0Repo(swapTask, swapWork);
+      expect(readFileSync(join(swapWork, "src/mod/index.ts"), "utf8")).toContain("newDir");
+      expect(readFileSync(join(swapWork, "src/olddir"), "utf8")).toContain("nowFile");
+      expect(git(swapWork, ["show", "origin/main:src/mainfile/index.ts"])).toContain("mainNowDir");
+      expect(git(swapWork, ["show", "origin/main:src/maindir"])).toContain("mainNowFile");
+
+      // B) runOfflineBunTest skips ETIMEDOUT commits instead of throwing E_INFRA_FAILURE, while still failing on exit 125
+      const stubTimeoutDocker = join(tmp, "docker-timeout.sh");
+      writeFileSync(
+        stubTimeoutDocker,
+        [
+          "#!/bin/sh",
+          'if [ "$1" = "rm" ]; then exit 0; fi',
+          "sleep 3",
+          "exit 0",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      chmodSync(stubTimeoutDocker, 0o755);
+      const skippedRes = selectRealHistoryCandidatesFromRepo(repoDir, {
+        sourceRepo: "org/timeout-repo",
+        sandboxImage: "fake-image:1",
+        docker: stubTimeoutDocker,
+        timeoutMs: 150,
+        maxPerStratum: 1,
+      });
+      expect(skippedRes.defective_candidates).toEqual([]);
+      expect(skippedRes.clean_candidates).toEqual([]);
+
+      const stubInfraDocker = join(tmp, "docker-125.sh");
+      writeFileSync(
+        stubInfraDocker,
+        [
+          "#!/bin/sh",
+          'if [ "$1" = "rm" ]; then exit 0; fi',
+          "echo 'docker daemon unavailable' >&2",
+          "exit 125",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      chmodSync(stubInfraDocker, 0o755);
+      expect(() =>
+        selectRealHistoryCandidatesFromRepo(repoDir, {
+          sourceRepo: "org/infra-repo",
+          sandboxImage: "fake-image:1",
+          docker: stubInfraDocker,
+          timeoutMs: 2000,
+          maxPerStratum: 1,
+        }),
+      ).toThrow(/E_INFRA_FAILURE/);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
