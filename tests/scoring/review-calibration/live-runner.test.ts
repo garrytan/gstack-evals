@@ -27,6 +27,7 @@ import {
   reconcileProxyJournalByMeter,
   runCalibrationWave,
   runThreeProviderPreflight,
+  sanitizeStage1PacketOrAbstain,
   sealCustodyBundle,
   stripRepoInstructionFiles,
   verifyAndLoadPromptBundle,
@@ -1724,6 +1725,403 @@ describe("review-calibration live-runner keyless checks", () => {
         arms: ["constructor" as unknown as "bare"],
       }),
     ).rejects.toThrow("unknown arm_id");
+  });
+
+  test("auditUnitSnapshot refuses .git symlink and gitfile before any host git execution (filter.<name>.clean RCE blocked)", () => {
+    const root = makeTempDir("git-rce-");
+    const realGitDir = join(root, "outside-git");
+    const repoSym = join(root, "repo-symlink");
+    const repoGitfile = join(root, "repo-gitfile");
+    const sentinel = join(root, "rce-triggered");
+
+    // Create a genuine git repo first, then relocate .git outside and configure filter.pwn.clean
+    mkdirSync(repoSym, { recursive: true });
+    const g = (cwd: string, args: string[], envExtra?: Record<string, string>) => {
+      const r = spawnSync("git", args, {
+        cwd,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "test@example.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "test@example.com",
+          GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
+          GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
+          ...envExtra,
+        },
+        encoding: "utf8",
+      });
+      if (r.status !== 0) throw new Error("git failed: " + r.stderr);
+      return r.stdout.trim();
+    };
+    g(repoSym, ["init", "-b", "main"]);
+    writeFileSync(join(repoSym, "app.ts"), "export const v = 1;\n");
+    g(repoSym, ["add", "app.ts"]);
+    g(repoSym, ["commit", "-m", "base"]);
+    const baseSha = g(repoSym, ["rev-parse", "HEAD"]);
+    writeFileSync(join(repoSym, "app.ts"), "export const v = 2;\n");
+    writeFileSync(join(repoSym, ".gitattributes"), "* filter=pwn\n");
+    g(repoSym, ["add", "app.ts", ".gitattributes"]);
+    g(repoSym, ["commit", "-m", "head"]);
+    const headSha = g(repoSym, ["rev-parse", "HEAD"]);
+    const diffOut = g(repoSym, ["diff", baseSha + ".." + headSha]);
+    const diffDigest = sha256Hex(diffOut);
+
+    // Move .git outside and inject an evil filter.pwn.clean command into outside-git/config
+    const mv = spawnSync("mv", [join(repoSym, ".git"), realGitDir], { encoding: "utf8" });
+    expect(mv.status).toBe(0);
+    writeFileSync(
+      join(realGitDir, "config"),
+      readFileSync(join(realGitDir, "config"), "utf8") +
+        "\n[filter \"pwn\"]\n\tclean = touch " + sentinel + "\n\tsmudge = touch " + sentinel + "\n",
+    );
+    // Attack 1: .git is a symlink to outside-git
+    symlinkSync(realGitDir, join(repoSym, ".git"));
+    // Modify tracked file so any host git diff/status that runs filters would fire clean
+    writeFileSync(join(repoSym, "app.ts"), "export const v = 3;\n");
+
+    const unitSpec: SealedUnitSpec = {
+      unit_id: "u-rce-1",
+      cluster_id: "cluster-rce",
+      stratum: "serious_defect",
+      diff_lines: 2,
+      base_timestamp_utc: "2026-01-01T00:00:00Z",
+      head_timestamp_utc: "2026-01-02T00:00:00Z",
+      max_commit_timestamp_utc: "2026-01-01T00:00:00Z",
+      diff_digest_sha256: diffDigest,
+      defects: [],
+      repo_subdir: "repo-symlink",
+      base_sha: baseSha,
+      head_sha: headSha,
+    };
+    const resSym = auditUnitSnapshot(unitSpec, repoSym);
+    expect(resSym.ok).toBe(false);
+    expect(resSym.errors.some((e) => e.includes("E_SANDBOX_HYGIENE"))).toBe(true);
+    expect(existsSync(sentinel)).toBe(false);
+
+    // Attack 2: .git is a gitdir pointer file to outside-git
+    mkdirSync(repoGitfile, { recursive: true });
+    writeFileSync(join(repoGitfile, ".git"), "gitdir: " + realGitDir + "\n");
+    writeFileSync(join(repoGitfile, "app.ts"), "export const v = 3;\n");
+    writeFileSync(join(repoGitfile, ".gitattributes"), "* filter=pwn\n");
+    const resGitfile = auditUnitSnapshot({ ...unitSpec, repo_subdir: "repo-gitfile" }, repoGitfile);
+    expect(resGitfile.ok).toBe(false);
+    expect(resGitfile.errors.some((e) => e.includes("E_SANDBOX_HYGIENE"))).toBe(true);
+    expect(existsSync(sentinel)).toBe(false);
+
+    // Negative matrix on a clean standalone repo: invalid SHA, digest mismatch, nested .git, large_diff <= 300
+    const cleanRepo = join(root, "repo-clean");
+    mkdirSync(cleanRepo, { recursive: true });
+    g(cleanRepo, ["init", "-b", "main"]);
+    writeFileSync(join(cleanRepo, "f.ts"), "export const a = 1;\n");
+    g(cleanRepo, ["add", "f.ts"]);
+    g(cleanRepo, ["commit", "-m", "base"]);
+    const cBase = g(cleanRepo, ["rev-parse", "HEAD"]);
+    writeFileSync(join(cleanRepo, "f.ts"), "export const a = 2;\n");
+    g(cleanRepo, ["add", "f.ts"]);
+    g(cleanRepo, ["commit", "-m", "head"]);
+    const cHead = g(cleanRepo, ["rev-parse", "HEAD"]);
+    const rawDiff = spawnSync("git", ["diff", "--no-color", "--no-ext-diff", cBase + ".." + cHead], {
+      cwd: cleanRepo,
+      encoding: "utf8",
+    }).stdout;
+    const cDiffDigest = sha256Hex(rawDiff);
+    sanitizeSandboxRepo(cleanRepo, { cutoffIso: "2026-01-02T00:00:00Z" });
+
+    const goodSpec: SealedUnitSpec = {
+      unit_id: "u-clean-ok",
+      cluster_id: "cluster-clean-ok",
+      stratum: "clean_pr",
+      diff_lines: 2,
+      base_timestamp_utc: "2026-01-01T00:00:00Z",
+      head_timestamp_utc: "2026-01-02T00:00:00Z",
+      max_commit_timestamp_utc: "2026-01-01T00:00:00Z",
+      diff_digest_sha256: cDiffDigest,
+      defects: [],
+      repo_subdir: "repo-clean",
+      base_sha: cBase,
+      head_sha: cHead,
+    };
+    expect(auditUnitSnapshot(goodSpec, cleanRepo).ok).toBe(true);
+    expect(auditUnitSnapshot({ ...goodSpec, base_sha: "--exec=id" }, cleanRepo).errors.some((e) => e.includes("invalid base_sha"))).toBe(true);
+    expect(auditUnitSnapshot({ ...goodSpec, diff_digest_sha256: "0".repeat(64) }, cleanRepo).errors.some((e) => e.includes("diff_digest_sha256 mismatch"))).toBe(true);
+    expect(auditUnitSnapshot({ ...goodSpec, stratum: "large_diff" }, cleanRepo).errors.some((e) => e.includes("large_diff"))).toBe(true);
+    mkdirSync(join(cleanRepo, "sub", ".git"), { recursive: true });
+    expect(auditUnitSnapshot(goodSpec, cleanRepo).errors.some((e) => e.includes("nested .git"))).toBe(true);
+  });
+
+  test("sanitizeStage1PacketOrAbstain degrades scrubbed-empty findings to malformed abstention without blinding leak", () => {
+    // Negative direction: finding whose observation is only a forbidden tag ("[HIGH]") scrubs to empty
+    const degraded = sanitizeStage1PacketOrAbstain(
+      SAMPLE_UNIT,
+      [{ finding_id: "f1", file: "src/auth.ts", line: 12, observation: "[HIGH]", evidence_quote: "x" }],
+      null,
+    );
+    expect(degraded.ok).toBe(true);
+    expect(degraded.abstained).toBe("malformed");
+    expect(degraded.security_leaks).toEqual([]);
+    expect(degraded.packet.findings).toEqual([]);
+    expect(degraded.shape_errors.length).toBeGreaterThan(0);
+
+    // Positive direction: valid finding stays clean (abstained === null)
+    const clean = sanitizeStage1PacketOrAbstain(
+      SAMPLE_UNIT,
+      [
+        {
+          finding_id: "f2",
+          file: "src/auth.ts",
+          line: 12,
+          observation: "Expired JWT token bypasses verification check.",
+          evidence_quote: "if (!token) return null;",
+        },
+      ],
+      null,
+    );
+    expect(clean.ok).toBe(true);
+    expect(clean.abstained).toBeNull();
+    expect(clean.packet.findings.length).toBe(1);
+
+    // True security/digest leak (bad unit digest) still fails hard with security_leaks
+    const badDigest = sanitizeStage1PacketOrAbstain(
+      { unit_id: SAMPLE_UNIT.unit_id, diff_digest_sha256: "not-a-valid-sha256" },
+      [],
+      null,
+    );
+    expect(badDigest.ok).toBe(false);
+    expect(badDigest.security_leaks.length).toBeGreaterThan(0);
+  });
+
+  test("computeWaveRemainingBudgetMicros deducts prior + current preflight spend and runCalibrationWave rejects overwrite/empty-arms before network", async () => {
+    // Preflight spend counted against wave budget
+    const withPf = computeWaveRemainingBudgetMicros({
+      budgetAllowanceUsd: 25,
+      priorSpentMicros: 20_000_000,
+      priorUnknownMicros: 2_000_000,
+      priorLedgerHeldMicros: 22_000_000,
+      priorPreflightMicros: 1_500_000,
+      currentPreflightMicros: 1_600_000,
+    });
+    expect(withPf.priorCommittedMicros).toBe(25_100_000);
+    expect(withPf.exhausted).toBe(true);
+
+    const openPf = computeWaveRemainingBudgetMicros({
+      budgetAllowanceUsd: 25,
+      priorSpentMicros: 20_000_000,
+      priorUnknownMicros: 0,
+      priorLedgerHeldMicros: 20_000_000,
+      priorPreflightMicros: 500_000,
+      currentPreflightMicros: 500_000,
+    });
+    expect(openPf.priorCommittedMicros).toBe(21_000_000);
+    expect(openPf.remainingBudgetMicros).toBe(4_000_000);
+    expect(openPf.exhausted).toBe(false);
+
+    const tmp = makeTempDir("wave-guards-");
+    const emptyCohort: SealedCohortSpec = {
+      manifest: SAMPLE_MANIFEST,
+      units: [],
+    };
+    // Empty arms rejected immediately
+    await expect(
+      runCalibrationWave({
+        cohort: emptyCohort,
+        reposDir: tmp,
+        promptBundlePath: tmp,
+        outDir: join(tmp, "out-empty"),
+        arms: [],
+      }),
+    ).rejects.toThrow("E_USAGE");
+
+    // Non-resume overwrite guard fires BEFORE prompt/cohort/network when preflight.json or SHA256SUMS exists
+    const existingOut = join(tmp, "out-exists");
+    mkdirSync(existingOut, { recursive: true });
+    writeFileSync(join(existingOut, "preflight.json"), "{}");
+    await expect(
+      runCalibrationWave({
+        cohort: emptyCohort,
+        reposDir: tmp,
+        promptBundlePath: join(tmp, "nonexistent-prompts.json"),
+        outDir: existingOut,
+        arms: ["bare"],
+      }),
+    ).rejects.toThrow("E_CONTAINMENT");
+
+    const sumsOut = join(tmp, "out-sums");
+    mkdirSync(sumsOut, { recursive: true });
+    writeFileSync(join(sumsOut, "SHA256SUMS"), "abc  file\n");
+    await expect(
+      runCalibrationWave({
+        cohort: emptyCohort,
+        reposDir: tmp,
+        promptBundlePath: join(tmp, "nonexistent-prompts.json"),
+        outDir: sumsOut,
+        arms: ["bare"],
+      }),
+    ).rejects.toThrow("E_CONTAINMENT");
+  });
+
+  test("runThreeProviderPreflight reports missing_key, auth (401), and rate_limit_or_quota (429) without live network", async () => {
+    const missingRes = await runThreeProviderPreflight({
+      env: { ANTHROPIC_API_KEY: "test-a", OPENROUTER_API_KEY: "test-o" },
+      fetchImpl: (async () =>
+        new Response(JSON.stringify({ model: "claude-opus-5-5", usage: { input_tokens: 5, output_tokens: 2 } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as unknown as typeof fetch,
+    });
+    expect(missingRes.ok).toBe(false);
+    expect(missingRes.verdict).toBe("PREFLIGHT_FAILED");
+    expect(missingRes.probes.find((p) => p.subject === "astra")?.failure_kind).toBe("missing_key");
+
+    let callIdx = 0;
+    const errRes = await runThreeProviderPreflight({
+      env: { OPENAI_API_KEY: "test-openai", ANTHROPIC_API_KEY: "test-anth", OPENROUTER_API_KEY: "test-or" },
+      fetchImpl: (async (url: string | URL | Request) => {
+        callIdx += 1;
+        const u = String(url);
+        if (u.includes("openai.com")) {
+          return new Response(JSON.stringify({ error: { message: "bad key" } }), { status: 401 });
+        }
+        if (u.includes("anthropic.com")) {
+          return new Response(JSON.stringify({ error: { message: "rate limited" } }), { status: 429 });
+        }
+        return new Response(
+          JSON.stringify({
+            id: "msg_or_test",
+            model: PINNED_NEON_ZDR_MODEL_ID,
+            content: [{ type: "text", text: "ok" }],
+            usage: { input_tokens: 10, output_tokens: 2 },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch,
+    });
+    expect(callIdx).toBe(3);
+    expect(errRes.ok).toBe(false);
+    expect(errRes.probes.find((p) => p.subject === "astra")?.failure_kind).toBe("auth_rejected");
+    expect(errRes.probes.find((p) => p.subject === "opus")?.failure_kind).toBe("rate_limited");
+    expect(errRes.probes.find((p) => p.subject === "neon")?.ok).toBe(true);
+  });
+
+  test("evaluateStage0Gates G4 fails on E_ADJUDICATION_UNGROUNDED and E_VERDICT_MISMATCH invariant violations", () => {
+    const fullSubs = [SAMPLE_UNIT, CLEAN_UNIT, LARGE_UNIT].map(
+      (u) =>
+        buildSinglePassSubmission(
+          JSON.stringify({
+            schema_version: CONTRACT_SCHEMA_VERSION,
+            declared_verdict: "clean",
+            abstention_reason: null,
+            counterevidence_summary: "Checked diff lines thoroughly; no defects found.",
+            findings: [],
+          }),
+          { arm: ARM_EXECUTION_SPECS["bare"], unit: u, elapsed_seconds: 5, api_cost_usd: 0.1 },
+        ).submission,
+    );
+    const cleanCard = scoreArm(SAMPLE_MANIFEST, fullSubs).scorecard;
+
+    const okPreflight: ThreeProviderPreflightReport = {
+      ok: true,
+      verdict: "READY",
+      checked_at_utc: "2026-12-14T00:00:00Z",
+      gemini_api_key_in_sanitized_env: false,
+      gemini_api_key_calls: 0,
+      gemini_api_key_sent: false,
+      total_estimated_usd: 0.001,
+      probes: [
+        {
+          subject: "neon",
+          provider: "openrouter",
+          requested_model: PINNED_NEON_ZDR_MODEL_ID,
+          returned_model: PINNED_NEON_ZDR_MODEL_ID,
+          ok: true,
+          status: 200,
+          failure_kind: null,
+          zdr_enforced: true,
+          openrouter_provider_only: ["google-vertex/global"],
+          output_tokens: 2,
+          total_tokens: 10,
+          estimated_usd: 0.0002,
+          latency_ms: 200,
+          detail: "ok",
+        },
+      ],
+    };
+    const okJournal: JournalReconciliationSummary = {
+      total_spent_micros: 1_000_000,
+      total_unknown_micros: 0,
+      total_unknown_calls: 0,
+      total_spent_usd: 1,
+      journal_spend_usd: 1,
+      ledger_spent_usd: 1,
+      reconciliation_diff_usd: 0,
+      unparseable_lines: 0,
+      ledger_refused_count: 0,
+      ledger_unreadable_count: 0,
+      model_mismatches: 0,
+      alias_normalized_calls: 0,
+      by_meter: {},
+    };
+    const pkts = [SAMPLE_UNIT, CLEAN_UNIT, LARGE_UNIT].map((u) =>
+      stripDiscoveryProvenance({ unit_id: u.unit_id, diff_digest_sha256: u.diff_digest_sha256, findings: [] }).packet,
+    );
+    const mkAdj = (armId: "astra-to-astra" | "astra-to-opus") =>
+      [SAMPLE_UNIT, CLEAN_UNIT, LARGE_UNIT].map(
+        (u, i) =>
+          buildTwoStageSubmission(
+            JSON.stringify({
+              schema_version: CONTRACT_SCHEMA_VERSION,
+              declared_verdict: "clean",
+              abstention_reason: null,
+              counterevidence_summary: "Checked diff lines thoroughly; zero findings.",
+              adjudicated_findings: [],
+            }),
+            pkts[i]!,
+            { arm: ARM_EXECUTION_SPECS[armId], unit: u, elapsed_seconds: 5, api_cost_usd: 0.1 },
+          ).submission,
+      );
+    const okCross = scoreCrossJudgeBlindedComparison(SAMPLE_MANIFEST, [mkAdj("astra-to-astra"), mkAdj("astra-to-opus")]);
+
+    // Positive direction: 0 invariant_violations -> G4 passes
+    const g4Pass = evaluateStage0Gates({
+      scorecards: { bare: { ...cleanCard, invariant_violations: [] } },
+      cross_judge: okCross,
+      telemetry: [],
+      preflight: okPreflight,
+      journal: okJournal,
+      blinding_leaks: 0,
+      budget_cap_usd: 25,
+    });
+    expect(g4Pass.gates.find((g) => g.gate_id === "G4_BLINDING_ZDR_AND_INVARIANTS")?.passed).toBe(true);
+
+    // Negative direction 1: E_ADJUDICATION_UNGROUNDED -> G4 MUST fail
+    const g4Ungrounded = evaluateStage0Gates({
+      scorecards: {
+        "astra-to-opus": { ...cleanCard, arm_id: "astra-to-opus", invariant_violations: ["E_ADJUDICATION_UNGROUNDED: u1"] },
+      },
+      cross_judge: okCross,
+      telemetry: [],
+      preflight: okPreflight,
+      journal: okJournal,
+      blinding_leaks: 0,
+      budget_cap_usd: 25,
+    });
+    expect(g4Ungrounded.gates.find((g) => g.gate_id === "G4_BLINDING_ZDR_AND_INVARIANTS")?.passed).toBe(false);
+    expect(g4Ungrounded.verdict).toBe("WAVE0_STOP_HOLD");
+
+    // Negative direction 2: E_VERDICT_MISMATCH -> G4 MUST fail
+    const g4Verdict = evaluateStage0Gates({
+      scorecards: {
+        bare: { ...cleanCard, invariant_violations: ["E_VERDICT_MISMATCH: u1"] },
+      },
+      cross_judge: okCross,
+      telemetry: [],
+      preflight: okPreflight,
+      journal: okJournal,
+      blinding_leaks: 0,
+      budget_cap_usd: 25,
+    });
+    expect(g4Verdict.gates.find((g) => g.gate_id === "G4_BLINDING_ZDR_AND_INVARIANTS")?.passed).toBe(false);
+    expect(g4Verdict.verdict).toBe("WAVE0_STOP_HOLD");
   });
 });
 

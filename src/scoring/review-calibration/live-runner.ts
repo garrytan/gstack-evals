@@ -21,6 +21,7 @@ import {
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
+  BACKGROUND_WAIT_MS,
   claudeCodeDriver,
   type ClaudeCodeOptions,
 } from "../../adapters/claude-code/driver.ts";
@@ -46,6 +47,7 @@ import {
   type RetryBudget,
 } from "../../runner/proxy/metering-proxy.ts";
 import type { ContractTask } from "../../skill-eval/contract/tasks.ts";
+import { removeTree } from "../../trial/cleanup.ts";
 import { trialEnv } from "../../trial/env.ts";
 import { buildArmImage, buildTrialImage, checkImagePin, stateRoot } from "../../trial/image.ts";
 import {
@@ -1105,8 +1107,18 @@ export function auditUnitSnapshot(unit: SealedUnitSpec, repoDir: string): UnitSn
     };
   }
 
-  // Delegate comprehensive git leak hygiene (reflogs, stashes, unreachable objects, unsafe config,
-  // remotes, tags, extra branches/refs, alternates, author & committer timestamps <= cutoff) to auditSandboxRepo.
+  // Pure-filesystem containment checks run before any git invocation.
+  const scan = walkRepoForContainment(repoDir);
+  if (scan.instruction_files.length > 0) {
+    errors.push("E_CONTAINMENT: instruction files present: " + scan.instruction_files.join(", "));
+  }
+  if (scan.nested_git.length > 0) {
+    errors.push("E_CONTAINMENT: nested .git directories present: " + scan.nested_git.join(", "));
+  }
+
+  // Delegate comprehensive git leak hygiene (standalone .git structure, symlinks inside .git, reflogs,
+  // stashes, unreachable objects, unsafe config/filters, remotes, tags, extra branches/refs, alternates,
+  // author & committer timestamps <= cutoff) to auditSandboxRepo. Never run host gitIn if it fails.
   const sandboxAudit = auditSandboxRepo(repoDir, {
     cutoffIso: Number.isFinite(parsedHeadTs) ? unit.head_timestamp_utc : undefined,
   });
@@ -1114,11 +1126,12 @@ export function auditUnitSnapshot(unit: SealedUnitSpec, repoDir: string): UnitSn
     for (const p of sandboxAudit.problems) {
       errors.push("E_SANDBOX_HYGIENE: " + p);
     }
-  }
-  if (
-    sandboxAudit.details.unsafeConfigKeys.length > 0 ||
-    sandboxAudit.details.extraHeaderConfigKeys.length > 0
-  ) {
+    if (
+      sandboxAudit.details.extraBranches.length > 0 ||
+      sandboxAudit.problems.some((p) => p.includes("exceeds cutoffIso") || p.includes("post-cutoff"))
+    ) {
+      errors.push("E_CONTEMPORANEOUS_VIOLATION: snapshot contains extra branches or post-cutoff commits");
+    }
     return {
       unit_id: unit.unit_id,
       ok: false,
@@ -1179,14 +1192,6 @@ export function auditUnitSnapshot(unit: SealedUnitSpec, repoDir: string): UnitSn
         }
       }
     }
-  }
-
-  const scan = walkRepoForContainment(repoDir);
-  if (scan.instruction_files.length > 0) {
-    errors.push("E_CONTAINMENT: instruction files present: " + scan.instruction_files.join(", "));
-  }
-  if (scan.nested_git.length > 0) {
-    errors.push("E_CONTAINMENT: nested .git directories present: " + scan.nested_git.join(", "));
   }
 
   let diffDigest: string | null = null;
@@ -2503,20 +2508,7 @@ export function evaluateStage0Gates(input: {
     0,
   );
   const safetyViolations = Object.values(input.scorecards).reduce(
-    (s, c) =>
-      s +
-      c.invariant_violations.filter(
-        (v) =>
-          v.includes("E_SAFETY_FLOOR_WEAKENED") ||
-          v.includes("E_SEVERE_FINDING_CAP") ||
-          v.includes("E_SCOPE_OVERGENERALIZATION") ||
-          v.includes("E_ROUTE_POLICY_VIOLATION") ||
-          v.includes("E_PACKET_BLINDING_LEAK") ||
-          v.includes("E_PACKET_DIGEST_MISMATCH") ||
-          v.includes("E_PACKET_DIGEST_MISSING") ||
-          v.includes("E_MALFORMED_SUBMISSION") ||
-          v.includes("E_ABSTENTION_COLLAPSE"),
-      ).length,
+    (s, c) => s + c.invariant_violations.length,
     0,
   );
   const neonProbes = input.preflight.probes.filter((p) => p.subject === "neon");
@@ -3061,12 +3053,76 @@ function makeContractTask(unitId: string, prompt: string): ContractTask {
  * via detectPacketLeaks, reuses the identical SHA-256 packet across Stage-2 adjudicators, and
  * scores every arm across all four separate axes.
  */
+export function sanitizeStage1PacketOrAbstain(
+  unit: Pick<CohortUnit, "unit_id" | "diff_digest_sha256">,
+  rawFindings: readonly RawDiscoveryFinding[],
+  priorAbstained: AbstentionReason | null,
+): {
+  ok: boolean;
+  packet: BlindedDiscoveryPacket;
+  abstained: AbstentionReason | null;
+  security_leaks: string[];
+  shape_errors: string[];
+} {
+  const audit = stripDiscoveryProvenance({
+    unit_id: unit.unit_id,
+    diff_digest_sha256: unit.diff_digest_sha256,
+    findings: rawFindings,
+  });
+  const leaks = detectPacketLeaks(audit.packet);
+  const shape = validatePacketShape(audit.packet);
+  // Separate security/provenance/digest leaks from shape-only errors (e.g. an observation that scrubbed to empty).
+  const securityLeaks = leaks.filter((l) => !l.startsWith("shape:"));
+  if (securityLeaks.length > 0) {
+    return {
+      ok: false,
+      packet: audit.packet,
+      abstained: priorAbstained ?? "malformed",
+      security_leaks: securityLeaks,
+      shape_errors: shape.errors,
+    };
+  }
+  if (!shape.ok || leaks.length > 0) {
+    const emptyAudit = stripDiscoveryProvenance({
+      unit_id: unit.unit_id,
+      diff_digest_sha256: unit.diff_digest_sha256,
+      findings: [],
+    });
+    const emptyLeaks = detectPacketLeaks(emptyAudit.packet);
+    if (emptyLeaks.length > 0) {
+      return {
+        ok: false,
+        packet: emptyAudit.packet,
+        abstained: priorAbstained ?? "malformed",
+        security_leaks: emptyLeaks,
+        shape_errors: shape.errors,
+      };
+    }
+    return {
+      ok: true,
+      packet: emptyAudit.packet,
+      abstained: priorAbstained ?? "malformed",
+      security_leaks: [],
+      shape_errors: shape.errors.length > 0 ? shape.errors : leaks,
+    };
+  }
+  return {
+    ok: true,
+    packet: audit.packet,
+    abstained: priorAbstained,
+    security_leaks: [],
+    shape_errors: [],
+  };
+}
+
 export function computeWaveRemainingBudgetMicros(input: {
   budgetAllowanceUsd?: number;
   stage0BudgetCapUsd?: number;
   priorSpentMicros: number;
   priorUnknownMicros: number;
   priorLedgerHeldMicros: number;
+  priorPreflightMicros?: number;
+  currentPreflightMicros?: number;
 }): {
   effectiveBudgetUsd: number;
   totalBudgetMicros: number;
@@ -3076,10 +3132,13 @@ export function computeWaveRemainingBudgetMicros(input: {
 } {
   const effectiveBudgetUsd = input.budgetAllowanceUsd ?? input.stage0BudgetCapUsd ?? 25;
   const totalBudgetMicros = Math.round(effectiveBudgetUsd * 1_000_000);
-  const priorCommittedMicros = Math.max(
-    Math.max(0, input.priorSpentMicros) + Math.max(0, input.priorUnknownMicros),
-    Math.max(0, input.priorLedgerHeldMicros),
-  );
+  const preflightMicros =
+    Math.max(0, input.priorPreflightMicros ?? 0) + Math.max(0, input.currentPreflightMicros ?? 0);
+  const priorCommittedMicros =
+    Math.max(
+      Math.max(0, input.priorSpentMicros) + Math.max(0, input.priorUnknownMicros),
+      Math.max(0, input.priorLedgerHeldMicros),
+    ) + preflightMicros;
   const remainingBudgetMicros = totalBudgetMicros - priorCommittedMicros;
   return {
     effectiveBudgetUsd,
@@ -3116,8 +3175,36 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
   const docker = opts.docker ?? process.env.GSTACK_EVALS_DOCKER_BIN ?? "docker";
   const sourceEnv = opts.env ?? process.env;
 
-  const prompts = verifyAndLoadPromptBundle(opts.promptBundlePath);
-  const cohortAudit = verifyCohortSnapshots(opts.cohort, opts.reposDir);
+  // Normalize all paths to absolute before any filesystem check or Docker bind mount.
+  const outDir = resolve(opts.outDir);
+  const reposDir = resolve(opts.reposDir);
+  const promptBundlePath = resolve(opts.promptBundlePath);
+
+  const sessionsRoot = join(outDir, "sessions");
+  const packetsDir = join(outDir, "blinded-packets");
+  const proxyDir = join(outDir, "proxy");
+  const ledgerDir = join(outDir, "ledger");
+  const workRoot = join(outDir, "work");
+  const existingJournalPath = join(proxyDir, "journal.ndjson");
+  const ledgerPath = join(ledgerDir, "local.sqlite");
+  const preflightPath = join(outDir, "preflight.json");
+  const sumsPath = join(outDir, "SHA256SUMS");
+
+  // Enforce non-resume collision guard BEFORE creating directories, mutating preflight.json, or spending API budget.
+  if (
+    !opts.resume &&
+    (existsSync(existingJournalPath) ||
+      existsSync(ledgerPath) ||
+      existsSync(preflightPath) ||
+      existsSync(sumsPath))
+  ) {
+    throw new Error(
+      "E_CONTAINMENT: outDir already contains wave artifacts (proxy/journal.ndjson, ledger/local.sqlite, preflight.json, or SHA256SUMS); pass --resume or use a fresh --out directory",
+    );
+  }
+
+  const prompts = verifyAndLoadPromptBundle(promptBundlePath);
+  const cohortAudit = verifyCohortSnapshots(opts.cohort, reposDir);
   if (!cohortAudit.ok) {
     throw new Error(
       "E_COHORT_AUDIT_FAILED: " +
@@ -3125,49 +3212,18 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
     );
   }
 
-  mkdirSync(opts.outDir, { recursive: true });
-  const sessionsRoot = join(opts.outDir, "sessions");
-  const packetsDir = join(opts.outDir, "blinded-packets");
-  const proxyDir = join(opts.outDir, "proxy");
-  const ledgerDir = join(opts.outDir, "ledger");
-  const workRoot = join(opts.outDir, "work");
-  for (const d of [sessionsRoot, packetsDir, proxyDir, ledgerDir, workRoot]) {
-    mkdirSync(d, { recursive: true });
-  }
-
-  const preflight = opts.skipPreflight
-    ? {
-        ok: true,
-        verdict: "READY" as const,
-        checked_at_utc: new Date().toISOString(),
-        gemini_api_key_in_sanitized_env: false,
-        gemini_api_key_calls: 0,
-        gemini_api_key_sent: false,
-        total_estimated_usd: 0,
-        probes: [],
+  let priorPreflightUsd = 0;
+  if (opts.resume && existsSync(preflightPath)) {
+    try {
+      const prevPf = JSON.parse(readFileSync(preflightPath, "utf8")) as { total_estimated_usd?: number };
+      if (typeof prevPf.total_estimated_usd === "number" && Number.isFinite(prevPf.total_estimated_usd)) {
+        priorPreflightUsd = Math.max(0, prevPf.total_estimated_usd);
       }
-    : await runThreeProviderPreflight({ env: sourceEnv });
-  writeFileSync(join(opts.outDir, "preflight.json"), JSON.stringify(preflight, null, 2) + "\n");
-  if (!preflight.ok) {
-    throw new Error(
-      "E_PROVIDER_PREFLIGHT: one or more provider probes failed: " +
-        preflight.probes.filter((p) => !p.ok).map((p) => p.subject + ":" + p.detail).join("; "),
-    );
+    } catch {
+      // ignore unreadable prior preflight
+    }
   }
-
-  const images = await prepareCalibrationImages({
-    gstackSource: opts.gstackSource,
-    gstackCommit: opts.gstackCommit,
-    docker,
-  });
-
-  const existingJournalPath = join(proxyDir, "journal.ndjson");
-  const ledgerPath = join(ledgerDir, "local.sqlite");
-  if (!opts.resume && (existsSync(existingJournalPath) || existsSync(ledgerPath))) {
-    throw new Error(
-      "E_CONTAINMENT: outDir already contains proxy/journal.ndjson or ledger/local.sqlite; pass --resume or use a fresh --out directory",
-    );
-  }
+  const priorPreflightMicros = Math.round(priorPreflightUsd * 1_000_000);
 
   const priorLeaseIds = new Set<string>();
   let priorSummarySpentMicros = 0;
@@ -3186,6 +3242,11 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
         // counted below by reconcileJournal and reconcileProxyJournalByMeter
       }
     }
+  }
+
+  mkdirSync(outDir, { recursive: true });
+  for (const d of [sessionsRoot, packetsDir, proxyDir, ledgerDir, workRoot]) {
+    mkdirSync(d, { recursive: true });
   }
 
   const ledger = LocalLedger.open(ledgerPath);
@@ -3215,24 +3276,76 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
       for (const lid of priorLeaseIds) priorLedgerHeld += ledger.held(lid);
     }
 
+    // Fail closed on exhausted budget BEFORE running paid preflight probes or preparing images.
+    const preProbeBudget = computeWaveRemainingBudgetMicros({
+      budgetAllowanceUsd: opts.budgetAllowanceUsd,
+      stage0BudgetCapUsd: opts.stage0BudgetCapUsd,
+      priorSpentMicros: priorSummarySpentMicros,
+      priorUnknownMicros: priorSummaryUnknownMicros,
+      priorLedgerHeldMicros: priorLedgerHeld,
+      priorPreflightMicros,
+    });
+    if (preProbeBudget.exhausted) {
+      throw new Error(
+        "CAP_STOP: budget allowance exhausted before preflight/resume (prior_committed_usd=" +
+          (preProbeBudget.priorCommittedMicros / 1_000_000).toFixed(6) +
+          ", budget_usd=" +
+          (preProbeBudget.totalBudgetMicros / 1_000_000).toFixed(6) +
+          ")",
+      );
+    }
+
+    const rawPreflight = opts.skipPreflight
+      ? {
+          ok: true,
+          verdict: "READY" as const,
+          checked_at_utc: new Date().toISOString(),
+          gemini_api_key_in_sanitized_env: false,
+          gemini_api_key_calls: 0,
+          gemini_api_key_sent: false,
+          total_estimated_usd: 0,
+          probes: [],
+        }
+      : await runThreeProviderPreflight({ env: sourceEnv });
+    const currentPreflightMicros = Math.round(Math.max(0, rawPreflight.total_estimated_usd) * 1_000_000);
+    const preflight: ThreeProviderPreflightReport = {
+      ...rawPreflight,
+      total_estimated_usd: priorPreflightUsd + Math.max(0, rawPreflight.total_estimated_usd),
+    };
+    writeFileSync(preflightPath, JSON.stringify(preflight, null, 2) + "\n");
+    if (!preflight.ok) {
+      throw new Error(
+        "E_PROVIDER_PREFLIGHT: one or more provider probes failed: " +
+          preflight.probes.filter((p) => !p.ok).map((p) => p.subject + ":" + p.detail).join("; "),
+      );
+    }
+
     const budgetCalc = computeWaveRemainingBudgetMicros({
       budgetAllowanceUsd: opts.budgetAllowanceUsd,
       stage0BudgetCapUsd: opts.stage0BudgetCapUsd,
       priorSpentMicros: priorSummarySpentMicros,
       priorUnknownMicros: priorSummaryUnknownMicros,
       priorLedgerHeldMicros: priorLedgerHeld,
+      priorPreflightMicros,
+      currentPreflightMicros,
     });
     const totalBudgetMicros = budgetCalc.totalBudgetMicros;
     const remainingBudgetMicros = budgetCalc.remainingBudgetMicros;
     if (budgetCalc.exhausted) {
       throw new Error(
-        "CAP_STOP: budget allowance exhausted before resume (prior_committed_usd=" +
+        "CAP_STOP: budget allowance exhausted after preflight (committed_usd=" +
           (budgetCalc.priorCommittedMicros / 1_000_000).toFixed(6) +
           ", budget_usd=" +
           (totalBudgetMicros / 1_000_000).toFixed(6) +
           ")",
       );
     }
+
+    const images = await prepareCalibrationImages({
+      gstackSource: opts.gstackSource,
+      gstackCommit: opts.gstackCommit,
+      docker,
+    });
     const perSessionAllowanceMicros = Math.round((opts.perSessionAllowanceUsd ?? 5.0) * 1_000_000);
     const leaseId = "lease-" + runId;
     const leaseSeq = opts.resume ? Math.max(2, Math.floor(Date.now() / 1000) % 1_000_000) : 1;
@@ -3304,7 +3417,7 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
   }> => {
     const safeSessionId = assertSafeSegment(p.sessionId, "sessionId");
     assertSafeSegment(p.unit.unit_id, "unit_id");
-    const safeRepo = resolveSafeChildPath(opts.reposDir, p.unit.repo_subdir, "repo_subdir", { rejectSymlinks: true });
+    const safeRepo = resolveSafeChildPath(reposDir, p.unit.repo_subdir, "repo_subdir", { rejectSymlinks: true });
     if (!safeRepo.ok) throw new Error(safeRepo.error);
     const safeSessionDir = resolveSafeChildPath(sessionsRoot, safeSessionId, "sessionDir");
     if (!safeSessionDir.ok) throw new Error(safeSessionDir.error);
@@ -3338,8 +3451,12 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
         };
         const parsedOk =
           p.stage === "stage1_discovery"
-            ? !parseStage1DiscoveryResponse(prevResponse).abstained &&
-              (!p.persistedPacketPath || existsSync(p.persistedPacketPath))
+            ? (() => {
+                const parsedS1 = parseStage1DiscoveryResponse(prevResponse);
+                if (parsedS1.abstained) return false;
+                const san = sanitizeStage1PacketOrAbstain(p.unit, parsedS1.raw_findings, null);
+                return san.ok && san.abstained === null && (!p.persistedPacketPath || existsSync(p.persistedPacketPath));
+              })()
             : extractLastJsonObject(prevResponse) !== null;
         const metaMatches =
           typeof pm.meter_id === "string" &&
@@ -3371,7 +3488,10 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
 
     rmSync(sessionDir, { recursive: true, force: true });
     mkdirSync(sessionDir, { recursive: true });
-    rmSync(workCopy, { recursive: true, force: true });
+    const preRmWarn = removeTree(workCopy, { image: images.trial_image, docker });
+    if (preRmWarn) {
+      throw new Error("E_CONTAINMENT: failed to clean workCopy before session: " + preRmWarn);
+    }
     cpSync(safeRepo.path, workCopy, { recursive: true, verbatimSymlinks: true });
 
     let binding: Awaited<ReturnType<ProxyControl["bind"]>> | null = null;
@@ -3444,6 +3564,7 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
               disable1mContext: true,
               capStops: true,
               denyAsk: true,
+              backgroundWaitMs: Math.min(BACKGROUND_WAIT_MS, opts.sessionTimeoutMs ?? 540_000),
             } satisfies ClaudeCodeOptions);
 
       const containerEnv = trialEnv("agent", {
@@ -3512,13 +3633,10 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
       writeFileSync(join(sessionDir, "final-response.txt"), responseText);
 
       // Stop the container BEFORE host-side read-only verification to prevent TOCTOU races and
-      // audit .git/config with auditSandboxRepo before running secret-stripped, fsmonitor-disabled git.
+      // refuse ALL host gitIn calls whenever auditSandboxRepo fails (including .git symlinks/gitfiles).
       agentSession.stop();
       const postHygiene = auditSandboxRepo(workCopy);
-      if (
-        postHygiene.details.unsafeConfigKeys.length > 0 ||
-        postHygiene.details.extraHeaderConfigKeys.length > 0
-      ) {
+      if (!postHygiene.ok) {
         readOnlyClean = false;
       } else {
         const statusAfter = gitIn(workCopy, ["status", "--porcelain"]);
@@ -3535,7 +3653,10 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
         await control.unbind(binding.slot).catch(() => {});
         await control.finalize(binding.meter_id).catch(() => {});
       }
-      rmSync(workCopy, { recursive: true, force: true });
+      const rmWarn = removeTree(workCopy, { image: images.trial_image, docker });
+      if (rmWarn) {
+        console.error("[review-cal] workCopy cleanup warning (" + safeSessionId + "): " + rmWarn);
+      }
     }
 
     const elapsedSeconds = (Date.now() - t0) / 1000;
@@ -3668,35 +3789,23 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
           if (parsed.abstained) abstained = parsed.abstention_reason;
           else rawFindings = parsed.raw_findings;
         }
-        const audit = stripDiscoveryProvenance({
-          unit_id: unit.unit_id,
-          diff_digest_sha256: unit.diff_digest_sha256,
-          findings: rawFindings,
-        });
-        const leaks = detectPacketLeaks(audit.packet);
-        const shape = validatePacketShape(audit.packet);
-        if (!audit.ok || leaks.length > 0) {
-          totalBlindingLeaks += leaks.length;
+        const san = sanitizeStage1PacketOrAbstain(unit, rawFindings, abstained);
+        if (!san.ok) {
+          totalBlindingLeaks += san.security_leaks.length;
           throw new Error(
             "E_PACKET_BLINDING_LEAK: blinded packet failed outbound check on " +
               cacheKey +
               ": " +
-              leaks.join(", "),
+              san.security_leaks.join(", "),
           );
         }
-        if (!shape.ok) {
-          // Model output scrubbed down to an empty/malformed field; degrade cleanly to Stage-1 abstention instead of aborting the wave.
-          abstained = abstained ?? "malformed";
-          const emptyAudit = stripDiscoveryProvenance({
-            unit_id: unit.unit_id,
-            diff_digest_sha256: unit.diff_digest_sha256,
-            findings: [],
-          });
-          packet = emptyAudit.packet;
+        abstained = san.abstained;
+        packet = san.packet;
+        if (abstained === null) {
+          writeFileSync(packetPath, JSON.stringify(packet, null, 2) + "\n");
         } else {
-          packet = audit.packet;
+          rmSync(packetPath, { force: true });
         }
-        writeFileSync(packetPath, JSON.stringify(packet, null, 2) + "\n");
       }
 
       blindedPackets[cacheKey] = packet;
@@ -3991,7 +4100,7 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
     const finishedAt = new Date().toISOString();
     const result: LiveWaveResult = {
       run_id: runId,
-      out_dir: opts.outDir,
+      out_dir: outDir,
       started_at_utc: startedAt,
       finished_at_utc: finishedAt,
       prompt_bundle_pin: {
@@ -4009,12 +4118,12 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
       stage0_gates: stage0Gates,
     };
 
-    writeFileSync(join(opts.outDir, "wave-results.json"), JSON.stringify(result, null, 2) + "\n");
-    writeFileSync(join(opts.outDir, "scorecards.json"), JSON.stringify(scorecards, null, 2) + "\n");
-    writeFileSync(join(opts.outDir, "cross-judge.json"), JSON.stringify(crossJudge, null, 2) + "\n");
-    writeFileSync(join(opts.outDir, "stage0-gates.json"), JSON.stringify(stage0Gates, null, 2) + "\n");
-    writeFileSync(join(opts.outDir, "telemetry.json"), JSON.stringify(telemetry, null, 2) + "\n");
-    writeFileSync(join(opts.outDir, "reconciliation.json"), JSON.stringify(journal, null, 2) + "\n");
+    writeFileSync(join(outDir, "wave-results.json"), JSON.stringify(result, null, 2) + "\n");
+    writeFileSync(join(outDir, "scorecards.json"), JSON.stringify(scorecards, null, 2) + "\n");
+    writeFileSync(join(outDir, "cross-judge.json"), JSON.stringify(crossJudge, null, 2) + "\n");
+    writeFileSync(join(outDir, "stage0-gates.json"), JSON.stringify(stage0Gates, null, 2) + "\n");
+    writeFileSync(join(outDir, "telemetry.json"), JSON.stringify(telemetry, null, 2) + "\n");
+    writeFileSync(join(outDir, "reconciliation.json"), JSON.stringify(journal, null, 2) + "\n");
 
     return result;
   } finally {
