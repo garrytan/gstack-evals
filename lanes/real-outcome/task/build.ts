@@ -5,7 +5,7 @@
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { git, gitRun, showFile } from "../mine/git.ts";
+import { git, GitError, gitRun, showFile } from "../mine/git.ts";
 import { INSTALL_DIRS, isProtectedPath, isTestPath } from "../mine/paths.ts";
 import {
   BASE_BRANCH,
@@ -101,10 +101,20 @@ function treeWithPatch(repo: string, start: string, patchFile: string): string {
 const diff = (repo: string, a: string, b: string): string => git(repo, ["diff", "--binary", "--full-index", "--no-renames", "--no-ext-diff", "--no-textconv", a, b]);
 
 /** Lines gold adds that appear nowhere in the starting tree, longest first: what an image scan looks for. */
-function leakNeedles(repo: string, patch: string, start: string): string[] {
+export function leakNeedles(repo: string, patch: string, start: string): string[] {
   const added = [...new Set(patch.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++")).map((l) => l.slice(1).trim()).filter((l) => l.length >= 20 && /[A-Za-z_]{3}/.test(l)))];
   if (added.length === 0) return [];
-  const present = new Set(gitRun(repo, ["grep", "-h", "-o", "-F", ...added.flatMap((l) => ["-e", l]), start]).stdout.split("\n").map((l) => l.trim()));
+  const dir = mkdtempSync(join(tmpdir(), "real-needles-"));
+  let present: Set<string>;
+  try {
+    const patterns = join(dir, "patterns.txt");
+    writeFileSync(patterns, added.join("\n") + "\n");
+    const r = gitRun(repo, ["grep", "-h", "-o", "-F", "-f", patterns, start, "--"]);
+    if (r.status !== 0 && r.status !== 1) throw new GitError("git grep exited " + r.status + ": " + r.stderr.trim().slice(0, 400), r.stderr);
+    present = new Set(r.stdout.split("\n").map((l) => l.trim()));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
   return added.filter((l) => !present.has(l)).sort((a, b) => b.length - a.length || a.localeCompare(b)).slice(0, 200);
 }
 

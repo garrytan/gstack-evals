@@ -5,15 +5,17 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main as real } from "../../lanes/real-outcome/cli.ts";
 import { HELP as TASK_HELP } from "../../lanes/real-outcome/task/cli.ts";
 import { detectLicence, installProblem, keysInEnv, PROTECT_ERE, readTask, regressionDigest, statementLeaks, TaskError, validTestId, VERIFIER_DIR } from "../../lanes/real-outcome/task/format.ts";
 import { allPass, OUT_READ_BYTES, outText, PYTEST_ENTRY, READ_OUT, requiredTests, RUN_STARTED, runInfra, type RunRecord, type TreeResult } from "../../lanes/real-outcome/task/verify.ts";
-import { buildTask, saveTask } from "../../lanes/real-outcome/task/build.ts";
+import { buildTask, leakNeedles, saveTask } from "../../lanes/real-outcome/task/build.ts";
+import { GitError } from "../../lanes/real-outcome/mine/git.ts";
 import { isProtectedPath } from "../../lanes/real-outcome/mine/paths.ts";
 import { missingName, parseGoTest, parsePytest, resultFor } from "../../lanes/real-outcome/task/record.ts";
-import { buildRepo, calcCommits, calcSpecs, clampyRepo, MIT, tempDir } from "./fixture.ts";
+import { buildRepo, calcCommits, calcSpecs, clampyRepo, GO_IMAGE, MIT, tempDir } from "./fixture.ts";
 
 let tmp: ReturnType<typeof tempDir>;
 let sha: Record<string, string>;
@@ -218,6 +220,145 @@ describe("build and the static checks", () => {
     const { task } = buildTask(g.spec, g.repo, join(tmp.dir, "out/clampy"));
     expect(task).toMatchObject({ runner: { kind: "go", module: "example.com/clampy" }, install: { lockfile: null, command: null } });
     expect(readTask(join(tmp.dir, "out/clampy")).kind).toBe("K2");
+  });
+
+  test("builds a large change whose added lines exceed ARG_MAX and preserves two-direction leak detection", () => {
+    const baseShared = "// shared_base_marker_line_present_in_starting_tree_for_large_change_check_00001_padding_extra";
+    const baseDash = "-e dash_option_line_present_in_starting_tree_for_large_change_check_00002_padding_extra_long";
+    const baseMeta = "regex_meta_base_present(alpha|beta)+[0-9].*^$\\large_change_check_00003_padding_extra_long";
+    const goldUnique = "// unique_gold_only_marker_line_absent_from_starting_tree_for_large_change_check_99999_longest_needle";
+    const goldDash = "-e dash_option_line_absent_from_starting_tree_for_large_change_check_99998_longest_needle";
+    const goldMeta = "regex_meta_gold_only(alpha|beta)+[0-9].*^$\\large_change_check_99997_longest_needle_extra";
+
+    // Over 2.4 MiB of unique added lines so passing them as argv flags overflows Linux ARG_MAX (2 MiB).
+    const filler = Array.from({ length: 30_000 }, (_, i) =>
+      "var largeSeriesEntry" + String(i).padStart(5, "0") + ' = "series_payload_value_' + String(i).padStart(5, "0") + '_padding_for_argv_limit"',
+    );
+    const baseSrc = [
+      "package big",
+      baseShared,
+      baseDash,
+      baseMeta,
+      "func Value(x int) int { return x }",
+      "",
+    ].join("\n");
+    const goldSrc = [
+      "package big",
+      baseShared,
+      baseDash,
+      baseMeta,
+      "func Value(x int) int { return x + 1 }",
+      "",
+    ].join("\n");
+    const goldAddedFile = [
+      "package big",
+      baseShared,
+      baseDash,
+      baseMeta,
+      goldUnique,
+      goldDash,
+      goldMeta,
+      ...filler,
+      "",
+    ].join("\n");
+
+    const bigRepo = join(tmp.dir, "big-repo");
+    const bigSha = buildRepo(bigRepo, [
+      {
+        name: "b1",
+        message: "Initial big package",
+        date: "2026-08-01T10:00:00Z",
+        files: {
+          LICENSE: MIT,
+          "go.mod": "module example.com/big\n\ngo 1.23\n",
+          "big/big.go": baseSrc,
+          "big/big_test.go": 'package big\n\nimport "testing"\n\nfunc TestValueBase(t *testing.T) { if Value(1) != 1 { t.Fatal("bad") } }\n',
+        },
+      },
+      {
+        name: "b2",
+        message: "Add large series table",
+        date: "2026-09-01T10:00:00Z",
+        files: {
+          "big/big.go": goldSrc,
+          "big/table.go": goldAddedFile,
+          "big/big_test.go": 'package big\n\nimport "testing"\n\nfunc TestValueNext(t *testing.T) { if Value(1) != 2 { t.Fatal("bad") } }\n',
+        },
+      },
+    ]);
+    writeFileSync(join(tmp.dir, "big.md"), "Update Value to return x + 1 and add the generated series table.\n");
+    const specPath = join(tmp.dir, "big.json");
+    writeFileSync(
+      specPath,
+      JSON.stringify({
+        id: "fx-big-k2",
+        kind: "K2",
+        trust: "fixture",
+        repo: "fixture/big",
+        licence: "MIT",
+        change: bigSha.b2,
+        statement: "big.md",
+        image: { from: GO_IMAGE, apt: [] },
+        install: { lockfile: null, command: null },
+        runner: { kind: "go" },
+        tests: { functional: ["big::TestValueNext"], regression_scope: ["big"] },
+        limits: { verifier_sec: 300 },
+      }),
+    );
+
+    const outDir = join(tmp.dir, "out/big");
+    const { task } = buildTask(specPath, bigRepo, outDir);
+    expect(readTask(outDir).id).toBe(task.id);
+
+    const needlesPath = join(outDir, "tests/leak-needles.txt");
+    const needles = readFileSync(needlesPath, "utf8").split("\n").filter(Boolean);
+    expect(needles).toHaveLength(200);
+    expect(needles).toContain(goldUnique);
+    expect(needles).toContain(goldDash);
+    expect(needles).toContain(goldMeta);
+    expect(needles).not.toContain(baseShared);
+    expect(needles).not.toContain(baseDash);
+    expect(needles).not.toContain(baseMeta);
+
+    const cleanTree = join(tmp.dir, "scan-clean");
+    mkdirSync(cleanTree, { recursive: true });
+    writeFileSync(join(cleanTree, "big.go"), baseSrc);
+    const cleanScan = spawnSync("grep", ["-rIlF", "-f", needlesPath, cleanTree], { encoding: "utf8" });
+    expect(cleanScan.status).toBe(1);
+    expect(cleanScan.stdout.trim()).toBe("");
+
+    const leakyTree = join(tmp.dir, "scan-leaky");
+    mkdirSync(leakyTree, { recursive: true });
+    writeFileSync(join(leakyTree, "big.go"), baseSrc + "\n" + goldUnique + "\n");
+    const leakyScan = spawnSync("grep", ["-rIlF", "-f", needlesPath, leakyTree], { encoding: "utf8" });
+    expect(leakyScan.status).toBe(0);
+    expect(leakyScan.stdout.trim()).toBe(join(leakyTree, "big.go"));
+  });
+
+  test("leakNeedles handles empty, CRLF, leading-dash, and metacharacter patterns and leaves no temp dirs on error", () => {
+    const tempEntries = () => readdirSync(tmpdir()).filter((n) => n.startsWith("real-needles-")).sort();
+    const before = tempEntries();
+    const startTree = spawnSync("git", ["-C", repo(), "rev-parse", sha.c3 + "^{tree}"], { encoding: "utf8" }).stdout.trim();
+
+    expect(leakNeedles(repo(), "", startTree)).toEqual([]);
+    expect(leakNeedles(repo(), "+short\n+12345678901234567890123\n+++ b/calc/fmt.py\n", startTree)).toEqual([]);
+
+    const crlfPatch = [
+      "+++ b/calc/fmt.py\r",
+      "+    return fmt_int(a // b)\r",
+      "+--option-looking-gold-line-not-in-start-tree\r",
+      "+pattern_with_(a|b)+[0-9].*^$\\gold_only_value\r",
+      "",
+    ].join("\n");
+    const out = leakNeedles(repo(), crlfPatch, startTree);
+    expect(out).toEqual([
+      "--option-looking-gold-line-not-in-start-tree",
+      "pattern_with_(a|b)+[0-9].*^$\\gold_only_value",
+    ]);
+    expect(tempEntries()).toEqual(before);
+
+    expect(() => leakNeedles(repo(), "+this_line_is_long_enough_to_trigger_git_grep\n", "0".repeat(40))).toThrow(GitError);
+    expect(tempEntries()).toEqual(before);
   });
 });
 
