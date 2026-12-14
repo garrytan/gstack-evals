@@ -17,13 +17,14 @@ import {
 const REPO_ROOT = join(import.meta.dir, "..", "..", "..");
 const SRC_DIR = join(REPO_ROOT, "src", "scoring", "shipping-effectiveness");
 const PREREG_PATH = join(REPO_ROOT, "wiki", "plans", "2026-12-13-shipping-eff-end-to-end-shipping-prereg.md");
+const AMENDMENT_PATH = join(REPO_ROOT, "wiki", "plans", "2026-12-14-shipping-eff-ablate-harder-amendment.md");
 
 describe("shipping-effectiveness public hygiene, single-model pin, offline safety, and SHA integrity", () => {
-  test("every source file and preregistration passes auditPublicTextHygiene and forbidden-pattern scans", () => {
+  test("every source file, preregistration, and amendment passes auditPublicTextHygiene and forbidden-pattern scans", () => {
     const srcFiles = readdirSync(SRC_DIR)
       .filter((f) => f.endsWith(".ts"))
       .map((f) => join(SRC_DIR, f));
-    const files = [PREREG_PATH, ...srcFiles];
+    const files = [PREREG_PATH, AMENDMENT_PATH, ...srcFiles];
 
     const forbidden = [
       /\u2014/,
@@ -58,6 +59,8 @@ describe("shipping-effectiveness public hygiene, single-model pin, offline safet
       .map((f) => join(SRC_DIR, f));
     const preregFull = readFileSync(PREREG_PATH, "utf8");
     const preregBody = preregFull.split(/^---$/m).slice(2).join("---");
+    const amendmentFull = readFileSync(AMENDMENT_PATH, "utf8");
+    const amendmentBody = amendmentFull.split(/^---$/m).slice(2).join("---");
 
     const droppedModels = [
       /gpt-6\.2-sol/i,
@@ -75,6 +78,7 @@ describe("shipping-effectiveness public hygiene, single-model pin, offline safet
     }
     for (const rx of droppedModels) {
       expect(rx.test(preregBody)).toBe(false);
+      expect(rx.test(amendmentBody)).toBe(false);
     }
   });
 

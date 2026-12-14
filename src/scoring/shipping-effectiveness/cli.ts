@@ -1,16 +1,25 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // CLI entry for end-to-end shipping effectiveness on pinned openai/gpt-6.3-astra in Codex CLI 0.170.0.
 import { resolve } from "node:path";
+import { STAGE0_HARDER_CALIBRATION_TASKS } from "./harder-tasks.ts";
 import {
   LIVE_CODEX_PIN,
   prepareCodexArms,
   runAstraPreflightProbe,
+  runLiveShippingAA,
   runLiveShippingStage0,
+  verifyAAEvidenceBundle,
   verifyStage0Bundle,
   writeSha256Sums,
 } from "./live-runner.ts";
 import { runShippingEffectivenessSelftest } from "./selftest.ts";
-import { STAGE0_CALIBRATION_TASKS } from "./stage0-tasks.ts";
+import { STAGE0_CALIBRATION_TASKS, type Stage0CalibrationTask } from "./stage0-tasks.ts";
+import type { LiveExecutionArmId } from "./types.ts";
+
+const ALL_STAGE0_TASKS: readonly Stage0CalibrationTask[] = [
+  ...STAGE0_HARDER_CALIBRATION_TASKS,
+  ...STAGE0_CALIBRATION_TASKS,
+];
 
 const HELP = [
   "Usage: gstack-evals shipping-eff <subcommand> [options]",
@@ -20,16 +29,30 @@ const HELP = [
   "  preflight [--json]                              Run 1-call live openai/gpt-6.3-astra API preflight",
   "  capture --out <dir> [--gstack-source <path>]    Build pinned trial/full images and capture codex debug prompt-input",
   "  stage0 --out <dir> [options]                    Run live Stage-0 calibration smoke (4 tasks x 2 arms)",
+  "  aa --out <dir> [options]                        Run live identical-run same-SHA A/A noise measurement on bare",
   "  verify-bundle --dir <dir> [--json]              Verify SHA256SUMS, size <= 95 MiB, zero secrets, and JSONL validity",
+  "  verify-aa --path <dir-or-summary> [--json]      Verify an off-host live A/A evidence bundle",
   "",
   "Stage-0 options:",
-  "  --out <dir>                Fresh output directory for run artifacts (required)",
-  "  --gstack-source <path>     Optional local gstack checkout for arm image build",
-  "  --tasks <id1,id2,...>      Subset of Stage-0 calibration task IDs",
-  "  --seed <int>               Interleaved arm order PRNG seed (default: 20261213)",
-  "  --timeout-sec <int>        Per-trial container timeout in seconds (>= 30, default: 720)",
-  "  --aa-noise-delta <num>     Optional measured Gate-3 A/A noise delta (omitting fails Gate 3 closed)",
-  "  --aa-noise-method <str>    Method label for measured Gate-3 A/A noise delta",
+  "  --out <dir>                  Fresh output directory for run artifacts (required)",
+  "  --suite <harder|compact>     Calibration task suite (default: harder)",
+  "  --arm <full|installed-passive|bare-retry>  Candidate arm paired against bare (default: full)",
+  "  --gstack-source <path>       Optional local gstack checkout for arm image build",
+  "  --tasks <id1,id2,...>        Explicit subset of Stage-0 calibration task IDs (either suite)",
+  "  --seed <int>                 Interleaved arm order PRNG seed (default: 20261213)",
+  "  --timeout-sec <int>          Per-trial container timeout in seconds (>= 30, default: 720)",
+  "  --aa-noise-evidence <path>   Verified A/A bundle directory or aa-summary.json for Gate 3",
+  "  --run-live-aa                Run 4 identical bare repeat trials inside <out>/aa-noise/ for live Gate 3",
+  "  --aa-noise-delta <num>       Explicit measured Gate-3 A/A noise delta (omitting fails Gate 3 closed)",
+  "  --aa-noise-method <str>      Method label for explicit Gate-3 A/A noise delta",
+  "",
+  "A/A options:",
+  "  --out <dir>                  Fresh output directory for live A/A artifacts (required)",
+  "  --baseline-stage0 <dir>      Prior Stage-0 bundle whose bare pass serves as Pass 1 (runs Pass 2 only)",
+  "  --suite <harder|compact>     Calibration task suite (default: harder)",
+  "  --tasks <id1,id2,...>        Explicit subset of Stage-0 calibration task IDs",
+  "  --gstack-source <path>       Optional local gstack checkout for arm image build",
+  "  --timeout-sec <int>          Per-trial container timeout in seconds (>= 30, default: 720)",
   "",
   "Pinned runtime: " +
     LIVE_CODEX_PIN.model_id +
@@ -48,6 +71,63 @@ function parseFlag(argv: readonly string[], flag: string): { present: boolean; v
     return { present: true, error: "E_USAGE " + flag + " requires a non-empty value" };
   }
   return { present: true, value: val };
+}
+
+/** Maps thrown runner errors into a structured stderr line starting with its reason code and a deterministic exit code. */
+export function mapCliError(err: unknown): { code: string; message: string; exitCode: number } {
+  const raw = err instanceof Error ? err.message : String(err);
+  const m = /^(E_[A-Z0-9_]+)\b[:\s-]*(.*)$/s.exec(raw.trim());
+  const code = m?.[1] ?? "E_INTERNAL";
+  const rest = m ? m[2]!.trim() : raw.trim();
+  const message = rest ? code + " " + rest : code;
+  if (
+    code === "E_USAGE" ||
+    code === "E_KEY_MISSING" ||
+    code === "E_LOOSE_GSTACK" ||
+    code === "E_STACK_SOURCE"
+  ) {
+    return { code, message, exitCode: 2 };
+  }
+  if (code === "E_ISOLATION_UNSAFE") {
+    return { code, message, exitCode: 12 };
+  }
+  if (code === "E_RIG_PROBE" || code === "E_INFRA_FAILURE" || code === "E_KEY_REJECTED") {
+    return { code, message, exitCode: 3 };
+  }
+  return { code, message, exitCode: 1 };
+}
+
+function resolveSelectedTasks(
+  suiteVal: string | undefined,
+  tasksVal: string | undefined,
+): { tasks?: readonly Stage0CalibrationTask[]; error?: string } {
+  let baseSuite: readonly Stage0CalibrationTask[] = STAGE0_HARDER_CALIBRATION_TASKS;
+  if (suiteVal !== undefined) {
+    if (suiteVal === "harder") baseSuite = STAGE0_HARDER_CALIBRATION_TASKS;
+    else if (suiteVal === "compact") baseSuite = STAGE0_CALIBRATION_TASKS;
+    else return { error: "E_USAGE unknown --suite: " + suiteVal + " (expected harder or compact)" };
+  }
+  if (!tasksVal) return { tasks: baseSuite };
+  const wanted = tasksVal
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const byId = new Map(ALL_STAGE0_TASKS.map((t) => [t.task_id, t]));
+  const unknown = wanted.filter((id) => !byId.has(id));
+  if (wanted.length === 0 || unknown.length > 0) {
+    return {
+      error: "E_USAGE unknown or empty Stage-0 --tasks: " + (unknown.length > 0 ? unknown.join(", ") : tasksVal),
+    };
+  }
+  const seen = new Set<string>();
+  const picked: Stage0CalibrationTask[] = [];
+  for (const id of wanted) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      picked.push(byId.get(id)!);
+    }
+  }
+  return { tasks: picked };
 }
 
 export async function main(argv: string[]): Promise<number> {
@@ -104,9 +184,15 @@ export async function main(argv: string[]): Promise<number> {
       process.stderr.write(sourceFlag.error + "\n");
       return 2;
     }
-    const prepared = await prepareCodexArms({ outDir: resolve(outFlag.value), gstackSource: sourceFlag.value });
-    process.stdout.write(JSON.stringify(prepared, null, 2) + "\n");
-    return 0;
+    try {
+      const prepared = await prepareCodexArms({ outDir: resolve(outFlag.value), gstackSource: sourceFlag.value });
+      process.stdout.write(JSON.stringify(prepared, null, 2) + "\n");
+      return 0;
+    } catch (err) {
+      const mapped = mapCliError(err);
+      process.stderr.write(mapped.message + "\n");
+      return mapped.exitCode;
+    }
   }
 
   if (sub === "stage0") {
@@ -119,35 +205,46 @@ export async function main(argv: string[]): Promise<number> {
       process.stderr.write((outFlag.error ?? "E_USAGE stage0 requires --out <dir>") + "\n");
       return 2;
     }
+    const suiteFlag = parseFlag(argv, "--suite");
+    const armFlag = parseFlag(argv, "--arm");
     const sourceFlag = parseFlag(argv, "--gstack-source");
     const tasksFlag = parseFlag(argv, "--tasks");
     const seedFlag = parseFlag(argv, "--seed");
     const timeoutFlag = parseFlag(argv, "--timeout-sec");
+    const aaEvidenceFlag = parseFlag(argv, "--aa-noise-evidence");
     const aaDeltaFlag = parseFlag(argv, "--aa-noise-delta");
     const aaMethodFlag = parseFlag(argv, "--aa-noise-method");
-    for (const f of [sourceFlag, tasksFlag, seedFlag, timeoutFlag, aaDeltaFlag, aaMethodFlag]) {
+    const runLiveAA = argv.includes("--run-live-aa");
+    for (const f of [
+      suiteFlag,
+      armFlag,
+      sourceFlag,
+      tasksFlag,
+      seedFlag,
+      timeoutFlag,
+      aaEvidenceFlag,
+      aaDeltaFlag,
+      aaMethodFlag,
+    ]) {
       if (f.error) {
         process.stderr.write(f.error + "\n");
         return 2;
       }
     }
 
-    let selectedTasks = STAGE0_CALIBRATION_TASKS;
-    if (tasksFlag.value) {
-      const wanted = tasksFlag.value
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const validIds = new Set(STAGE0_CALIBRATION_TASKS.map((t) => t.task_id));
-      const unknown = wanted.filter((id) => !validIds.has(id));
-      if (wanted.length === 0 || unknown.length > 0) {
-        process.stderr.write(
-          "E_USAGE unknown or empty Stage-0 --tasks: " + (unknown.length > 0 ? unknown.join(", ") : tasksFlag.value) + "\n",
-        );
+    let candidateArm: LiveExecutionArmId = "full";
+    if (armFlag.value) {
+      if (armFlag.value !== "full" && armFlag.value !== "installed-passive" && armFlag.value !== "bare-retry") {
+        process.stderr.write("E_USAGE unsupported --arm: " + armFlag.value + " (expected full, installed-passive, or bare-retry)\n");
         return 2;
       }
-      const wantedSet = new Set(wanted);
-      selectedTasks = STAGE0_CALIBRATION_TASKS.filter((t) => wantedSet.has(t.task_id));
+      candidateArm = armFlag.value;
+    }
+
+    const picked = resolveSelectedTasks(suiteFlag.value, tasksFlag.value);
+    if (picked.error || !picked.tasks) {
+      process.stderr.write((picked.error ?? "E_USAGE invalid task selection") + "\n");
+      return 2;
     }
 
     const seed = seedFlag.value !== undefined ? Number(seedFlag.value) : 20261213;
@@ -160,29 +257,78 @@ export async function main(argv: string[]): Promise<number> {
       process.stderr.write("E_USAGE --timeout-sec must be >= 30\n");
       return 2;
     }
-    const aaNoiseDelta = aaDeltaFlag.value !== undefined && aaDeltaFlag.value.trim().length > 0 ? Number(aaDeltaFlag.value) : undefined;
+    const aaNoiseDelta =
+      aaDeltaFlag.value !== undefined && aaDeltaFlag.value.trim().length > 0 ? Number(aaDeltaFlag.value) : undefined;
     if (aaNoiseDelta !== undefined && (!Number.isFinite(aaNoiseDelta) || aaNoiseDelta < 0)) {
       process.stderr.write("E_USAGE --aa-noise-delta must be a non-negative finite number\n");
       return 2;
     }
 
-    const report = await runLiveShippingStage0({
-      outDir: resolve(outFlag.value),
-      gstackSource: sourceFlag.value,
-      tasks: selectedTasks,
-      seed,
-      timeoutMs,
-      aaNoiseDelta,
-      aaNoiseMethod: aaMethodFlag.value,
-    });
-    process.stdout.write(JSON.stringify(report, null, 2) + "\n");
     try {
+      const report = await runLiveShippingStage0({
+        outDir: resolve(outFlag.value),
+        gstackSource: sourceFlag.value,
+        tasks: picked.tasks,
+        candidateArm,
+        seed,
+        timeoutMs,
+        aaNoiseDelta,
+        aaNoiseMethod: aaMethodFlag.value,
+        aaNoiseEvidencePath: aaEvidenceFlag.value,
+        runLiveAA,
+      });
+      process.stdout.write(JSON.stringify(report, null, 2) + "\n");
       writeSha256Sums(resolve(outFlag.value));
+      return report.gates.automated_verdict === "STAGE0_AUTO_GATES_PASS_PENDING_HAND_CHECK" ? 0 : 1;
     } catch (err) {
-      process.stderr.write("E_VERIFIER failed to write SHA256SUMS: " + (err instanceof Error ? err.message : String(err)) + "\n");
-      return 1;
+      const mapped = mapCliError(err);
+      process.stderr.write(mapped.message + "\n");
+      return mapped.exitCode;
     }
-    return report.gates.automated_verdict === "STAGE0_AUTO_GATES_PASS_PENDING_HAND_CHECK" ? 0 : 1;
+  }
+
+  if (sub === "aa") {
+    const outFlag = parseFlag(argv, "--out");
+    if (outFlag.error || !outFlag.value) {
+      process.stderr.write((outFlag.error ?? "E_USAGE aa requires --out <dir>") + "\n");
+      return 2;
+    }
+    const baselineFlag = parseFlag(argv, "--baseline-stage0");
+    const suiteFlag = parseFlag(argv, "--suite");
+    const tasksFlag = parseFlag(argv, "--tasks");
+    const sourceFlag = parseFlag(argv, "--gstack-source");
+    const timeoutFlag = parseFlag(argv, "--timeout-sec");
+    for (const f of [baselineFlag, suiteFlag, tasksFlag, sourceFlag, timeoutFlag]) {
+      if (f.error) {
+        process.stderr.write(f.error + "\n");
+        return 2;
+      }
+    }
+    const picked = resolveSelectedTasks(suiteFlag.value, tasksFlag.value);
+    if (picked.error || !picked.tasks) {
+      process.stderr.write((picked.error ?? "E_USAGE invalid task selection") + "\n");
+      return 2;
+    }
+    const timeoutMs = timeoutFlag.value !== undefined ? Number(timeoutFlag.value) * 1000 : undefined;
+    if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs < 30_000)) {
+      process.stderr.write("E_USAGE --timeout-sec must be >= 30\n");
+      return 2;
+    }
+    try {
+      const report = await runLiveShippingAA({
+        outDir: resolve(outFlag.value),
+        baselineStage0Dir: baselineFlag.value,
+        gstackSource: sourceFlag.value,
+        tasks: picked.tasks,
+        timeoutMs,
+      });
+      process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+      return report.gate3_passed ? 0 : 1;
+    } catch (err) {
+      const mapped = mapCliError(err);
+      process.stderr.write(mapped.message + "\n");
+      return mapped.exitCode;
+    }
   }
 
   if (sub === "verify-bundle") {
@@ -204,6 +350,30 @@ export async function main(argv: string[]): Promise<number> {
           res.sessions_count +
           " bytes=" +
           res.total_bytes +
+          "\n",
+      );
+      for (const e of res.errors) process.stderr.write("E_VERIFIER " + e + "\n");
+    }
+    return res.ok ? 0 : 1;
+  }
+
+  if (sub === "verify-aa") {
+    const pathFlag = parseFlag(argv, "--path");
+    if (pathFlag.error || !pathFlag.value) {
+      process.stderr.write((pathFlag.error ?? "E_USAGE verify-aa requires --path <dir-or-summary>") + "\n");
+      return 2;
+    }
+    const res = verifyAAEvidenceBundle(resolve(pathFlag.value));
+    if (asJson) {
+      process.stdout.write(JSON.stringify(res, null, 2) + "\n");
+    } else {
+      process.stdout.write(
+        "shipping-eff verify-aa: " +
+          (res.ok ? "OK" : "FAILED") +
+          " delta=" +
+          String(res.aa_noise_delta) +
+          " sha256=" +
+          String(res.evidence_sha256) +
           "\n",
       );
       for (const e of res.errors) process.stderr.write("E_VERIFIER " + e + "\n");

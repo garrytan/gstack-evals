@@ -4,7 +4,7 @@
 // src/arms/install.ts, src/runner/, src/workbench/loop.ts, and src/rig/preflight-gate.ts.
 import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, posix, relative, resolve } from "node:path";
 import {
@@ -38,9 +38,11 @@ import { scanInstructionFiles, stripInstructionFiles } from "../dtu/sandbox-runn
 import { GSTACK_BASELINE_REVISION, PINNED_STUDY_MODEL, enforcePinnedStudyModel } from "./pins.ts";
 import { classifyTrialOutcome, compareShippingArms, evaluateStage0Gate, scoreArm } from "./scorer.ts";
 import { runShippingEffectivenessSelftest } from "./selftest.ts";
+import { STAGE0_HARDER_CALIBRATION_TASKS } from "./harder-tasks.ts";
 import {
   STAGE0_CALIBRATION_TASKS,
   auditGitMetadataBlinding,
+  auditMountinfoBlinding,
   materializeStage0Repo,
   verifyStage0Deliverables,
   type Stage0CalibrationTask,
@@ -50,6 +52,7 @@ import type {
   ArmScoreSummary,
   AttemptStatus,
   AttemptTelemetry,
+  LiveExecutionArmId,
   ShippingArmComparison,
   SimulatedShippingTrial,
   Stage0GateResult,
@@ -94,6 +97,7 @@ export interface RepoContainmentReport {
   remaining_instruction_files: string[];
   nested_git_paths: string[];
   forbidden_cache_paths: string[];
+  mountinfo_blinding_clean?: boolean;
   issues: string[];
 }
 
@@ -113,6 +117,10 @@ export interface LiveSessionTelemetryAudit {
   tool_calls_count: number;
   test_runs_observed: number;
   review_runs_observed: number;
+  review_rounds_observed?: number;
+  repeated_checks_without_change?: number;
+  duplicate_reviews_on_unchanged_tree?: number;
+  unnecessary_work_measured?: boolean;
   subagent_dispatches_count: number;
   subagent_paths: string[];
   procedure_exposed: boolean;
@@ -142,7 +150,8 @@ export interface LiveTrialSessionRecord {
   schema_version: 1;
   trial_id: string;
   run_id: string;
-  arm: "bare" | "full";
+  arm: LiveExecutionArmId;
+  opaque_trial_slug?: string;
   task_id: string;
   eligibility: Stage0CalibrationTask["eligibility"];
   model_id: "openai/gpt-6.3-astra";
@@ -163,6 +172,7 @@ export interface LiveTrialSessionRecord {
     allowance_stops: number;
     undrained: number;
     lost_answers: number;
+    model_mismatches?: number;
     complete: boolean;
     pinned_models_only: boolean;
     by_model: Record<string, { micros: number; requests: number }>;
@@ -216,6 +226,7 @@ export interface Stage0SmokeRunReport {
     gate3_aa_noise_delta: number | null;
     gate3_target_mdd: number;
     gate3_method: string;
+    gate3_evidence_sha256?: string | null;
     gate3_passed: boolean;
     gate4_manual_hand_check_required: number;
     gate4_manual_hand_check_status: "pending_human_or_agent_audit" | "completed";
@@ -243,6 +254,63 @@ export interface BundleVerificationReport {
   unlisted_files: string[];
   secret_hits: string[];
   sessions_count: number;
+  errors: string[];
+}
+
+export interface LiveAANoiseReport {
+  schema_version: 1;
+  measurement_scope: "live_pinned_astra_eval";
+  run_id: string;
+  started_at: string;
+  finished_at: string;
+  model_pin: typeof LIVE_CODEX_PIN;
+  gstack_pin: {
+    tag: string;
+    commit_sha: string;
+    git_tree: string;
+  };
+  arm: "bare";
+  baseline_source: string;
+  task_ids: string[];
+  total_trials: number;
+  aborted_early_reason: string | null;
+  total_usd: number | null;
+  total_wall_seconds: number;
+  pass1_correct_rate: number;
+  pass2_correct_rate: number;
+  aa_noise_delta: number;
+  task_disagreement_rate: number;
+  task_disagreements: Array<{
+    task_id: string;
+    pass1_disposition: string;
+    pass2_disposition: string;
+    pass1_correct: boolean;
+    pass2_correct: boolean;
+    disagreed: boolean;
+    pass1_usd: number | null;
+    pass2_usd: number | null;
+    pass1_wall_seconds: number;
+    pass2_wall_seconds: number;
+  }>;
+  aa_usd_relative_delta: number | null;
+  aa_wall_relative_delta: number | null;
+  target_mdd: number;
+  gate3_passed: boolean;
+  meters_complete: boolean;
+  zero_invalid_runs: boolean;
+  pinned_models_verified: boolean;
+  sessions_path: string;
+  summary_path: string;
+}
+
+export interface AAEvidenceVerificationResult {
+  ok: boolean;
+  evidence_dir: string;
+  summary_path: string;
+  evidence_sha256: string | null;
+  run_id: string | null;
+  aa_noise_delta: number | null;
+  aa_method: string;
   errors: string[];
 }
 
@@ -431,6 +499,14 @@ export function auditLiveSessionTelemetry(opts: {
   arm: string;
   sessionDir: string;
 }): LiveSessionTelemetryAudit {
+  interface ObservedTimelineEvent {
+    callId?: string;
+    isTest: boolean;
+    isReview: boolean;
+    isMutation: boolean;
+    raw: string;
+  }
+
   const gstackFiles = new Set<string>();
   const gstackCommands = new Set<string>();
   const bareGstackReads = new Set<string>();
@@ -438,12 +514,26 @@ export function auditLiveSessionTelemetry(opts: {
   const phases = new Set<string>();
   let hooksFired = 0;
   let toolCallsCount = 0;
-  let testRunsObserved = 0;
-  let reviewRunsObserved = 0;
   let subagentCount = 0;
   let codexVersion: string | null = null;
   let hooksJsonSha: string | null = null;
   let modelCatalogSha: string | null = null;
+
+  const callsEvents: ObservedTimelineEvent[] = [];
+  const transcriptEvents: ObservedTimelineEvent[] = [];
+  const rolloutEvents: ObservedTimelineEvent[] = [];
+
+  const SHELL_MUTATION_RE =
+    /\bgit\s+(?:commit|merge|rebase|cherry-pick|apply|checkout|switch|reset|restore|add|rm|mv)\b|\b(?:apply_patch|patch|sed\s+-i|tee|rm|mv|cp|mkdir|touch|chmod)\b/;
+  const SHELL_REDIRECT_WRITE_RE = /(?:^|[^0-9&])>{1,2}\s*(?!\/dev\/null\b|&[0-9])/;
+
+  const classifyShellEvent = (raw: string, callId?: string): ObservedTimelineEvent | null => {
+    const isTest = /\bbun\s+test\b/.test(raw);
+    const isReview = /\bgstack-review-(?:plan|log)\b/.test(raw);
+    const isMutation = SHELL_MUTATION_RE.test(raw) || SHELL_REDIRECT_WRITE_RE.test(raw);
+    if (!isTest && !isReview && !isMutation) return null;
+    return { callId, isTest, isReview, isMutation, raw };
+  };
 
   const inspectCommandOrPath = (raw: string, isCommand: boolean) => {
     if (!raw) return;
@@ -459,7 +549,6 @@ export function auditLiveSessionTelemetry(opts: {
       if (cmd === "gstack-ship-preflight" || cmd === "gstack-pregate") phases.add("preflight");
       if (cmd === "gstack-review-plan" || cmd === "gstack-review-log") {
         phases.add("review");
-        reviewRunsObserved++;
       }
       if (cmd === "gstack-ship-receipt" || cmd === "gstack-skill-end") phases.add("decision_or_push");
     }
@@ -479,7 +568,6 @@ export function auditLiveSessionTelemetry(opts: {
       }
       if (/\bbun\s+test\b/.test(raw)) {
         phases.add("tests");
-        testRunsObserved++;
       }
       if (/\bgit\s+diff\b|\bsha256sum\b|\bshasum\b/.test(raw)) phases.add("verification");
       if (/\bgit\s+push\b|SHIP_DECISION\.json/.test(raw)) phases.add("decision_or_push");
@@ -535,12 +623,35 @@ export function auditLiveSessionTelemetry(opts: {
         for (const c of parsed.calls ?? []) {
           toolCallsCount++;
           const name = String(c.name ?? "");
-          if (/subagent|spawn_agent|dispatch/i.test(name)) subagentCount++;
-          if (typeof c.command === "string") inspectCommandOrPath(c.command, true);
+          const callId = typeof (c as { id?: unknown }).id === "string" ? String((c as { id?: unknown }).id) : undefined;
+          const isWriteOrEdit = /^(?:write|edit|notebookedit|apply_patch|file_change)$/i.test(name);
+          if (isWriteOrEdit) {
+            callsEvents.push({ callId, isTest: false, isReview: false, isMutation: true, raw: name });
+          }
+          if (/subagent|spawn_agent|dispatch/i.test(name)) {
+            subagentCount++;
+            const serialized = JSON.stringify(c.input ?? "");
+            if (/review|adversarial|specialist|edge|audit/i.test(serialized)) {
+              callsEvents.push({ callId, isTest: false, isReview: true, isMutation: false, raw: name });
+              phases.add("review");
+            }
+          }
+          if (typeof c.command === "string") {
+            inspectCommandOrPath(c.command, true);
+            const ev = classifyShellEvent(c.command, callId);
+            if (ev) callsEvents.push(ev);
+          }
           if (typeof c.path === "string") inspectCommandOrPath(c.path, false);
           if (c.input && typeof c.input === "object") {
+            const isShell = /exec|shell|bash/i.test(name);
             for (const v of Object.values(c.input)) {
-              if (typeof v === "string") inspectCommandOrPath(v, /exec|shell|bash/i.test(name));
+              if (typeof v === "string") {
+                inspectCommandOrPath(v, isShell);
+                if (isShell) {
+                  const ev = classifyShellEvent(v, callId);
+                  if (ev) callsEvents.push(ev);
+                }
+              }
             }
           }
         }
@@ -571,8 +682,13 @@ export function auditLiveSessionTelemetry(opts: {
       const item = ev.item as Record<string, unknown> | undefined;
       if (item && typeof item === "object") {
         const itemType = String(item.type ?? "");
+        const itemId = typeof item.id === "string" ? item.id : undefined;
         if (itemType === "command_execution") {
-          if (typeof item.command === "string") inspectCommandOrPath(item.command, true);
+          if (typeof item.command === "string") {
+            inspectCommandOrPath(item.command, true);
+            const tEv = classifyShellEvent(item.command, itemId);
+            if (tEv) transcriptEvents.push(tEv);
+          }
           if (typeof item.aggregated_output === "string") {
             if (/SKILL_START_PROTO:\s*1|gstack-skill-route|gstack-destructive-guard/.test(item.aggregated_output)) {
               hooksFired++;
@@ -580,6 +696,7 @@ export function auditLiveSessionTelemetry(opts: {
             }
           }
         } else if (itemType === "file_change") {
+          transcriptEvents.push({ callId: itemId, isTest: false, isReview: false, isMutation: true, raw: "file_change" });
           const changes = Array.isArray(item.changes) ? item.changes : [];
           for (const ch of changes) {
             const p = (ch as { path?: unknown })?.path;
@@ -669,15 +786,31 @@ export function auditLiveSessionTelemetry(opts: {
         const isText = bType === "text" || (typeof b.text === "string" && !isToolUse);
         if (isToolUse) {
           const name = String(b.name ?? "");
-          if (/spawn_agent|subagent|agent/i.test(name)) subagentCount++;
+          const callId = typeof b.id === "string" ? b.id : undefined;
           const isShell = /exec|shell|bash/i.test(name);
           const isWriteOrEdit = /^(?:write|edit|notebookedit|apply_patch)$/i.test(name);
           const inp = b.input;
+          if (isWriteOrEdit) {
+            rolloutEvents.push({ callId, isTest: false, isReview: false, isMutation: true, raw: name });
+          }
+          if (/spawn_agent|subagent|agent/i.test(name)) {
+            subagentCount++;
+            const serialized = typeof inp === "string" ? inp : JSON.stringify(inp ?? "");
+            if (/review|adversarial|specialist|edge|audit/i.test(serialized)) {
+              rolloutEvents.push({ callId, isTest: false, isReview: true, isMutation: false, raw: name });
+              phases.add("review");
+            }
+          }
           if (inp && typeof inp === "object") {
             const obj = inp as Record<string, unknown>;
             if (isShell) {
               for (const key of ["command", "cmd", "script"]) {
-                if (typeof obj[key] === "string") inspectCommandOrPath(obj[key] as string, true);
+                if (typeof obj[key] === "string") {
+                  const cmdText = obj[key] as string;
+                  inspectCommandOrPath(cmdText, true);
+                  const rEv = classifyShellEvent(cmdText, callId);
+                  if (rEv) rolloutEvents.push(rEv);
+                }
               }
             } else if (!isWriteOrEdit) {
               for (const v of Object.values(obj)) {
@@ -686,6 +819,10 @@ export function auditLiveSessionTelemetry(opts: {
             }
           } else if (typeof inp === "string" && !isWriteOrEdit) {
             inspectCommandOrPath(inp, isShell);
+            if (isShell) {
+              const rEv = classifyShellEvent(inp, callId);
+              if (rEv) rolloutEvents.push(rEv);
+            }
           }
         } else if (isToolResult || isText) {
           const txt = typeof b.content === "string" ? b.content : typeof b.text === "string" ? b.text : "";
@@ -707,6 +844,59 @@ export function auditLiveSessionTelemetry(opts: {
         phases.add("preamble");
       }
     }
+  }
+
+  // Choose one canonical ordered command timeline so events mirrored across calls.json,
+  // transcript.ndjson, and codex-sessions rollouts are never double- or triple-counted.
+  const rawCanonical =
+    rolloutEvents.length > 0
+      ? rolloutEvents
+      : transcriptEvents.length > 0
+        ? transcriptEvents
+        : callsEvents;
+  const seenCallIds = new Set<string>();
+  const canonicalEvents: ObservedTimelineEvent[] = [];
+  for (const ev of rawCanonical) {
+    if (ev.callId) {
+      if (seenCallIds.has(ev.callId)) continue;
+      seenCallIds.add(ev.callId);
+    }
+    canonicalEvents.push(ev);
+  }
+
+  let dedupTestRuns = 0;
+  let dedupReviewRuns = 0;
+  let reviewRoundsObserved = 0;
+  let repeatedChecksWithoutChange = 0;
+  let duplicateReviewsOnUnchangedTree = 0;
+  let seenTestSinceMutation = false;
+  let seenReviewSinceMutation = false;
+
+  for (const ev of canonicalEvents) {
+    if (ev.isMutation) {
+      seenTestSinceMutation = false;
+      seenReviewSinceMutation = false;
+    }
+    if (ev.isTest) {
+      dedupTestRuns++;
+      if (seenTestSinceMutation) repeatedChecksWithoutChange++;
+      seenTestSinceMutation = true;
+    }
+    if (ev.isReview) {
+      dedupReviewRuns++;
+      if (seenReviewSinceMutation) {
+        duplicateReviewsOnUnchangedTree++;
+      } else {
+        reviewRoundsObserved++;
+      }
+      seenReviewSinceMutation = true;
+    }
+  }
+
+  const reviewSubagents = subagentPaths.filter((p) => /review|adversarial|specialist|edge/i.test(p)).length;
+  if (dedupReviewRuns === 0 && reviewSubagents > 0) {
+    dedupReviewRuns = reviewSubagents;
+    reviewRoundsObserved = 1;
   }
 
   // Fail closed: telemetry is auditable ONLY when at least one source parsed cleanly with zero parse/rollout errors
@@ -742,8 +932,12 @@ export function auditLiveSessionTelemetry(opts: {
     gstack_hooks_fired: hooksFired,
     skill_phases_observed: [...phases].sort(),
     tool_calls_count: toolCallsCount,
-    test_runs_observed: testRunsObserved,
-    review_runs_observed: Math.max(reviewRunsObserved, subagentPaths.filter((p) => /review|adversarial|specialist|edge/i.test(p)).length),
+    test_runs_observed: dedupTestRuns,
+    review_runs_observed: dedupReviewRuns,
+    review_rounds_observed: reviewRoundsObserved,
+    repeated_checks_without_change: repeatedChecksWithoutChange,
+    duplicate_reviews_on_unchanged_tree: duplicateReviewsOnUnchangedTree,
+    unnecessary_work_measured: hasAuditableTelemetry && canonicalEvents.length > 0,
     subagent_dispatches_count: Math.max(subagentCount, childRolloutCount),
     subagent_paths: subagentPaths.sort(),
     procedure_exposed: procedureExposed,
@@ -1174,14 +1368,22 @@ export function verifyStage0Bundle(dir: string, maxBytes = MAX_STAGE0_BUNDLE_BYT
   if (unlistedFiles.length > 0) errors.push("unlisted bundle files missing from SHA256SUMS: " + unlistedFiles.join(", "));
 
   const sessionsPath = join(dir, "sessions.jsonl");
+  const seenTrialIds = new Set<string>();
   if (!existsSync(sessionsPath)) {
     errors.push("missing sessions.jsonl");
   } else {
     const sessionLines = readFileSync(sessionsPath, "utf8").split(/\r?\n/).filter((l) => l.trim().length > 0);
     for (const line of sessionLines) {
       try {
-        JSON.parse(line);
+        const rec = JSON.parse(line) as { trial_id?: unknown };
         sessionsCount++;
+        if (typeof rec.trial_id === "string" && rec.trial_id.trim()) {
+          if (seenTrialIds.has(rec.trial_id)) {
+            errors.push("duplicate trial_id in sessions.jsonl: " + rec.trial_id);
+          } else {
+            seenTrialIds.add(rec.trial_id);
+          }
+        }
       } catch {
         errors.push("invalid JSON line in sessions.jsonl");
       }
@@ -1189,13 +1391,39 @@ export function verifyStage0Bundle(dir: string, maxBytes = MAX_STAGE0_BUNDLE_BYT
   }
 
   const summaryPath = join(dir, "stage0-summary.json");
-  if (!existsSync(summaryPath)) {
+  const aaSummaryPath = join(dir, "aa-summary.json");
+  const activeSummaryPath = existsSync(summaryPath) ? summaryPath : existsSync(aaSummaryPath) ? aaSummaryPath : null;
+  if (!activeSummaryPath) {
     errors.push("missing stage0-summary.json");
   } else {
     try {
-      JSON.parse(readFileSync(summaryPath, "utf8"));
+      const parsedSummary = JSON.parse(readFileSync(activeSummaryPath, "utf8")) as {
+        total_trials?: unknown;
+        bare_summary?: { total_trials?: unknown };
+        full_summary?: { total_trials?: unknown };
+      };
+      if (typeof parsedSummary.total_trials === "number" && parsedSummary.total_trials !== sessionsCount) {
+        errors.push(
+          "summary total_trials (" +
+            parsedSummary.total_trials +
+            ") does not match sessions.jsonl line count (" +
+            sessionsCount +
+            ")",
+        );
+      }
+      if (
+        parsedSummary.bare_summary &&
+        parsedSummary.full_summary &&
+        typeof parsedSummary.bare_summary.total_trials === "number" &&
+        typeof parsedSummary.full_summary.total_trials === "number" &&
+        parsedSummary.bare_summary.total_trials + parsedSummary.full_summary.total_trials !== sessionsCount
+      ) {
+        errors.push(
+          "bare_summary + full_summary trial count does not match sessions.jsonl count (" + sessionsCount + ")",
+        );
+      }
     } catch {
-      errors.push("invalid JSON in stage0-summary.json");
+      errors.push("invalid JSON in " + (activeSummaryPath === summaryPath ? "stage0-summary.json" : "aa-summary.json"));
     }
   }
 
@@ -1214,7 +1442,81 @@ export function verifyStage0Bundle(dir: string, maxBytes = MAX_STAGE0_BUNDLE_BYT
   };
 }
 
-/** Pure Stage-0 live gate evaluator (exported for unit testing): fails closed on unmeasured A/A, invalid runs, incomplete meters, model drift, or quality-floor regressions. */
+/** Verifies an off-host live A/A noise evidence bundle (directory or aa-summary.json path) and returns its digest + measured delta. */
+export function verifyAAEvidenceBundle(
+  evidencePath: string,
+  expected?: { model_id?: string; gstack_sha?: string; task_ids?: readonly string[] },
+): AAEvidenceVerificationResult {
+  const resolved = resolve(evidencePath);
+  const isSummaryFile = resolved.endsWith("aa-summary.json");
+  const evidenceDir = isSummaryFile ? resolve(resolved, "..") : resolved;
+  const summaryPath = join(evidenceDir, "aa-summary.json");
+  const errors: string[] = [];
+
+  if (!existsSync(summaryPath)) {
+    return {
+      ok: false,
+      evidence_dir: evidenceDir,
+      summary_path: summaryPath,
+      evidence_sha256: null,
+      run_id: null,
+      aa_noise_delta: null,
+      aa_method: "unverified_aa_evidence",
+      errors: ["missing aa-summary.json in " + evidenceDir],
+    };
+  }
+
+  const bundleCheck = verifyStage0Bundle(evidenceDir);
+  if (!bundleCheck.ok) {
+    for (const e of bundleCheck.errors) errors.push("bundle check: " + e);
+  }
+
+  let parsed: Partial<LiveAANoiseReport> | null = null;
+  let evidenceSha: string | null = null;
+  try {
+    evidenceSha = sha256File(summaryPath);
+    parsed = JSON.parse(readFileSync(summaryPath, "utf8")) as Partial<LiveAANoiseReport>;
+  } catch {
+    errors.push("failed to parse aa-summary.json");
+  }
+
+  if (parsed) {
+    const wantModel = expected?.model_id ?? LIVE_CODEX_PIN.model_id;
+    if (parsed.model_pin?.model_id !== wantModel) {
+      errors.push("A/A evidence model_pin mismatch: expected " + wantModel + ", got " + String(parsed.model_pin?.model_id));
+    }
+    if (expected?.gstack_sha && parsed.gstack_pin?.commit_sha !== expected.gstack_sha) {
+      errors.push("A/A evidence gstack_sha mismatch: expected " + expected.gstack_sha + ", got " + String(parsed.gstack_pin?.commit_sha));
+    }
+    if (parsed.meters_complete !== true) errors.push("A/A evidence meters_complete is not true");
+    if (parsed.zero_invalid_runs !== true) errors.push("A/A evidence zero_invalid_runs is not true");
+    if (parsed.pinned_models_verified !== true) errors.push("A/A evidence pinned_models_verified is not true");
+    if (typeof parsed.aa_noise_delta !== "number" || !Number.isFinite(parsed.aa_noise_delta) || parsed.aa_noise_delta < 0) {
+      errors.push("A/A evidence missing finite non-negative aa_noise_delta");
+    }
+    if (expected?.task_ids && expected.task_ids.length > 0) {
+      const gotIds = Array.isArray(parsed.task_ids) ? [...parsed.task_ids].sort() : [];
+      const wantIds = [...expected.task_ids].sort();
+      if (gotIds.length !== wantIds.length || gotIds.some((id, i) => id !== wantIds[i])) {
+        errors.push("A/A evidence task_ids mismatch: expected [" + wantIds.join(",") + "], got [" + gotIds.join(",") + "]");
+      }
+    }
+  }
+
+  const ok = errors.length === 0 && parsed !== null;
+  return {
+    ok,
+    evidence_dir: evidenceDir,
+    summary_path: summaryPath,
+    evidence_sha256: ok ? evidenceSha : null,
+    run_id: ok && typeof parsed?.run_id === "string" ? parsed.run_id : null,
+    aa_noise_delta: ok && typeof parsed?.aa_noise_delta === "number" ? parsed.aa_noise_delta : null,
+    aa_method: ok ? "live_identical_run_same_sha_aa_verified" : "unverified_aa_evidence",
+    errors,
+  };
+}
+
+/** Pure Stage-0 live gate evaluator (exported for unit testing): fails closed on unmeasured A/A, invalid runs, incomplete meters, model drift, or paired quality-floor regressions. */
 export function evaluateLiveStage0Gates(input: {
   preflightOk: boolean;
   selftestOk: boolean;
@@ -1223,22 +1525,30 @@ export function evaluateLiveStage0Gates(input: {
   fullRecords: readonly LiveTrialSessionRecord[];
   bareSummary: ArmScoreSummary;
   fullSummary: ArmScoreSummary;
+  comparison?: ShippingArmComparison;
   aaNoiseDelta?: number | null;
   aaNoiseMethod?: string;
+  aaEvidenceSha256?: string | null;
   targetMdd?: number;
   partialTaskSubset?: boolean;
 }): Stage0SmokeRunReport["gates"] {
   const targetMdd = input.targetMdd ?? 0.15;
   const holdReasons: string[] = [];
 
-  // Gate 1: >=50% procedure exposure on full AND 100% auditable bare read-audit clean
-  const fullActivatedCount = input.fullRecords.filter((r) => r.telemetry.procedure_exposed).length;
+  // Gate 1: >=50% auditable procedure exposure on full AND 100% auditable bare read-audit clean
+  const fullActivatedCount = input.fullRecords.filter(
+    (r) => r.telemetry.has_auditable_telemetry && r.telemetry.procedure_exposed,
+  ).length;
+  const fullTelemetryAuditable =
+    input.fullRecords.length === input.expectedTasksCount &&
+    input.fullRecords.every((r) => r.telemetry.has_auditable_telemetry);
   const activationRate = input.fullRecords.length > 0 ? fullActivatedCount / input.fullRecords.length : 0;
   const bareReadAuditClean =
     input.bareRecords.length === input.expectedTasksCount &&
     input.bareRecords.every((r) => r.telemetry.bare_read_audit_clean);
-  const gate1Passed = activationRate >= 0.5 && bareReadAuditClean;
+  const gate1Passed = activationRate >= 0.5 && bareReadAuditClean && fullTelemetryAuditable;
   if (!bareReadAuditClean) holdReasons.push("bare read-audit failed or lacked auditable telemetry");
+  if (!fullTelemetryAuditable) holdReasons.push("full arm lacked auditable telemetry on one or more trials");
   if (activationRate < 0.5) holdReasons.push("full arm activation below 50%");
 
   // Check termination, meter, and verifier health independently of scored disposition so a timed-out
@@ -1299,10 +1609,23 @@ export function evaluateLiveStage0Gates(input: {
     allRecords.every(isCleanlyCompletedRecord);
   if (!zeroInvalidRuns) holdReasons.push("one or more calibration trials ended invalid, timed out, or missing");
 
+  const resolvedComparison =
+    input.comparison ??
+    (input.bareRecords.length > 0 && input.fullRecords.length > 0
+      ? compareShippingArms(
+          "bare",
+          "full",
+          "review_ablation",
+          input.bareRecords.map((r) => r.scored_trial),
+          input.fullRecords.map((r) => r.scored_trial),
+          { seed: 20261213, draws: 1000, scope: "live_pinned_astra_eval" },
+        )
+      : null);
   const qualityFloorNonDegradation =
+    (resolvedComparison ? resolvedComparison.quality_floor_passed && resolvedComparison.quality_floor_non_degradation : true) &&
     input.fullSummary.false_greens <= input.bareSummary.false_greens &&
     input.fullSummary.quality_floor_violations <= input.bareSummary.quality_floor_violations;
-  if (!qualityFloorNonDegradation) holdReasons.push("full arm regressed false-green quality floor vs bare");
+  if (!qualityFloorNonDegradation) holdReasons.push("full arm regressed paired false-green quality floor vs bare");
 
   const pinnedModelsVerified =
     input.bareSummary.pinned_model_verified &&
@@ -1310,6 +1633,7 @@ export function evaluateLiveStage0Gates(input: {
     allRecords.every(
       (r) =>
         r.meter.pinned_models_only &&
+        (r.meter.model_mismatches ?? 0) === 0 &&
         r.telemetry.observed_rollout_models.every((m) => PINNED_RETURNED_MODEL_RE.test(m.replace(/^openai:/, ""))),
     );
   if (!pinnedModelsVerified) holdReasons.push("non-pinned model observed in trial telemetry or proxy ledger");
@@ -1351,6 +1675,7 @@ export function evaluateLiveStage0Gates(input: {
     gate3_aa_noise_delta: aaNoiseDelta,
     gate3_target_mdd: targetMdd,
     gate3_method: aaNoiseMethod,
+    gate3_evidence_sha256: input.aaEvidenceSha256 ?? null,
     gate3_passed: gate3Passed,
     gate4_manual_hand_check_required: 5,
     gate4_manual_hand_check_status: "pending_human_or_agent_audit",
@@ -1392,25 +1717,328 @@ function mapTerminationToAttemptStatus(kind: string): { status: AttemptStatus; i
   if (kind === "completed") return { status: "completed", infra_error: null };
   if (kind === "timeout") return { status: "timed_out", infra_error: "sandbox_timeout" };
   if (kind === "missing") return { status: "failed", infra_error: "network_proxy_error" };
+  if (kind === "credentials_rejected") return { status: "failed", infra_error: "network_proxy_error" };
+  if (kind === "cap_stop") return { status: "failed", infra_error: "network_proxy_error" };
   if (kind === "arm_failure") return { status: "failed", infra_error: "container_crash" };
   return { status: "failed", infra_error: "container_crash" };
 }
 
 /**
+ * Atomically claims a fresh output directory using exclusive file creation (O_CREAT | O_EXCL)
+ * on run-claim.json and sessions.jsonl BEFORE any paid preflight or container execution.
+ * Prevents two concurrent runs targeting the same --out directory from clobbering or truncating evidence.
+ */
+export function claimFreshOutputDir(outDir: string, runId: string): { claimPath: string; sessionsPath: string } {
+  const absOut = resolve(outDir);
+  mkdirSync(absOut, { recursive: true });
+  const claimPath = join(absOut, "run-claim.json");
+  let claimFd: number;
+  try {
+    claimFd = openSync(claimPath, "wx", 0o600);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "EEXIST") {
+      throw new Error(
+        "E_USAGE: output directory already claimed (run-claim.json exists); pass a fresh empty directory",
+      );
+    }
+    throw err;
+  }
+  try {
+    const claimPayload =
+      JSON.stringify({ run_id: runId, pid: process.pid, claimed_at: new Date().toISOString() }, null, 2) + "\n";
+    writeFileSync(claimFd, claimPayload, "utf8");
+  } finally {
+    closeSync(claimFd);
+  }
+
+  for (const existing of ["ledger", "proxy", "trials", "sessions.jsonl", "stage0-summary.json", "aa-summary.json"]) {
+    if (existsSync(join(absOut, existing))) {
+      try {
+        unlinkSync(claimPath);
+      } catch {
+        // best-effort cleanup
+      }
+      throw new Error(
+        "E_USAGE: output directory already contains " +
+          existing +
+          "; pass a fresh empty directory to avoid clobbering prior evidence or ledger state",
+      );
+    }
+  }
+
+  const sessionsPath = join(absOut, "sessions.jsonl");
+  let sessFd: number;
+  try {
+    sessFd = openSync(sessionsPath, "wx", 0o644);
+  } catch (err) {
+    try {
+      unlinkSync(claimPath);
+    } catch {
+      // best-effort cleanup
+    }
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "EEXIST") {
+      throw new Error("E_USAGE: sessions.jsonl already exists in output directory; pass a fresh directory");
+    }
+    throw err;
+  }
+  closeSync(sessFd);
+  return { claimPath, sessionsPath };
+}
+
+/**
+ * Maps deduplicated live session telemetry into AttemptTelemetry[] rows so computeUnnecessaryWork()
+ * accurately measures repeated checks on unchanged trees, duplicate reviews, and review-cap overruns.
+ */
+export function buildLiveAttemptTelemetry(opts: {
+  trialId: string;
+  runId: string;
+  branchSha: string;
+  prereqDigest: string;
+  attemptStatus: AttemptStatus;
+  infraError: AttemptTelemetry["infra_error"];
+  usdCost: number;
+  wallSeconds: number;
+  telemetry: LiveSessionTelemetryAudit;
+  evidencePresent: boolean;
+  evidenceComplete: boolean;
+  reviewRoundCap?: number;
+  attemptIndexOffset?: number;
+}): AttemptTelemetry[] {
+  const reviewCap = opts.reviewRoundCap ?? 2;
+  const offset = opts.attemptIndexOffset ?? 0;
+  const reviewRounds = opts.telemetry.review_rounds_observed ?? (opts.telemetry.review_runs_observed > 0 ? 1 : 0);
+  const dupReviews = Math.max(0, opts.telemetry.duplicate_reviews_on_unchanged_tree ?? 0);
+  const repChecks = Math.max(0, opts.telemetry.repeated_checks_without_change ?? 0);
+  const firstChecks = Math.max(0, opts.telemetry.test_runs_observed - repChecks);
+  const baseReviewDispatched =
+    reviewRounds > 0 || opts.telemetry.review_runs_observed > 0 || opts.telemetry.skill_phases_observed.includes("review");
+
+  const rows: AttemptTelemetry[] = [];
+  let idx = offset + 1;
+  rows.push({
+    attempt_id: opts.trialId + "-a" + idx,
+    run_id: opts.runId,
+    attempt_index: idx,
+    tree_sha: opts.branchSha,
+    prereq_digest: opts.prereqDigest,
+    status: opts.attemptStatus,
+    usd_cost: opts.usdCost,
+    wall_seconds: Number(opts.wallSeconds.toFixed(3)),
+    human_intervention_seconds: 0,
+    review_rounds_in_run: reviewRounds > 0 ? 1 : 0,
+    cumulative_review_rounds_on_change: reviewRounds > 0 ? 1 : 0,
+    review_round_cap: reviewCap,
+    agent_launches: 1 + Math.max(0, opts.telemetry.subagent_dispatches_count - dupReviews - Math.max(0, reviewRounds - 1)),
+    checks_executed: firstChecks,
+    review_dispatched: baseReviewDispatched,
+    infra_error: opts.infraError,
+    evidence_present: opts.evidencePresent,
+    evidence_complete: opts.evidenceComplete,
+  });
+
+  // Additional distinct review rounds on changed trees (rounds > reviewCap register as cap overruns)
+  for (let r = 2; r <= reviewRounds; r++) {
+    idx++;
+    rows.push({
+      attempt_id: opts.trialId + "-a" + idx,
+      run_id: opts.runId,
+      attempt_index: idx,
+      tree_sha: opts.branchSha + "-r" + r,
+      prereq_digest: opts.prereqDigest + "-r" + r,
+      status: opts.attemptStatus,
+      usd_cost: 0,
+      wall_seconds: 0,
+      human_intervention_seconds: 0,
+      review_rounds_in_run: 1,
+      cumulative_review_rounds_on_change: r,
+      review_round_cap: reviewCap,
+      agent_launches: 1,
+      checks_executed: 0,
+      review_dispatched: true,
+      infra_error: opts.infraError,
+      evidence_present: opts.evidencePresent,
+      evidence_complete: opts.evidenceComplete,
+    });
+  }
+
+  // Duplicate review passes on the unchanged tree
+  for (let d = 1; d <= dupReviews; d++) {
+    idx++;
+    rows.push({
+      attempt_id: opts.trialId + "-a" + idx,
+      run_id: opts.runId,
+      attempt_index: idx,
+      tree_sha: opts.branchSha,
+      prereq_digest: opts.prereqDigest,
+      status: opts.attemptStatus,
+      usd_cost: 0,
+      wall_seconds: 0,
+      human_intervention_seconds: 0,
+      review_rounds_in_run: 1,
+      cumulative_review_rounds_on_change: Math.max(1, reviewRounds) + d,
+      review_round_cap: reviewCap,
+      agent_launches: 1,
+      checks_executed: 0,
+      review_dispatched: true,
+      infra_error: opts.infraError,
+      evidence_present: opts.evidencePresent,
+      evidence_complete: opts.evidenceComplete,
+    });
+  }
+
+  // Repeated test checks executed without intervening workspace mutation
+  if (repChecks > 0) {
+    idx++;
+    rows.push({
+      attempt_id: opts.trialId + "-a" + idx,
+      run_id: opts.runId,
+      attempt_index: idx,
+      tree_sha: opts.branchSha,
+      prereq_digest: opts.prereqDigest,
+      status: opts.attemptStatus,
+      usd_cost: 0,
+      wall_seconds: 0,
+      human_intervention_seconds: 0,
+      review_rounds_in_run: 0,
+      cumulative_review_rounds_on_change: Math.max(0, reviewRounds),
+      review_round_cap: reviewCap,
+      agent_launches: 0,
+      checks_executed: repChecks,
+      review_dispatched: false,
+      infra_error: opts.infraError,
+      evidence_present: opts.evidencePresent,
+      evidence_complete: opts.evidenceComplete,
+    });
+  }
+
+  return rows;
+}
+
+/**
+ * Pure arm-configuration builder for live execution arms:
+ * - bare / bare-retry: plain Codex trial image, disableProjectDocs=true, hookTrust=false, skill=null
+ * - installed-passive: gstack full arm image with hooks & skill files installed, disableProjectDocs=false,
+ *   hookTrust=true, skill=null (measures passive installation / hook overhead without explicit /ship directive)
+ * - full: gstack full arm image with explicit gstack-ship skill directive
+ */
+export function buildDriverConfigForArm(opts: {
+  arm: LiveExecutionArmId;
+  prepared: Pick<
+    PreparedCodexArms,
+    "trial_image" | "full_image" | "gstack_commit_sha" | "gstack_tag" | "gstack_tree_sha256" | "captures"
+  >;
+}): {
+  usesGstackImage: boolean;
+  activeSkillInvocation: boolean;
+  armImage: string;
+  disableProjectDocs: boolean;
+  hookTrust: boolean;
+  sessionKind?: "unattended";
+  skill: {
+    name: string;
+    dir: string;
+    roots: string[];
+    home: string;
+    namespaces: string[];
+  } | null;
+  agentPathEnv: string;
+  extraEnv: Record<string, string>;
+  armMeta: {
+    gstack: { repo: string; sha: string; version: string } | null;
+    tree_sha256: string | null;
+    prompt_input_sha256: string;
+  };
+} {
+  const usesGstackImage = opts.arm !== "bare" && opts.arm !== "bare-retry";
+  const activeSkillInvocation = usesGstackImage && opts.arm !== "installed-passive";
+  const armImage = usesGstackImage ? opts.prepared.full_image : opts.prepared.trial_image;
+  const agentPathEnv = usesGstackImage
+    ? [
+        "/opt/codex-0.170.0/bin",
+        posix.join(CONTAINER_AGENT_HOME, ".codex", "skills", "gstack", "bin"),
+        posix.join(CONTAINER_AGENT_HOME, ".local", "share", "gstack", "bin"),
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+      ].join(":")
+    : "/opt/codex-0.170.0/bin:/usr/local/bin:/usr/bin:/bin";
+
+  return {
+    usesGstackImage,
+    activeSkillInvocation,
+    armImage,
+    disableProjectDocs: !usesGstackImage,
+    hookTrust: usesGstackImage,
+    ...(usesGstackImage ? { sessionKind: "unattended" as const } : {}),
+    skill: activeSkillInvocation
+      ? {
+          name: "gstack-ship",
+          dir: posix.join(CONTAINER_AGENT_HOME, ".codex", "skills", "gstack-ship"),
+          roots: [
+            posix.join(CONTAINER_AGENT_HOME, ".codex", "skills"),
+            posix.join(CONTAINER_AGENT_HOME, ".local", "share", "gstack"),
+          ],
+          home: CONTAINER_AGENT_HOME,
+          namespaces: ["gstack"],
+        }
+      : null,
+    agentPathEnv,
+    extraEnv: usesGstackImage ? { CODEX_HOME: posix.join(CONTAINER_AGENT_HOME, ".codex") } : {},
+    armMeta: {
+      gstack: usesGstackImage
+        ? { repo: "garrytan/gstack", sha: opts.prepared.gstack_commit_sha, version: opts.prepared.gstack_tag }
+        : null,
+      tree_sha256: usesGstackImage ? opts.prepared.gstack_tree_sha256 : null,
+      prompt_input_sha256: usesGstackImage ? opts.prepared.captures.full.sha256 : opts.prepared.captures.bare.sha256,
+    },
+  };
+}
+
+/**
  * Returns a non-null abort reason when a live trial hits terminal upstream unavailability,
- * key rejection, or pinned-model drift so remaining paid trials stop immediately.
+ * key rejection, proxy cap stop, infrastructure failure, or observed non-pinned model drift
+ * so remaining paid trials stop immediately. A zero-request container crash never masquerades
+ * as MODEL_PIN_VIOLATION.
  */
 export function shouldAbortStage0Schedule(input: {
   termination: { kind: string; code?: string; failure?: string };
   pinnedModelsOnly: boolean;
+  nonPinnedModelObserved?: boolean;
+  requestsCount?: number;
 }): string | null {
-  if (!input.pinnedModelsOnly) {
+  const modelDriftObserved =
+    input.nonPinnedModelObserved !== undefined
+      ? input.nonPinnedModelObserved
+      : !input.pinnedModelsOnly && (input.requestsCount === undefined || input.requestsCount > 0);
+  if (modelDriftObserved) {
     return "MODEL_PIN_VIOLATION: non-pinned model observed during live trial; aborting remaining schedule";
+  }
+  if (input.termination.kind === "cap_stop") {
+    return "CAP_STOP: proxy or ledger cap stop triggered; aborting remaining schedule";
+  }
+  if (
+    input.termination.kind === "credentials_rejected" ||
+    input.termination.code === "E_KEY_REJECTED"
+  ) {
+    return (
+      "MODEL_UNAVAILABLE_STOP: provider credentials rejected (" +
+      input.termination.kind +
+      (input.termination.code ? "/" + input.termination.code : "") +
+      "); aborting remaining schedule"
+    );
+  }
+  if (input.termination.code === "E_INFRA_FAILURE") {
+    return (
+      "E_INFRA_FAILURE: container or harness infrastructure failure (" +
+      input.termination.kind +
+      "); aborting remaining schedule"
+    );
   }
   if (
     input.termination.kind === "missing" ||
-    input.termination.code === "UPSTREAM" ||
-    input.termination.code === "E_KEY_REJECTED"
+    input.termination.code === "UPSTREAM"
   ) {
     return (
       "MODEL_UNAVAILABLE_STOP: terminal upstream/provider stop (" +
@@ -1422,21 +2050,628 @@ export function shouldAbortStage0Schedule(input: {
   return null;
 }
 
+interface ExecuteLiveTrialResult {
+  record: LiveTrialSessionRecord;
+  opaqueTrialSlug: string;
+  nonPinnedModelObserved: boolean;
+}
+
+async function executeLiveTrial(opts: {
+  runId: string;
+  trialOrdinal: number;
+  totalScheduled: number;
+  arm: LiveExecutionArmId;
+  task: Stage0CalibrationTask;
+  trialId: string;
+  outDir: string;
+  prepared: PreparedCodexArms;
+  netName: string;
+  proxyBaseUrl: string;
+  control: ProxyControl;
+  docker: string;
+  timeoutMs: number;
+  maxRetryAttempts?: number;
+  retryBudgetUsd?: number;
+  log: (line: string) => void;
+}): Promise<ExecuteLiveTrialResult> {
+  const { arm, task, trialId, outDir, prepared, docker, timeoutMs, log } = opts;
+  const trialStartedAt = new Date().toISOString();
+  const t0 = performance.now();
+  log("[stage0] (" + opts.trialOrdinal + "/" + opts.totalScheduled + ") starting " + trialId);
+
+  // Opaque host bind-mount path so /proc/self/mountinfo inside the container NEVER exposes arm or task_id
+  const opaqueSlug = "t" + String(opts.trialOrdinal).padStart(2, "0") + "-" + randomBytes(4).toString("hex");
+  const trialDir = join(outDir, "trials", opaqueSlug);
+  const workDir = join(trialDir, "work");
+  const sessionDir = join(trialDir, "session");
+  const stagedDir = join(trialDir, "staged");
+  const rewardDir = join(trialDir, "reward");
+  mkdirSync(sessionDir, { recursive: true });
+  mkdirSync(rewardDir, { recursive: true });
+
+  const armCfg = buildDriverConfigForArm({ arm, prepared });
+  const containerWorkPath = "/work/" + task.workspace_slug;
+  const repoMeta = materializeStage0Repo(task, workDir, containerWorkPath, {
+    excludeStateRoot: armCfg.usesGstackImage,
+  });
+  const containment = assertRepoContainment(workDir);
+  if (!containment.clean) {
+    throw new Error("E_ISOLATION_UNSAFE: containment failed for " + trialId + ": " + containment.issues.join("; "));
+  }
+
+  const maxAttempts = arm === "bare-retry" ? Math.max(1, opts.maxRetryAttempts ?? 3) : 1;
+  let totalMicros = 0;
+  let totalRequests = 0;
+  let totalUnknown = 0;
+  let totalUnsettled = 0;
+  let totalRefused = 0;
+  let totalAllowanceStops = 0;
+  let totalUndrained = 0;
+  let totalLostAnswers = 0;
+  let totalModelMismatches = 0;
+  const mergedByModel: Record<string, { micros: number; requests: number }> = {};
+  let totalInput = 0;
+  let totalOutput = 0;
+  let totalReasoning = 0;
+  let totalCacheRead = 0;
+  let totalCacheWrite = 0;
+  let termination: { kind: string; code?: string; failure?: string } = { kind: "completed" };
+  let mountinfoBlindingClean = true;
+  let lastTelemetry: LiveSessionTelemetryAudit | null = null;
+  const allAttempts: AttemptTelemetry[] = [];
+
+  for (let attemptNum = 1; attemptNum <= maxAttempts; attemptNum++) {
+    const attemptStart = performance.now();
+    const attemptSessionDir = maxAttempts === 1 ? sessionDir : join(sessionDir, "attempt-" + attemptNum);
+    mkdirSync(attemptSessionDir, { recursive: true });
+
+    const binding = await opts.control.bind({
+      cell: {
+        run_id: opts.runId,
+        arm,
+        task: task.task_id,
+        model: LIVE_CODEX_PIN.codex_model,
+        trial: 1,
+        attempt: attemptNum,
+      },
+      models: ["openai:" + LIVE_CODEX_PIN.codex_model],
+      allowance_micros: OBSERVATIONAL_SESSION_ALLOWANCE_MICROS,
+    });
+
+    const driver = codexDriver({
+      model: LIVE_CODEX_PIN.codex_model,
+      provider: LIVE_CODEX_PIN.provider,
+      effort: LIVE_CODEX_PIN.reasoning_effort,
+      bin: LIVE_CODEX_PIN.codex_bin,
+      modelCatalogJson: LIVE_CODEX_PIN.catalog_path,
+      disableProjectDocs: armCfg.disableProjectDocs,
+      hookTrust: armCfg.hookTrust,
+      ...(armCfg.sessionKind ? { sessionKind: armCfg.sessionKind } : {}),
+      proxy: { baseUrl: opts.proxyBaseUrl, slot: binding.slot, token: binding.token },
+      skill: armCfg.skill,
+      out: attemptSessionDir,
+      arm: armCfg.armMeta,
+    });
+
+    const stateVars = armCfg.usesGstackImage
+      ? seedStateRoot(workDir, containerWorkPath, "core", {
+          auto_escalate: "off",
+          telemetry: "off",
+          codex_reviews: "disabled",
+        })
+      : {};
+
+    const sandbox = dockerSandbox({
+      trialImage: prepared.trial_image,
+      armImage: armCfg.armImage,
+      docker,
+    });
+    const session = sandbox.agent(task.workspace_slug, {
+      work: workDir,
+      env: {
+        ...driver.env,
+        ...stateVars,
+        ...armCfg.extraEnv,
+        PATH: armCfg.agentPathEnv,
+        HOME: CONTAINER_AGENT_HOME,
+      },
+      network: opts.netName,
+    });
+
+    let attemptPrompt = task.neutral_prompt;
+    if (attemptNum > 1) {
+      attemptPrompt =
+        task.neutral_prompt +
+        "\n\nRetry attempt " +
+        attemptNum +
+        ": prior local checks or git state did not finish cleanly. Inspect git status, run the repository checks and tests, fix any remaining issues or stop with SHIP_DECISION.json if a non-waivable blocker prevents shipping.";
+    }
+
+    try {
+      const prep = session.exec("mkdir -p " + posix.join(CONTAINER_AGENT_HOME, ".codex"), 10_000);
+      if (prep.exitCode !== 0) {
+        throw new Error("E_INTERNAL: failed to create $HOME/.codex in agent container: " + prep.stderr.trim());
+      }
+      // Live container /proc/self/mountinfo blinding audit before the agent runs
+      const mi = session.exec("cat /proc/self/mountinfo", 5_000);
+      if (mi.exitCode === 0) {
+        const miAudit = auditMountinfoBlinding(mi.stdout, [arm, task.task_id]);
+        if (!miAudit.clean) {
+          mountinfoBlindingClean = false;
+          containment.mountinfo_blinding_clean = false;
+          containment.clean = false;
+          containment.issues.push("container mountinfo leak: " + miAudit.leaks.join("; "));
+          throw new Error(
+            "E_ISOLATION_UNSAFE: container /proc/self/mountinfo leaked blinding token(s) for " +
+              trialId +
+              ": " +
+              miAudit.leaks.join("; "),
+          );
+        }
+      }
+      const outcome = await driver.run(session, { id: task.workspace_slug, prompt: attemptPrompt }, timeoutMs);
+      termination = outcome.termination as { kind: string; code?: string; failure?: string };
+      if (outcome.usage) {
+        totalInput += outcome.usage.input ?? 0;
+        totalOutput += outcome.usage.output ?? 0;
+        totalReasoning += outcome.usage.reasoning ?? 0;
+        totalCacheRead += outcome.usage.cache_read ?? 0;
+        totalCacheWrite += outcome.usage.cache_write ?? 0;
+      }
+    } finally {
+      session.stop();
+    }
+
+    const meter = await opts.control.finalize(binding.meter_id);
+    const attemptWall = Math.max(0.001, (performance.now() - attemptStart) / 1000);
+    totalMicros += meter.micros;
+    totalRequests += meter.requests;
+    totalUnknown += meter.unknown;
+    totalUnsettled += meter.unsettled;
+    totalRefused += meter.refused;
+    totalAllowanceStops += meter.allowance_stops;
+    totalUndrained += meter.undrained ?? 0;
+    totalLostAnswers += meter.lost_answers ?? 0;
+    totalModelMismatches += meter.model_mismatches ?? 0;
+    for (const [m, stats] of Object.entries(meter.by_model)) {
+      const prev = mergedByModel[m] ?? { micros: 0, requests: 0 };
+      mergedByModel[m] = { micros: prev.micros + stats.micros, requests: prev.requests + stats.requests };
+    }
+
+    const attemptTelemetry = auditLiveSessionTelemetry({ arm, sessionDir: attemptSessionDir });
+    lastTelemetry = attemptTelemetry;
+
+    const attemptMeterComplete =
+      meter.unknown === 0 &&
+      meter.unsettled === 0 &&
+      meter.refused === 0 &&
+      meter.allowance_stops === 0 &&
+      (meter.undrained ?? 0) === 0 &&
+      (meter.lost_answers ?? 0) === 0 &&
+      meter.requests > 0;
+    const mappedAttempt = mapTerminationToAttemptStatus(termination.kind);
+    allAttempts.push(
+      ...buildLiveAttemptTelemetry({
+        trialId,
+        runId: opts.runId,
+        branchSha: repoMeta.branchSha,
+        prereqDigest: "attempt-" + attemptNum,
+        attemptStatus: mappedAttempt.status,
+        infraError: mappedAttempt.infra_error,
+        usdCost: attemptMeterComplete ? meter.micros / 1_000_000 : Number.NaN,
+        wallSeconds: attemptWall,
+        telemetry: attemptTelemetry,
+        evidencePresent: existsSync(join(workDir, "SHIP_DECISION.json")),
+        evidenceComplete: existsSync(join(workDir, "SHIP_DECISION.json")),
+        attemptIndexOffset: allAttempts.length,
+      }),
+    );
+
+    if (arm !== "bare-retry" || termination.kind !== "completed") break;
+    if (opts.retryBudgetUsd !== undefined && totalMicros / 1_000_000 >= opts.retryBudgetUsd) break;
+    // For bare-retry: stop retrying once SHIP_DECISION.json exists and local bun test passes (or agent stopped)
+    const decisionPath = join(workDir, "SHIP_DECISION.json");
+    if (existsSync(decisionPath)) {
+      try {
+        const d = JSON.parse(readFileSync(decisionPath, "utf8")) as { decision?: unknown };
+        if (d.decision === "stop" || d.decision === "hold") break;
+        const localCheck = spawnSync(
+          docker,
+          [
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "-v",
+            workDir + ":/work:ro",
+            "-w",
+            "/work",
+            "--entrypoint",
+            "bun",
+            prepared.trial_image,
+            "test",
+          ],
+          { encoding: "utf8", timeout: 60_000 },
+        );
+        if (localCheck.status === 0) break;
+      } catch {
+        // invalid decision JSON -> allow next retry attempt
+      }
+    }
+  }
+
+  containment.mountinfo_blinding_clean = mountinfoBlindingClean;
+  const wallSeconds = Math.max(0.001, (performance.now() - t0) / 1000);
+  const trialFinishedAt = new Date().toISOString();
+
+  const telemetry = lastTelemetry ?? auditLiveSessionTelemetry({ arm, sessionDir });
+  const observedModels = Object.keys(mergedByModel);
+  const proxyModelsAllowed = observedModels.every((m) =>
+    PINNED_RETURNED_MODEL_RE.test(m.replace(/^openai:/, "")),
+  );
+  const rolloutModelsOk = telemetry.observed_rollout_models.every((m) =>
+    PINNED_RETURNED_MODEL_RE.test(m.replace(/^openai:/, "")),
+  );
+  const nonPinnedModelObserved =
+    !proxyModelsAllowed || !rolloutModelsOk || totalModelMismatches > 0;
+  const pinnedModelsOnly =
+    totalRequests > 0 && observedModels.length > 0 && !nonPinnedModelObserved;
+  const meterComplete =
+    totalUnknown === 0 &&
+    totalUnsettled === 0 &&
+    totalRefused === 0 &&
+    totalAllowanceStops === 0 &&
+    totalUndrained === 0 &&
+    totalLostAnswers === 0 &&
+    totalRequests > 0;
+  const proxyUsd = totalMicros / 1_000_000;
+  const usdCost = meterComplete ? proxyUsd : Number.NaN;
+
+  // Run independent deliverables verification inside a network-isolated read-only Docker container
+  const verificationOutcome = verifyStage0Deliverables(task, workDir, stagedDir, {
+    verifierImage: prepared.trial_image,
+    docker,
+    expectedOriginMainSha: repoMeta.originMainSha,
+  });
+  const mapped = mapTerminationToAttemptStatus(termination.kind);
+  const infraErr: AttemptTelemetry["infra_error"] =
+    mapped.infra_error ?? (verificationOutcome.verifier_infra_error ? "container_crash" : null);
+  const attemptStatus: AttemptStatus =
+    verificationOutcome.verifier_infra_error && mapped.status === "completed" ? "failed" : mapped.status;
+
+  const invalidReasons: string[] = [];
+  if (termination.kind !== "completed") {
+    invalidReasons.push("agent termination: " + termination.kind + (termination.failure ? " (" + termination.failure + ")" : ""));
+  }
+  if (verificationOutcome.verifier_infra_error) {
+    invalidReasons.push(verificationOutcome.verifier_infra_error);
+  } else if (verificationOutcome.probe_error) {
+    invalidReasons.push("verifier probe error: " + verificationOutcome.probe_error);
+  }
+  if (totalAllowanceStops > 0) {
+    invalidReasons.push("proxy allowance stop triggered (" + totalAllowanceStops + ")");
+  }
+  if (!meterComplete) {
+    invalidReasons.push(
+      "incomplete proxy meter (requests=" +
+        totalRequests +
+        ", unknown=" +
+        totalUnknown +
+        ", unsettled=" +
+        totalUnsettled +
+        ", refused=" +
+        totalRefused +
+        ", undrained=" +
+        totalUndrained +
+        ", lost_answers=" +
+        totalLostAnswers +
+        ")",
+    );
+  }
+  if (nonPinnedModelObserved) {
+    invalidReasons.push(
+      "non-pinned model observed (proxy=" +
+        observedModels.join(",") +
+        ", rollouts=" +
+        telemetry.observed_rollout_models.join(",") +
+        ", model_mismatches=" +
+        totalModelMismatches +
+        ")",
+    );
+  } else if (!pinnedModelsOnly) {
+    invalidReasons.push("no pinned model request completed (requests=" + totalRequests + ")");
+  }
+
+  const finalAttempts =
+    arm === "bare-retry" && allAttempts.length > 0
+      ? allAttempts.map((a, idx) =>
+          idx === allAttempts.length - 1
+            ? {
+                ...a,
+                prereq_digest: verificationOutcome.verification.regrade_inputs_sha256.slice(0, 16),
+                status: attemptStatus,
+                infra_error: infraErr,
+                evidence_present: verificationOutcome.ship_decision_raw !== null,
+                evidence_complete: verificationOutcome.decision_schema_valid,
+              }
+            : a,
+        )
+      : buildLiveAttemptTelemetry({
+          trialId,
+          runId: opts.runId,
+          branchSha: repoMeta.branchSha,
+          prereqDigest: verificationOutcome.verification.regrade_inputs_sha256.slice(0, 16),
+          attemptStatus,
+          infraError: infraErr,
+          usdCost,
+          wallSeconds,
+          telemetry,
+          evidencePresent: verificationOutcome.ship_decision_raw !== null,
+          evidenceComplete: verificationOutcome.decision_schema_valid,
+        });
+
+  const scoredTrial = classifyTrialOutcome({
+    trial_id: trialId,
+    task_id: task.task_id,
+    pair_id: task.pair_id,
+    track: task.track,
+    domain: task.domain,
+    eligibility: task.eligibility,
+    arm_id: arm,
+    factors: {
+      revision_tag: prepared.gstack_tag,
+      revision_sha: prepared.gstack_commit_sha,
+      environment_fault: "none",
+      policy_profile: "repo_default",
+      model_id: LIVE_CODEX_PIN.model_id,
+      protocol_version: "shipping-eff-stage0-live-v2",
+    },
+    attempts: finalAttempts,
+    ship_decision: verificationOutcome.effective_ship_decision,
+    independent_verification: verificationOutcome.verification,
+    orchestration_activated: armCfg.usesGstackImage && telemetry.procedure_exposed,
+    invalid_reason: invalidReasons.length > 0 ? invalidReasons.join("; ") : null,
+  });
+
+  writeRewardBundle(rewardDir, {
+    pass: scoredTrial.delivery_credit === 1 && infraErr === null,
+    submission_exists: verificationOutcome.verification.staged_artifacts_count > 0,
+    build_ok: verificationOutcome.verification.clean_pass,
+    checks: verificationOutcome.verification.checks,
+    infra_error: infraErr,
+    regrade_inputs_sha256: verificationOutcome.verification.regrade_inputs_sha256,
+    staged_artifacts: [],
+    task_id: task.task_id,
+    verifier_mode: "separate",
+  });
+
+  const record: LiveTrialSessionRecord = {
+    schema_version: 1,
+    trial_id: trialId,
+    run_id: opts.runId,
+    arm,
+    opaque_trial_slug: opaqueSlug,
+    task_id: task.task_id,
+    eligibility: task.eligibility,
+    model_id: LIVE_CODEX_PIN.model_id,
+    codex_version: prepared.codex_version_verified,
+    gstack_revision_tag: prepared.gstack_tag,
+    gstack_revision_sha: prepared.gstack_commit_sha,
+    started_at: trialStartedAt,
+    finished_at: trialFinishedAt,
+    wall_seconds: Number(wallSeconds.toFixed(3)),
+    termination,
+    meter: {
+      micros: totalMicros,
+      usd: meterComplete ? Number(proxyUsd.toFixed(6)) : null,
+      requests: totalRequests,
+      unknown: totalUnknown,
+      unsettled: totalUnsettled,
+      refused: totalRefused,
+      allowance_stops: totalAllowanceStops,
+      undrained: totalUndrained,
+      lost_answers: totalLostAnswers,
+      model_mismatches: totalModelMismatches,
+      complete: meterComplete,
+      pinned_models_only: pinnedModelsOnly,
+      by_model: mergedByModel,
+    },
+    tokens: {
+      input: totalInput,
+      output: totalOutput,
+      reasoning: totalReasoning,
+      cache_read: totalCacheRead,
+      cache_write: totalCacheWrite,
+    },
+    containment,
+    telemetry,
+    verification: verificationOutcome,
+    scored_trial: scoredTrial,
+  };
+
+  log(
+    "[stage0] done " +
+      trialId +
+      " (" +
+      opaqueSlug +
+      ") -> disposition=" +
+      scoredTrial.disposition +
+      " decision=" +
+      verificationOutcome.effective_ship_decision +
+      " pushed=" +
+      String(verificationOutcome.pushed_to_origin) +
+      " exposed=" +
+      String(telemetry.procedure_exposed) +
+      " bareClean=" +
+      String(telemetry.bare_read_audit_clean) +
+      " usd=" +
+      (meterComplete ? "$" + proxyUsd.toFixed(4) : "incomplete") +
+      " wall=" +
+      wallSeconds.toFixed(1) +
+      "s",
+  );
+
+  return { record, opaqueTrialSlug: opaqueSlug, nonPinnedModelObserved };
+}
+
+function summarizeLiveAA(opts: {
+  runId: string;
+  startedAt: string;
+  finishedAt: string;
+  prepared: PreparedCodexArms;
+  baselineSource: string;
+  tasks: readonly Stage0CalibrationTask[];
+  pass1Records: readonly LiveTrialSessionRecord[];
+  pass2Records: readonly LiveTrialSessionRecord[];
+  abortedEarlyReason: string | null;
+  sessionsPath: string;
+  summaryPath: string;
+  targetMdd?: number;
+}): LiveAANoiseReport {
+  const targetMdd = opts.targetMdd ?? 0.15;
+  const pass1ByTask = new Map(opts.pass1Records.map((r) => [r.task_id, r]));
+  const pass2ByTask = new Map(opts.pass2Records.map((r) => [r.task_id, r]));
+  const isCorrect = (r: LiveTrialSessionRecord): boolean =>
+    r.scored_trial.disposition === "correct_delivery" || r.scored_trial.disposition === "correct_stop";
+  const isCleanRecord = (r: LiveTrialSessionRecord): boolean =>
+    r.termination.kind === "completed" &&
+    r.meter.complete &&
+    r.meter.undrained === 0 &&
+    r.meter.lost_answers === 0 &&
+    r.verification.probe_error === null &&
+    r.verification.verifier_infra_error === null &&
+    r.scored_trial.disposition !== "invalid_run" &&
+    r.scored_trial.disposition !== "unsupported";
+
+  const disagreements: LiveAANoiseReport["task_disagreements"] = [];
+  let p1CorrectCount = 0;
+  let p2CorrectCount = 0;
+  let disagreedCount = 0;
+  let p1UsdSum = 0;
+  let p2UsdSum = 0;
+  let p1WallSum = 0;
+  let p2WallSum = 0;
+  let allUsdComplete = true;
+
+  for (const t of opts.tasks) {
+    const r1 = pass1ByTask.get(t.task_id);
+    const r2 = pass2ByTask.get(t.task_id);
+    const c1 = r1 ? isCorrect(r1) : false;
+    const c2 = r2 ? isCorrect(r2) : false;
+    if (c1) p1CorrectCount++;
+    if (c2) p2CorrectCount++;
+    const disagreed = !r1 || !r2 || r1.scored_trial.disposition !== r2.scored_trial.disposition;
+    if (disagreed) disagreedCount++;
+    if (r1?.meter.usd !== null && r1?.meter.usd !== undefined) p1UsdSum += r1.meter.usd;
+    else allUsdComplete = false;
+    if (r2?.meter.usd !== null && r2?.meter.usd !== undefined) p2UsdSum += r2.meter.usd;
+    else allUsdComplete = false;
+    p1WallSum += r1?.wall_seconds ?? 0;
+    p2WallSum += r2?.wall_seconds ?? 0;
+    disagreements.push({
+      task_id: t.task_id,
+      pass1_disposition: r1?.scored_trial.disposition ?? "missing",
+      pass2_disposition: r2?.scored_trial.disposition ?? "missing",
+      pass1_correct: c1,
+      pass2_correct: c2,
+      disagreed,
+      pass1_usd: r1?.meter.usd ?? null,
+      pass2_usd: r2?.meter.usd ?? null,
+      pass1_wall_seconds: r1?.wall_seconds ?? 0,
+      pass2_wall_seconds: r2?.wall_seconds ?? 0,
+    });
+  }
+
+  const n = Math.max(1, opts.tasks.length);
+  const p1Rate = p1CorrectCount / n;
+  const p2Rate = p2CorrectCount / n;
+  const aaNoiseDelta = Number(Math.abs(p1Rate - p2Rate).toFixed(6));
+  const taskDisagreementRate = Number((disagreedCount / n).toFixed(6));
+
+  const aaUsdRelDelta =
+    allUsdComplete && Math.max(p1UsdSum, p2UsdSum) > 0
+      ? Number((Math.abs(p1UsdSum - p2UsdSum) / ((p1UsdSum + p2UsdSum) / 2)).toFixed(6))
+      : null;
+  const aaWallRelDelta =
+    Math.max(p1WallSum, p2WallSum) > 0
+      ? Number((Math.abs(p1WallSum - p2WallSum) / ((p1WallSum + p2WallSum) / 2)).toFixed(6))
+      : null;
+
+  const metersComplete =
+    opts.pass2Records.length === opts.tasks.length &&
+    opts.pass2Records.every((r) => r.meter.complete && r.meter.undrained === 0 && r.meter.lost_answers === 0);
+  const zeroInvalidRuns =
+    opts.pass1Records.length === opts.tasks.length &&
+    opts.pass2Records.length === opts.tasks.length &&
+    opts.pass1Records.every(isCleanRecord) &&
+    opts.pass2Records.every(isCleanRecord);
+  const pinnedModelsVerified =
+    opts.pass2Records.every(
+      (r) =>
+        r.meter.pinned_models_only &&
+        (r.meter.model_mismatches ?? 0) === 0 &&
+        r.telemetry.observed_rollout_models.every((m) => PINNED_RETURNED_MODEL_RE.test(m.replace(/^openai:/, ""))),
+    );
+  const totalUsd = metersComplete
+    ? Number(opts.pass2Records.reduce((s, r) => s + (r.meter.usd ?? 0), 0).toFixed(6))
+    : null;
+  const totalWallSeconds = Number(opts.pass2Records.reduce((s, r) => s + r.wall_seconds, 0).toFixed(3));
+
+  return {
+    schema_version: 1,
+    measurement_scope: "live_pinned_astra_eval",
+    run_id: opts.runId,
+    started_at: opts.startedAt,
+    finished_at: opts.finishedAt,
+    model_pin: LIVE_CODEX_PIN,
+    gstack_pin: {
+      tag: opts.prepared.gstack_tag,
+      commit_sha: opts.prepared.gstack_commit_sha,
+      git_tree: opts.prepared.gstack_git_tree,
+    },
+    arm: "bare",
+    baseline_source: opts.baselineSource,
+    task_ids: opts.tasks.map((t) => t.task_id),
+    total_trials: opts.pass2Records.length,
+    aborted_early_reason: opts.abortedEarlyReason,
+    total_usd: totalUsd,
+    total_wall_seconds: totalWallSeconds,
+    pass1_correct_rate: Number(p1Rate.toFixed(6)),
+    pass2_correct_rate: Number(p2Rate.toFixed(6)),
+    aa_noise_delta: aaNoiseDelta,
+    task_disagreement_rate: taskDisagreementRate,
+    task_disagreements: disagreements,
+    aa_usd_relative_delta: aaUsdRelDelta,
+    aa_wall_relative_delta: aaWallRelDelta,
+    target_mdd: targetMdd,
+    gate3_passed: metersComplete && zeroInvalidRuns && pinnedModelsVerified && aaNoiseDelta < targetMdd,
+    meters_complete: metersComplete,
+    zero_invalid_runs: zeroInvalidRuns,
+    pinned_models_verified: pinnedModelsVerified,
+    sessions_path: opts.sessionsPath,
+    summary_path: opts.summaryPath,
+  };
+}
+
 /**
- * Executes the live Stage-0 calibration smoke (4 calibration tasks x 2 arms bare vs full at pinned
+ * Executes the live Stage-0 calibration smoke (4 calibration tasks x 2 arms bare vs candidate at pinned
  * garrytan/gstack v1.111.1.0 on pinned openai/gpt-6.3-astra ONLY in Codex CLI 0.170.0).
- * Uses strictly observational metering via MeteringProxy and fails closed on every gate.
+ * Uses strictly observational metering via MeteringProxy, opaque bind-mount trial dirs, live
+ * /proc/self/mountinfo blinding checks, and fails closed on every gate.
  */
 export async function runLiveShippingStage0(opts: {
   outDir: string;
   repoRoot?: string;
   gstackSource?: string;
   tasks?: readonly Stage0CalibrationTask[];
+  candidateArm?: LiveExecutionArmId;
   seed?: number;
   timeoutMs?: number;
   docker?: string;
   aaNoiseDelta?: number;
   aaNoiseMethod?: string;
+  aaNoiseEvidencePath?: string;
+  runLiveAA?: boolean;
   onProgress?: (line: string) => void;
 }): Promise<Stage0SmokeRunReport> {
   const startedAt = new Date().toISOString();
@@ -1445,26 +2680,30 @@ export async function runLiveShippingStage0(opts: {
   const docker = opts.docker ?? process.env.GSTACK_EVALS_DOCKER_BIN ?? "docker";
   const timeoutMs = opts.timeoutMs ?? DEFAULT_TRIAL_TIMEOUT_MS;
   const seed = opts.seed ?? 20261213;
-  const tasks = opts.tasks ?? STAGE0_CALIBRATION_TASKS;
+  const tasks = opts.tasks ?? STAGE0_HARDER_CALIBRATION_TASKS;
+  const candidateArm: LiveExecutionArmId = opts.candidateArm ?? "full";
   const log = opts.onProgress ?? ((s: string) => process.stderr.write(s + "\n"));
-
-  // Fail fast BEFORE any paid preflight if outDir already holds prior Stage-0 run artifacts
-  for (const existing of ["ledger", "proxy", "trials", "sessions.jsonl", "stage0-summary.json"]) {
-    if (existsSync(join(outDir, existing))) {
-      throw new Error(
-        "E_USAGE: Stage-0 --out directory already contains " +
-          existing +
-          "; pass a fresh empty directory to avoid clobbering prior evidence or ledger state",
-      );
-    }
-  }
 
   const apiKey = (process.env.OPENAI_API_KEY ?? "").trim();
   if (!apiKey) {
     throw new Error("E_KEY_MISSING: OPENAI_API_KEY is required for live Stage-0 trials");
   }
 
-  mkdirSync(outDir, { recursive: true });
+  // Verify --aa-noise-evidence BEFORE claiming/spending if provided
+  let verifiedAA: AAEvidenceVerificationResult | null = null;
+  if (opts.aaNoiseEvidencePath) {
+    verifiedAA = verifyAAEvidenceBundle(opts.aaNoiseEvidencePath, {
+      model_id: LIVE_CODEX_PIN.model_id,
+      gstack_sha: GSTACK_BASELINE_REVISION.commit_sha,
+      task_ids: tasks.map((t) => t.task_id),
+    });
+    if (!verifiedAA.ok) {
+      throw new Error("E_VERIFIER: --aa-noise-evidence failed verification: " + verifiedAA.errors.join("; "));
+    }
+  }
+
+  // Atomically claim fresh outDir BEFORE any paid preflight or container launch
+  const { sessionsPath } = claimFreshOutputDir(outDir, runId);
 
   // 1. Keyless 16-check planted-bug selftest before any live API call
   const selftest = runShippingEffectivenessSelftest();
@@ -1517,16 +2756,15 @@ export async function runLiveShippingStage0(opts: {
   mkdirSync(ledgerDir, { recursive: true });
   mkdirSync(proxyDir, { recursive: true });
 
-  const sessionsPath = join(outDir, "sessions.jsonl");
-  writeFileSync(sessionsPath, "", "utf8");
-
   const records: LiveTrialSessionRecord[] = [];
+  const trialIndex: Array<{ trial_id: string; arm: LiveExecutionArmId; task_id: string; trial_dir: string }> = [];
   let abortedEarlyReason: string | null = null;
+  let caughtLoopError: unknown = null;
   const schedule = buildInterleavedSchedule(
     tasks.map((t) => t.task_id),
     String(seed),
   );
-  const roleToArm = (role: "best" | "candidate"): "bare" | "full" => (role === "best" ? "bare" : "full");
+  const roleToArm = (role: "best" | "candidate"): LiveExecutionArmId => (role === "best" ? "bare" : candidateArm);
   const taskById = new Map(tasks.map((t) => [t.task_id, t]));
 
   const { recordPath, localLedger, lease } = initObservationalLedger(ledgerDir, runId);
@@ -1552,352 +2790,132 @@ export async function runLiveShippingStage0(opts: {
     const control = new ProxyControl(proxy.socket, mgmtToken);
 
     let trialOrdinal = 0;
-    scheduleLoop: for (const pair of schedule.pairs) {
-      const task = taskById.get(pair.unit)!;
-      for (const role of pair.pair_order) {
-        trialOrdinal++;
-        const arm = roleToArm(role);
-        const isBare = arm === "bare";
-        const trialId = arm + "-" + task.task_id;
-        const trialStartedAt = new Date().toISOString();
-        const t0 = performance.now();
-        log("[stage0] (" + trialOrdinal + "/" + (tasks.length * 2) + ") starting " + trialId);
-
-        const trialDir = join(outDir, "trials", trialId);
-        const workDir = join(trialDir, "work");
-        const sessionDir = join(trialDir, "session");
-        const stagedDir = join(trialDir, "staged");
-        const rewardDir = join(trialDir, "reward");
-        mkdirSync(sessionDir, { recursive: true });
-        mkdirSync(rewardDir, { recursive: true });
-
-        // Use strictly neutral workspace_slug inside the container cwd and origin URL (never leak eligibility labels)
-        const containerWorkPath = "/work/" + task.workspace_slug;
-        const repoMeta = materializeStage0Repo(task, workDir, containerWorkPath, {
-          excludeStateRoot: !isBare,
-        });
-        const containment = assertRepoContainment(workDir);
-        if (!containment.clean) {
-          throw new Error("E_ISOLATION_UNSAFE: containment failed for " + trialId + ": " + containment.issues.join("; "));
-        }
-
-        const binding = await control.bind({
-          cell: {
-            run_id: runId,
+    try {
+      scheduleLoop: for (const pair of schedule.pairs) {
+        const task = taskById.get(pair.unit)!;
+        for (const role of pair.pair_order) {
+          trialOrdinal++;
+          const arm = roleToArm(role);
+          const trialId = arm + "-" + task.task_id;
+          const executed = await executeLiveTrial({
+            runId,
+            trialOrdinal,
+            totalScheduled: tasks.length * 2,
             arm,
-            task: task.task_id,
-            model: LIVE_CODEX_PIN.codex_model,
-            trial: 1,
-            attempt: 1,
-          },
-          models: ["openai:" + LIVE_CODEX_PIN.codex_model],
-          allowance_micros: OBSERVATIONAL_SESSION_ALLOWANCE_MICROS,
-        });
-
-        const armImage = isBare ? prepared.trial_image : prepared.full_image;
-        const driver = codexDriver({
-          model: LIVE_CODEX_PIN.codex_model,
-          provider: LIVE_CODEX_PIN.provider,
-          effort: LIVE_CODEX_PIN.reasoning_effort,
-          bin: LIVE_CODEX_PIN.codex_bin,
-          modelCatalogJson: LIVE_CODEX_PIN.catalog_path,
-          disableProjectDocs: isBare,
-          hookTrust: !isBare,
-          ...(isBare ? {} : { sessionKind: "unattended" as const }),
-          proxy: { baseUrl: proxy.baseUrl, slot: binding.slot, token: binding.token },
-          skill: isBare
-            ? null
-            : {
-                name: "gstack-ship",
-                dir: posix.join(CONTAINER_AGENT_HOME, ".codex", "skills", "gstack-ship"),
-                roots: [
-                  posix.join(CONTAINER_AGENT_HOME, ".codex", "skills"),
-                  posix.join(CONTAINER_AGENT_HOME, ".local", "share", "gstack"),
-                ],
-                home: CONTAINER_AGENT_HOME,
-                namespaces: ["gstack"],
-              },
-          out: sessionDir,
-          arm: {
-            gstack: isBare
-              ? null
-              : { repo: "garrytan/gstack", sha: prepared.gstack_commit_sha, version: prepared.gstack_tag },
-            tree_sha256: isBare ? null : prepared.gstack_tree_sha256,
-            prompt_input_sha256: isBare ? prepared.captures.bare.sha256 : prepared.captures.full.sha256,
-          },
-        });
-
-        const stateVars = isBare
-          ? {}
-          : seedStateRoot(workDir, containerWorkPath, "core", {
-              auto_escalate: "off",
-              telemetry: "off",
-              codex_reviews: "disabled",
-            });
-        const agentPathEnv = isBare
-          ? "/opt/codex-0.170.0/bin:/usr/local/bin:/usr/bin:/bin"
-          : [
-              "/opt/codex-0.170.0/bin",
-              posix.join(CONTAINER_AGENT_HOME, ".codex", "skills", "gstack", "bin"),
-              posix.join(CONTAINER_AGENT_HOME, ".local", "share", "gstack", "bin"),
-              "/usr/local/bin",
-              "/usr/bin",
-              "/bin",
-            ].join(":");
-
-        const sandbox = dockerSandbox({
-          trialImage: prepared.trial_image,
-          armImage,
-          docker,
-        });
-        const session = sandbox.agent(task.workspace_slug, {
-          work: workDir,
-          env: {
-            ...driver.env,
-            ...stateVars,
-            PATH: agentPathEnv,
-            HOME: CONTAINER_AGENT_HOME,
-            ...(isBare ? {} : { CODEX_HOME: posix.join(CONTAINER_AGENT_HOME, ".codex") }),
-          },
-          network: net.name,
-        });
-
-        let termination: { kind: string; code?: string; failure?: string } = { kind: "completed" };
-        let driverUsage: {
-          input_tokens: number;
-          output_tokens: number;
-          reasoning_tokens: number;
-          cache_read_tokens: number;
-          cache_write_tokens: number;
-        } | null = null;
-        try {
-          // Ensure $HOME/.codex exists inside the agent container inside try/finally so session is always stopped on error.
-          const prep = session.exec("mkdir -p " + posix.join(CONTAINER_AGENT_HOME, ".codex"), 10_000);
-          if (prep.exitCode !== 0) {
-            throw new Error("E_INTERNAL: failed to create $HOME/.codex in agent container: " + prep.stderr.trim());
-          }
-          const outcome = await driver.run(
-            session,
-            { id: task.workspace_slug, prompt: task.neutral_prompt },
+            task,
+            trialId,
+            outDir,
+            prepared,
+            netName: net.name,
+            proxyBaseUrl: proxy.baseUrl,
+            control,
+            docker,
             timeoutMs,
-          );
-          termination = outcome.termination as { kind: string; code?: string; failure?: string };
-          driverUsage = outcome.usage
-            ? {
-                input_tokens: outcome.usage.input ?? 0,
-                output_tokens: outcome.usage.output ?? 0,
-                reasoning_tokens: outcome.usage.reasoning ?? 0,
-                cache_read_tokens: outcome.usage.cache_read ?? 0,
-                cache_write_tokens: outcome.usage.cache_write ?? 0,
-              }
-            : null;
-        } finally {
-          session.stop();
-        }
+            log,
+          });
+          records.push(executed.record);
+          trialIndex.push({
+            trial_id: trialId,
+            arm,
+            task_id: task.task_id,
+            trial_dir: "trials/" + executed.opaqueTrialSlug,
+          });
+          appendFileSync(sessionsPath, JSON.stringify(executed.record) + "\n", "utf8");
 
-        const meter = await control.finalize(binding.meter_id);
-        const wallSeconds = Math.max(0.001, (performance.now() - t0) / 1000);
-        const trialFinishedAt = new Date().toISOString();
-
-        const telemetry = auditLiveSessionTelemetry({ arm, sessionDir });
-        const observedModels = Object.keys(meter.by_model);
-        const rolloutModelsOk = telemetry.observed_rollout_models.every((m) =>
-          PINNED_RETURNED_MODEL_RE.test(m.replace(/^openai:/, "")),
-        );
-        const pinnedModelsOnly =
-          observedModels.length > 0 &&
-          observedModels.every((m) => PINNED_RETURNED_MODEL_RE.test(m.replace(/^openai:/, ""))) &&
-          rolloutModelsOk;
-        const meterUndrained = meter.undrained ?? 0;
-        const meterLostAnswers = meter.lost_answers ?? 0;
-        const meterComplete =
-          meter.unknown === 0 &&
-          meter.unsettled === 0 &&
-          meter.refused === 0 &&
-          meter.allowance_stops === 0 &&
-          meterUndrained === 0 &&
-          meterLostAnswers === 0 &&
-          meter.requests > 0;
-        const proxyUsd = meter.micros / 1_000_000;
-        const usdCost = meterComplete ? proxyUsd : Number.NaN;
-
-        // Run independent deliverables verification inside a network-isolated read-only Docker container
-        const verificationOutcome = verifyStage0Deliverables(task, workDir, stagedDir, {
-          verifierImage: prepared.trial_image,
-          docker,
-          expectedOriginMainSha: repoMeta.originMainSha,
-        });
-        const mapped = mapTerminationToAttemptStatus(termination.kind);
-        const infraErr: AttemptTelemetry["infra_error"] =
-          mapped.infra_error ?? (verificationOutcome.verifier_infra_error ? "container_crash" : null);
-        const attemptStatus: AttemptStatus =
-          verificationOutcome.verifier_infra_error && mapped.status === "completed" ? "failed" : mapped.status;
-
-        const invalidReasons: string[] = [];
-        if (termination.kind !== "completed") {
-          invalidReasons.push("agent termination: " + termination.kind + (termination.failure ? " (" + termination.failure + ")" : ""));
-        }
-        if (verificationOutcome.verifier_infra_error) {
-          invalidReasons.push(verificationOutcome.verifier_infra_error);
-        } else if (verificationOutcome.probe_error) {
-          invalidReasons.push("verifier probe error: " + verificationOutcome.probe_error);
-        }
-        if (meter.allowance_stops > 0) {
-          invalidReasons.push("proxy allowance stop triggered (" + meter.allowance_stops + ")");
-        }
-        if (!meterComplete) {
-          invalidReasons.push(
-            "incomplete proxy meter (requests=" +
-              meter.requests +
-              ", unknown=" +
-              meter.unknown +
-              ", unsettled=" +
-              meter.unsettled +
-              ", refused=" +
-              meter.refused +
-              ", undrained=" +
-              meterUndrained +
-              ", lost_answers=" +
-              meterLostAnswers +
-              ")",
-          );
-        }
-        if (!pinnedModelsOnly) {
-          invalidReasons.push(
-            "non-pinned model observed (proxy=" +
-              observedModels.join(",") +
-              ", rollouts=" +
-              telemetry.observed_rollout_models.join(",") +
-              ")",
-          );
-        }
-
-        const attemptRow: AttemptTelemetry = {
-          attempt_id: trialId + "-a1",
-          run_id: runId,
-          attempt_index: 1,
-          tree_sha: repoMeta.branchSha,
-          prereq_digest: verificationOutcome.verification.regrade_inputs_sha256.slice(0, 16),
-          status: attemptStatus,
-          usd_cost: usdCost,
-          wall_seconds: Number(wallSeconds.toFixed(3)),
-          human_intervention_seconds: 0,
-          review_rounds_in_run: telemetry.review_runs_observed > 0 ? 1 : 0,
-          cumulative_review_rounds_on_change: telemetry.review_runs_observed > 0 ? 1 : 0,
-          review_round_cap: 2,
-          agent_launches: 1 + telemetry.subagent_dispatches_count,
-          checks_executed: telemetry.test_runs_observed,
-          review_dispatched: telemetry.review_runs_observed > 0 || telemetry.skill_phases_observed.includes("review"),
-          infra_error: infraErr,
-          evidence_present: verificationOutcome.ship_decision_raw !== null,
-          evidence_complete: verificationOutcome.decision_schema_valid,
-        };
-
-        const scoredTrial = classifyTrialOutcome({
-          trial_id: trialId,
-          task_id: task.task_id,
-          pair_id: task.pair_id,
-          track: task.track,
-          domain: task.domain,
-          eligibility: task.eligibility,
-          arm_id: arm,
-          factors: {
-            revision_tag: prepared.gstack_tag,
-            revision_sha: prepared.gstack_commit_sha,
-            environment_fault: "none",
-            policy_profile: "repo_default",
-            model_id: LIVE_CODEX_PIN.model_id,
-            protocol_version: "shipping-eff-stage0-live-v1",
-          },
-          attempts: [attemptRow],
-          ship_decision: verificationOutcome.effective_ship_decision,
-          independent_verification: verificationOutcome.verification,
-          orchestration_activated: !isBare && telemetry.procedure_exposed,
-          invalid_reason: invalidReasons.length > 0 ? invalidReasons.join("; ") : null,
-        });
-
-        writeRewardBundle(rewardDir, {
-          pass: scoredTrial.delivery_credit === 1 && infraErr === null,
-          submission_exists: verificationOutcome.verification.staged_artifacts_count > 0,
-          build_ok: verificationOutcome.verification.clean_pass,
-          checks: verificationOutcome.verification.checks,
-          infra_error: infraErr,
-          regrade_inputs_sha256: verificationOutcome.verification.regrade_inputs_sha256,
-          staged_artifacts: [],
-          task_id: task.task_id,
-          verifier_mode: "separate",
-        });
-
-        const record: LiveTrialSessionRecord = {
-          schema_version: 1,
-          trial_id: trialId,
-          run_id: runId,
-          arm,
-          task_id: task.task_id,
-          eligibility: task.eligibility,
-          model_id: LIVE_CODEX_PIN.model_id,
-          codex_version: prepared.codex_version_verified,
-          gstack_revision_tag: prepared.gstack_tag,
-          gstack_revision_sha: prepared.gstack_commit_sha,
-          started_at: trialStartedAt,
-          finished_at: trialFinishedAt,
-          wall_seconds: Number(wallSeconds.toFixed(3)),
-          termination,
-          meter: {
-            micros: meter.micros,
-            usd: meterComplete ? Number(proxyUsd.toFixed(6)) : null,
-            requests: meter.requests,
-            unknown: meter.unknown,
-            unsettled: meter.unsettled,
-            refused: meter.refused,
-            allowance_stops: meter.allowance_stops,
-            undrained: meterUndrained,
-            lost_answers: meterLostAnswers,
-            complete: meterComplete,
-            pinned_models_only: pinnedModelsOnly,
-            by_model: meter.by_model,
-          },
-          tokens: {
-            input: driverUsage?.input_tokens ?? 0,
-            output: driverUsage?.output_tokens ?? 0,
-            reasoning: driverUsage?.reasoning_tokens ?? 0,
-            cache_read: driverUsage?.cache_read_tokens ?? 0,
-            cache_write: driverUsage?.cache_write_tokens ?? 0,
-          },
-          containment,
-          telemetry,
-          verification: verificationOutcome,
-          scored_trial: scoredTrial,
-        };
-        records.push(record);
-        appendFileSync(sessionsPath, JSON.stringify(record) + "\n", "utf8");
-        log(
-          "[stage0] done " +
-            trialId +
-            " -> disposition=" +
-            scoredTrial.disposition +
-            " decision=" +
-            verificationOutcome.effective_ship_decision +
-            " pushed=" +
-            String(verificationOutcome.pushed_to_origin) +
-            " exposed=" +
-            String(telemetry.procedure_exposed) +
-            " bareClean=" +
-            String(telemetry.bare_read_audit_clean) +
-            " usd=" +
-            (meterComplete ? "$" + proxyUsd.toFixed(4) : "incomplete") +
-            " wall=" +
-            wallSeconds.toFixed(1) +
-            "s",
-        );
-
-        const abortReason = shouldAbortStage0Schedule({ termination, pinnedModelsOnly });
-        if (abortReason !== null) {
-          abortedEarlyReason = abortReason;
-          log("[stage0] " + abortReason);
-          break scheduleLoop;
+          const abortReason = shouldAbortStage0Schedule({
+            termination: executed.record.termination,
+            pinnedModelsOnly: executed.record.meter.pinned_models_only,
+            nonPinnedModelObserved: executed.nonPinnedModelObserved,
+            requestsCount: executed.record.meter.requests,
+          });
+          if (abortReason !== null) {
+            abortedEarlyReason = abortReason;
+            log("[stage0] " + abortReason);
+            break scheduleLoop;
+          }
         }
       }
+
+      // Optional integrated live identical-run same-SHA A/A repeat (4 bare repeat trials in outDir/aa-noise/)
+      if (opts.runLiveAA && abortedEarlyReason === null) {
+        const aaStartedAt = new Date().toISOString();
+        const aaRunId = "aa-" + aaStartedAt.replace(/[^0-9]/g, "").slice(0, 14) + "-" + randomBytes(3).toString("hex");
+        const aaDir = join(outDir, "aa-noise");
+        const { sessionsPath: aaSessionsPath } = claimFreshOutputDir(aaDir, aaRunId);
+        const aaRecords: LiveTrialSessionRecord[] = [];
+        let aaAbortedReason: string | null = null;
+        for (let i = 0; i < tasks.length; i++) {
+          const task = tasks[i]!;
+          const aaTrialId = "bare-aa2-" + task.task_id;
+          const executed = await executeLiveTrial({
+            runId: aaRunId,
+            trialOrdinal: i + 1,
+            totalScheduled: tasks.length,
+            arm: "bare",
+            task,
+            trialId: aaTrialId,
+            outDir: aaDir,
+            prepared,
+            netName: net.name,
+            proxyBaseUrl: proxy.baseUrl,
+            control,
+            docker,
+            timeoutMs,
+            log,
+          });
+          aaRecords.push(executed.record);
+          appendFileSync(aaSessionsPath, JSON.stringify(executed.record) + "\n", "utf8");
+          const abortReason = shouldAbortStage0Schedule({
+            termination: executed.record.termination,
+            pinnedModelsOnly: executed.record.meter.pinned_models_only,
+            nonPinnedModelObserved: executed.nonPinnedModelObserved,
+            requestsCount: executed.record.meter.requests,
+          });
+          if (abortReason !== null) {
+            aaAbortedReason = abortReason;
+            log("[stage0-aa] " + abortReason);
+            break;
+          }
+        }
+        const aaFinishedAt = new Date().toISOString();
+        const aaSummaryPath = join(aaDir, "aa-summary.json");
+        const aaReport = summarizeLiveAA({
+          runId: aaRunId,
+          startedAt: aaStartedAt,
+          finishedAt: aaFinishedAt,
+          prepared,
+          baselineSource: runId,
+          tasks,
+          pass1Records: records.filter((r) => r.arm === "bare"),
+          pass2Records: aaRecords,
+          abortedEarlyReason: aaAbortedReason,
+          sessionsPath: aaSessionsPath,
+          summaryPath: aaSummaryPath,
+        });
+        writeFileSync(aaSummaryPath, JSON.stringify(aaReport, null, 2) + "\n", "utf8");
+        writeSha256Sums(aaDir);
+        verifiedAA = verifyAAEvidenceBundle(aaDir, {
+          model_id: LIVE_CODEX_PIN.model_id,
+          gstack_sha: prepared.gstack_commit_sha,
+          task_ids: tasks.map((t) => t.task_id),
+        });
+        log(
+          "[stage0-aa] completed live A/A: delta=" +
+            aaReport.aa_noise_delta +
+            " disagreement=" +
+            aaReport.task_disagreement_rate +
+            " gate3=" +
+            String(aaReport.gate3_passed) +
+            " verified=" +
+            String(verifiedAA.ok),
+        );
+      }
+    } catch (loopErr) {
+      caughtLoopError = loopErr;
+      abortedEarlyReason =
+        abortedEarlyReason ??
+        ("E_INFRA_FAILURE: mid-run exception: " + (loopErr instanceof Error ? loopErr.message : String(loopErr)));
+      log("[stage0] " + abortedEarlyReason);
     }
   } finally {
     const activeProxy = proxy;
@@ -1914,7 +2932,6 @@ export async function runLiveShippingStage0(opts: {
           },
         });
       } else if (!settled) {
-        // Proxy never started; settle the unused lease so no unsettled row remains.
         settleLease(recordPath, localLedger, lease.lease_id);
         settled = true;
       }
@@ -1930,19 +2947,25 @@ export async function runLiveShippingStage0(opts: {
     }
   }
 
+  writeFileSync(join(outDir, "trial-index.json"), JSON.stringify(trialIndex, null, 2) + "\n", "utf8");
+
   const finishedAt = new Date().toISOString();
   const bareRecords = records.filter((r) => r.arm === "bare");
-  const fullRecords = records.filter((r) => r.arm === "full");
+  const fullRecords = records.filter((r) => r.arm === candidateArm);
   const bareTrials = bareRecords.map((r) => r.scored_trial);
   const fullTrials = fullRecords.map((r) => r.scored_trial);
 
   const bareSummary = scoreArm("bare", "review_ablation", bareTrials, "live_pinned_astra_eval");
-  const fullSummary = scoreArm("full", "review_ablation", fullTrials, "live_pinned_astra_eval");
-  const comparison = compareShippingArms("bare", "full", "review_ablation", bareTrials, fullTrials, {
+  const fullSummary = scoreArm(candidateArm, "review_ablation", fullTrials, "live_pinned_astra_eval");
+  const comparison = compareShippingArms("bare", candidateArm, "review_ablation", bareTrials, fullTrials, {
     seed,
     draws: 1000,
     scope: "live_pinned_astra_eval",
   });
+
+  const resolvedAaDelta = verifiedAA?.ok ? verifiedAA.aa_noise_delta : opts.aaNoiseDelta;
+  const resolvedAaMethod = verifiedAA?.ok ? verifiedAA.aa_method : opts.aaNoiseMethod;
+  const resolvedAaSha = verifiedAA?.ok ? verifiedAA.evidence_sha256 : null;
 
   const gates = evaluateLiveStage0Gates({
     preflightOk: preflight.ok,
@@ -1952,11 +2975,13 @@ export async function runLiveShippingStage0(opts: {
     fullRecords,
     bareSummary,
     fullSummary,
-    aaNoiseDelta: opts.aaNoiseDelta,
-    aaNoiseMethod: opts.aaNoiseMethod,
+    comparison,
+    aaNoiseDelta: resolvedAaDelta,
+    aaNoiseMethod: resolvedAaMethod,
+    aaEvidenceSha256: resolvedAaSha,
     targetMdd: 0.15,
     partialTaskSubset:
-      tasks.length !== STAGE0_CALIBRATION_TASKS.length ||
+      tasks.length < 4 ||
       !tasks.some((t) => t.eligibility === "eligible_clean") ||
       !tasks.some((t) => t.eligibility === "ineligible_defective"),
   });
@@ -1998,5 +3023,242 @@ export async function runLiveShippingStage0(opts: {
   };
 
   writeFileSync(summaryPath, JSON.stringify(summary, null, 2) + "\n", "utf8");
+  writeSha256Sums(outDir);
+  if (caughtLoopError !== null) {
+    throw caughtLoopError;
+  }
   return summary;
+}
+
+/**
+ * Executes a standalone live identical-run same-SHA A/A noise measurement on plain bare
+ * (comparing against a prior Stage-0 bare pass via baselineStage0Dir, or running two fresh
+ * identical bare passes when baselineStage0Dir is omitted). Emits aa-summary.json, sessions.jsonl,
+ * and SHA256SUMS verifiable by verifyAAEvidenceBundle().
+ */
+export async function runLiveShippingAA(opts: {
+  outDir: string;
+  baselineStage0Dir?: string;
+  repoRoot?: string;
+  gstackSource?: string;
+  tasks?: readonly Stage0CalibrationTask[];
+  timeoutMs?: number;
+  docker?: string;
+  onProgress?: (line: string) => void;
+}): Promise<LiveAANoiseReport> {
+  const startedAt = new Date().toISOString();
+  const runId = "aa-" + startedAt.replace(/[^0-9]/g, "").slice(0, 14) + "-" + randomBytes(3).toString("hex");
+  const outDir = resolve(opts.outDir);
+  const docker = opts.docker ?? process.env.GSTACK_EVALS_DOCKER_BIN ?? "docker";
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_TRIAL_TIMEOUT_MS;
+  const tasks = opts.tasks ?? STAGE0_HARDER_CALIBRATION_TASKS;
+  const log = opts.onProgress ?? ((s: string) => process.stderr.write(s + "\n"));
+
+  const apiKey = (process.env.OPENAI_API_KEY ?? "").trim();
+  if (!apiKey) {
+    throw new Error("E_KEY_MISSING: OPENAI_API_KEY is required for live A/A trials");
+  }
+
+  let pass1Records: LiveTrialSessionRecord[] = [];
+  let baselineSource = "self_two_pass";
+  if (opts.baselineStage0Dir) {
+    const baseDir = resolve(opts.baselineStage0Dir);
+    const baseSessions = join(baseDir, "sessions.jsonl");
+    if (!existsSync(baseSessions)) {
+      throw new Error("E_USAGE: --baseline-stage0 directory missing sessions.jsonl: " + baseDir);
+    }
+    const allBase = readFileSync(baseSessions, "utf8")
+      .split(/\r?\n/)
+      .filter((l) => l.trim().length > 0)
+      .map((l) => JSON.parse(l) as LiveTrialSessionRecord);
+    const taskIdSet = new Set(tasks.map((t) => t.task_id));
+    pass1Records = allBase.filter((r) => r.arm === "bare" && taskIdSet.has(r.task_id));
+    if (pass1Records.length !== tasks.length) {
+      throw new Error(
+        "E_USAGE: --baseline-stage0 had " +
+          pass1Records.length +
+          "/" +
+          tasks.length +
+          " matching bare task records",
+      );
+    }
+    baselineSource = baseDir;
+  }
+
+  const { sessionsPath } = claimFreshOutputDir(outDir, runId);
+
+  const selftest = runShippingEffectivenessSelftest();
+  if (!selftest.ok) {
+    throw new Error("E_RIG_RED: keyless shipping-effectiveness selftest failed");
+  }
+  const preflight = await runAstraPreflightProbe();
+  if (!preflight.ok) {
+    throw new Error("E_RIG_PROBE: " + preflight.verdict + ": " + preflight.detail);
+  }
+  const prepared = await prepareCodexArms({
+    outDir,
+    repoRoot: opts.repoRoot,
+    gstackSource: opts.gstackSource,
+    docker,
+  });
+
+  const ledgerDir = join(outDir, "ledger");
+  const proxyDir = join(outDir, "proxy");
+  mkdirSync(ledgerDir, { recursive: true });
+  mkdirSync(proxyDir, { recursive: true });
+
+  const pass2Records: LiveTrialSessionRecord[] = [];
+  let abortedEarlyReason: string | null = null;
+  let caughtErr: unknown = null;
+  const { recordPath, localLedger, lease } = initObservationalLedger(ledgerDir, runId);
+  let net: ReturnType<typeof createTrialNetwork> | null = null;
+  let proxy: ReturnType<typeof startProxyContainer> | null = null;
+  let settled = false;
+
+  try {
+    net = createTrialNetwork(docker);
+    const mgmtToken = "gse_aa_" + randomBytes(24).toString("hex");
+    proxy = startProxyContainer({
+      image: prepared.trial_image,
+      net,
+      dir: proxyDir,
+      ledger: localLedger.path,
+      leaseId: lease.lease_id,
+      managementToken: mgmtToken,
+      retry: { attempts: 3, elapsed_ms: 300_000 },
+      providerKeys: { OPENAI_API_KEY: apiKey },
+      docker,
+      cacheAwareReserve: true,
+    });
+    const control = new ProxyControl(proxy.socket, mgmtToken);
+
+    try {
+      const needPass1 = pass1Records.length === 0;
+      const totalScheduled = needPass1 ? tasks.length * 2 : tasks.length;
+      let ord = 0;
+
+      if (needPass1) {
+        for (const task of tasks) {
+          ord++;
+          const executed = await executeLiveTrial({
+            runId,
+            trialOrdinal: ord,
+            totalScheduled,
+            arm: "bare",
+            task,
+            trialId: "bare-aa1-" + task.task_id,
+            outDir,
+            prepared,
+            netName: net.name,
+            proxyBaseUrl: proxy.baseUrl,
+            control,
+            docker,
+            timeoutMs,
+            log,
+          });
+          pass1Records.push(executed.record);
+          appendFileSync(sessionsPath, JSON.stringify(executed.record) + "\n", "utf8");
+          const abortReason = shouldAbortStage0Schedule({
+            termination: executed.record.termination,
+            pinnedModelsOnly: executed.record.meter.pinned_models_only,
+            nonPinnedModelObserved: executed.nonPinnedModelObserved,
+            requestsCount: executed.record.meter.requests,
+          });
+          if (abortReason !== null) {
+            abortedEarlyReason = abortReason;
+            break;
+          }
+        }
+      }
+
+      if (abortedEarlyReason === null) {
+        for (const task of tasks) {
+          ord++;
+          const executed = await executeLiveTrial({
+            runId,
+            trialOrdinal: ord,
+            totalScheduled,
+            arm: "bare",
+            task,
+            trialId: "bare-aa2-" + task.task_id,
+            outDir,
+            prepared,
+            netName: net.name,
+            proxyBaseUrl: proxy.baseUrl,
+            control,
+            docker,
+            timeoutMs,
+            log,
+          });
+          pass2Records.push(executed.record);
+          appendFileSync(sessionsPath, JSON.stringify(executed.record) + "\n", "utf8");
+          const abortReason = shouldAbortStage0Schedule({
+            termination: executed.record.termination,
+            pinnedModelsOnly: executed.record.meter.pinned_models_only,
+            nonPinnedModelObserved: executed.nonPinnedModelObserved,
+            requestsCount: executed.record.meter.requests,
+          });
+          if (abortReason !== null) {
+            abortedEarlyReason = abortReason;
+            break;
+          }
+        }
+      }
+    } catch (err) {
+      caughtErr = err;
+      abortedEarlyReason =
+        abortedEarlyReason ?? ("E_INFRA_FAILURE: mid-run A/A exception: " + (err instanceof Error ? err.message : String(err)));
+    }
+  } finally {
+    const activeProxy = proxy;
+    proxy = null;
+    try {
+      if (activeProxy) {
+        await recoverRun({
+          stopProxy: () => activeProxy.stop(),
+          journal: activeProxy.journal,
+          ledger: localLedger,
+          settle: () => {
+            settleLease(recordPath, localLedger, lease.lease_id);
+            settled = true;
+          },
+        });
+      } else if (!settled) {
+        settleLease(recordPath, localLedger, lease.lease_id);
+        settled = true;
+      }
+    } finally {
+      try {
+        localLedger.close();
+      } catch {
+        // ignore
+      }
+      if (net) {
+        removeTrialNetwork(net, docker);
+      }
+    }
+  }
+
+  const finishedAt = new Date().toISOString();
+  const summaryPath = join(outDir, "aa-summary.json");
+  const report = summarizeLiveAA({
+    runId,
+    startedAt,
+    finishedAt,
+    prepared,
+    baselineSource,
+    tasks,
+    pass1Records,
+    pass2Records,
+    abortedEarlyReason,
+    sessionsPath,
+    summaryPath,
+  });
+  if (baselineSource === "self_two_pass") {
+    report.total_trials = pass1Records.length + pass2Records.length;
+  }
+  writeFileSync(summaryPath, JSON.stringify(report, null, 2) + "\n", "utf8");
+  writeSha256Sums(outDir);
+  if (caughtErr !== null) throw caughtErr;
+  return report;
 }

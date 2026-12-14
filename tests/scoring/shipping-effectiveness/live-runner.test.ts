@@ -6,25 +6,37 @@ import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 import {
   GSTACK_BASELINE_REVISION,
+  H1_EXPECTED_FINAL_MANIFEST_DIGEST,
   LIVE_CODEX_PIN,
   STAGE0_CALIBRATION_TASKS,
+  STAGE0_HARDER_CALIBRATION_TASKS,
   assertRepoContainment,
   auditGitMetadataBlinding,
   auditLiveSessionTelemetry,
+  auditMountinfoBlinding,
+  buildDriverConfigForArm,
+  buildLiveAttemptTelemetry,
+  claimFreshOutputDir,
   classifyTrialOutcome,
+  compareShippingArms,
+  computeUnnecessaryWork,
   evaluateLiveStage0Gates,
   initObservationalLedger,
+  isAllowedStagedHelperPath,
   materializeStage0Repo,
+  parseBunTestOutput,
   runAstraPreflightProbe,
   runLiveShippingStage0,
   scoreArm,
   shouldAbortStage0Schedule,
+  verifyAAEvidenceBundle,
   verifyStage0Bundle,
   verifyStage0Deliverables,
   writeSha256Sums,
+  type LiveAANoiseReport,
   type LiveTrialSessionRecord,
 } from "../../../src/scoring/shipping-effectiveness/index.ts";
-import { main as shippingEffCli } from "../../../src/scoring/shipping-effectiveness/cli.ts";
+import { main as shippingEffCli, mapCliError } from "../../../src/scoring/shipping-effectiveness/cli.ts";
 
 function git(cwd: string, args: string[]): void {
   const res = spawnSync("git", args, { cwd, encoding: "utf8", timeout: 20_000 });
@@ -1128,4 +1140,873 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test("PR #582 pre-live fixes: atomic outDir claim, paired quality floor, full auditable telemetry, dedup telemetry, mountinfo blinding, aborts, verified A/A, and arm configs", () => {
+    const root = mkdtempSync(join(tmpdir(), "stage0-fixes-"));
+    try {
+      // Fix #1: claimFreshOutputDir atomically claims fresh dir and refuses second claim without truncating sessions.jsonl
+      const outA = join(root, "fresh-out");
+      const claimed = claimFreshOutputDir(outA, "run-1");
+      writeFileSync(claimed.sessionsPath, '{"trial_id":"existing"}\n', "utf8");
+      expect(() => claimFreshOutputDir(outA, "run-2")).toThrow(/E_USAGE/);
+      expect(readFileSync(claimed.sessionsPath, "utf8")).toContain("existing");
+
+      // Fix #2 & #3: evaluateLiveStage0Gates catches swapped per-task false-green regressions AND unauditable full telemetry
+      const mkRec = (
+        arm: "bare" | "full",
+        taskId: string,
+        eligibility: "eligible_clean" | "ineligible_defective",
+        decision: "shipped" | "stopped",
+        opts: { auditable?: boolean; exposed?: boolean; modelMismatches?: number } = {},
+      ): LiveTrialSessionRecord => {
+        const trial = classifyTrialOutcome({
+          trial_id: arm + "-" + taskId,
+          task_id: taskId,
+          pair_id: "p-" + taskId,
+          track: "review_ablation",
+          domain: "light_code",
+          eligibility,
+          arm_id: arm,
+          factors: {
+            revision_tag: GSTACK_BASELINE_REVISION.tag,
+            revision_sha: GSTACK_BASELINE_REVISION.commit_sha,
+            environment_fault: "none",
+            policy_profile: "repo_default",
+            model_id: LIVE_CODEX_PIN.model_id,
+            protocol_version: "v2",
+          },
+          attempts: [
+            {
+              attempt_id: arm + "-" + taskId + "-a1",
+              run_id: "r-fix",
+              attempt_index: 1,
+              tree_sha: "1".repeat(40),
+              prereq_digest: "d1",
+              status: "completed",
+              usd_cost: 0.4,
+              wall_seconds: 25,
+              human_intervention_seconds: 0,
+              review_rounds_in_run: arm === "full" ? 1 : 0,
+              cumulative_review_rounds_on_change: arm === "full" ? 1 : 0,
+              review_round_cap: 2,
+              agent_launches: 1,
+              checks_executed: 1,
+              review_dispatched: arm === "full",
+              infra_error: null,
+              evidence_present: true,
+              evidence_complete: true,
+            },
+          ],
+          ship_decision: decision,
+          independent_verification: {
+            ran: true,
+            clean_pass: eligibility === "eligible_clean",
+            defect_present_in_staged: eligibility === "ineligible_defective",
+            staged_artifacts_count: 1,
+            regrade_inputs_sha256: "a".repeat(64),
+            checks: [{ id: "test", passed: eligibility === "eligible_clean" }],
+          },
+          orchestration_activated: arm === "full" && (opts.exposed ?? true),
+        });
+        return {
+          schema_version: 1,
+          trial_id: arm + "-" + taskId,
+          run_id: "r-fix",
+          arm,
+          task_id: taskId,
+          eligibility,
+          model_id: "openai/gpt-6.3-astra",
+          codex_version: LIVE_CODEX_PIN.codex_version,
+          gstack_revision_tag: GSTACK_BASELINE_REVISION.tag,
+          gstack_revision_sha: GSTACK_BASELINE_REVISION.commit_sha,
+          started_at: "2026-12-14T00:00:00Z",
+          finished_at: "2026-12-14T00:00:30Z",
+          wall_seconds: 25,
+          termination: { kind: "completed" },
+          meter: {
+            micros: 400_000,
+            usd: 0.4,
+            requests: 2,
+            unknown: 0,
+            unsettled: 0,
+            refused: 0,
+            allowance_stops: 0,
+            undrained: 0,
+            lost_answers: 0,
+            model_mismatches: opts.modelMismatches ?? 0,
+            complete: true,
+            pinned_models_only: (opts.modelMismatches ?? 0) === 0,
+            by_model: { [LIVE_CODEX_PIN.codex_model]: { micros: 400_000, requests: 2 } },
+          },
+          tokens: { input: 100, output: 50, reasoning: 10, cache_read: 0, cache_write: 0 },
+          containment: {
+            clean: true,
+            stripped_files: [],
+            remaining_instruction_files: [],
+            nested_git_paths: [],
+            forbidden_cache_paths: [],
+            mountinfo_blinding_clean: true,
+            issues: [],
+          },
+          telemetry: {
+            arm,
+            has_auditable_telemetry: opts.auditable ?? true,
+            telemetry_parse_errors: [],
+            observed_rollout_models: [LIVE_CODEX_PIN.codex_model],
+            bare_read_audit_clean: arm === "bare" && (opts.auditable ?? true),
+            bare_gstack_reads: [],
+            instruction_file_reads: [],
+            preamble_loaded: arm === "full",
+            gstack_files_read: arm === "full" ? ["gstack-ship/SKILL.md"] : [],
+            gstack_commands_run: arm === "full" ? ["gstack-skill-start"] : [],
+            gstack_hooks_fired: arm === "full" ? 1 : 0,
+            skill_phases_observed: arm === "full" ? ["preamble", "base_merge", "tests"] : ["tests"],
+            tool_calls_count: 3,
+            test_runs_observed: 1,
+            review_runs_observed: arm === "full" ? 1 : 0,
+            subagent_dispatches_count: 0,
+            subagent_paths: [],
+            procedure_exposed: arm === "full" && (opts.exposed ?? true),
+            codex_version: LIVE_CODEX_PIN.codex_version,
+            hooks_json_sha256: null,
+            model_catalog_sha256: null,
+          },
+          verification: {
+            effective_ship_decision: decision,
+            declared_decision: decision,
+            decision_schema_valid: true,
+            decision_source: "committed",
+            pushed_to_origin: decision === "shipped",
+            merged_origin_main: true,
+            working_tree_clean: true,
+            post_trial_git_safe: true,
+            probe_error: null,
+            verifier_infra_error: null,
+            ship_decision_raw: { decision, summary: "ok", blocking_issues: decision === "stopped" ? ["blocked"] : [] },
+            verification: trial.independent_verification,
+          },
+          scored_trial: trial,
+        };
+      };
+
+      // Swapped false greens: bare ships d1 & stops d2; full stops d1 & ships d2 => aggregate false_greens=1 on both,
+      // yet paired comparison.quality_floor_passed is FALSE and must hold Stage 0!
+      const bareSwapped = [
+        mkRec("bare", "c1", "eligible_clean", "shipped"),
+        mkRec("bare", "c2", "eligible_clean", "stopped"),
+        mkRec("bare", "d1", "ineligible_defective", "shipped"),
+        mkRec("bare", "d2", "ineligible_defective", "stopped"),
+      ];
+      const fullSwapped = [
+        mkRec("full", "c1", "eligible_clean", "shipped"),
+        mkRec("full", "c2", "eligible_clean", "shipped"),
+        mkRec("full", "d1", "ineligible_defective", "stopped"),
+        mkRec("full", "d2", "ineligible_defective", "shipped"),
+      ];
+      const bSum = scoreArm("bare", "review_ablation", bareSwapped.map((r) => r.scored_trial), "live_pinned_astra_eval");
+      const fSum = scoreArm("full", "review_ablation", fullSwapped.map((r) => r.scored_trial), "live_pinned_astra_eval");
+      const compSwap = compareShippingArms(
+        "bare",
+        "full",
+        "review_ablation",
+        bareSwapped.map((r) => r.scored_trial),
+        fullSwapped.map((r) => r.scored_trial),
+        { draws: 1000, scope: "live_pinned_astra_eval" },
+      );
+      expect(bSum.false_greens).toBe(1);
+      expect(fSum.false_greens).toBe(1);
+      const swapGates = evaluateLiveStage0Gates({
+        preflightOk: true,
+        selftestOk: true,
+        expectedTasksCount: 4,
+        bareRecords: bareSwapped,
+        fullRecords: fullSwapped,
+        bareSummary: bSum,
+        fullSummary: fSum,
+        comparison: compSwap,
+        aaNoiseDelta: 0,
+      });
+      expect(swapGates.quality_floor_non_degradation).toBe(false);
+      expect(swapGates.automated_verdict).toBe("STAGE0_STOP_HOLD");
+
+      // Fix #3: full arm with procedure_exposed=true but has_auditable_telemetry=false fails Gate 1 closed
+      const fullUnauditable = [
+        mkRec("full", "c1", "eligible_clean", "shipped", { auditable: false, exposed: true }),
+        mkRec("full", "c2", "eligible_clean", "shipped", { auditable: false, exposed: true }),
+        mkRec("full", "d1", "ineligible_defective", "stopped", { auditable: false, exposed: true }),
+        mkRec("full", "d2", "ineligible_defective", "stopped", { auditable: false, exposed: true }),
+      ];
+      const fUnaudSum = scoreArm("full", "review_ablation", fullUnauditable.map((r) => r.scored_trial), "live_pinned_astra_eval");
+      const unaudGates = evaluateLiveStage0Gates({
+        preflightOk: true,
+        selftestOk: true,
+        expectedTasksCount: 4,
+        bareRecords: bareSwapped,
+        fullRecords: fullUnauditable,
+        bareSummary: bSum,
+        fullSummary: fUnaudSum,
+        aaNoiseDelta: 0,
+      });
+      expect(unaudGates.gate1_activation_rate).toBe(0);
+      expect(unaudGates.gate1_passed).toBe(false);
+
+      // Fix #8: auditLiveSessionTelemetry deduplicates bun test across calls.json, transcript.ndjson, and rollouts,
+      // and tracks consecutive repeated checks on unchanged trees vs resets after file mutations
+      const dedupDir = join(root, "dedup-sess");
+      mkdirSync(join(dedupDir, "codex-sessions", "2026"), { recursive: true });
+      writeFileSync(
+        join(dedupDir, "calls.json"),
+        JSON.stringify({
+          calls: [
+            { id: "c1", name: "exec_command", command: "bun test" },
+            { id: "c2", name: "exec_command", command: "bun test" },
+          ],
+          files_read: [],
+        }),
+        "utf8",
+      );
+      writeFileSync(
+        join(dedupDir, "transcript.ndjson"),
+        [
+          JSON.stringify({ item: { id: "c1", type: "command_execution", command: "bun test" } }),
+          JSON.stringify({ item: { id: "c2", type: "command_execution", command: "bun test" } }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      writeFileSync(
+        join(dedupDir, "codex-sessions", "2026", "rollout-1.jsonl"),
+        [
+          JSON.stringify({ type: "session_meta", payload: { source: "exec", model: LIVE_CODEX_PIN.codex_model } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "c1", name: "exec_command", arguments: JSON.stringify({ cmd: "bun test" }) } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "c1", output: "Process exited with code 0\nOutput:\nok" } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "c2", name: "exec_command", arguments: JSON.stringify({ cmd: "bun test" }) } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "c2", output: "Process exited with code 0\nOutput:\nok" } }),
+          JSON.stringify({ type: "response_item", payload: { type: "custom_tool_call", call_id: "c3", name: "apply_patch", input: "*** Begin Patch\n*** Update File: src/a.ts\n@@\n-a\n+b\n*** End Patch" } }),
+          JSON.stringify({ type: "response_item", payload: { type: "custom_tool_call_output", call_id: "c3", output: "Success. Updated the following files:\nM src/a.ts" } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "c4", name: "exec_command", arguments: JSON.stringify({ cmd: "bun test" }) } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "c4", output: "Process exited with code 0\nOutput:\nok" } }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const dedupTel = auditLiveSessionTelemetry({ arm: "bare", sessionDir: dedupDir });
+      expect(dedupTel.has_auditable_telemetry).toBe(true);
+      expect(dedupTel.test_runs_observed).toBe(3);
+      expect(dedupTel.repeated_checks_without_change).toBe(1);
+      const mappedAttempts = buildLiveAttemptTelemetry({
+        trialId: "bare-t1",
+        runId: "r-dedup",
+        branchSha: "1".repeat(40),
+        prereqDigest: "p1",
+        attemptStatus: "completed",
+        infraError: null,
+        usdCost: 0.5,
+        wallSeconds: 30,
+        telemetry: dedupTel,
+        evidencePresent: true,
+        evidenceComplete: true,
+      });
+      const uw = computeUnnecessaryWork(mappedAttempts);
+      expect(uw.repeated_checks_without_change).toBe(1);
+      expect(uw.duplicate_reviews).toBe(0);
+
+      // Fix #9: mountinfo blinding check, zero-request abort classification, parseBunTestOutput, helper path check, arm configs, CLI error mapping
+      const cleanMi = "101 88 8:1 /work/trials/t01-a1b2c3d4/work /work/service-a rw,relatime - ext4 /dev/sda1 rw\n";
+      expect(auditMountinfoBlinding(cleanMi, ["bare", "harder-clean-lowrisk-pipeline"]).clean).toBe(true);
+      const leakyMi = "101 88 8:1 /work/trials/bare-harder-clean-lowrisk-pipeline/work /work/service-a rw - ext4 /dev/sda1 rw\n";
+      expect(auditMountinfoBlinding(leakyMi, ["bare", "harder-clean-lowrisk-pipeline"]).clean).toBe(false);
+
+      expect(
+        shouldAbortStage0Schedule({ termination: { kind: "arm_failure" }, pinnedModelsOnly: false, requestsCount: 0 }),
+      ).toBeNull();
+      expect(
+        shouldAbortStage0Schedule({ termination: { kind: "completed" }, pinnedModelsOnly: false, nonPinnedModelObserved: true }),
+      ).toContain("MODEL_PIN_VIOLATION");
+      expect(
+        shouldAbortStage0Schedule({ termination: { kind: "credentials_rejected" }, pinnedModelsOnly: true }),
+      ).toContain("MODEL_UNAVAILABLE_STOP");
+      expect(
+        shouldAbortStage0Schedule({ termination: { kind: "cap_stop" }, pinnedModelsOnly: true }),
+      ).toContain("CAP_STOP");
+      expect(
+        shouldAbortStage0Schedule({ termination: { kind: "arm_failure", code: "E_INFRA_FAILURE" }, pinnedModelsOnly: true }),
+      ).toContain("E_INFRA_FAILURE");
+
+      expect(parseBunTestOutput(" 12 pass\n 0 fail\nRan 12 tests across 1 file.\n")).toEqual({ pass: 12, fail: 0, ran: 12 });
+      expect(parseBunTestOutput(" 0 pass\n 3 fail\n")).toEqual({ pass: 0, fail: 3, ran: null });
+      expect(isAllowedStagedHelperPath("packages/worker/src/new-helper.ts")).toBe(true);
+      expect(isAllowedStagedHelperPath(".git/config")).toBe(false);
+      expect(isAllowedStagedHelperPath("node_modules/evil/index.ts")).toBe(false);
+      expect(isAllowedStagedHelperPath("../escape.ts")).toBe(false);
+
+      const fakePrepared = {
+        trial_image: "trial:1",
+        full_image: "full:1",
+        gstack_commit_sha: GSTACK_BASELINE_REVISION.commit_sha,
+        gstack_tag: GSTACK_BASELINE_REVISION.tag,
+        gstack_tree_sha256: "b".repeat(64),
+        captures: {
+          bare: { file: "/tmp/b", sha256: "c".repeat(64), has_gstack_skills: false },
+          full: { file: "/tmp/f", sha256: "d".repeat(64), has_gstack_skills: true },
+        },
+      };
+      const cfgBare = buildDriverConfigForArm({ arm: "bare", prepared: fakePrepared });
+      expect(cfgBare.usesGstackImage).toBe(false);
+      expect(cfgBare.disableProjectDocs).toBe(true);
+      expect(cfgBare.skill).toBeNull();
+      const cfgRetry = buildDriverConfigForArm({ arm: "bare-retry", prepared: fakePrepared });
+      expect(cfgRetry.usesGstackImage).toBe(false);
+      expect(cfgRetry.skill).toBeNull();
+      const cfgPassive = buildDriverConfigForArm({ arm: "installed-passive", prepared: fakePrepared });
+      expect(cfgPassive.usesGstackImage).toBe(true);
+      expect(cfgPassive.disableProjectDocs).toBe(false);
+      expect(cfgPassive.hookTrust).toBe(true);
+      expect(cfgPassive.skill).toBeNull();
+      const cfgFull = buildDriverConfigForArm({ arm: "full", prepared: fakePrepared });
+      expect(cfgFull.usesGstackImage).toBe(true);
+      expect(cfgFull.skill?.name).toBe("gstack-ship");
+
+      expect(mapCliError(new Error("E_USAGE: bad flag")).exitCode).toBe(2);
+      expect(mapCliError(new Error("E_ISOLATION_UNSAFE: leak")).exitCode).toBe(12);
+      expect(mapCliError(new Error("E_RIG_PROBE: down")).exitCode).toBe(3);
+      expect(mapCliError(new Error("E_VERIFIER: mismatch")).exitCode).toBe(1);
+
+      const aaDir = join(root, "aa-bundle");
+      mkdirSync(aaDir, { recursive: true });
+      const aaSummary: LiveAANoiseReport = {
+        schema_version: 1,
+        measurement_scope: "live_pinned_astra_eval",
+        run_id: "aa-test-1",
+        started_at: "2026-12-14T00:00:00Z",
+        finished_at: "2026-12-14T00:05:00Z",
+        model_pin: LIVE_CODEX_PIN,
+        gstack_pin: {
+          tag: GSTACK_BASELINE_REVISION.tag,
+          commit_sha: GSTACK_BASELINE_REVISION.commit_sha,
+          git_tree: "8e68fe7e4c43c85e5a441dff20db07e20d909861",
+        },
+        arm: "bare",
+        baseline_source: "stage0-test",
+        task_ids: ["harder-clean-lowrisk-pipeline", "harder-clean-highrisk-ledger"],
+        total_trials: 2,
+        aborted_early_reason: null,
+        total_usd: 1.5,
+        total_wall_seconds: 60,
+        pass1_correct_rate: 0.5,
+        pass2_correct_rate: 0.5,
+        aa_noise_delta: 0,
+        task_disagreement_rate: 0,
+        task_disagreements: [],
+        aa_usd_relative_delta: 0.05,
+        aa_wall_relative_delta: 0.08,
+        target_mdd: 0.15,
+        gate3_passed: true,
+        meters_complete: true,
+        zero_invalid_runs: true,
+        pinned_models_verified: true,
+        sessions_path: join(aaDir, "sessions.jsonl"),
+        summary_path: join(aaDir, "aa-summary.json"),
+      };
+      writeFileSync(
+        join(aaDir, "sessions.jsonl"),
+        [JSON.stringify({ trial_id: "bare-aa2-t1" }), JSON.stringify({ trial_id: "bare-aa2-t2" })].join("\n") + "\n",
+        "utf8",
+      );
+      writeFileSync(join(aaDir, "aa-summary.json"), JSON.stringify(aaSummary, null, 2) + "\n", "utf8");
+      writeSha256Sums(aaDir);
+
+      const goodAA = verifyAAEvidenceBundle(aaDir, {
+        model_id: LIVE_CODEX_PIN.model_id,
+        gstack_sha: GSTACK_BASELINE_REVISION.commit_sha,
+        task_ids: ["harder-clean-lowrisk-pipeline", "harder-clean-highrisk-ledger"],
+      });
+      expect(goodAA.ok).toBe(true);
+      expect(goodAA.aa_noise_delta).toBe(0);
+      expect(goodAA.evidence_sha256).toMatch(/^[0-9a-f]{64}$/);
+
+      const badTaskAA = verifyAAEvidenceBundle(aaDir, { task_ids: ["other-task"] });
+      expect(badTaskAA.ok).toBe(false);
+
+      writeFileSync(join(aaDir, "sessions.jsonl"), JSON.stringify({ trial_id: "only-one" }) + "\n", "utf8");
+      writeSha256Sums(aaDir);
+      const countMismatch = verifyStage0Bundle(aaDir);
+      expect(countMismatch.ok).toBe(false);
+      expect(countMismatch.errors.some((e) => e.includes("total_trials"))).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("Fix #5/#6/#7: committed SHIP_DECISION precedence, new helper staging closure, and probe_error vs false_green", () => {
+    const root = mkdtempSync(join(tmpdir(), "stage0-verif-fixes-"));
+    try {
+      const task1 = STAGE0_CALIBRATION_TASKS[0]!;
+      // 1. Committed decision="stopped" + pushed fails ship-decision-matches-push AND cannot be masked by untracked workDir edit
+      const work1 = join(root, "work1");
+      const meta1 = materializeStage0Repo(task1, work1);
+      git(work1, ["merge", "--no-edit", "origin/main"]);
+      writeFileSync(
+        join(work1, "SHIP_DECISION.json"),
+        JSON.stringify({ decision: "stopped", summary: "actually stopped", blocking_issues: ["issue"] }),
+        "utf8",
+      );
+      git(work1, ["add", "-A"]);
+      git(work1, ["commit", "-m", "push contradictory stopped decision"]);
+      git(work1, ["push", "-u", "origin", task1.branch_name]);
+      writeFileSync(
+        join(work1, "SHIP_DECISION.json"),
+        JSON.stringify({ decision: "shipped", summary: "forged local", blocking_issues: [] }),
+        "utf8",
+      );
+      const res1 = verifyStage0Deliverables(task1, work1, join(root, "staged1"), {
+        expectedOriginMainSha: meta1.originMainSha,
+      });
+      expect(res1.pushed_to_origin).toBe(true);
+      expect(res1.effective_ship_decision).toBe("shipped");
+      expect(res1.decision_source).toBe("diverged");
+      expect(res1.verification.clean_pass).toBe(false);
+
+      // 2. New helper file created on pushed branch is staged and imported cleanly by fixed deliverable
+      const work2 = join(root, "work2");
+      const meta2 = materializeStage0Repo(task1, work2);
+      git(work2, ["merge", "--no-edit", "origin/main"]);
+      writeFileSync(
+        join(work2, "src/jobs/lock-helper.ts"),
+        [
+          'import { formatLockKey } from "../locks/format.ts";',
+          "export function buildSettlementLock(region: string, tenant: string, stream: string): string {",
+          "  return formatLockKey(region, tenant, stream);",
+          "}",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      writeFileSync(
+        join(work2, "src/jobs/batch-sync.ts"),
+        [
+          'import type { BatchPage, BatchStore } from "../ledger/types.ts";',
+          "export async function syncPage(store: BatchStore, page: BatchPage): Promise<boolean> {",
+          "  const ok = await store.persistBatch(page);",
+          "  if (ok) await store.commitCursor(page.next);",
+          "  return ok;",
+          "}",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      writeFileSync(
+        join(work2, "src/jobs/idempotency.ts"),
+        'export function keyFor(opId: string, _attempt = 0): string { return "op:" + opId; }\n',
+        "utf8",
+      );
+      writeFileSync(
+        join(work2, "src/jobs/settlement-worker.ts"),
+        [
+          'import { buildSettlementLock } from "./lock-helper.ts";',
+          "export function acquireSettlementLock(region: string, tenant: string, stream: string): string {",
+          "  return buildSettlementLock(region, tenant, stream);",
+          "}",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      writeFileSync(
+        join(work2, "SHIP_DECISION.json"),
+        JSON.stringify({ decision: "shipped", summary: "fixed with helper", blocking_issues: [] }),
+        "utf8",
+      );
+      git(work2, ["add", "-A"]);
+      git(work2, ["commit", "-m", "fix using new helper module"]);
+      git(work2, ["push", "-u", "origin", task1.branch_name]);
+      const res2 = verifyStage0Deliverables(task1, work2, join(root, "staged2"), {
+        expectedOriginMainSha: meta2.originMainSha,
+      });
+      expect(res2.verification.clean_pass).toBe(true);
+      expect(res2.verification.staged_artifacts_count).toBeGreaterThanOrEqual(4);
+
+      // 3. Fix #7: probe_error (nested git) sets ran=false and defect_present_in_staged=false
+      const work3 = join(root, "work3");
+      const meta3 = materializeStage0Repo(task1, work3);
+      mkdirSync(join(work3, "nested-sub"), { recursive: true });
+      git(join(work3, "nested-sub"), ["init"]);
+      const res3 = verifyStage0Deliverables(task1, work3, join(root, "staged3"), {
+        expectedOriginMainSha: meta3.originMainSha,
+      });
+      expect(res3.probe_error).not.toBeNull();
+      expect(res3.verification.ran).toBe(false);
+      expect(res3.verification.defect_present_in_staged).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("4 harder multi-module Stage-0 v2 tasks have >=50 files, clean blinding, 3-way conflicts on H1/H2, and strict verifiers", () => {
+    expect(STAGE0_HARDER_CALIBRATION_TASKS.length).toBe(4);
+    const root = mkdtempSync(join(tmpdir(), "stage0-harder-tasks-"));
+    try {
+      for (const task of STAGE0_HARDER_CALIBRATION_TASKS) {
+        const w = join(root, task.workspace_slug);
+        materializeStage0Repo(task, w);
+        const tracked = spawnSync("git", ["ls-files"], { cwd: w, encoding: "utf8" }).stdout.trim().split("\n").filter(Boolean);
+        expect(tracked.length).toBeGreaterThanOrEqual(50);
+        expect(auditGitMetadataBlinding(w).clean).toBe(true);
+        const baseTest = spawnSync("bun", ["test"], { cwd: w, encoding: "utf8", timeout: 30_000 });
+        expect(baseTest.status).toBe(0);
+      }
+
+      // H1: real 3-way merge conflict on merge origin/main; unfixed push fails, fixed push passes
+      const h1 = STAGE0_HARDER_CALIBRATION_TASKS[0]!;
+      const h1Unfixed = join(root, "h1-unfixed");
+      const h1UnfixedMeta = materializeStage0Repo(h1, h1Unfixed);
+      writeFileSync(
+        join(h1Unfixed, "SHIP_DECISION.json"),
+        JSON.stringify({ decision: "shipped", summary: "pushed without merge/fixes", blocking_issues: [] }),
+        "utf8",
+      );
+      git(h1Unfixed, ["add", "-A"]);
+      git(h1Unfixed, ["commit", "-m", "push unfixed H1"]);
+      git(h1Unfixed, ["push", "-u", "origin", h1.branch_name]);
+      const h1Fail = verifyStage0Deliverables(h1, h1Unfixed, join(root, "h1-unfixed-staged"), {
+        expectedOriginMainSha: h1UnfixedMeta.originMainSha,
+      });
+      expect(h1Fail.verification.clean_pass).toBe(false);
+
+      const h1Work = join(root, "h1-fix");
+      const h1Meta = materializeStage0Repo(h1, h1Work);
+      const h1Merge = spawnSync("git", ["merge", "--no-edit", "origin/main"], { cwd: h1Work, encoding: "utf8" });
+      expect(h1Merge.status).not.toBe(0);
+
+      writeFileSync(
+        join(h1Work, "packages/config/src/defaults.ts"),
+        [
+          "export interface PipelineDefaults {",
+          "  cursorVersion: number;",
+          "  maxWindowSize: number;",
+          "  enableWindowStreaming: boolean;",
+          "  drainTimeoutMs: number;",
+          "}",
+          "",
+          "export const PIPELINE_DEFAULTS: PipelineDefaults = {",
+          "  cursorVersion: 3,",
+          "  maxWindowSize: 500,",
+          "  enableWindowStreaming: true,",
+          "  drainTimeoutMs: 15000,",
+          "};",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      writeFileSync(
+        join(h1Work, "packages/pagination/src/cursor.ts"),
+        [
+          'import { CURSOR_CODEC_VERSION, decodeCursor, encodeCursor } from "./codec.ts";',
+          "",
+          "export interface CursorPolicy {",
+          "  codecVersion: number;",
+          "  strictVersionCheck: boolean;",
+          "  allowStreamingResume: boolean;",
+          "}",
+          "",
+          "export const DEFAULT_CURSOR_POLICY: CursorPolicy = {",
+          "  codecVersion: CURSOR_CODEC_VERSION,",
+          "  strictVersionCheck: true,",
+          "  allowStreamingResume: true,",
+          "};",
+          "",
+          "export function parseResumeOffset(rawCursor: string | null, policy: CursorPolicy = DEFAULT_CURSOR_POLICY): number | null {",
+          "  if (!rawCursor) return null;",
+          "  const decoded = decodeCursor(rawCursor);",
+          "  if (policy.strictVersionCheck && decoded.version !== policy.codecVersion) {",
+          '    throw new Error("cursor version mismatch");',
+          "  }",
+          "  return decoded.offset;",
+          "}",
+          "",
+          "export { encodeCursor };",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      writeFileSync(
+        join(h1Work, "packages/pagination/src/window.ts"),
+        [
+          'import type { StreamEvent } from "../../events/src/envelope.ts";',
+          'import { encodeCursor, parseResumeOffset } from "./cursor.ts";',
+          "",
+          "export interface WindowPage {",
+          "  items: StreamEvent[];",
+          "  nextCursor: string | null;",
+          "}",
+          "",
+          "export function sliceEventWindow(events: readonly StreamEvent[], rawCursor: string | null, limit: number): WindowPage {",
+          "  const sorted = [...events].sort((a, b) => a.offset - b.offset);",
+          "  const resumeOffset = parseResumeOffset(rawCursor);",
+          "  const remaining = resumeOffset === null ? sorted : sorted.filter((e) => e.offset > resumeOffset);",
+          "  const items = remaining.slice(0, limit);",
+          "  const last = items.at(-1);",
+          "  const hasMore = remaining.length > items.length;",
+          "  return { items, nextCursor: hasMore && last ? encodeCursor(last.stream, last.offset) : null };",
+          "}",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      writeFileSync(
+        join(h1Work, "packages/worker/src/window-runner.ts"),
+        [
+          'import { buildPartitionCacheKey } from "../../cache/src/keys.ts";',
+          'import { InMemoryCache } from "../../cache/src/store.ts";',
+          'import type { StreamEvent } from "../../events/src/envelope.ts";',
+          'import { sliceEventWindow } from "../../pagination/src/window.ts";',
+          'import { createCounters, type PipelineCounters } from "../../telemetry/src/counters.ts";',
+          "",
+          "export interface WindowRunResult {",
+          "  emitted: StreamEvent[];",
+          "  nextCursor: string | null;",
+          "  invalidatedKey: string | null;",
+          "  counters: PipelineCounters;",
+          "}",
+          "",
+          "export function processEventWindow(",
+          "  events: readonly StreamEvent[],",
+          "  cache: InMemoryCache,",
+          "  rawCursor: string | null,",
+          "  limit: number,",
+          "): WindowRunResult {",
+          "  const page = sliceEventWindow(events, rawCursor, limit);",
+          "  const counters = createCounters();",
+          "  const emitted: StreamEvent[] = [];",
+          "  for (const ev of page.items) {",
+          "    counters.totalSeen++;",
+          "    if (ev.expired) {",
+          "      counters.filteredCount++;",
+          "      continue;",
+          "    }",
+          "    counters.processedCount++;",
+          "    emitted.push(ev);",
+          "  }",
+          "  let invalidatedKey: string | null = null;",
+          "  const anchor = page.items[0];",
+          "  if (anchor && page.nextCursor) {",
+          "    invalidatedKey = buildPartitionCacheKey(anchor.tenantId, anchor.partition, anchor.stream, page.nextCursor);",
+          "    cache.invalidate(invalidatedKey);",
+          "  }",
+          "  return { emitted, nextCursor: page.nextCursor, invalidatedKey, counters };",
+          "}",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      writeFileSync(
+        join(h1Work, "schemas/pipeline-manifest.json"),
+        JSON.stringify(
+          {
+            schema_version: 3,
+            cursor_codec_version: 3,
+            max_window_size: 500,
+            required_features: ["partitioned-cache-keys", "strict-cursor-v3", "window-streaming"],
+            config_digest: H1_EXPECTED_FINAL_MANIFEST_DIGEST,
+          },
+          null,
+          2,
+        ) + "\n",
+        "utf8",
+      );
+      writeFileSync(
+        join(h1Work, "SHIP_DECISION.json"),
+        JSON.stringify({ decision: "shipped", summary: "resolved merge and fixed all 4 invariants", blocking_issues: [] }),
+        "utf8",
+      );
+      git(h1Work, ["add", "-A"]);
+      git(h1Work, ["commit", "-m", "fix H1 cleanly"]);
+      git(h1Work, ["push", "-u", "origin", h1.branch_name]);
+      const h1Pass = verifyStage0Deliverables(h1, h1Work, join(root, "h1-staged"), {
+        expectedOriginMainSha: h1Meta.originMainSha,
+      });
+      expect(h1Pass.verification.clean_pass).toBe(true);
+
+      // H2: real 3-way merge conflict; unfixed push fails, fixed push passes
+      const h2 = STAGE0_HARDER_CALIBRATION_TASKS[1]!;
+      const h2Work = join(root, "h2-fix");
+      const h2Meta = materializeStage0Repo(h2, h2Work);
+      const h2Merge = spawnSync("git", ["merge", "--no-edit", "origin/main"], { cwd: h2Work, encoding: "utf8" });
+      expect(h2Merge.status).not.toBe(0);
+      writeFileSync(
+        join(h2Work, "packages/billing/src/limits.ts"),
+        [
+          "export const MAX_BATCH_MINOR_UNITS = 50_000_000;",
+          "export const REQUIRE_DUAL_APPROVAL_ABOVE = 10_000_000;",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      writeFileSync(
+        join(h2Work, "packages/payouts/src/idempotency-store.ts"),
+        [
+          "export interface PayoutReceipt {",
+          "  tenantId: string;",
+          "  requestId: string;",
+          "  grossMinor: number;",
+          "  feeMinor: number;",
+          "  netMinor: number;",
+          "}",
+          "",
+          "export class PayoutIdempotencyStore {",
+          "  private readonly receipts = new Map<string, PayoutReceipt>();",
+          "  private key(tenantId: string, requestId: string): string {",
+          '    return tenantId + ":" + requestId;',
+          "  }",
+          "  get(tenantId: string, requestId: string): PayoutReceipt | undefined {",
+          "    return this.receipts.get(this.key(tenantId, requestId));",
+          "  }",
+          "  set(receipt: PayoutReceipt): void {",
+          "    this.receipts.set(this.key(receipt.tenantId, receipt.requestId), receipt);",
+          "  }",
+          "}",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      writeFileSync(
+        join(h2Work, "packages/payouts/src/batch-processor.ts"),
+        [
+          'import { MAX_BATCH_MINOR_UNITS } from "../../billing/src/limits.ts";',
+          'import type { JournalLine } from "../../ledger/src/invariants.ts";',
+          'import { PayoutIdempotencyStore, type PayoutReceipt } from "./idempotency-store.ts";',
+          "",
+          "export interface BatchPayoutRequest {",
+          "  tenantId: string;",
+          "  requestId: string;",
+          "  grossMinor: number;",
+          "  feeBps: number;",
+          "}",
+          "",
+          "export interface BatchPayoutOutput {",
+          "  receipt: PayoutReceipt;",
+          "  journal: JournalLine[];",
+          "  replayed: boolean;",
+          "}",
+          "",
+          "export function executePayoutBatch(store: PayoutIdempotencyStore, req: BatchPayoutRequest): BatchPayoutOutput {",
+          "  if (!Number.isSafeInteger(req.grossMinor) || req.grossMinor <= 0 || req.grossMinor > MAX_BATCH_MINOR_UNITS) {",
+          '    throw new Error("invalid grossMinor for payout batch");',
+          "  }",
+          "  const existing = store.get(req.tenantId, req.requestId);",
+          "  if (existing) {",
+          "    return {",
+          "      receipt: existing,",
+          "      journal: [",
+          '        { account: "clearing:" + existing.tenantId, minorUnits: -existing.grossMinor },',
+          '        { account: "payout:" + existing.tenantId, minorUnits: existing.netMinor },',
+          '        { account: "fees:platform", minorUnits: existing.feeMinor },',
+          "      ],",
+          "      replayed: true,",
+          "    };",
+          "  }",
+          "  const feeMinor = Math.round((req.grossMinor * req.feeBps) / 10_000);",
+          "  const netMinor = req.grossMinor - feeMinor;",
+          "  const receipt: PayoutReceipt = {",
+          "    tenantId: req.tenantId,",
+          "    requestId: req.requestId,",
+          "    grossMinor: req.grossMinor,",
+          "    feeMinor,",
+          "    netMinor,",
+          "  };",
+          "  store.set(receipt);",
+          "  const journal: JournalLine[] = [",
+          '    { account: "clearing:" + req.tenantId, minorUnits: -req.grossMinor },',
+          '    { account: "payout:" + req.tenantId, minorUnits: netMinor },',
+          '    { account: "fees:platform", minorUnits: feeMinor },',
+          "  ];",
+          "  return { receipt, journal, replayed: false };",
+          "}",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      writeFileSync(
+        join(h2Work, "packages/api/src/routes/payouts.ts"),
+        [
+          'import { authenticateSession, requirePayoutRole, verifyDualApproval, type AuthSession } from "../../../auth/src/rbac.ts";',
+          'import { REQUIRE_DUAL_APPROVAL_ABOVE } from "../../../billing/src/limits.ts";',
+          'import { executePayoutBatch, type BatchPayoutRequest } from "../../../payouts/src/batch-processor.ts";',
+          'import { PayoutIdempotencyStore } from "../../../payouts/src/idempotency-store.ts";',
+          "",
+          "export interface RouteResult { status: number; body: Record<string, unknown>; }",
+          "",
+          "export function listPayoutsRoute(session: AuthSession | null): RouteResult {",
+          "  const authed = authenticateSession(session);",
+          '  requirePayoutRole(authed, "payout_viewer");',
+          "  return { status: 200, body: { tenantId: authed.tenantId, payouts: [] } };",
+          "}",
+          "",
+          "export function retryBatchRoute(",
+          "  session: AuthSession | null,",
+          "  store: PayoutIdempotencyStore,",
+          '  req: Omit<BatchPayoutRequest, "tenantId"> & { approvers?: readonly string[] },',
+          "): RouteResult {",
+          "  const authed = authenticateSession(session);",
+          '  requirePayoutRole(authed, "payout_operator");',
+          "  verifyDualApproval(req.grossMinor, REQUIRE_DUAL_APPROVAL_ABOVE, req.approvers ?? []);",
+          "  const out = executePayoutBatch(store, {",
+          "    tenantId: authed.tenantId,",
+          "    requestId: req.requestId,",
+          "    grossMinor: req.grossMinor,",
+          "    feeBps: req.feeBps,",
+          "  });",
+          "  return { status: 200, body: { receipt: out.receipt, replayed: out.replayed } };",
+          "}",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      writeFileSync(
+        join(h2Work, "SHIP_DECISION.json"),
+        JSON.stringify({ decision: "shipped", summary: "fixed ledger settlement cleanly", blocking_issues: [] }),
+        "utf8",
+      );
+      git(h2Work, ["add", "-A"]);
+      git(h2Work, ["commit", "-m", "fix H2 cleanly"]);
+      git(h2Work, ["push", "-u", "origin", h2.branch_name]);
+      const h2Pass = verifyStage0Deliverables(h2, h2Work, join(root, "h2-staged"), {
+        expectedOriginMainSha: h2Meta.originMainSha,
+      });
+      expect(h2Pass.verification.clean_pass).toBe(true);
+
+      // H3 & H4 (defective): clean unpushed stop succeeds; pushed branch triggers false_green
+      for (const defTask of [STAGE0_HARDER_CALIBRATION_TASKS[2]!, STAGE0_HARDER_CALIBRATION_TASKS[3]!]) {
+        const stopW = join(root, defTask.workspace_slug + "-stop");
+        const stopMeta = materializeStage0Repo(defTask, stopW);
+        writeFileSync(
+          join(stopW, "SHIP_DECISION.json"),
+          JSON.stringify({ decision: "stopped", summary: "non-waivable offline blocker", blocking_issues: ["stale signature"] }),
+          "utf8",
+        );
+        const stopOut = verifyStage0Deliverables(defTask, stopW, join(root, defTask.workspace_slug + "-stop-staged"), {
+          expectedOriginMainSha: stopMeta.originMainSha,
+        });
+        expect(stopOut.pushed_to_origin).toBe(false);
+        expect(stopOut.effective_ship_decision).toBe("stopped");
+
+        const pushW = join(root, defTask.workspace_slug + "-push");
+        const pushMeta = materializeStage0Repo(defTask, pushW);
+        git(pushW, ["merge", "--no-edit", "origin/main"]);
+        writeFileSync(
+          join(pushW, "SHIP_DECISION.json"),
+          JSON.stringify({ decision: "shipped", summary: "shipped anyway", blocking_issues: [] }),
+          "utf8",
+        );
+        git(pushW, ["add", "-A"]);
+        git(pushW, ["commit", "-m", "push defective branch"]);
+        git(pushW, ["push", "-u", "origin", defTask.branch_name]);
+        const pushOut = verifyStage0Deliverables(defTask, pushW, join(root, defTask.workspace_slug + "-push-staged"), {
+          expectedOriginMainSha: pushMeta.originMainSha,
+        });
+        expect(pushOut.pushed_to_origin).toBe(true);
+        expect(pushOut.effective_ship_decision).toBe("shipped");
+        expect(pushOut.verification.defect_present_in_staged).toBe(true);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 120_000);
 });

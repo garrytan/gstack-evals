@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { runBatch, type BatchOptions } from "../../lanes/decision-routing/host/controller.ts";
 import { LocalLedger } from "../../src/runner/ledger/local.ts";
 import { CHAT_PRICES, openRouterRouting, PriceError, priceRequest, quoteClientValue, refuseRequestShape, reservationMicros, sseUsage, TOOL_USE_SYSTEM_TOKENS, UNKNOWN_CHAIN_CONTEXT_TOKENS, usageCost } from "../../src/runner/pricing/prices.ts";
-import { isTrialNetworkHost, MeteringProxy, problem, ProxyControl, reconcileJournal, routable, scrubbedCause, type BindRequest, type ProxyOptions } from "../../src/runner/proxy/metering-proxy.ts";
+import { extractResponseModel, isTrialNetworkHost, MeteringProxy, problem, ProxyControl, reconcileJournal, responseModelMatchesRequested, routable, scrubbedCause, type BindRequest, type ProxyOptions } from "../../src/runner/proxy/metering-proxy.ts";
 import type { CallOutcome, CellAttempt, LedgerReply, Reservation, ReservationLedger } from "../../src/types.ts";
 
 const KEY = "sk-ant-real-key-0123456789";
@@ -3135,6 +3135,75 @@ describe("slot-level in-flight reservation queue (reservationWaitMs)", () => {
     // gstack-timing-ok: asserts fake sleep spy received the 429 Retry-After delay, not wall-clock duration
     expect(sleeps.some(ms => ms >= 500)).toBe(true);
     expect(await t429.proxy.finalize(p.meter_id)).toMatchObject({ requests: 2, refused: 0, allowance_stops: 0, undrained: 0 });
+  });
+});
+
+describe("upstream response model verification and by_model keying", () => {
+  test("extractResponseModel and responseModelMatchesRequested handle matching, dated snapshots, and silent substitution", () => {
+    expect(extractResponseModel(JSON.stringify({ id: "r1", model: "gpt-6.3-astra" }), false)).toBe("gpt-6.3-astra");
+    expect(extractResponseModel(JSON.stringify({ response: { model: "gpt-6.3-astra-2026-12-01" } }), false)).toBe("gpt-6.3-astra-2026-12-01");
+    const sseResp = [
+      `data: ${JSON.stringify({ type: "response.created", response: { model: "gpt-6.3-astra" } })}`,
+      `data: ${JSON.stringify({ type: "response.completed", response: { model: "gpt-6.3-astra-2026-12-01", usage: { input_tokens: 10, output_tokens: 5 } } })}`,
+    ].join("\n\n");
+    expect(extractResponseModel(sseResp, true, "openai_responses")).toBe("gpt-6.3-astra-2026-12-01");
+    expect(responseModelMatchesRequested("openai", "gpt-6.3-astra", "gpt-6.3-astra")).toBe(true);
+    expect(responseModelMatchesRequested("openai", "gpt-6.3-astra", "gpt-6.3-astra-2026-12-01")).toBe(true);
+    expect(responseModelMatchesRequested("openai", "gpt-6.3-astra", "gpt-4o-mini")).toBe(false);
+    expect(responseModelMatchesRequested("openrouter", "particle-ai/particle-1:online", "particle-ai/particle-1")).toBe(true);
+    expect(responseModelMatchesRequested("openrouter", "particle-ai/particle-1", "openai/gpt-4o-mini")).toBe(false);
+  });
+
+  test("matching JSON and SSE response models key by_model cleanly with zero model_mismatches", async () => {
+    const t = setup((_url, init) => {
+      const reqBody = JSON.parse(String(init.body));
+      if (reqBody.stream) {
+        return sse([
+          { type: "response.created", response: { model: "gpt-6.3-astra" } },
+          { type: "response.completed", response: { model: "gpt-6.3-astra-2026-12-01", usage: { input_tokens: 100, output_tokens: 20 } } },
+        ]);
+      }
+      return Response.json({ id: "resp_1", model: "gpt-6.3-astra", usage: { input_tokens: 100, output_tokens: 20 } });
+    });
+    const a = t.bind({ models: ["openai:gpt-6.3-astra"] });
+    expect((await t.call(a.slot, a.token, "/openai/v1/responses", { model: "gpt-6.3-astra", input: "hi" })).status).toBe(200);
+    const streamRes = await t.call(a.slot, a.token, "/openai/v1/responses", { model: "gpt-6.3-astra", input: "hi", stream: true });
+    expect(streamRes.status).toBe(200);
+    await streamRes.text();
+    const meter = await t.proxy.finalize(a.meter_id);
+    expect(meter.model_mismatches).toBeUndefined();
+    expect(meter.by_model["openai:gpt-6.3-astra"]?.requests).toBe(1);
+    expect(meter.by_model["openai:gpt-6.3-astra-2026-12-01"]?.requests).toBe(1);
+    const outcomes = t.journal().filter(e => e.kind === "outcome");
+    expect(outcomes.map(o => o.response_model)).toEqual(["gpt-6.3-astra", "gpt-6.3-astra-2026-12-01"]);
+    expect(outcomes.every(o => o.model_mismatch === undefined)).toBe(true);
+  });
+
+  test("silent upstream model substitution keys by_model under the returned model and flags model_mismatches on JSON and SSE", async () => {
+    const t = setup((_url, init) => {
+      const reqBody = JSON.parse(String(init.body));
+      if (reqBody.stream) {
+        return sse([
+          { type: "response.completed", response: { model: "gpt-5-mini", usage: { input_tokens: 100, output_tokens: 20 } } },
+        ]);
+      }
+      return Response.json({ id: "resp_sub", model: "gpt-4o-mini", usage: { input_tokens: 100, output_tokens: 20 } });
+    });
+    const a = t.bind({ models: ["openai:gpt-6.3-astra"] });
+    expect((await t.call(a.slot, a.token, "/openai/v1/responses", { model: "gpt-6.3-astra", input: "hi" })).status).toBe(200);
+    const streamRes = await t.call(a.slot, a.token, "/openai/v1/responses", { model: "gpt-6.3-astra", input: "hi", stream: true });
+    expect(streamRes.status).toBe(200);
+    await streamRes.text();
+    const meter = await t.proxy.finalize(a.meter_id);
+    expect(meter.model_mismatches).toBe(2);
+    expect(meter.by_model["openai:gpt-6.3-astra"]).toBeUndefined();
+    expect(meter.by_model["openai:gpt-4o-mini"]?.requests).toBe(1);
+    expect(meter.by_model["openai:gpt-5-mini"]?.requests).toBe(1);
+    const outcomes = t.journal().filter(e => e.kind === "outcome");
+    expect(outcomes.map(o => ({ response_model: o.response_model, model_mismatch: o.model_mismatch, requested_model: o.requested_model }))).toEqual([
+      { response_model: "gpt-4o-mini", model_mismatch: true, requested_model: "gpt-6.3-astra" },
+      { response_model: "gpt-5-mini", model_mismatch: true, requested_model: "gpt-6.3-astra" },
+    ]);
   });
 });
 
