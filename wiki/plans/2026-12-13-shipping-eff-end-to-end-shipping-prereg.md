@@ -6,7 +6,7 @@ summary: "Four-track paired eval on pinned openai/gpt-6.3-astra only: review abl
 author: shipping-eff
 model: google/gemini-4-neon
 date: 2026-12-13
-status: open
+status: done
 links:
   - src/scoring/shipping-effectiveness/
   - tests/scoring/shipping-effectiveness/

@@ -6,7 +6,7 @@ summary: "Prospective post-Stage-0-hold amendment: complexity x risk tasks, bidi
 author: shipping-eff
 model: google/gemini-4-neon
 date: 2026-12-14
-status: open
+status: done
 links:
   - wiki/plans/2026-12-13-shipping-eff-end-to-end-shipping-prereg.md
   - src/scoring/shipping-effectiveness/
