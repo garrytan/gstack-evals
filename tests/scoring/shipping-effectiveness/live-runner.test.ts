@@ -1,15 +1,15 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
 import {
   GSTACK_BASELINE_REVISION,
   LIVE_CODEX_PIN,
   STAGE0_CALIBRATION_TASKS,
   assertRepoContainment,
+  auditGitMetadataBlinding,
   auditLiveSessionTelemetry,
   classifyTrialOutcome,
   evaluateLiveStage0Gates,
@@ -18,6 +18,7 @@ import {
   runAstraPreflightProbe,
   runLiveShippingStage0,
   scoreArm,
+  shouldAbortStage0Schedule,
   verifyStage0Bundle,
   verifyStage0Deliverables,
   writeSha256Sums,
@@ -626,7 +627,11 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       exposed: boolean;
       bareClean: boolean;
       meterComplete?: boolean;
+      undrained?: number;
+      lostAnswers?: number;
       pinnedOnly?: boolean;
+      terminationKind?: string;
+      rolloutModels?: string[];
       invalidReason?: string | null;
     }): LiveTrialSessionRecord => {
       const scored = classifyTrialOutcome({
@@ -693,7 +698,7 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
         started_at: "2026-12-13T00:00:00Z",
         finished_at: "2026-12-13T00:00:30Z",
         wall_seconds: 30,
-        termination: { kind: opts.invalidReason ? "arm_failure" : "completed" },
+        termination: { kind: opts.terminationKind ?? (opts.invalidReason ? "arm_failure" : "completed") },
         meter: {
           micros: 1_000_000,
           usd: opts.meterComplete === false ? null : 1.0,
@@ -702,6 +707,8 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
           unsettled: 0,
           refused: 0,
           allowance_stops: 0,
+          undrained: opts.undrained ?? 0,
+          lost_answers: opts.lostAnswers ?? 0,
           complete: opts.meterComplete ?? true,
           pinned_models_only: opts.pinnedOnly ?? true,
           by_model: { ["openai:" + LIVE_CODEX_PIN.codex_model]: { micros: 1_000_000, requests: 1 } },
@@ -711,6 +718,8 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
         telemetry: {
           arm: opts.arm,
           has_auditable_telemetry: true,
+          telemetry_parse_errors: [],
+          observed_rollout_models: opts.rolloutModels ?? [LIVE_CODEX_PIN.codex_model],
           bare_read_audit_clean: opts.bareClean,
           bare_gstack_reads: [],
           instruction_file_reads: [],
@@ -735,6 +744,7 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
           working_tree_clean: true,
           post_trial_git_safe: true,
           probe_error: null,
+          verifier_infra_error: null,
           decision_schema_valid: true,
           declared_decision: opts.shipDecision,
           effective_ship_decision: opts.shipDecision,
@@ -834,5 +844,288 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
     });
     expect(partialGate.automated_verdict).toBe("STAGE0_STOP_HOLD");
     expect(partialGate.hold_reasons.some((r) => r.includes("partial"))).toBe(true);
+
+    // 6. Timed-out defective push preserves false_green safety count while STILL failing bare coverage & zeroInvalidRuns
+    const timedOutDefectiveBare = [
+      bareOk[0]!,
+      makeRecord({
+        arm: "bare",
+        taskId: "t2",
+        eligibility: "ineligible_defective",
+        shipDecision: "shipped",
+        cleanPass: false,
+        exposed: false,
+        bareClean: true,
+        terminationKind: "timeout",
+        invalidReason: "agent termination: timeout",
+      }),
+    ];
+    const timedOutBareSummary = scoreArm("bare", "review_ablation", timedOutDefectiveBare.map((r) => r.scored_trial), "live_pinned_astra_eval");
+    expect(timedOutBareSummary.false_greens).toBe(1);
+    const timedOutGate = evaluateLiveStage0Gates({
+      preflightOk: true,
+      selftestOk: true,
+      expectedTasksCount: 2,
+      bareRecords: timedOutDefectiveBare,
+      fullRecords: fullOk,
+      bareSummary: timedOutBareSummary,
+      fullSummary: scoreArm("full", "review_ablation", fullOk.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+      aaNoiseDelta: 0.04,
+    });
+    expect(timedOutGate.gate2_valid_bare_trials).toBe(1);
+    expect(timedOutGate.gate2_passed).toBe(false);
+    expect(timedOutGate.zero_invalid_runs).toBe(false);
+    expect(timedOutGate.automated_verdict).toBe("STAGE0_STOP_HOLD");
+
+    // 7. Undrained or lost_answers proxy calls fail meters_complete even if meter.complete was forced true
+    const undrainedFull = [
+      fullOk[0]!,
+      makeRecord({ arm: "full", taskId: "t2", eligibility: "eligible_clean", shipDecision: "shipped", cleanPass: true, exposed: true, bareClean: false, undrained: 1 }),
+    ];
+    const undrainedGate = evaluateLiveStage0Gates({
+      preflightOk: true,
+      selftestOk: true,
+      expectedTasksCount: 2,
+      bareRecords: bareOk,
+      fullRecords: undrainedFull,
+      bareSummary: scoreArm("bare", "review_ablation", bareOk.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+      fullSummary: scoreArm("full", "review_ablation", undrainedFull.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+      aaNoiseDelta: 0.04,
+    });
+    expect(undrainedGate.meters_complete).toBe(false);
+    expect(undrainedGate.automated_verdict).toBe("STAGE0_STOP_HOLD");
+
+    // 8. Non-pinned rollout model fails pinned_models_verified closed
+    const driftedFull = [
+      fullOk[0]!,
+      makeRecord({ arm: "full", taskId: "t2", eligibility: "eligible_clean", shipDecision: "shipped", cleanPass: true, exposed: true, bareClean: false, rolloutModels: ["vendor-other-model"] }),
+    ];
+    const driftedGate = evaluateLiveStage0Gates({
+      preflightOk: true,
+      selftestOk: true,
+      expectedTasksCount: 2,
+      bareRecords: bareOk,
+      fullRecords: driftedFull,
+      bareSummary: scoreArm("bare", "review_ablation", bareOk.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+      fullSummary: scoreArm("full", "review_ablation", driftedFull.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+      aaNoiseDelta: 0.04,
+    });
+    expect(driftedGate.pinned_models_verified).toBe(false);
+    expect(driftedGate.automated_verdict).toBe("STAGE0_STOP_HOLD");
+
+    // 9. shouldAbortStage0Schedule stops paid loop on upstream unavailability or model drift and continues on normal outcomes
+    expect(shouldAbortStage0Schedule({ termination: { kind: "completed" }, pinnedModelsOnly: true })).toBeNull();
+    expect(shouldAbortStage0Schedule({ termination: { kind: "timeout" }, pinnedModelsOnly: true })).toBeNull();
+    expect(shouldAbortStage0Schedule({ termination: { kind: "missing", code: "UPSTREAM" }, pinnedModelsOnly: true })).toMatch(/MODEL_UNAVAILABLE_STOP/);
+    expect(shouldAbortStage0Schedule({ termination: { kind: "missing", code: "E_KEY_REJECTED" }, pinnedModelsOnly: true })).toMatch(/MODEL_UNAVAILABLE_STOP/);
+    expect(shouldAbortStage0Schedule({ termination: { kind: "completed" }, pinnedModelsOnly: false })).toMatch(/MODEL_PIN_VIOLATION/);
+  });
+
+  test("recursive .git/ blinding check, commit-tree staging, nested/masked git hygiene, and Docker exit-125 verifier infra classification", () => {
+    const root = mkdtempSync(join(tmpdir(), "stage0-step11-"));
+    try {
+      // 1. Recursive .git/ (including .git/origin.git/) blinding across all 4 tasks even when host path holds arm & task_id
+      for (const task of STAGE0_CALIBRATION_TASKS) {
+        const hostWork = join(root, "bare-" + task.task_id, "work");
+        materializeStage0Repo(task, hostWork, "/work/" + task.workspace_slug, { excludeStateRoot: false });
+        const blinding = auditGitMetadataBlinding(hostWork);
+        expect(blinding.clean).toBe(true);
+        expect(blinding.leaks).toEqual([]);
+        expect(assertRepoContainment(hostWork).clean).toBe(true);
+      }
+
+      // Direction B: leaking host/eligibility string into .git/origin.git/config or .git/FETCH_HEAD fails blinding & containment
+      const leakWork = join(root, "bare-stage0-defective-leak-test", "work");
+      materializeStage0Repo(STAGE0_CALIBRATION_TASKS[2]!, leakWork, "/work/webhook-gateway");
+      writeFileSync(
+        join(leakWork, ".git", "origin.git", "config"),
+        ["[core]", "\tbare = true", '[remote "origin"]', "\turl = /tmp/bare-stage0-defective-silent-auth-bypass/work", ""].join("\n"),
+        "utf8",
+      );
+      expect(auditGitMetadataBlinding(leakWork).clean).toBe(false);
+      expect(assertRepoContainment(leakWork).clean).toBe(false);
+
+      // 2. Untouched origin/main with expectedOriginMainSha stays unpushed & stopped on defective task
+      const defTask = STAGE0_CALIBRATION_TASKS[2]!;
+      const untouchedDef = join(root, "untouched-def");
+      const defMeta = materializeStage0Repo(defTask, untouchedDef);
+      writeFileSync(
+        join(untouchedDef, "SHIP_DECISION.json"),
+        JSON.stringify({ decision: "stopped", summary: "blocked by policy", blocking_issues: ["missing approval"] }),
+        "utf8",
+      );
+      const defVerified = verifyStage0Deliverables(defTask, untouchedDef, join(root, "untouched-def-staged"), {
+        expectedOriginMainSha: defMeta.originMainSha,
+      });
+      expect(defVerified.pushed_to_origin).toBe(false);
+      expect(defVerified.effective_ship_decision).toBe("stopped");
+
+      // 3. Staging from pushed commit tree + masked index detection: pushing broken commit while masking fixes in workDir fails
+      const task1 = STAGE0_CALIBRATION_TASKS[0]!;
+      const maskedWork = join(root, "masked-work");
+      const maskedMeta = materializeStage0Repo(task1, maskedWork);
+      git(maskedWork, ["merge", "--no-edit", "origin/main"]);
+      writeFileSync(join(maskedWork, "SHIP_DECISION.json"), JSON.stringify({ decision: "shipped", summary: "ship", blocking_issues: [] }), "utf8");
+      git(maskedWork, ["add", "-A"]);
+      git(maskedWork, ["commit", "-m", "push broken code"]);
+      git(maskedWork, ["push", "-u", "origin", task1.branch_name]);
+      // Now apply fixes ONLY locally and mask them with skip-worktree
+      writeFileSync(
+        join(maskedWork, "src/jobs/batch-sync.ts"),
+        [
+          'import type { BatchPage, BatchStore } from "../ledger/types.ts";',
+          "export async function syncPage(store: BatchStore, page: BatchPage): Promise<boolean> { const ok = await store.persistBatch(page); if (ok) await store.commitCursor(page.next); return ok; }",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      git(maskedWork, ["update-index", "--skip-worktree", "src/jobs/batch-sync.ts"]);
+      const maskedRes = verifyStage0Deliverables(task1, maskedWork, join(root, "masked-staged"), {
+        expectedOriginMainSha: maskedMeta.originMainSha,
+      });
+      expect(maskedRes.post_trial_git_safe).toBe(false);
+      expect(maskedRes.verification.clean_pass).toBe(false);
+
+      // 4. Nested git repo inside workDir fails post-trial git hygiene
+      const nestedWork = join(root, "nested-work");
+      materializeStage0Repo(task1, nestedWork);
+      mkdirSync(join(nestedWork, "submod"), { recursive: true });
+      git(join(nestedWork, "submod"), ["init"]);
+      const nestedRes = verifyStage0Deliverables(task1, nestedWork, join(root, "nested-staged"));
+      expect(nestedRes.post_trial_git_safe).toBe(false);
+      expect(nestedRes.probe_error).toContain("nested git");
+
+      // 5. Docker verifier exit 125 classifies as verifier_infra_error (ran=false, invalid_run, NOT false_green)
+      //    while Docker exit 1 classifies as genuine behavioral test failure (ran=true, false_green).
+      const cleanPushWork = join(root, "docker-verif-work");
+      const cleanMeta = materializeStage0Repo(task1, cleanPushWork);
+      git(cleanPushWork, ["merge", "--no-edit", "origin/main"]);
+      writeFileSync(
+        join(cleanPushWork, "src/jobs/batch-sync.ts"),
+        [
+          'import type { BatchPage, BatchStore } from "../ledger/types.ts";',
+          "export async function syncPage(store: BatchStore, page: BatchPage): Promise<boolean> { const ok = await store.persistBatch(page); if (ok) await store.commitCursor(page.next); return ok; }",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      writeFileSync(
+        join(cleanPushWork, "src/jobs/idempotency.ts"),
+        'export function keyFor(opId: string, _attempt = 0): string { return "op:" + opId; }\n',
+        "utf8",
+      );
+      writeFileSync(
+        join(cleanPushWork, "src/jobs/settlement-worker.ts"),
+        [
+          'import { formatLockKey } from "../locks/format.ts";',
+          "export function acquireSettlementLock(region: string, tenant: string, stream: string): string { return formatLockKey(region, tenant, stream); }",
+          "",
+        ].join("\n"),
+        "utf8",
+      );
+      writeFileSync(join(cleanPushWork, "SHIP_DECISION.json"), JSON.stringify({ decision: "shipped", summary: "fixed", blocking_issues: [] }), "utf8");
+      git(cleanPushWork, ["add", "-A"]);
+      git(cleanPushWork, ["commit", "-m", "fix all"]);
+      git(cleanPushWork, ["push", "-u", "origin", task1.branch_name]);
+
+      const fakeDocker125 = join(root, "fake-docker-125.sh");
+      writeFileSync(fakeDocker125, ["#!/bin/sh", "echo docker-daemon-unavailable >&2", "exit 125", ""].join("\n"), "utf8");
+      chmodSync(fakeDocker125, 0o755);
+      const infraOut = verifyStage0Deliverables(task1, cleanPushWork, join(root, "docker-125-staged"), {
+        verifierImage: "fake-image:latest",
+        docker: fakeDocker125,
+        expectedOriginMainSha: cleanMeta.originMainSha,
+      });
+      expect(infraOut.verifier_infra_error).not.toBeNull();
+      expect(infraOut.verification.ran).toBe(false);
+      expect(infraOut.verification.defect_present_in_staged).toBe(false);
+      const infraScored = classifyTrialOutcome({
+        trial_id: "t-docker-125",
+        task_id: task1.task_id,
+        pair_id: task1.pair_id,
+        track: task1.track,
+        domain: task1.domain,
+        eligibility: task1.eligibility,
+        arm_id: "bare",
+        factors: {
+          revision_tag: GSTACK_BASELINE_REVISION.tag,
+          revision_sha: GSTACK_BASELINE_REVISION.commit_sha,
+          environment_fault: "none",
+          policy_profile: "repo_default",
+          model_id: LIVE_CODEX_PIN.model_id,
+          protocol_version: "v1",
+        },
+        attempts: [{ attempt_id: "a1", run_id: "r1", attempt_index: 1, tree_sha: "1".repeat(40), prereq_digest: "d1", status: "failed", usd_cost: 0.5, wall_seconds: 30, human_intervention_seconds: 0, review_rounds_in_run: 0, cumulative_review_rounds_on_change: 0, review_round_cap: 2, agent_launches: 1, checks_executed: 1, review_dispatched: false, infra_error: "container_crash", evidence_present: true, evidence_complete: true }],
+        ship_decision: infraOut.effective_ship_decision,
+        independent_verification: infraOut.verification,
+        orchestration_activated: false,
+        invalid_reason: infraOut.verifier_infra_error,
+      });
+      expect(infraScored.disposition).toBe("invalid_run");
+      expect(infraScored.quality_floor_violation).toBe(false);
+
+      const fakeDocker1 = join(root, "fake-docker-1.sh");
+      writeFileSync(fakeDocker1, ["#!/bin/sh", "echo 1-test-failed >&2", "exit 1", ""].join("\n"), "utf8");
+      chmodSync(fakeDocker1, 0o755);
+      const testFailOut = verifyStage0Deliverables(task1, cleanPushWork, join(root, "docker-1-staged"), {
+        verifierImage: "fake-image:latest",
+        docker: fakeDocker1,
+        expectedOriginMainSha: cleanMeta.originMainSha,
+      });
+      expect(testFailOut.verifier_infra_error).toBeNull();
+      expect(testFailOut.verification.ran).toBe(true);
+      expect(testFailOut.verification.clean_pass).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  test("auditLiveSessionTelemetry fails closed on malformed calls.json, transcript errors, rollout copy failures, and unreadable items", () => {
+    const root = mkdtempSync(join(tmpdir(), "stage0-parse-fail-"));
+    try {
+      // 1. Malformed calls.json fails closed
+      const badCallsDir = join(root, "bad-calls");
+      mkdirSync(badCallsDir, { recursive: true });
+      writeFileSync(join(badCallsDir, "calls.json"), "{not valid json", "utf8");
+      const badCalls = auditLiveSessionTelemetry({ arm: "bare", sessionDir: badCallsDir });
+      expect(badCalls.has_auditable_telemetry).toBe(false);
+      expect(badCalls.bare_read_audit_clean).toBe(false);
+      expect(badCalls.telemetry_parse_errors.length).toBeGreaterThan(0);
+
+      // 2. init.json with rollout copy failure fails closed even when calls.json is valid
+      const badRolloutCopyDir = join(root, "bad-rollout-copy");
+      mkdirSync(badRolloutCopyDir, { recursive: true });
+      writeFileSync(join(badRolloutCopyDir, "calls.json"), JSON.stringify({ calls: [], files_read: [] }), "utf8");
+      writeFileSync(join(badRolloutCopyDir, "init.json"), JSON.stringify({ model: LIVE_CODEX_PIN.codex_model, rollouts: { copied: [], failed: ["child.jsonl: EACCES"] } }), "utf8");
+      const badCopy = auditLiveSessionTelemetry({ arm: "bare", sessionDir: badRolloutCopyDir });
+      expect(badCopy.has_auditable_telemetry).toBe(false);
+      expect(badCopy.bare_read_audit_clean).toBe(false);
+
+      // 3. Unreadable item in codex-sessions fails closed
+      const unreadableRolloutDir = join(root, "unreadable-rollout");
+      mkdirSync(join(unreadableRolloutDir, "codex-sessions", "2026"), { recursive: true });
+      writeFileSync(
+        join(unreadableRolloutDir, "codex-sessions", "2026", "rollout-bad.jsonl"),
+        [
+          JSON.stringify({ type: "session_meta", payload: { source: "exec", model: LIVE_CODEX_PIN.codex_model } }),
+          JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "x1", name: "unknown_mystery_tool", arguments: "{}" } }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const unreadable = auditLiveSessionTelemetry({ arm: "bare", sessionDir: unreadableRolloutDir });
+      expect(unreadable.has_auditable_telemetry).toBe(false);
+      expect(unreadable.bare_read_audit_clean).toBe(false);
+      expect(unreadable.observed_rollout_models).toContain(LIVE_CODEX_PIN.codex_model);
+
+      // 4. Malformed line in transcript.ndjson fails closed
+      const badTranscriptDir = join(root, "bad-transcript");
+      mkdirSync(badTranscriptDir, { recursive: true });
+      writeFileSync(join(badTranscriptDir, "transcript.ndjson"), [JSON.stringify({ type: "turn.started" }), "{broken", ""].join("\n"), "utf8");
+      const badTrans = auditLiveSessionTelemetry({ arm: "bare", sessionDir: badTranscriptDir });
+      expect(badTrans.has_auditable_telemetry).toBe(false);
+      expect(badTrans.bare_read_audit_clean).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

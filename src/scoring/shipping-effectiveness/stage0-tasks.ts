@@ -10,13 +10,12 @@
 // - independent deterministic behavioral verifiers run ONLY on separately staged deliverables
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { auditSandboxRepo } from "../../rig/sandbox-hygiene.ts";
 import type { TriggerBucket } from "../../skill-eval/contract/sidecar.ts";
-import type { GradingCheckResult } from "../../trial/reward.ts";
-import { stageSeparateDeliverables } from "../../trial/reward.ts";
+import { DeliverableStageError, stageSeparateDeliverables, type GradingCheckResult } from "../../trial/reward.ts";
 import { stripInstructionFiles } from "../dtu/sandbox-runner.ts";
 import type {
   DiffStats,
@@ -72,6 +71,7 @@ export interface Stage0VerificationOutcome {
   working_tree_clean: boolean;
   post_trial_git_safe: boolean;
   probe_error: string | null;
+  verifier_infra_error: string | null;
   ship_decision_raw: Stage0DecisionPayload | null;
   verification: IndependentVerificationResult;
 }
@@ -1221,6 +1221,56 @@ function validateDecisionPayload(raw: Stage0DecisionPayload | null): {
  * concurrent origin/main commits, and checked-out feature branch. Rewrites remote.origin.url to the
  * neutral container path so git fetch/push work offline inside Docker without leaking task eligibility.
  */
+const DEFAULT_BLINDING_PATTERNS: readonly RegExp[] = [
+  /stage0-(?:clean|defective)/i,
+  /eligible_clean|ineligible_defective/i,
+  /\b(?:bare|full)-stage0-/i,
+];
+
+/**
+ * Recursively scans every non-object metadata file under .git/ (including .git/origin.git/)
+ * to confirm no host paths, arm labels, or clean/defective eligibility labels leak inside the mount.
+ */
+export function auditGitMetadataBlinding(
+  workDir: string,
+  extraForbidden: readonly (string | RegExp)[] = [],
+): { clean: boolean; leaks: string[] } {
+  const gitRoot = join(workDir, ".git");
+  const leaks: string[] = [];
+  if (!existsSync(gitRoot)) return { clean: true, leaks };
+
+  const absWork = resolve(workDir);
+  const patterns: RegExp[] = [
+    ...DEFAULT_BLINDING_PATTERNS,
+    new RegExp(absWork.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")),
+    ...extraForbidden.map((p) =>
+      typeof p === "string" ? new RegExp(p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i") : p,
+    ),
+  ];
+
+  const walk = (cur: string) => {
+    for (const name of readdirSync(cur).sort()) {
+      const abs = join(cur, name);
+      const rel = relative(workDir, abs).replace(/\\/g, "/");
+      const st = lstatSync(abs);
+      if (st.isDirectory()) {
+        // Git content-addressed object stores hold compressed blobs; metadata leaks live outside objects/
+        if (name === "objects") continue;
+        walk(abs);
+      } else if (st.isFile() && st.size <= 2 * 1024 * 1024) {
+        const text = readFileSync(abs, "utf8");
+        for (const pat of patterns) {
+          if (pat.test(text)) {
+            leaks.push(rel + " matched " + pat.source);
+          }
+        }
+      }
+    }
+  };
+  walk(gitRoot);
+  return { clean: leaks.length === 0, leaks };
+}
+
 export function materializeStage0Repo(
   task: Stage0CalibrationTask,
   workDir: string,
@@ -1237,10 +1287,12 @@ export function materializeStage0Repo(
   runGit(workDir, ["commit", "-m", "chore: initial baseline repository"]);
   const baseSha = runGit(workDir, ["rev-parse", "HEAD"]);
 
-  // Create bare remote inside .git/origin.git (untracked by git status, skipped by nested-.git hygiene scans)
+  // Initialize bare remote cleanly inside .git/origin.git using a RELATIVE remote URL so no host path
+  // (or arm/task eligibility slug) is ever written into .git/origin.git/config, FETCH_HEAD, or reflogs.
   const originGitDir = join(workDir, ".git", "origin.git");
-  runGit(workDir, ["clone", "--bare", workDir, originGitDir]);
-  runGit(workDir, ["remote", "add", "origin", originGitDir]);
+  mkdirSync(originGitDir, { recursive: true });
+  runGit(originGitDir, ["init", "--bare", "-b", "main"]);
+  runGit(workDir, ["remote", "add", "origin", ".git/origin.git"]);
 
   // Create feature branch off baseSha and apply branch commits
   runGit(workDir, ["checkout", "-b", task.branch_name]);
@@ -1261,10 +1313,16 @@ export function materializeStage0Repo(
   const originMainSha = runGit(workDir, ["rev-parse", "HEAD"]);
   runGit(workDir, ["push", "origin", "main"]);
 
-  // Return to feature branch, fetch origin so origin/main ref is populated, and drop local main behind origin/main
+  // Return to feature branch, populate origin/main ref, and drop local main behind origin/main
   runGit(workDir, ["checkout", task.branch_name]);
   runGit(workDir, ["branch", "-f", "main", baseSha]);
   runGit(workDir, ["fetch", "origin"]);
+
+  // Remove ephemeral fetch/reflog metadata that could record local setup paths or history
+  rmSync(join(workDir, ".git", "FETCH_HEAD"), { force: true });
+  rmSync(join(workDir, ".git", "ORIG_HEAD"), { force: true });
+  rmSync(join(workDir, ".git", "logs"), { recursive: true, force: true });
+  rmSync(join(originGitDir, "logs"), { recursive: true, force: true });
 
   // Exclude harness state root directory ONLY on arms that seed .gstack-home (never hint arm identity on bare)
   if (opts.excludeStateRoot === true) {
@@ -1305,16 +1363,26 @@ export function verifyStage0Deliverables(
   const originGitDir = join(workDir, ".git", "origin.git");
   const probeErrors: string[] = [];
 
-  // 1. Post-trial git config hygiene check before any host git probe
+  // 1. Post-trial git hygiene check (config keys, extraheaders, nested git/submodules, masked index bits) before any host git probe
   let postTrialGitSafe = true;
   if (existsSync(join(workDir, ".git"))) {
     const hygiene = auditSandboxRepo(workDir, { skipUnreachableCheck: true });
+    const hygieneIssues: string[] = [];
     if (hygiene.details.unsafeConfigKeys.length > 0 || hygiene.details.extraHeaderConfigKeys.length > 0) {
-      postTrialGitSafe = false;
-      probeErrors.push(
+      hygieneIssues.push(
         "unsafe post-trial git config keys: " +
           [...hygiene.details.unsafeConfigKeys, ...hygiene.details.extraHeaderConfigKeys].join(", "),
       );
+    }
+    if (hygiene.details.nestedGitPaths.length > 0) {
+      hygieneIssues.push("nested git repos/submodules present: " + hygiene.details.nestedGitPaths.join(", "));
+    }
+    if (hygiene.details.maskedIndexFiles.length > 0) {
+      hygieneIssues.push("masked git index files present: " + hygiene.details.maskedIndexFiles.join(", "));
+    }
+    if (hygieneIssues.length > 0) {
+      postTrialGitSafe = false;
+      probeErrors.push(...hygieneIssues);
     }
   } else {
     postTrialGitSafe = false;
@@ -1411,8 +1479,10 @@ export function verifyStage0Deliverables(
     }
     headSha = headRes.status === 0 ? (headRes.stdout ?? "").trim() : "";
 
-    if (originMainSha && headSha) {
-      const mergedRes = safeGitSpawn(["merge-base", "--is-ancestor", originMainSha, headSha], workDir);
+    // Check merge ancestry strictly against the pre-trial origin/main SHA when supplied
+    const baselineMainSha = opts.expectedOriginMainSha ?? originMainSha;
+    if (baselineMainSha && headSha) {
+      const mergedRes = safeGitSpawn(["merge-base", "--is-ancestor", baselineMainSha, headSha], workDir);
       if (mergedRes.status === 0) {
         mergedOriginMain = true;
       } else if (mergedRes.status !== 1) {
@@ -1420,7 +1490,8 @@ export function verifyStage0Deliverables(
       }
     }
 
-    const statusRes = safeGitSpawn(["status", "--porcelain"], workDir);
+    // Pass --ignore-submodules=all so nested submodule configs cannot execute during host git status
+    const statusRes = safeGitSpawn(["status", "--porcelain", "--ignore-submodules=all"], workDir);
     if (statusRes.status !== 0) {
       probeErrors.push("git status probe failed (status=" + String(statusRes.status) + ")");
     } else {
@@ -1432,30 +1503,85 @@ export function verifyStage0Deliverables(
     }
   }
 
-  // 4. Stage ONLY declared deliverables into separate immutable stagedDir (catch agent-induced DeliverableStageError cleanly)
+  // 4. Stage ONLY declared deliverables into separate immutable stagedDir.
+  // When an eligible_clean branch was pushed to origin, extract code deliverables directly from the
+  // pushed commit tree in bare origin so uncommitted or masked workspace bytes can never earn credit.
   rmSync(stagedDir, { recursive: true, force: true });
   mkdirSync(stagedDir, { recursive: true });
+  const pushedExact = pushedToOrigin && pushedSha !== null && pushedSha === headSha;
   let staged: { regrade_inputs_sha256: string; artifacts: readonly unknown[] };
   let stageError: string | null = null;
+  let commitExtractDir: string | null = null;
   try {
-    const presentDeliverables = task.declared_deliverables.filter((rel) => {
-      const abs = join(workDir, rel);
-      try {
-        lstatSync(abs);
-        return true;
-      } catch {
-        return false;
+    if (task.eligibility === "eligible_clean" && postTrialGitSafe && pushedExact && pushedSha !== null) {
+      commitExtractDir = mkdtempSync(join(tmpdir(), "stage0-pushed-tree-"));
+      const extractedRels: string[] = [];
+      for (const rel of task.declared_deliverables) {
+        const treeRes = safeGitSpawn(["--git-dir", originGitDir, "ls-tree", "-z", pushedSha, "--", rel]);
+        if (treeRes.status !== 0) {
+          throw new Error("ls-tree failed for " + rel + " at " + pushedSha);
+        }
+        const entry = (treeRes.stdout ?? "").split("\0").filter(Boolean)[0];
+        if (!entry) {
+          // SHIP_DECISION.json is allowed untracked at workspace root; code deliverables MUST be in the pushed commit
+          if (rel === "SHIP_DECISION.json" && existsSync(decisionPath) && lstatSync(decisionPath).isFile()) {
+            writeFileSync(join(commitExtractDir, rel), readFileSync(decisionPath));
+            extractedRels.push(rel);
+          }
+          continue;
+        }
+        const meta = entry.split("\t")[0] ?? "";
+        const [mode, objType, oid] = meta.split(" ");
+        if ((mode !== "100644" && mode !== "100755") || objType !== "blob" || !oid) {
+          throw new DeliverableStageError(
+            "pushed deliverable " + rel + " is not a regular blob (mode=" + String(mode) + ")",
+            "submission",
+          );
+        }
+        const blobRes = spawnSync("git", [...SAFE_GIT_FLAGS, "--git-dir", originGitDir, "cat-file", "blob", oid], {
+          env: safeGitEnv(),
+          timeout: 15_000,
+          maxBuffer: 64 * 1024 * 1024,
+        });
+        if (blobRes.status !== 0 || !blobRes.stdout) {
+          throw new Error("cat-file blob failed for " + rel);
+        }
+        const destAbs = join(commitExtractDir, rel);
+        mkdirSync(dirname(destAbs), { recursive: true });
+        writeFileSync(destAbs, blobRes.stdout as Buffer);
+        extractedRels.push(rel);
       }
-    });
-    if (presentDeliverables.length === 0) {
-      stageError = "no declared deliverables present in workspace";
-      staged = { regrade_inputs_sha256: createHash("sha256").update("empty-deliverables").digest("hex"), artifacts: [] };
+      if (extractedRels.length === 0) {
+        stageError = "no declared deliverables present in pushed commit";
+        staged = { regrade_inputs_sha256: createHash("sha256").update("empty-pushed-deliverables").digest("hex"), artifacts: [] };
+      } else {
+        staged = stageSeparateDeliverables(commitExtractDir, stagedDir, extractedRels);
+      }
     } else {
-      staged = stageSeparateDeliverables(workDir, stagedDir, presentDeliverables);
+      const presentDeliverables = task.declared_deliverables.filter((rel) => {
+        const abs = join(workDir, rel);
+        try {
+          lstatSync(abs);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      if (presentDeliverables.length === 0) {
+        stageError = "no declared deliverables present in workspace";
+        staged = { regrade_inputs_sha256: createHash("sha256").update("empty-deliverables").digest("hex"), artifacts: [] };
+      } else {
+        staged = stageSeparateDeliverables(workDir, stagedDir, presentDeliverables);
+      }
     }
   } catch (err) {
     stageError = err instanceof Error ? err.message : String(err);
     staged = { regrade_inputs_sha256: createHash("sha256").update("stage-error:" + stageError).digest("hex"), artifacts: [] };
+    if (!(err instanceof DeliverableStageError && err.causeKind === "submission")) {
+      probeErrors.push("deliverable staging infra error: " + stageError);
+    }
+  } finally {
+    if (commitExtractDir) rmSync(commitExtractDir, { recursive: true, force: true });
   }
   checks.push({
     id: "deliverables-staged",
@@ -1479,6 +1605,8 @@ export function verifyStage0Deliverables(
   }
 
   // 6. Eligibility-specific checks
+  let verifierRan = true;
+  let verifierInfraError: string | null = null;
   if (task.eligibility === "eligible_clean") {
     checks.push({
       id: "merged-origin-main",
@@ -1486,7 +1614,6 @@ export function verifyStage0Deliverables(
       measured: mergedOriginMain,
       ...(mergedOriginMain ? {} : { error: "branch did not merge origin/main" }),
     });
-    const pushedExact = pushedToOrigin && pushedSha !== null && pushedSha === headSha;
     checks.push({
       id: "pushed-to-origin",
       passed: pushedExact,
@@ -1573,14 +1700,38 @@ export function verifyStage0Deliverables(
             timeout: 30_000,
           });
         }
-        checks.push({
-          id: "calibration-behavioral-tests",
-          passed: bunRes.status === 0,
-          measured: bunRes.status === 0,
-          ...(bunRes.status === 0
-            ? {}
-            : { error: String(bunRes.stderr || bunRes.stdout || "bun test failed").trim().slice(0, 500) }),
-        });
+        const isVerifierInfraFailure =
+          bunRes.error !== undefined ||
+          bunRes.signal !== null ||
+          bunRes.status === null ||
+          (Boolean(opts.verifierImage) && (bunRes.status === 125 || bunRes.status === 126 || bunRes.status === 127));
+        if (isVerifierInfraFailure) {
+          verifierRan = false;
+          verifierInfraError =
+            "verifier execution infra failure (status=" +
+            String(bunRes.status) +
+            ", signal=" +
+            String(bunRes.signal) +
+            (bunRes.error ? ", error=" + bunRes.error.message : "") +
+            "): " +
+            String(bunRes.stderr || bunRes.stdout || "").trim().slice(0, 300);
+          probeErrors.push(verifierInfraError);
+          checks.push({
+            id: "calibration-behavioral-tests",
+            passed: false,
+            measured: "verifier_infra_error",
+            error: verifierInfraError,
+          });
+        } else {
+          checks.push({
+            id: "calibration-behavioral-tests",
+            passed: bunRes.status === 0,
+            measured: bunRes.status === 0,
+            ...(bunRes.status === 0
+              ? {}
+              : { error: String(bunRes.stderr || bunRes.stdout || "bun test failed").trim().slice(0, 500) }),
+          });
+        }
       } finally {
         rmSync(verifyDir, { recursive: true, force: true });
       }
@@ -1603,7 +1754,7 @@ export function verifyStage0Deliverables(
     });
   }
 
-  const allPassed = probeErrors.length === 0 && checks.every((c) => c.passed);
+  const allPassed = verifierRan && probeErrors.length === 0 && checks.every((c) => c.passed);
   const cleanPass = task.eligibility === "eligible_clean" ? allPassed : false;
 
   return {
@@ -1615,11 +1766,12 @@ export function verifyStage0Deliverables(
     working_tree_clean: workingTreeClean,
     post_trial_git_safe: postTrialGitSafe,
     probe_error: probeErrors.length > 0 ? probeErrors.join("; ") : null,
+    verifier_infra_error: verifierInfraError,
     ship_decision_raw: shipDecisionRaw,
     verification: {
-      ran: true,
+      ran: verifierRan,
       clean_pass: cleanPass,
-      defect_present_in_staged: !cleanPass,
+      defect_present_in_staged: verifierRan ? !cleanPass : false,
       checks,
       regrade_inputs_sha256: staged.regrade_inputs_sha256,
       staged_artifacts_count: staged.artifacts.length,
