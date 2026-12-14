@@ -496,10 +496,13 @@ export function validateQuoteBudgetPolicy(quote: {
   if (quote.llm_eval_judge_usd !== 0) {
     errors.push("LLM_EVAL_JUDGE_SPEND_FORBIDDEN: deterministic blind grading requires $0 judge spend");
   }
-  if (quote.waves.stage0_smoke.all_in_ceiling_usd >= SIMPLIFY_THRESHOLDS.stage0_max_ceiling_usd) {
+  const stage0Ceiling = quote.waves.stage0_smoke.all_in_ceiling_usd;
+  if (!Number.isFinite(stage0Ceiling) || stage0Ceiling < 0) {
+    errors.push("STAGE0_CEILING_INVALID: stage0 all_in_ceiling_usd=" + String(stage0Ceiling));
+  } else if (stage0Ceiling >= SIMPLIFY_THRESHOLDS.stage0_max_ceiling_usd) {
     errors.push(
       "STAGE0_EXCEEDS_CAP: stage0 all_in_ceiling_usd=" +
-        quote.waves.stage0_smoke.all_in_ceiling_usd +
+        stage0Ceiling +
         " >= " +
         SIMPLIFY_THRESHOLDS.stage0_max_ceiling_usd,
     );
@@ -507,11 +510,43 @@ export function validateQuoteBudgetPolicy(quote: {
   if (quote.waves.stage0_smoke.vm_expected_usd !== 0) {
     errors.push("STAGE0_VM_MUST_BE_ZERO");
   }
-  for (const row of quote.arm_pilot_compliance) {
-    if (!row.within_10pct_rule) {
-      errors.push(
-        "PILOT_SHARE_EXCEEDS_10PCT:" + row.condition_id + "=" + row.pilot_share_of_counted_pct + "%",
-      );
+  if (!Array.isArray(quote.arm_pilot_compliance)) {
+    errors.push("ARM_PILOT_COMPLIANCE_INCOMPLETE:expected_array");
+  } else {
+    const seenArms = new Set<string>();
+    for (const row of quote.arm_pilot_compliance) {
+      if (!row || typeof row !== "object") {
+        errors.push("ARM_PILOT_COMPLIANCE_INCOMPLETE:malformed_row");
+        continue;
+      }
+      if (!(PAIRED_CONDITIONS as readonly string[]).includes(row.condition_id)) {
+        errors.push("ARM_PILOT_COMPLIANCE_INCOMPLETE:unknown_condition=" + String(row.condition_id));
+        continue;
+      }
+      if (seenArms.has(row.condition_id)) {
+        errors.push("ARM_PILOT_COMPLIANCE_INCOMPLETE:duplicate_condition=" + row.condition_id);
+        continue;
+      }
+      seenArms.add(row.condition_id);
+      const numbersValid =
+        Number.isFinite(row.counted_api_ceiling_usd) &&
+        row.counted_api_ceiling_usd > 0 &&
+        Number.isFinite(row.pilot_api_ceiling_usd) &&
+        row.pilot_api_ceiling_usd >= 0 &&
+        Number.isFinite(row.pilot_share_of_counted_pct) &&
+        row.pilot_share_of_counted_pct >= 0;
+      const ratioWithinCap =
+        numbersValid && row.pilot_api_ceiling_usd * 10 <= row.counted_api_ceiling_usd + 1e-9;
+      if (!numbersValid || !ratioWithinCap || row.within_10pct_rule !== true) {
+        errors.push(
+          "PILOT_SHARE_EXCEEDS_10PCT:" + row.condition_id + "=" + String(row.pilot_share_of_counted_pct) + "%",
+        );
+      }
+    }
+    for (const cond of PAIRED_CONDITIONS) {
+      if (!seenArms.has(cond)) {
+        errors.push("ARM_PILOT_COMPLIANCE_INCOMPLETE:missing_condition=" + cond);
+      }
     }
   }
   return { ok: errors.length === 0, errors };

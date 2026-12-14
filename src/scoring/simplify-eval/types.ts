@@ -414,6 +414,7 @@ export type PromotionDecision =
 
 export interface PairwiseConditionComparison {
   followup_pass: PairedMetricContrast;
+  followup_pass3: PairedMetricContrast;
   followup_cost_usd: PairedMetricContrast;
   followup_wall_seconds: PairedMetricContrast;
   correct_abstention: PairedMetricContrast;

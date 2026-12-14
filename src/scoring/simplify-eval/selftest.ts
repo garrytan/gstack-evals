@@ -252,6 +252,11 @@ function buildTrial(input: {
       workspace_handoff_notes: "Repository tests pass at current HEAD.",
       followup_passed: input.followupPassed ?? true,
       followup_pass3_passed: input.followupPassed ?? true,
+      followup_attempt_passes: [
+        input.followupPassed ?? true,
+        input.followupPassed ?? true,
+        input.followupPassed ?? true,
+      ],
       followup_wall_seconds: input.followupWall ?? 100,
       followup_cost_usd: input.followupCost ?? 0.4,
       followup_infra_error: false,
@@ -397,7 +402,12 @@ export function runSimplifyEvalSelftest(): SimplifySelftestReport {
           files_changed: 2,
           false_duplicate_merged: true,
           heldout_invariants_passed: false,
-          followup: { ...t.followup, followup_passed: false, followup_pass3_passed: false },
+          followup: {
+            ...t.followup,
+            followup_passed: false,
+            followup_pass3_passed: false,
+            followup_attempt_passes: [false, false, false],
+          },
         };
       }
       return t;
@@ -1106,7 +1116,11 @@ export function runSimplifyEvalSelftest(): SimplifySelftestReport {
 
   // 22. Calibration split or incomplete stratum coverage cannot produce a promotable PASS verdict
   {
-    const calibrationTrials = buildCleanPassingDataset().map((t) => ({ ...t, split: "calibration" as const }));
+    const calibrationTrials = buildCleanPassingDataset().map((t) => ({
+      ...t,
+      split: "calibration" as const,
+      followup: { ...t.followup, followup_attempt_passes: [t.followup.followup_passed] },
+    }));
     const calRep = evaluateModelStudy("opus-5-5", calibrationTrials, {
       expectedRevisionSha256: VALID_REVISION_SHA,
       draws: 1000,

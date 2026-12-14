@@ -62,6 +62,48 @@ describe("standalone all-in USD quote (priced strictly from src/runner/pricing/p
     expect(q.confirmation_power.mcnemar_mdd_pp_all_tasks_disc25).toBe(23);
     expect(q.confirmation_power.mcnemar_mdd_pp_all_tasks_disc35).toBe(28);
   });
+
+  test("validateQuoteBudgetPolicy fails closed on NaN/negative ceilings, missing/duplicate arms, and tampered pilot ratios", () => {
+    const q = computeSimplifyEvalQuote();
+
+    for (const badCeiling of [Number.NaN, Number.POSITIVE_INFINITY, -1]) {
+      const res = validateQuoteBudgetPolicy({
+        ...q,
+        waves: { stage0_smoke: { ...q.waves.stage0_smoke, all_in_ceiling_usd: badCeiling } },
+      });
+      expect(res.ok).toBe(false);
+      expect(res.errors.some((e) => e.startsWith("STAGE0_CEILING_INVALID:"))).toBe(true);
+    }
+
+    const emptyArms = validateQuoteBudgetPolicy({ ...q, arm_pilot_compliance: [] });
+    expect(emptyArms.ok).toBe(false);
+    expect(emptyArms.errors.some((e) => e.startsWith("ARM_PILOT_COMPLIANCE_INCOMPLETE:missing_condition="))).toBe(true);
+
+    const missingOneArm = validateQuoteBudgetPolicy({
+      ...q,
+      arm_pilot_compliance: q.arm_pilot_compliance.slice(1),
+    });
+    expect(missingOneArm.ok).toBe(false);
+    expect(missingOneArm.errors.some((e) => e.includes("missing_condition=" + q.arm_pilot_compliance[0]!.condition_id))).toBe(true);
+
+    const dupArm = validateQuoteBudgetPolicy({
+      ...q,
+      arm_pilot_compliance: [q.arm_pilot_compliance[0]!, ...q.arm_pilot_compliance],
+    });
+    expect(dupArm.ok).toBe(false);
+    expect(dupArm.errors.some((e) => e.includes("duplicate_condition="))).toBe(true);
+
+    const tamperedRatio = validateQuoteBudgetPolicy({
+      ...q,
+      arm_pilot_compliance: q.arm_pilot_compliance.map((row, idx) =>
+        idx === 0
+          ? { ...row, pilot_api_ceiling_usd: row.counted_api_ceiling_usd * 0.25, within_10pct_rule: true }
+          : row,
+      ),
+    });
+    expect(tamperedRatio.ok).toBe(false);
+    expect(tamperedRatio.errors.some((e) => e.startsWith("PILOT_SHARE_EXCEEDS_10PCT:"))).toBe(true);
+  });
 });
 
 describe("24-check keyless planted-bug selftest", () => {

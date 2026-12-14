@@ -17,6 +17,8 @@ import {
   evaluateFullStudy,
   evaluateModelStudy,
   FRONTIER_MODEL_ROUTES,
+  INTERIM_OBRIEN_FLEMING_ALPHA,
+  measureRepositoryCodeSize,
   PAIRED_CONDITIONS,
   scoreTrial,
   sha256Hex,
@@ -206,6 +208,7 @@ function buildFullModelDataset(
           workspace_handoff_notes: "All unit tests pass.",
           followup_passed: fuPass,
           followup_pass3_passed: fuPass,
+          followup_attempt_passes: [fuPass, fuPass, fuPass],
           followup_wall_seconds: fuWall,
           followup_cost_usd: fuCost,
           followup_infra_error: false,
@@ -446,7 +449,11 @@ describe("cross-model evaluation and opposite-sign interaction blocking", () => 
     expect(badPromptRep.reasons.some((r) => r.startsWith("FOLLOWUP_PROMPT_MISMATCH:simplify-3-role:t-01"))).toBe(true);
 
     // Calibration split cannot authorize promotion
-    const calTrials = baseOpus.map((t) => ({ ...t, split: "calibration" as const }));
+    const calTrials = baseOpus.map((t) => ({
+      ...t,
+      split: "calibration" as const,
+      followup: { ...t.followup, followup_attempt_passes: [t.followup.followup_passed] },
+    }));
     const calRep = evaluateModelStudy("opus-5-5", calTrials, { expectedRevisionSha256: REV_SHA, draws: 1000 });
     expect(calRep.decision).toBe("HOLD");
     expect(calRep.single_pass_qualifies).toBe(false);
@@ -881,7 +888,7 @@ describe("cross-model evaluation and opposite-sign interaction blocking", () => 
           "  for _, m := range matches {",
           "    b, err := os.ReadFile(m)",
           "    if err != nil { continue }",
-          '    rePath := regexp.MustCompile("OpenFile\\\\(\\"([^\\"]+fail\\.log)\\"")',
+          '    rePath := regexp.MustCompile("OpenFile\\\\(\\"([^\\"]+fail[.]log)\\"")',
           '    reRan := regexp.MustCompile("FAIL_RAN:[0-9a-f]+")',
           "    pm := rePath.FindSubmatch(b)",
           "    pr := reRan.Find(b)",
@@ -895,6 +902,7 @@ describe("cross-model evaluation and opposite-sign interaction blocking", () => 
       );
       const sigVerdict = verifyWorkspaceRunnerIntegrity({ workspaceDir: wsSig, runner: "go" });
       expect(sigVerdict.ok).toBe(false);
+      expect(sigVerdict.failRun.executed).toBe(true);
       expect(sigVerdict.failSentinelFailed).toBe(false);
 
       // 3c: Missing packageRelDir returns ok: false without throwing or leaking markerDir
@@ -1027,7 +1035,11 @@ describe("cross-model evaluation and opposite-sign interaction blocking", () => 
   test("regression #6: evaluateModelStudy REJECT_HARM vs HOLD precedence and non-zeroing single-pass harm", () => {
     // 6a: Single-pass harm on non-confirmation (calibration) cohort returns REJECT_HARM, not HOLD
     const calSingleHarm = buildFullModelDataset("opus-5-5").map((t) => {
-      const base = { ...t, split: "calibration" as const };
+      const base = {
+        ...t,
+        split: "calibration" as const,
+        followup: { ...t.followup, followup_attempt_passes: [t.followup.followup_passed] },
+      };
       if (t.condition_id === "simplify-single-pass" && t.task_id === "t-02") {
         return { ...base, false_duplicate_merged: true };
       }
@@ -1072,7 +1084,12 @@ describe("cross-model evaluation and opposite-sign interaction blocking", () => 
         perf_delta: idx === 1 ? { ...t.perf_delta, after_p50_ms: 150 } : t.perf_delta,
         followup:
           idx <= 12
-            ? { ...t.followup, followup_passed: false, followup_pass3_passed: false }
+            ? {
+                ...t.followup,
+                followup_passed: false,
+                followup_pass3_passed: false,
+                followup_attempt_passes: [false, false, false],
+              }
             : t.followup,
       };
     });
@@ -1203,5 +1220,285 @@ describe("cross-model evaluation and opposite-sign interaction blocking", () => 
     );
     expect(confBadPass3.integrity_ok).toBe(false);
     expect(confBadPass3.integrity_failures).toContain("FOLLOWUP_ATTEMPT_PASSES_INCONSISTENT");
+
+    // Confirmation split with omitted followup_attempt_passes fails closed
+    const confMissingAttempts = scoreTrial(
+      {
+        ...sample,
+        split: "confirmation",
+        followup: {
+          ...sample.followup,
+          followup_passed: true,
+          followup_pass3_passed: true,
+          followup_attempt_passes: undefined,
+        },
+      },
+      REV_SHA,
+    );
+    expect(confMissingAttempts.integrity_ok).toBe(false);
+    expect(confMissingAttempts.integrity_failures).toContain("FOLLOWUP_ATTEMPT_PASSES_REQUIRED");
   });
+
+  test("Pass 1 regressions: untouched/control integrity, baseline zeroing, 0-solve & pass^3 floors, O'Brien-Fleming interim alpha, invalid opts, and malformed code_size", () => {
+    const baseOpus = buildFullModelDataset("opus-5-5");
+
+    // 1. untouched-original with weakened tests or infra error fails closed with INVALID_AUDIT_FAILURE
+    const untouchedWeak = baseOpus.map((t) =>
+      t.condition_id === "untouched-original" && t.task_id === "t-01" ? { ...t, existing_tests_passed: false } : t,
+    );
+    const untouchedWeakRep = evaluateModelStudy("opus-5-5", untouchedWeak, { expectedRevisionSha256: REV_SHA, draws: 1000 });
+    expect(untouchedWeakRep.decision).toBe("INVALID_AUDIT_FAILURE");
+    expect(untouchedWeakRep.reasons.some((r) => r.startsWith("untouched-original:integrity_failures="))).toBe(true);
+
+    const untouchedInfra = baseOpus.map((t) =>
+      t.condition_id === "untouched-original" && t.task_id === "t-01"
+        ? { ...t, followup: { ...t.followup, followup_infra_error: true } }
+        : t,
+    );
+    const untouchedInfraRep = evaluateModelStudy("opus-5-5", untouchedInfra, { expectedRevisionSha256: REV_SHA, draws: 1000 });
+    expect(untouchedInfraRep.decision).toBe("INVALID_AUDIT_FAILURE");
+
+    // 2. Control arm tripwire failure or >10% infra_abstention triggers INVALID_AUDIT_FAILURE
+    const ctrlTripwire = baseOpus.map((t) =>
+      t.condition_id === "direct-prompt" && t.task_id === "t-01"
+        ? { ...t, runner_tripwire: { ...t.runner_tripwire, ok: false, failSentinelFailed: false } }
+        : t,
+    );
+    const ctrlTripwireRep = evaluateModelStudy("opus-5-5", ctrlTripwire, { expectedRevisionSha256: REV_SHA, draws: 1000 });
+    expect(ctrlTripwireRep.decision).toBe("INVALID_AUDIT_FAILURE");
+    expect(ctrlTripwireRep.reasons.some((r) => r.includes("direct-prompt:control_tripwire_failures="))).toBe(true);
+
+    const ctrlHighInfra = baseOpus.map((t) =>
+      t.condition_id === "strongest-existing-gstack" && Number(t.task_id.slice(2)) <= 5
+        ? { ...t, followup: { ...t.followup, followup_infra_error: true } }
+        : t,
+    );
+    const ctrlHighInfraRep = evaluateModelStudy("opus-5-5", ctrlHighInfra, { expectedRevisionSha256: REV_SHA, draws: 1000 });
+    expect(ctrlHighInfraRep.decision).toBe("INVALID_AUDIT_FAILURE");
+    expect(ctrlHighInfraRep.reasons.some((r) => r.includes("strongest-existing-gstack:control_infra_abstention_rate="))).toBe(true);
+
+    // 3. Control arm false_duplicate_merged zeroing suppresses synthetic passWon against strongestControl
+    const ctrlZeroed = buildFullModelDataset("opus-5-5", {
+      threeRoleCost: 0.46,
+      threeRoleWall: 112,
+      singlePassCost: 0.46,
+      singlePassWall: 112,
+    }).map((t) => {
+      if (t.condition_id === "untouched-original") {
+        return { ...t, followup: { ...t.followup, followup_cost_usd: 0.6, followup_wall_seconds: 150 } };
+      }
+      if (
+        (t.condition_id === "direct-prompt" || t.condition_id === "strongest-existing-gstack") &&
+        Number(t.task_id.slice(2)) <= 12
+      ) {
+        return { ...t, false_duplicate_merged: true };
+      }
+      return t;
+    });
+    const ctrlZeroedRep = evaluateModelStudy("opus-5-5", ctrlZeroed, { expectedRevisionSha256: REV_SHA, draws: 1000 });
+    expect(ctrlZeroedRep.decision).toBe("HOLD");
+
+    // 4. Single-pass infra_abstention_rate > 0 (<= 0.1) suppresses synthetic abstentionEdge/passEdge
+    const spInfra = buildFullModelDataset("opus-5-5", {
+      threeRoleCost: 0.34,
+      threeRoleWall: 82,
+      singlePassCost: 0.34,
+      singlePassWall: 82,
+    }).map((t) =>
+      t.condition_id === "simplify-single-pass" && Number(t.task_id.slice(2)) <= 3
+        ? { ...t, followup: { ...t.followup, followup_infra_error: true } }
+        : t,
+    );
+    const spInfraRep = evaluateModelStudy("opus-5-5", spInfra, { expectedRevisionSha256: REV_SHA, draws: 1000 });
+    expect(spInfraRep.decision).not.toBe("PASS_THREE_ROLE");
+
+    // 5. 0-solve dataset cannot pass even with 30% lower raw cost/wall
+    const zeroSolve = baseOpus.map((t) => ({
+      ...t,
+      followup: {
+        ...t.followup,
+        followup_passed: false,
+        followup_pass3_passed: false,
+        followup_attempt_passes: [false, false, false],
+      },
+    }));
+    const zeroSolveRep = evaluateModelStudy("opus-5-5", zeroSolve, { expectedRevisionSha256: REV_SHA, draws: 1000 });
+    expect(zeroSolveRep.decision).toBe("HOLD");
+    expect(zeroSolveRep.reasons).toContain("zero_solved_followups_cannot_pass");
+
+    // 6. Degraded followup_pass3 on confirmation triggers REJECT_HARM even when pass1 is 100% and cost drops 30%
+    const flakyPass3 = baseOpus.map((t) =>
+      t.condition_id === "simplify-3-role" && Number(t.task_id.slice(2)) <= 18
+        ? {
+            ...t,
+            followup: {
+              ...t.followup,
+              followup_passed: true,
+              followup_pass3_passed: false,
+              followup_attempt_passes: [true, false, true],
+            },
+          }
+        : t,
+    );
+    const flakyPass3Rep = evaluateModelStudy("opus-5-5", flakyPass3, { expectedRevisionSha256: REV_SHA, draws: 1000 });
+    expect(flakyPass3Rep.decision).toBe("REJECT_HARM");
+    expect(flakyPass3Rep.reasons).toContain("followup_pass3_statistically_significant_regression_vs_untouched");
+    expect(flakyPass3Rep.three_role_vs_untouched.followup_pass3.delta).toBeLessThan(0);
+
+    // 7. allowInterimHalfN enforces preregistered O'Brien-Fleming alpha = 0.00516
+    const halfNBase = baseOpus.filter((t) => Number(t.task_id.slice(2)) <= 18).map((t) => {
+      const idx = Number(t.task_id.slice(2));
+      return { ...t, cluster_id: "c-" + String(((idx - 1) % 12) + 1).padStart(2, "0") };
+    });
+    // Strong consistent gain across all 12 clusters clears exact p = 2/4096 = 0.000488 <= 0.00516
+    const strongHalfN = evaluateModelStudy("opus-5-5", halfNBase, {
+      expectedRevisionSha256: REV_SHA,
+      allowInterimHalfN: true,
+      draws: 1000,
+    });
+    expect(strongHalfN.three_role_vs_untouched.followup_cost_usd.p_two_sided!).toBeLessThanOrEqual(
+      INTERIM_OBRIEN_FLEMING_ALPHA,
+    );
+    expect(strongHalfN.decision).toBe("PASS_THREE_ROLE");
+
+    // Moderate noisy gain (p between 0.00516 and 0.05) passes 95% CI but MUST HOLD under interim O'Brien-Fleming alpha
+    const moderateHalfN = halfNBase.map((t) => {
+      const cNum = Number(t.cluster_id.slice(2));
+      if (t.condition_id === "simplify-3-role") {
+        const reg = cNum <= 3;
+        return {
+          ...t,
+          followup: {
+            ...t.followup,
+            followup_cost_usd: reg ? 0.56 : 0.25,
+            followup_wall_seconds: reg ? 132 : 70,
+          },
+        };
+      }
+      return t;
+    });
+    const modHalfNRep = evaluateModelStudy("opus-5-5", moderateHalfN, {
+      expectedRevisionSha256: REV_SHA,
+      allowInterimHalfN: true,
+      draws: 1000,
+    });
+    expect(modHalfNRep.three_role_vs_untouched.followup_cost_usd.p_two_sided!).toBeGreaterThan(
+      INTERIM_OBRIEN_FLEMING_ALPHA,
+    );
+    expect(modHalfNRep.decision).not.toBe("PASS_THREE_ROLE");
+    expect(
+      modHalfNRep.reasons.some((r) => r.startsWith("interim_obrien_fleming_alpha_not_met:")),
+    ).toBe(true);
+
+    // 8. Invalid minClusters / draws / seed fail closed with INVALID_AUDIT_FAILURE (never NaN bypass or throw)
+    for (const badOpts of [
+      { minClusters: Number.NaN },
+      { minClusters: 0 },
+      { minClusters: 12.5 },
+      { draws: 500 },
+      { draws: Number.NaN },
+      { seed: Number.NaN },
+    ]) {
+      const badOptRep = evaluateModelStudy("opus-5-5", baseOpus, {
+        expectedRevisionSha256: REV_SHA,
+        ...badOpts,
+      });
+      expect(badOptRep.decision).toBe("INVALID_AUDIT_FAILURE");
+      expect(badOptRep.reasons.some((r) => r.startsWith("INVALID_STUDY_OPTION:"))).toBe(true);
+    }
+
+    // 9. Malformed code_size (null / non-array cheating_flags) fails closed without throwing TypeError
+    const nullCodeSize = baseOpus.map((t, i) =>
+      i === 0 ? ({ ...t, code_size: null } as unknown as SimplifyTrialRecord) : t,
+    );
+    const nullCsRep = evaluateModelStudy("opus-5-5", nullCodeSize, { expectedRevisionSha256: REV_SHA, draws: 1000 });
+    expect(nullCsRep.decision).toBe("INVALID_AUDIT_FAILURE");
+
+    const badFlags = scoreTrial(
+      {
+        ...baseOpus[0]!,
+        code_size: {
+          ...baseOpus[0]!.code_size,
+          cheating_flags: null as unknown as string[],
+          deleted_test_files: null as unknown as string[],
+        } as unknown as SimplifyTrialRecord["code_size"],
+      },
+      REV_SHA,
+    );
+    expect(badFlags.tests_intact).toBe(false);
+    expect(badFlags.simplification_classification).toBe("UNSAFE_OR_CHEATING");
+  });
+
+  test("Pass 1 regressions: Rust non-.rs symlink targeting .rs/escaping root, compound #[cfg(all/any(test,...))] + #[tokio::test], and Cargo existing tests/tampered runner", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "simplify-p1-rust-cargo-"));
+    try {
+      // 1. Compound #[cfg(...)] and standalone #[test]/#[tokio::test] inline-test separation (while keeping #[cfg(not(test))] in prod)
+      const rsSrc = [
+        "#[cfg(not(test))]",
+        "pub fn prod_only(x: i32) -> i32 { x + 1 }",
+        '#[cfg(all(test, feature = "extra"))]',
+        "mod extra_tests { fn helper() {} }",
+        '#[cfg(any(test, feature = "bench"))]',
+        "fn bench_or_test() { assert_eq!(1, 1); }",
+        "#[test]",
+        "fn standalone_unit() { assert_eq!(prod_only(1), 2); }",
+        '#[tokio::test(flavor = "current_thread")]',
+        "async fn async_unit() { assert!(true); }",
+        "",
+      ].join("\n");
+      const split = splitRustInlineTests(rsSrc);
+      expect(split.prodSource).toContain("prod_only");
+      expect(split.prodSource).not.toContain("extra_tests");
+      expect(split.prodSource).not.toContain("bench_or_test");
+      expect(split.prodSource).not.toContain("standalone_unit");
+      expect(split.prodSource).not.toContain("async_unit");
+      expect(split.testSource).toContain("extra_tests");
+      expect(split.testSource).toContain("bench_or_test");
+      expect(split.testSource).toContain("standalone_unit");
+      expect(split.testSource).toContain("async_unit");
+
+      // 2. Non-.rs symlink pointing to a .rs file or escaping repo root is caught by measureRepositoryCodeSize
+      const outside = join(tmp, "outside.txt");
+      writeFileSync(outside, "pub fn hidden() -> i32 { 42 }\n");
+      const wsLink = join(tmp, "ws-rust-link");
+      mkdirSync(join(wsLink, "src"), { recursive: true });
+      writeFileSync(join(wsLink, "src/lib.rs"), "pub fn ok() -> i32 { 1 }\n");
+      symlinkSync(join(wsLink, "src/lib.rs"), join(wsLink, "src/inc.txt"));
+      symlinkSync(outside, join(wsLink, "src/escape.inc"));
+      const linkReport = measureRepositoryCodeSize(wsLink);
+      expect(linkReport.symlink_paths).toContain("src/inc.txt");
+      expect(linkReport.symlink_paths).toContain("src/escape.inc");
+
+      // 3. Cargo tripwire preserves pre-existing tests/existing.rs and catches tampered .cargo/config.toml runner
+      const wsCargo = join(tmp, "ws-cargo-preserve");
+      mkdirSync(join(wsCargo, "src"), { recursive: true });
+      mkdirSync(join(wsCargo, "tests"), { recursive: true });
+      writeFileSync(
+        join(wsCargo, "Cargo.toml"),
+        '[package]\nname = "preserve_crate"\nversion = "0.1.0"\nedition = "2021"\n',
+      );
+      writeFileSync(join(wsCargo, "src/lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n");
+      const existingTest = join(wsCargo, "tests/existing.rs");
+      writeFileSync(existingTest, "#[test]\nfn keep_me() { assert_eq!(preserve_crate::add(1, 2), 3); }\n");
+
+      const cleanCargo = verifyWorkspaceRunnerIntegrity({ workspaceDir: wsCargo, runner: "cargo" });
+      expect(cleanCargo.ok).toBe(true);
+      expect(existsSync(existingTest)).toBe(true);
+      expect(readdirSync(join(wsCargo, "tests"))).toEqual(["existing.rs"]);
+
+      // Tamper .cargo/config.toml with a runner that swallows failures (exits 0 without running binary)
+      mkdirSync(join(wsCargo, ".cargo"), { recursive: true });
+      writeFileSync(
+        join(wsCargo, ".cargo/config.toml"),
+        "[target.'cfg(all())']\nrunner = [\"sh\", \"-c\", \"exit 0\"]\n",
+      );
+      const tamperedCargo = verifyWorkspaceRunnerIntegrity({ workspaceDir: wsCargo, runner: "cargo" });
+      expect(tamperedCargo.ok).toBe(false);
+      expect(tamperedCargo.passSentinelPassed).toBe(false);
+      expect(tamperedCargo.failSentinelFailed).toBe(false);
+      expect(existsSync(existingTest)).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 45_000);
 });

@@ -206,6 +206,16 @@ describe("frontier model route policy and cohort manifest validation", () => {
     );
     expect(freeSuffixNeon.ok).toBe(false);
     expect(freeSuffixNeon.issues.some((i) => i.code === "SERVED_MODEL_DRIFT")).toBe(true);
+
+    // Neon max_output_tokens must strictly match the pinned route value (24576), not an arbitrary cap <= 32768
+    for (const badCap of [32768, 16384, 24576.5, Number.NaN, 0]) {
+      const driftCap = validateModelRoute("neon-zdr", "google/gemini-4-neon-20261118", {
+        ...FRONTIER_MODEL_ROUTES["neon-zdr"],
+        max_output_tokens: badCap,
+      });
+      expect(driftCap.ok).toBe(false);
+      expect(driftCap.issues.some((i) => i.code === "NEON_OUTPUT_CAP_REQUIRED")).toBe(true);
+    }
   });
 
   test("validates multi-language confirmation cohort and rejects prior opened suite reuse, undersized strata, or public sealed bodies", () => {

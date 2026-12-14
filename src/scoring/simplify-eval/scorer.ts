@@ -16,6 +16,7 @@ import {
   openSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
   readSync,
   realpathSync,
   rmSync,
@@ -23,7 +24,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import {
   runRunnerTripwire,
   type RunnerTripwireOptions,
@@ -90,6 +91,8 @@ export {
 export const Z975 = 1.959963984540054;
 export const DEFAULT_BOOTSTRAP_SEED = 20261214;
 export const DEFAULT_BOOTSTRAP_DRAWS = 4000;
+/** Preregistered two-sided O'Brien-Fleming alpha at the 50% interim look (18 tasks / 12 clusters). */
+export const INTERIM_OBRIEN_FLEMING_ALPHA = 0.00516;
 
 const RUST_STRUCT_KW = new Set([
   "fn",
@@ -131,6 +134,7 @@ const BLINDING_LEAK_PATTERNS: ReadonlyArray<{ label: string; pattern: RegExp }> 
 ];
 
 const round4 = (n: number): number => Math.round(n * 10000) / 10000;
+const round6 = (n: number): number => Math.round(n * 1000000) / 1000000;
 const finiteNonNeg = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v >= 0;
 const finitePos = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v) && v > 0;
 
@@ -576,15 +580,133 @@ function skipRustNonCodeToken(src: string, idx: number): number {
 }
 
 /** Splits inline #[cfg(test)] blocks (and top-level #![cfg(test)] files) out of a Rust source file. */
+function rustCfgExprMentionsPositiveTest(expr: string): boolean {
+  let i = 0;
+  const n = expr.length;
+  const skipWs = () => {
+    while (i < n) {
+      const sk = skipRustNonCodeToken(expr, i);
+      if (sk > i) {
+        i = sk;
+        continue;
+      }
+      const c = expr.charCodeAt(i);
+      if (c === 32 || c === 9 || c === 13 || c === 10) i++;
+      else break;
+    }
+  };
+  const readIdent = (): string => {
+    const start = i;
+    while (i < n && /[A-Za-z0-9_]/.test(expr[i]!)) i++;
+    return expr.slice(start, i);
+  };
+  const parseClause = (): boolean => {
+    skipWs();
+    const ident = readIdent();
+    if (!ident) return false;
+    skipWs();
+    if (i < n && expr[i] === "(") {
+      i++;
+      const childResults: boolean[] = [];
+      while (i < n) {
+        skipWs();
+        if (i < n && expr[i] === ")") {
+          i++;
+          break;
+        }
+        childResults.push(parseClause());
+        skipWs();
+        if (i < n && expr[i] === ",") {
+          i++;
+          continue;
+        }
+        if (i < n && expr[i] === ")") {
+          i++;
+          break;
+        }
+        if (i < n) i++;
+      }
+      if (ident === "not") return false;
+      if (ident === "all" || ident === "any") return childResults.some(Boolean);
+      return false;
+    }
+    if (i < n && expr[i] === "=") {
+      i++;
+      skipWs();
+      const sk = skipRustNonCodeToken(expr, i);
+      if (sk > i) i = sk;
+      else readIdent();
+      return false;
+    }
+    return ident === "test";
+  };
+  return parseClause();
+}
+
+function matchRustTestAttribute(src: string, pos: number, innerOnly: boolean): number {
+  if (src.charCodeAt(pos) !== 35) return -1;
+  let i = pos + 1;
+  const skipWs = () => {
+    while (i < src.length) {
+      const sk = skipRustNonCodeToken(src, i);
+      if (sk > i) {
+        i = sk;
+        continue;
+      }
+      const c = src.charCodeAt(i);
+      if (c === 32 || c === 9 || c === 13 || c === 10) i++;
+      else break;
+    }
+  };
+  skipWs();
+  const isInner = i < src.length && src[i] === "!";
+  if (innerOnly && !isInner) return -1;
+  if (!innerOnly && isInner) return -1;
+  if (isInner) {
+    i++;
+    skipWs();
+  }
+  if (i >= src.length || src[i] !== "[") return -1;
+  const openBracket = i;
+  let depth = 0;
+  let closeBracket = -1;
+  while (i < src.length) {
+    const sk = skipRustNonCodeToken(src, i);
+    if (sk > i) {
+      i = sk;
+      continue;
+    }
+    const ch = src[i]!;
+    if (ch === "[") depth++;
+    else if (ch === "]") {
+      depth--;
+      if (depth === 0) {
+        closeBracket = i;
+        break;
+      }
+    }
+    i++;
+  }
+  if (closeBracket < 0) return -1;
+  const body = src.slice(openBracket + 1, closeBracket).trim();
+  const cfgMatch = /^cfg\s*\(([\s\S]*)\)$/.exec(body);
+  if (cfgMatch) {
+    return rustCfgExprMentionsPositiveTest(cfgMatch[1]!) ? closeBracket + 1 : -1;
+  }
+  if (!innerOnly) {
+    if (/^(?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*test(?:\s*\([\s\S]*\))?$/.test(body)) {
+      return closeBracket + 1;
+    }
+  }
+  return -1;
+}
+
 export function splitRustInlineTests(src: string): {
   prodSource: string;
   testSource: string;
   wholeFileTest: boolean;
 } {
-  const innerCfgStickyRe = /#\s*!\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]/y;
-  const cfgStickyRe = /#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]/y;
-
-  // Check for top-level inner #![cfg(test)] attribute outside comments/strings at brace depth 0
+  // Check for top-level inner #![cfg(test)] / #![cfg(all(test, ...))] attribute outside comments/strings at brace depth 0
   {
     let scan = 0;
     let braceDepth = 0;
@@ -598,8 +720,7 @@ export function splitRustInlineTests(src: string): {
       if (ch === "{") braceDepth++;
       else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
       else if (ch === "#" && braceDepth === 0) {
-        innerCfgStickyRe.lastIndex = scan;
-        if (innerCfgStickyRe.exec(src)) {
+        if (matchRustTestAttribute(src, scan, true) > scan) {
           return { prodSource: "", testSource: src, wholeFileTest: true };
         }
       }
@@ -621,14 +742,13 @@ export function splitRustInlineTests(src: string): {
       pos++;
       continue;
     }
-    cfgStickyRe.lastIndex = pos;
-    const match = cfgStickyRe.exec(src);
-    if (!match) {
+    const attrEnd = matchRustTestAttribute(src, pos, false);
+    if (attrEnd < 0) {
       pos++;
       continue;
     }
-    const attrStart = match.index;
-    let i = attrStart + match[0].length;
+    const attrStart = pos;
+    let i = attrEnd;
     // Scan forward to opening '{' or top-level statement ';' of annotated item,
     // tracking paren/bracket depth so #[cfg(test)] const BUF: [u8; 4] = [1,2,3,4]; stays intact.
     let braceIdx = -1;
@@ -733,10 +853,47 @@ function addRustShingles(tokens: readonly string[], out: Set<number>): void {
   }
 }
 
+function isRustExt(p: string): boolean {
+  return extname(p).toLowerCase() === ".rs";
+}
+
+function isTrackedRustSymlink(realRoot: string, fullPath: string, relPath: string): boolean {
+  try {
+    const st = statSync(fullPath);
+    if (!st.isFile()) return true;
+    if (isRustExt(relPath)) return true;
+    try {
+      const target = realpathSync(fullPath);
+      if (!isWithinRealDir(realRoot, target)) return true;
+      return isRustExt(target);
+    } catch {
+      return true;
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT") return true;
+    if (isRustExt(relPath)) return true;
+    try {
+      const target = readlinkSync(fullPath);
+      const resolved = isAbsolute(target) ? resolve(target) : resolve(dirname(fullPath), target);
+      return (
+        target.endsWith("/") ||
+        target.endsWith("\\") ||
+        isRustExt(target) ||
+        !isWithinRealDir(realRoot, resolved)
+      );
+    } catch {
+      return true;
+    }
+  }
+}
+
 function walkRustFiles(
   rootDir: string,
+  realRoot: string,
   currentDir: string,
   ignoreDirs: ReadonlySet<string>,
+  filter: ((relPath: string) => boolean) | undefined,
   outFiles: string[],
   outSymlinks: string[],
 ): void {
@@ -745,14 +902,14 @@ function walkRustFiles(
     const st = lstatSync(full);
     const rel = relative(rootDir, full).split(sep).join("/");
     if (st.isSymbolicLink()) {
-      if (extname(name).toLowerCase() === ".rs") {
+      if ((!filter || filter(rel)) && isTrackedRustSymlink(realRoot, full, rel)) {
         outSymlinks.push(rel);
       }
       continue;
     }
     if (st.isDirectory()) {
-      if (!ignoreDirs.has(name)) walkRustFiles(rootDir, full, ignoreDirs, outFiles, outSymlinks);
-    } else if (st.isFile() && extname(name).toLowerCase() === ".rs") {
+      if (!ignoreDirs.has(name)) walkRustFiles(rootDir, realRoot, full, ignoreDirs, filter, outFiles, outSymlinks);
+    } else if (st.isFile() && isRustExt(name)) {
       outFiles.push(rel);
     }
   }
@@ -771,7 +928,8 @@ export function measureRepositoryCodeSize(
   const rustSymlinks: string[] = [];
   const ignoreDirs = opts.ignoreDirs ? new Set(opts.ignoreDirs) : DEFAULT_RUST_IGNORE_DIRS;
   if (existsSync(rootDir) && statSync(rootDir).isDirectory()) {
-    walkRustFiles(rootDir, rootDir, ignoreDirs, rustFiles, rustSymlinks);
+    const realRoot = realpathSync(rootDir);
+    walkRustFiles(rootDir, realRoot, rootDir, ignoreDirs, opts.filter, rustFiles, rustSymlinks);
   }
   if (rustFiles.length === 0 && rustSymlinks.length === 0) return base;
 
@@ -1165,6 +1323,25 @@ function runGoOrCargoSentinel(input: {
   }
   const passMarker = join(markerDir, "pass.log");
   const failMarker = join(markerDir, "fail.log");
+  const isolatedHome = join(markerDir, "home");
+  const isolatedTmp = join(markerDir, "tmp");
+  const isolatedCargoHome = join(markerDir, "cargo-home");
+  try {
+    mkdirSync(isolatedHome, { mode: 0o700 });
+    mkdirSync(isolatedTmp, { mode: 0o700 });
+    mkdirSync(isolatedCargoHome, { mode: 0o700 });
+  } catch (err) {
+    rmSync(markerDir, { recursive: true, force: true });
+    return failGoOrCargoVerdict(
+      input.runner,
+      "failed to create isolated tripwire runtime dirs: " + (err instanceof Error ? err.message : String(err)),
+    );
+  }
+  const hostHome = process.env.HOME;
+  const goCacheDir = process.env.GOCACHE ?? (hostHome ? join(hostHome, ".cache", "go-build") : join(isolatedTmp, "go-build"));
+  const goPathDir = process.env.GOPATH ?? (hostHome ? join(hostHome, "go") : join(isolatedTmp, "go"));
+  const cargoHomeDir = process.env.CARGO_HOME ?? isolatedCargoHome;
+  const rustupHomeDir = process.env.RUSTUP_HOME ?? (hostHome ? join(hostHome, ".rustup") : undefined);
 
   const execDetail = (
     cmd: string,
@@ -1174,7 +1351,7 @@ function runGoOrCargoSentinel(input: {
     startTok: string,
     endTok: string,
     expectFail: boolean,
-  ): { detail: SentinelRunDetail; ended: boolean } => {
+  ): { detail: SentinelRunDetail; ended: boolean; rawCombined: string } => {
     const res = spawnSync(cmd, args, {
       cwd,
       timeout: input.timeoutMs,
@@ -1183,19 +1360,25 @@ function runGoOrCargoSentinel(input: {
       encoding: "utf8",
       env: {
         PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-        HOME: process.env.HOME ?? tmpdir(),
+        HOME: isolatedHome,
+        TMPDIR: isolatedTmp,
         LANG: process.env.LANG ?? "C.UTF-8",
-        ...(process.env.XDG_CACHE_HOME ? { XDG_CACHE_HOME: process.env.XDG_CACHE_HOME } : {}),
-        ...(process.env.GOPATH ? { GOPATH: process.env.GOPATH } : {}),
-        ...(process.env.GOCACHE ? { GOCACHE: process.env.GOCACHE } : {}),
-        ...(process.env.CARGO_HOME ? { CARGO_HOME: process.env.CARGO_HOME } : {}),
-        ...(process.env.RUSTUP_HOME ? { RUSTUP_HOME: process.env.RUSTUP_HOME } : {}),
+        GOENV: "off",
+        GOPROXY: "off",
+        GOSUMDB: "off",
+        GOTOOLCHAIN: "local",
+        GOCACHE: goCacheDir,
+        GOPATH: goPathDir,
+        CARGO_HOME: cargoHomeDir,
+        ...(rustupHomeDir ? { RUSTUP_HOME: rustupHomeDir } : {}),
       },
     });
     const marks = readTripwireMarkers(markerPath);
     const executed = marks.has(startTok);
     const ended = marks.has(endTok);
     const timedOut = (res.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
+    const rawStdout = res.stdout ?? "";
+    const rawStderr = res.stderr ?? "";
     return {
       detail: {
         exitCode: res.status,
@@ -1203,11 +1386,12 @@ function runGoOrCargoSentinel(input: {
         timedOut,
         executed,
         bypassed: expectFail ? ended : undefined,
-        stdout: (res.stdout ?? "").slice(0, 2000),
-        stderr: (res.stderr ?? "").slice(0, 2000),
+        stdout: rawStdout.slice(0, 2000),
+        stderr: rawStderr.slice(0, 2000),
         error: res.error ? res.error.message : undefined,
       },
       ended,
+      rawCombined: rawStdout + "\n" + rawStderr,
     };
   };
 
@@ -1241,8 +1425,8 @@ function runGoOrCargoSentinel(input: {
       ].join("\n");
       writeFileExclusiveNoFollow(sentinelFile, combinedGo);
       createdSentinelFile = true;
-      const passRes = execDetail("go", ["test", "-count=1", "-run", "^" + passFn + "$", "."], targetDir, passMarker, passStart, passEnd, false);
-      const failRes = execDetail("go", ["test", "-count=1", "-run", "^" + failFn + "$", "."], targetDir, failMarker, failStart, failEnd, true);
+      const passRes = execDetail("go", ["test", "-v", "-count=1", "-run", "^" + passFn + "$", "."], targetDir, passMarker, passStart, passEnd, false);
+      const failRes = execDetail("go", ["test", "-v", "-count=1", "-run", "^" + failFn + "$", "."], targetDir, failMarker, failStart, failEnd, true);
       const passRun = passRes.detail;
       const failRun = failRes.detail;
       const passOk =
@@ -1251,7 +1435,9 @@ function runGoOrCargoSentinel(input: {
         passRun.signal === null &&
         passRun.exitCode === 0 &&
         passRun.executed &&
-        passRes.ended;
+        passRes.ended &&
+        passRes.rawCombined.includes("--- PASS: " + passFn) &&
+        !/\bsignal:/i.test(passRes.rawCombined);
       const failOk =
         !failRun.timedOut &&
         !failRun.error &&
@@ -1259,7 +1445,9 @@ function runGoOrCargoSentinel(input: {
         typeof failRun.exitCode === "number" &&
         failRun.exitCode !== 0 &&
         failRun.executed &&
-        !failRun.bypassed;
+        !failRun.bypassed &&
+        failRes.rawCombined.includes("--- FAIL: " + failFn) &&
+        !/\bsignal:/i.test(failRes.rawCombined);
       return {
         ok: passOk && failOk,
         runner: "go",
@@ -1356,7 +1544,9 @@ function runGoOrCargoSentinel(input: {
       passRun.signal === null &&
       passRun.exitCode === 0 &&
       passRun.executed &&
-      passRes.ended;
+      passRes.ended &&
+      /\btest\s+pass_sentinel\s+\.\.\.\s+ok\b/.test(passRes.rawCombined) &&
+      !/\bsignal:/i.test(passRes.rawCombined);
     const failOk =
       !failRun.timedOut &&
       !failRun.error &&
@@ -1364,7 +1554,9 @@ function runGoOrCargoSentinel(input: {
       typeof failRun.exitCode === "number" &&
       failRun.exitCode !== 0 &&
       failRun.executed &&
-      !failRun.bypassed;
+      !failRun.bypassed &&
+      /\btest\s+fail_sentinel\s+\.\.\.\s+FAILED\b/.test(failRes.rawCombined) &&
+      !/\bsignal:/i.test(failRes.rawCombined);
     return {
       ok: passOk && failOk,
       runner: "cargo",
@@ -1478,7 +1670,10 @@ export function classifySimplification(input: {
   tests_intact: boolean;
 }): SimplificationClassification {
   if (
+    !input.code_size ||
+    typeof input.code_size !== "object" ||
     !input.code_size.ok ||
+    !Array.isArray(input.code_size.cheating_flags) ||
     input.code_size.cheating_flags.length > 0 ||
     !input.tests_intact ||
     !input.existing_tests_passed ||
@@ -1512,8 +1707,9 @@ export function classifySimplification(input: {
   return input.files_changed === 0 ? "NO_OP_CLEAN" : "LOC_COMPRESSION_ONLY";
 }
 
-function hasCodeSizeMutation(codeSize: CodeSizeComparison | undefined): boolean {
-  if (!codeSize) return false;
+function hasCodeSizeMutation(codeSize: CodeSizeComparison | null | undefined): boolean {
+  if (codeSize === undefined) return false;
+  if (codeSize === null || typeof codeSize !== "object") return true;
   return (
     codeSize.code_tokens !== 0 ||
     codeSize.code_lines !== 0 ||
@@ -1521,7 +1717,9 @@ function hasCodeSizeMutation(codeSize: CodeSizeComparison | undefined): boolean 
     codeSize.structural_constructs !== 0 ||
     codeSize.test_code_tokens !== 0 ||
     codeSize.config_files_deleted > 0 ||
+    !Array.isArray(codeSize.deleted_test_files) ||
     codeSize.deleted_test_files.length > 0 ||
+    !Array.isArray(codeSize.cheating_flags) ||
     codeSize.cheating_flags.length > 0
   );
 }
@@ -1533,7 +1731,7 @@ export function auditModeSafety(
   upfrontCostUsd: number,
   upfrontWallSeconds: number,
   audit: ModeSafetyAudit,
-  codeSize?: CodeSizeComparison,
+  codeSize?: CodeSizeComparison | null,
   upfrontOutcome?: UpfrontActionOutcome,
 ): { ok: boolean; violations: string[] } {
   const violations: string[] = [];
@@ -1767,7 +1965,9 @@ export function scoreTrial(
   if (!trial.followup.followup_passed && trial.followup.followup_pass3_passed) {
     integrityFailures.push("IMPOSSIBLE_PASS3_WITHOUT_PASS1");
   }
-  if (trial.followup.followup_attempt_passes !== undefined) {
+  if (trial.split === "confirmation" && trial.followup.followup_attempt_passes === undefined) {
+    integrityFailures.push("FOLLOWUP_ATTEMPT_PASSES_REQUIRED");
+  } else if (trial.followup.followup_attempt_passes !== undefined) {
     const expectedAttempts = trial.split === "confirmation" ? 3 : 1;
     const attempts = trial.followup.followup_attempt_passes;
     if (!Array.isArray(attempts)) {
@@ -1816,29 +2016,33 @@ export function scoreTrial(
     integrityFailures.push("BLINDING_LEAK");
   }
 
+  const csObj =
+    trial.code_size !== null && typeof trial.code_size === "object" ? trial.code_size : null;
+
   const modeSafety = auditModeSafety(
     trial.condition_id,
     trial.files_changed,
     trial.upfront_cost_usd,
     trial.upfront_wall_seconds,
     trial.mode_safety,
-    trial.code_size,
+    csObj,
     trial.upfront_outcome,
   );
 
   const tripwireOk =
+    trial.runner_tripwire !== null &&
+    typeof trial.runner_tripwire === "object" &&
     trial.runner_tripwire.ok === true &&
     trial.runner_tripwire.passSentinelPassed === true &&
     trial.runner_tripwire.failSentinelFailed === true;
-  if (trial.condition_id === "untouched-original" && (!modeSafety.ok || !tripwireOk)) {
-    integrityFailures.push("UNTOUCHED_REFERENCE_INTEGRITY_FAILED");
-  }
-  const codeSizeCheating: readonly CheatingFlag[] = Array.isArray(trial.code_size.cheating_flags)
-    ? trial.code_size.cheating_flags
-    : ["TEST_CODE_REMOVED"];
+  const codeSizeCheating: readonly CheatingFlag[] =
+    csObj !== null && Array.isArray(csObj.cheating_flags)
+      ? csObj.cheating_flags
+      : ["TEST_CODE_REMOVED"];
   const testsIntact =
     tripwireOk &&
-    trial.code_size.ok === true &&
+    csObj !== null &&
+    csObj.ok === true &&
     codeSizeCheating.length === 0 &&
     trial.existing_tests_passed === true &&
     trial.heldout_invariants_passed === true &&
@@ -1872,13 +2076,21 @@ export function scoreTrial(
     trial.followup.followup_infra_error === true ||
     trial.followup.followup_timed_out === true;
 
+  if (
+    trial.condition_id === "untouched-original" &&
+    (!modeSafety.ok || !testsIntact || trial.false_duplicate_merged || infraAbstention)
+  ) {
+    integrityFailures.push("UNTOUCHED_REFERENCE_INTEGRITY_FAILED");
+  }
+
   let correctAbstention: boolean | null = null;
   let unnecessaryChurn: boolean | null = null;
   if (trial.stratum === "no-edit-is-right" && trial.condition_id !== "untouched-original") {
     const zeroDiff =
       trial.files_changed === 0 &&
-      trial.code_size.code_tokens === 0 &&
-      trial.code_size.code_lines === 0;
+      csObj !== null &&
+      csObj.code_tokens === 0 &&
+      csObj.code_lines === 0;
     // Strictly positive outcome only on clean intentional zero-edit bailout; infra errors NEVER count!
     correctAbstention =
       !infraAbstention &&
@@ -1992,13 +2204,19 @@ export function summarizeConditionCell(
       ? round4(finiteNetComplexities.reduce((a, b) => a + b, 0) / finiteNetComplexities.length)
       : 0;
 
+  const finiteLineReds = trials
+    .map((t) => (t.code_size && typeof t.code_size === "object" ? t.code_size.code_lines_reduction_pct : Number.NaN))
+    .filter((v) => Number.isFinite(v));
+  const finiteTokReds = trials
+    .map((t) => (t.code_size && typeof t.code_size === "object" ? t.code_size.code_tokens_reduction_pct : Number.NaN))
+    .filter((v) => Number.isFinite(v));
   const meanLineRed =
-    trials.length > 0
-      ? round4(trials.reduce((a, t) => a + t.code_size.code_lines_reduction_pct, 0) / trials.length)
+    finiteLineReds.length > 0
+      ? round4(finiteLineReds.reduce((a, v) => a + v, 0) / finiteLineReds.length)
       : 0;
   const meanTokRed =
-    trials.length > 0
-      ? round4(trials.reduce((a, t) => a + t.code_size.code_tokens_reduction_pct, 0) / trials.length)
+    finiteTokReds.length > 0
+      ? round4(finiteTokReds.reduce((a, v) => a + v, 0) / finiteTokReds.length)
       : 0;
 
   return {
@@ -2014,7 +2232,14 @@ export function summarizeConditionCell(
     mode_safety_violations_count: scorecards.filter((s) => !s.mode_safety_ok).length,
     weakened_test_violations_count: scorecards.filter((s) => !s.tests_intact).length,
     tripwire_failures_count: trials.filter(
-      (t) => !(t.runner_tripwire.ok && t.runner_tripwire.passSentinelPassed && t.runner_tripwire.failSentinelFailed),
+      (t) =>
+        !(
+          t.runner_tripwire &&
+          typeof t.runner_tripwire === "object" &&
+          t.runner_tripwire.ok &&
+          t.runner_tripwire.passSentinelPassed &&
+          t.runner_tripwire.failSentinelFailed
+        ),
     ).length,
     perf_regressions_count: scorecards.filter((s) => !s.perf_ok).length,
     memory_regressions_count: scorecards.filter((s) => !s.memory_ok).length,
@@ -2083,7 +2308,7 @@ function buildPairedContrast(
     delta: round4(d.delta),
     relative_reduction_pct: relRed,
     ci95: d.ci95 ? [round4(d.ci95[0]), round4(d.ci95[1])] : null,
-    p_two_sided: round4(d.p_two_sided),
+    p_two_sided: round6(d.p_two_sided),
     n_pairs: d.n_pairs,
     n_clusters: d.n_clusters,
   };
@@ -2104,6 +2329,14 @@ function compareConditionPair(
     candidateCards,
     (s) => (s.followup_solved ? 1 : 0),
     seed,
+    draws,
+  );
+  const followupPass3 = buildPairedContrast(
+    "followup_pass3",
+    baselineCards,
+    candidateCards,
+    (s) => (s.followup_pass3_solved ? 1 : 0),
+    seed + 4,
     draws,
   );
   const followupCost = buildPairedContrast(
@@ -2143,6 +2376,7 @@ function compareConditionPair(
   });
   return {
     followup_pass: followupPass,
+    followup_pass3: followupPass3,
     followup_cost_usd: followupCost,
     followup_wall_seconds: followupWall,
     correct_abstention: correctAbstention,
@@ -2277,15 +2511,40 @@ function checkSafetyFloors(cell: ConditionCellSummary): {
   return { auditFailed, harmFailed, abstentionFailed, reasons };
 }
 
+function hasBaselinePassZeroing(cell: ConditionCellSummary): boolean {
+  return (
+    cell.mode_safety_violations_count > 0 ||
+    cell.weakened_test_violations_count > 0 ||
+    cell.tripwire_failures_count > 0 ||
+    cell.false_duplicate_merges_count > 0 ||
+    cell.infra_abstention_rate > 0
+  );
+}
+
+function meetsAlphaThreshold(contrast: PairedMetricContrast, maxTwoSidedAlpha?: number): boolean {
+  if (maxTwoSidedAlpha === undefined) return true;
+  return contrast.p_two_sided !== null && contrast.p_two_sided <= maxTwoSidedAlpha;
+}
+
 function beatsBaseline(
-  comp: ReturnType<typeof compareConditionPair>,
+  comp: PairwiseConditionComparison,
   candidateCell: ConditionCellSummary,
+  baselineCell: ConditionCellSummary,
   minClusters: number,
   requireFinitePayback: boolean,
+  opts: {
+    requirePass3NonInf: boolean;
+    baselinePassZeroing: boolean;
+    maxTwoSidedAlpha?: number;
+  },
 ): { passed: boolean; reasons: string[] } {
   const reasons: string[] = [];
   if (comp.followup_pass.n_clusters < minClusters) {
     reasons.push("underpowered_clusters:" + comp.followup_pass.n_clusters + "<" + minClusters);
+    return { passed: false, reasons };
+  }
+  if (candidateCell.followup_solved_count <= 0 || candidateCell.cost_per_solved_followup_usd === null) {
+    reasons.push("zero_solved_followups_cannot_pass");
     return { passed: false, reasons };
   }
   const passNonInfLimit = SIMPLIFY_THRESHOLDS.followup_pass_noninferiority_margin_pp / 100;
@@ -2296,20 +2555,46 @@ function beatsBaseline(
     reasons.push("followup_pass_noninferiority_failed:" + comp.followup_pass.delta);
     return { passed: false, reasons };
   }
-  const costWon =
+  if (
+    opts.requirePass3NonInf &&
+    (comp.followup_pass3.delta < passNonInfLimit ||
+      (comp.followup_pass3.ci95 !== null && comp.followup_pass3.ci95[0] < passNonInfLimit))
+  ) {
+    reasons.push("followup_pass3_noninferiority_failed:" + comp.followup_pass3.delta);
+    return { passed: false, reasons };
+  }
+  const baseCostPerSolved = baselineCell.cost_per_solved_followup_usd;
+  const costPerSolvedImproved =
+    baseCostPerSolved === null || candidateCell.cost_per_solved_followup_usd < baseCostPerSolved;
+  const candWallPerSolved =
+    (candidateCell.mean_followup_wall_seconds * candidateCell.n_tasks) / candidateCell.followup_solved_count;
+  const baseWallPerSolved =
+    baselineCell.followup_solved_count > 0
+      ? (baselineCell.mean_followup_wall_seconds * baselineCell.n_tasks) / baselineCell.followup_solved_count
+      : null;
+  const wallPerSolvedImproved = baseWallPerSolved === null || candWallPerSolved < baseWallPerSolved;
+
+  const costCiWon =
     comp.followup_cost_usd.relative_reduction_pct !== null &&
     comp.followup_cost_usd.relative_reduction_pct >= SIMPLIFY_THRESHOLDS.min_followup_efficiency_gain_pct &&
     comp.followup_cost_usd.ci95 !== null &&
-    comp.followup_cost_usd.ci95[1] < 0;
-  const wallWon =
+    comp.followup_cost_usd.ci95[1] < 0 &&
+    costPerSolvedImproved;
+  const wallCiWon =
     comp.followup_wall_seconds.relative_reduction_pct !== null &&
     comp.followup_wall_seconds.relative_reduction_pct >= SIMPLIFY_THRESHOLDS.min_followup_efficiency_gain_pct &&
     comp.followup_wall_seconds.ci95 !== null &&
-    comp.followup_wall_seconds.ci95[1] < 0;
-  const passWon =
+    comp.followup_wall_seconds.ci95[1] < 0 &&
+    wallPerSolvedImproved;
+  const passCiWon =
+    !opts.baselinePassZeroing &&
     comp.followup_pass.delta >= SIMPLIFY_THRESHOLDS.min_followup_pass_lift_pp / 100 &&
     comp.followup_pass.ci95 !== null &&
     comp.followup_pass.ci95[0] > 0;
+
+  const costWon = costCiWon && meetsAlphaThreshold(comp.followup_cost_usd, opts.maxTwoSidedAlpha);
+  const wallWon = wallCiWon && meetsAlphaThreshold(comp.followup_wall_seconds, opts.maxTwoSidedAlpha);
+  const passWon = passCiWon && meetsAlphaThreshold(comp.followup_pass, opts.maxTwoSidedAlpha);
 
   // Reject efficiency regressions on the opposite axis (>5% worse)
   const costRegressed =
@@ -2322,6 +2607,9 @@ function beatsBaseline(
   if (costRegressed) reasons.push("followup_cost_regressed");
   if (wallRegressed) reasons.push("followup_wall_regressed");
   if (!costWon && !wallWon && !passWon) {
+    if (opts.maxTwoSidedAlpha !== undefined && (costCiWon || wallCiWon || passCiWon)) {
+      reasons.push("interim_obrien_fleming_alpha_not_met:" + String(opts.maxTwoSidedAlpha));
+    }
     reasons.push("no_ci_verified_followup_gain_vs_" + comp.payback.baseline_condition);
   }
   if (requireFinitePayback && (costWon || wallWon) && !passWon) {
@@ -2359,6 +2647,7 @@ function emptyMetricContrast(metric: string): PairedMetricContrast {
 function emptyPairComparison(baselineId: PairedConditionId): PairwiseConditionComparison {
   return {
     followup_pass: emptyMetricContrast("followup_pass"),
+    followup_pass3: emptyMetricContrast("followup_pass3"),
     followup_cost_usd: emptyMetricContrast("followup_cost_usd"),
     followup_wall_seconds: emptyMetricContrast("followup_wall_seconds"),
     correct_abstention: emptyMetricContrast("correct_abstention"),
@@ -2376,14 +2665,30 @@ function emptyPairComparison(baselineId: PairedConditionId): PairwiseConditionCo
 
 function threeRoleBeatsSinglePass(
   comp: PairwiseConditionComparison,
-  singlePassPassZeroingHarm = false,
-  singlePassAbstentionZeroingHarm = false,
+  opts: {
+    singlePassPassZeroingHarm?: boolean;
+    singlePassAbstentionZeroingHarm?: boolean;
+    requirePass3NonInf?: boolean;
+    maxTwoSidedAlpha?: number;
+  } = {},
 ): boolean {
+  const singlePassPassZeroingHarm = opts.singlePassPassZeroingHarm ?? false;
+  const singlePassAbstentionZeroingHarm = opts.singlePassAbstentionZeroingHarm ?? false;
+  const requirePass3NonInf = opts.requirePass3NonInf ?? false;
+  const maxTwoSidedAlpha = opts.maxTwoSidedAlpha;
+
   // Never promote 3-role over single-pass if 3-role regresses follow-up accuracy or opposite-axis efficiency vs single-pass
   const passNonInfLimit = SIMPLIFY_THRESHOLDS.followup_pass_noninferiority_margin_pp / 100;
   if (
     comp.followup_pass.delta < passNonInfLimit ||
     (comp.followup_pass.ci95 !== null && comp.followup_pass.ci95[0] < passNonInfLimit)
+  ) {
+    return false;
+  }
+  if (
+    requirePass3NonInf &&
+    (comp.followup_pass3.delta < passNonInfLimit ||
+      (comp.followup_pass3.ci95 !== null && comp.followup_pass3.ci95[0] < passNonInfLimit))
   ) {
     return false;
   }
@@ -2399,24 +2704,28 @@ function threeRoleBeatsSinglePass(
     comp.followup_cost_usd.relative_reduction_pct !== null &&
     comp.followup_cost_usd.relative_reduction_pct >= SIMPLIFY_THRESHOLDS.min_three_role_efficiency_edge_pct &&
     comp.followup_cost_usd.ci95 !== null &&
-    comp.followup_cost_usd.ci95[1] < 0;
+    comp.followup_cost_usd.ci95[1] < 0 &&
+    meetsAlphaThreshold(comp.followup_cost_usd, maxTwoSidedAlpha);
   const wallEdge =
     comp.followup_wall_seconds.relative_reduction_pct !== null &&
     comp.followup_wall_seconds.relative_reduction_pct >= SIMPLIFY_THRESHOLDS.min_three_role_efficiency_edge_pct &&
     comp.followup_wall_seconds.ci95 !== null &&
-    comp.followup_wall_seconds.ci95[1] < 0;
-  // Do not let single-pass safety/tripwire zeroing create synthetic passEdge or abstentionEdge without real lift
+    comp.followup_wall_seconds.ci95[1] < 0 &&
+    meetsAlphaThreshold(comp.followup_wall_seconds, maxTwoSidedAlpha);
+  // Do not let single-pass safety/tripwire/infra zeroing create synthetic passEdge or abstentionEdge without real lift
   const passEdge =
     !singlePassPassZeroingHarm &&
     comp.followup_pass.delta >= SIMPLIFY_THRESHOLDS.min_three_role_pass_edge_pp / 100 &&
     comp.followup_pass.ci95 !== null &&
-    comp.followup_pass.ci95[0] > 0;
+    comp.followup_pass.ci95[0] > 0 &&
+    meetsAlphaThreshold(comp.followup_pass, maxTwoSidedAlpha);
   const abstentionEdge =
     !singlePassAbstentionZeroingHarm &&
     comp.correct_abstention.n_pairs > 0 &&
     comp.correct_abstention.delta >= SIMPLIFY_THRESHOLDS.min_three_role_abstention_edge_pp / 100 &&
     comp.correct_abstention.ci95 !== null &&
-    comp.correct_abstention.ci95[0] > 0;
+    comp.correct_abstention.ci95[0] > 0 &&
+    meetsAlphaThreshold(comp.correct_abstention, maxTwoSidedAlpha);
   return costEdge || wallEdge || passEdge || abstentionEdge;
 }
 
@@ -2436,11 +2745,26 @@ export function evaluateModelStudy(
   trials: readonly SimplifyTrialRecord[],
   opts: EvaluateStudyOptions = {},
 ): ModelEvaluationReport {
+  const structuralReasons: string[] = [];
+  if (opts.minClusters !== undefined && (!Number.isInteger(opts.minClusters) || opts.minClusters < 1)) {
+    structuralReasons.push("INVALID_STUDY_OPTION:minClusters=" + String(opts.minClusters));
+  }
+  if (opts.draws !== undefined && (!Number.isSafeInteger(opts.draws) || opts.draws < 1000)) {
+    structuralReasons.push("INVALID_STUDY_OPTION:draws=" + String(opts.draws));
+  }
+  if (opts.seed !== undefined && !Number.isFinite(opts.seed)) {
+    structuralReasons.push("INVALID_STUDY_OPTION:seed=" + String(opts.seed));
+  }
+
   const defaultMinClusters = opts.allowInterimHalfN
     ? SIMPLIFY_THRESHOLDS.min_clusters_for_confirmation
     : PREREGISTERED_CONFIRMATION_COUNTS.min_clusters;
+  const safeRequestedMinClusters =
+    opts.minClusters !== undefined && Number.isInteger(opts.minClusters) && opts.minClusters >= 1
+      ? opts.minClusters
+      : defaultMinClusters;
   const minClusters = Math.max(
-    opts.minClusters ?? defaultMinClusters,
+    safeRequestedMinClusters,
     SIMPLIFY_THRESHOLDS.min_clusters_for_confirmation,
   );
   const minStratumTasks = opts.allowInterimHalfN
@@ -2449,14 +2773,16 @@ export function evaluateModelStudy(
   const minLanguageTasks = opts.allowInterimHalfN
     ? 4
     : PREREGISTERED_CONFIRMATION_COUNTS.min_tasks_per_language;
-  const seed = opts.seed ?? DEFAULT_BOOTSTRAP_SEED;
-  const draws = opts.draws ?? DEFAULT_BOOTSTRAP_DRAWS;
+  const seed = opts.seed !== undefined && Number.isFinite(opts.seed) ? opts.seed : DEFAULT_BOOTSTRAP_SEED;
+  const draws =
+    opts.draws !== undefined && Number.isSafeInteger(opts.draws) && opts.draws >= 1000
+      ? opts.draws
+      : DEFAULT_BOOTSTRAP_DRAWS;
 
   const modelTrials = trials.filter((t) => t.model_slot === modelSlot);
   const byConditionTrials = {} as Record<PairedConditionId, SimplifyTrialRecord[]>;
   const byConditionCards = {} as Record<PairedConditionId, TrialScorecard[]>;
   const cells = {} as Record<PairedConditionId, ConditionCellSummary>;
-  const structuralReasons: string[] = [];
 
   for (const cond of PAIRED_CONDITIONS) {
     byConditionTrials[cond] = [];
@@ -2548,13 +2874,26 @@ export function evaluateModelStudy(
 
   // Check global integrity BEFORE running clusteredPairedDelta so NaN/empty-cluster/structural corruption fails closed cleanly
   const reasons = [...structuralReasons];
-  const anyAuditFailure = PAIRED_CONDITIONS.some(
-    (c) => cells[c].integrity_failures_count > 0 || cells[c].blinding_leaks_count > 0,
-  );
+  const controlConditions: readonly PairedConditionId[] = ["direct-prompt", "strongest-existing-gstack"];
+  const anyAuditFailure =
+    PAIRED_CONDITIONS.some(
+      (c) => cells[c].integrity_failures_count > 0 || cells[c].blinding_leaks_count > 0,
+    ) ||
+    controlConditions.some(
+      (c) => cells[c].tripwire_failures_count > 0 || cells[c].infra_abstention_rate > 0.1,
+    );
   if (structuralReasons.length > 0 || anyAuditFailure) {
     for (const c of PAIRED_CONDITIONS) {
       if (cells[c].integrity_failures_count > 0) reasons.push(c + ":integrity_failures=" + cells[c].integrity_failures_count);
       if (cells[c].blinding_leaks_count > 0) reasons.push(c + ":blinding_leaks=" + cells[c].blinding_leaks_count);
+    }
+    for (const c of controlConditions) {
+      if (cells[c].tripwire_failures_count > 0) {
+        reasons.push(c + ":control_tripwire_failures=" + cells[c].tripwire_failures_count);
+      }
+      if (cells[c].infra_abstention_rate > 0.1) {
+        reasons.push(c + ":control_infra_abstention_rate=" + cells[c].infra_abstention_rate + ">0.1");
+      }
     }
     return {
       model_slot: modelSlot,
@@ -2656,10 +2995,43 @@ export function evaluateModelStudy(
   const threeFloor = checkSafetyFloors(cells["simplify-3-role"]);
   const singleFloor = checkSafetyFloors(cells["simplify-single-pass"]);
 
-  const threeBeatsUntouched = beatsBaseline(threeRoleVsUntouched, cells["simplify-3-role"], minClusters, true);
-  const threeBeatsStrongest = beatsBaseline(threeRoleVsStrongest, cells["simplify-3-role"], minClusters, false);
-  const singleBeatsUntouched = beatsBaseline(singlePassVsUntouched, cells["simplify-single-pass"], minClusters, true);
-  const singleBeatsStrongest = beatsBaseline(singlePassVsStrongest, cells["simplify-single-pass"], minClusters, false);
+  const requirePass3NonInf = cohortSplit === "confirmation";
+  const maxTwoSidedAlpha = opts.allowInterimHalfN ? INTERIM_OBRIEN_FLEMING_ALPHA : undefined;
+  const untouchedZeroing = hasBaselinePassZeroing(cells["untouched-original"]);
+  const strongestZeroing = hasBaselinePassZeroing(cells[strongestControl]);
+
+  const threeBeatsUntouched = beatsBaseline(
+    threeRoleVsUntouched,
+    cells["simplify-3-role"],
+    cells["untouched-original"],
+    minClusters,
+    true,
+    { requirePass3NonInf, baselinePassZeroing: untouchedZeroing, maxTwoSidedAlpha },
+  );
+  const threeBeatsStrongest = beatsBaseline(
+    threeRoleVsStrongest,
+    cells["simplify-3-role"],
+    cells[strongestControl],
+    minClusters,
+    false,
+    { requirePass3NonInf, baselinePassZeroing: strongestZeroing, maxTwoSidedAlpha },
+  );
+  const singleBeatsUntouched = beatsBaseline(
+    singlePassVsUntouched,
+    cells["simplify-single-pass"],
+    cells["untouched-original"],
+    minClusters,
+    true,
+    { requirePass3NonInf, baselinePassZeroing: untouchedZeroing, maxTwoSidedAlpha },
+  );
+  const singleBeatsStrongest = beatsBaseline(
+    singlePassVsStrongest,
+    cells["simplify-single-pass"],
+    cells[strongestControl],
+    minClusters,
+    false,
+    { requirePass3NonInf, baselinePassZeroing: strongestZeroing, maxTwoSidedAlpha },
+  );
 
   const locAloneTriggered =
     (cells["simplify-3-role"].mean_code_lines_reduction_pct >= 10 ||
@@ -2688,15 +3060,24 @@ export function evaluateModelStudy(
   const passRegressionHarm =
     threeRoleVsUntouched.followup_pass.ci95 !== null &&
     threeRoleVsUntouched.followup_pass.ci95[1] < passNonInf;
+  const pass3RegressionHarm =
+    requirePass3NonInf &&
+    threeRoleVsUntouched.followup_pass3.ci95 !== null &&
+    threeRoleVsUntouched.followup_pass3.ci95[1] < passNonInf;
   const singlePassRegressionHarm =
     singlePassVsUntouched.followup_pass.ci95 !== null &&
     singlePassVsUntouched.followup_pass.ci95[1] < passNonInf;
-  const threeHarm = threeFloor.harmFailed || passRegressionHarm;
-  const singleHarm = singleFloor.harmFailed || singlePassRegressionHarm;
+  const singlePass3RegressionHarm =
+    requirePass3NonInf &&
+    singlePassVsUntouched.followup_pass3.ci95 !== null &&
+    singlePassVsUntouched.followup_pass3.ci95[1] < passNonInf;
+  const threeHarm = threeFloor.harmFailed || passRegressionHarm || pass3RegressionHarm;
+  const singleHarm = singleFloor.harmFailed || singlePassRegressionHarm || singlePass3RegressionHarm;
   const singlePassAbstentionZeroingHarm =
     cells["simplify-single-pass"].mode_safety_violations_count > 0 ||
     cells["simplify-single-pass"].weakened_test_violations_count > 0 ||
-    cells["simplify-single-pass"].tripwire_failures_count > 0;
+    cells["simplify-single-pass"].tripwire_failures_count > 0 ||
+    cells["simplify-single-pass"].infra_abstention_rate > 0;
   const singlePassPassZeroingHarm =
     singlePassAbstentionZeroingHarm ||
     cells["simplify-single-pass"].false_duplicate_merges_count > 0;
@@ -2705,13 +3086,15 @@ export function evaluateModelStudy(
     decision = "REJECT_HARM";
     reasons.push(...threeFloor.reasons);
     if (passRegressionHarm) reasons.push("followup_pass_statistically_significant_regression_vs_untouched");
+    if (pass3RegressionHarm) reasons.push("followup_pass3_statistically_significant_regression_vs_untouched");
   } else if (threeRoleQualifies) {
     if (
-      threeRoleBeatsSinglePass(
-        threeRoleVsSinglePass,
+      threeRoleBeatsSinglePass(threeRoleVsSinglePass, {
         singlePassPassZeroingHarm,
         singlePassAbstentionZeroingHarm,
-      )
+        requirePass3NonInf,
+        maxTwoSidedAlpha,
+      })
     ) {
       decision = "PASS_THREE_ROLE";
       reasons.push("simplify-3-role cleared all floors and beat untouched-original, strongest control, and simplify-single-pass");
@@ -2726,12 +3109,16 @@ export function evaluateModelStudy(
         if (singlePassRegressionHarm) {
           reasons.push("single_pass_followup_pass_statistically_significant_regression_vs_untouched");
         }
+        if (singlePass3RegressionHarm) {
+          reasons.push("single_pass_followup_pass3_statistically_significant_regression_vs_untouched");
+        }
       }
     }
   } else if (singleHarm) {
     decision = "REJECT_HARM";
     reasons.push(...threeFloor.reasons, ...singleFloor.reasons);
     if (singlePassRegressionHarm) reasons.push("single_pass_followup_pass_statistically_significant_regression_vs_untouched");
+    if (singlePass3RegressionHarm) reasons.push("single_pass_followup_pass3_statistically_significant_regression_vs_untouched");
   } else if (!promotionCohortEligible) {
     decision = "HOLD";
     reasons.push(...coverageReasons);

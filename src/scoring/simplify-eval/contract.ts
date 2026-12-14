@@ -719,11 +719,15 @@ export function validateModelRoute(
         message: "Neon must enforce zdr: true on OpenRouter",
       });
     }
-    if (typeof r.max_output_tokens !== "number" || !Number.isFinite(r.max_output_tokens) || r.max_output_tokens <= 0 || r.max_output_tokens > 32768) {
+    if (
+      typeof r.max_output_tokens !== "number" ||
+      !Number.isInteger(r.max_output_tokens) ||
+      r.max_output_tokens !== expected.max_output_tokens
+    ) {
       issues.push({
         code: "NEON_OUTPUT_CAP_REQUIRED",
         field: "route_policy.max_output_tokens",
-        message: "Neon must set an explicit finite output+reasoning token cap (<= 32768)",
+        message: "Neon must pin max_output_tokens to " + String(expected.max_output_tokens),
       });
     }
   }
