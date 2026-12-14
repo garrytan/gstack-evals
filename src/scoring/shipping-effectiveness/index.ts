@@ -8,4 +8,5 @@ export * from "./simulator.ts";
 export * from "./selftest.ts";
 export * from "./stage0-tasks.ts";
 export * from "./harder-tasks.ts";
+export * from "./real-history.ts";
 export * from "./live-runner.ts";

@@ -103,14 +103,16 @@ describe("fallbacks and items the reader can't read", () => {
     const d = detect(c.recs, patchOf("direct"), undefined, { rules: "b2" });
     expect([c.unreadable_items, d.passing_after_source, d.followed]).toEqual([4, false, false]);
   });
-  test("Codex 0.170.0 multi-agent coordination calls list_agents, send_message, and followup_task do not inflate unreadable_items", () => {
+  test("Codex 0.170.0 multi-agent coordination calls list_agents, send_message, followup_task, and interrupt_agent do not inflate unreadable_items while unknown tools still do", () => {
     const coord = [
       JSON.stringify({ timestamp: "2026-12-14T00:00:00.000Z", type: "session_meta", payload: { cwd: "/testbed" } }),
       JSON.stringify({ timestamp: "2026-12-14T00:00:01.000Z", type: "response_item", payload: { type: "function_call", name: "list_agents", arguments: "{}", call_id: "m1" } }),
       JSON.stringify({ timestamp: "2026-12-14T00:00:02.000Z", type: "response_item", payload: { type: "function_call", name: "send_message", arguments: JSON.stringify({ target: "docs", message: "hi" }), call_id: "m2" } }),
       JSON.stringify({ timestamp: "2026-12-14T00:00:03.000Z", type: "response_item", payload: { type: "function_call", name: "followup_task", arguments: JSON.stringify({ target: "docs", message: "done" }), call_id: "m3" } }),
+      JSON.stringify({ timestamp: "2026-12-14T00:00:04.000Z", type: "response_item", payload: { type: "function_call", name: "interrupt_agent", arguments: JSON.stringify({ id: "a1" }), call_id: "m4" } }),
     ].join("\n");
-    const c = codexTranscript([coord]);
-    expect(c.unreadable_items).toBe(0);
+    expect(codexTranscript([coord]).unreadable_items).toBe(0);
+    const withUnknown = coord + "\n" + JSON.stringify({ timestamp: "2026-12-14T00:00:05.000Z", type: "response_item", payload: { type: "function_call", name: "unknown_coord_op", arguments: "{}", call_id: "m5" } });
+    expect(codexTranscript([withUnknown]).unreadable_items).toBe(1);
   });
 });
