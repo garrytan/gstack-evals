@@ -1,8 +1,10 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // CLI entry for end-to-end shipping effectiveness on pinned openai/gpt-6.3-astra in Codex CLI 0.170.0.
-import { resolve } from "node:path";
+import { readdirSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { CODES, isReasonCode } from "../../errors/codes.ts";
 import { STAGE0_HARDER_CALIBRATION_TASKS } from "./harder-tasks.ts";
+import { loadRealHistoryTaskBundle, selectRealHistoryCandidatesFromRepo } from "./real-history.ts";
 import {
   LIVE_CODEX_PIN,
   prepareCodexArms,
@@ -33,10 +35,12 @@ const HELP = [
   "  aa --out <dir> [options]                        Run live identical-run same-SHA A/A noise measurement on bare",
   "  verify-bundle --dir <dir> [--json]              Verify SHA256SUMS, size <= 95 MiB, zero secrets, and JSONL validity",
   "  verify-aa --path <dir-or-summary> [--json]      Verify an off-host live A/A evidence bundle",
+  "  select-real-history --repos-root <dir> [--json] Run offline pre-observation SZZ/clean candidate scanner over local repos",
   "",
   "Stage-0 options:",
-  "  --out <dir>                  Fresh output directory for run artifacts (required)",
-  "  --suite <harder|compact>     Calibration task suite (default: harder)",
+  "  --out <dir>                              Fresh output directory for run artifacts (required)",
+  "  --suite <harder|compact|real-history>    Calibration task suite (default: harder)",
+  "  --real-tasks-dir <dir>                   External SHA-256-verified real-history task pack directory (required with --suite real-history)",
   "  --arm <full|installed-passive|bare-retry>  Candidate arm paired against bare (default: full)",
   "  --retry-budget-usd <num>     Optional matched USD retry budget for --arm bare-retry",
   "  --gstack-source <path>       Optional local gstack checkout for arm image build",
@@ -51,7 +55,8 @@ const HELP = [
   "A/A options:",
   "  --out <dir>                  Fresh output directory for live A/A artifacts (required)",
   "  --baseline-stage0 <dir>      Prior Stage-0 bundle whose bare pass serves as Pass 1 (runs Pass 2 only)",
-  "  --suite <harder|compact>     Calibration task suite (default: harder)",
+  "  --suite <harder|compact|real-history>    Calibration task suite (default: harder)",
+  "  --real-tasks-dir <dir>                   External SHA-256-verified real-history task pack directory (required with --suite real-history)",
   "  --tasks <id1,id2,...>        Explicit subset of Stage-0 calibration task IDs",
   "  --gstack-source <path>       Optional local gstack checkout for arm image build",
   "  --timeout-sec <int>          Per-trial container timeout in seconds (>= 30, default: 720)",
@@ -89,11 +94,14 @@ export function mapCliError(err: unknown): { code: string; message: string; exit
   return { code, message, exitCode: 2 };
 }
 
-/** Computes the CLI exit code for stage0: enforces v2_verdict on the harder suite and legacy automated_verdict on the compact suite. */
+/** Computes the CLI exit code for stage0: enforces v3_verdict on real-history, v2_verdict on harder, and legacy automated_verdict on compact. */
 export function stage0ExitCode(
-  gates: { automated_verdict: string; v2_verdict?: string },
-  suite: "harder" | "compact",
+  gates: { automated_verdict: string; v2_verdict?: string; v3_verdict?: string },
+  suite: "harder" | "compact" | "real-history",
 ): number {
+  if (suite === "real-history") {
+    return gates.v3_verdict === "STAGE0_V3_AUTO_GATES_PASS_PENDING_HAND_CHECK" ? 0 : 1;
+  }
   if (suite === "harder") {
     return gates.v2_verdict === "STAGE0_V2_AUTO_GATES_PASS_PENDING_HAND_CHECK" ? 0 : 1;
   }
@@ -103,12 +111,26 @@ export function stage0ExitCode(
 function resolveSelectedTasks(
   suiteVal: string | undefined,
   tasksVal: string | undefined,
+  realTasksDir?: string,
 ): { tasks?: readonly Stage0CalibrationTask[]; error?: string } {
   let baseSuite: readonly Stage0CalibrationTask[] = STAGE0_HARDER_CALIBRATION_TASKS;
   if (suiteVal !== undefined) {
     if (suiteVal === "harder") baseSuite = STAGE0_HARDER_CALIBRATION_TASKS;
     else if (suiteVal === "compact") baseSuite = STAGE0_CALIBRATION_TASKS;
-    else return { error: "E_USAGE unknown --suite: " + suiteVal + " (expected harder or compact)" };
+    else if (suiteVal === "real-history") {
+      if (!realTasksDir) {
+        return { error: "E_USAGE --suite real-history requires --real-tasks-dir <dir>" };
+      }
+      try {
+        baseSuite = loadRealHistoryTaskBundle(realTasksDir).tasks;
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) };
+      }
+    } else {
+      return { error: "E_USAGE unknown --suite: " + suiteVal + " (expected harder, compact, or real-history)" };
+    }
+  } else if (realTasksDir) {
+    return { error: "E_USAGE --real-tasks-dir requires --suite real-history" };
   }
   if (!tasksVal) return { tasks: baseSuite };
   const wanted = tasksVal
@@ -210,6 +232,7 @@ export async function main(argv: string[]): Promise<number> {
       return 2;
     }
     const suiteFlag = parseFlag(argv, "--suite");
+    const realTasksFlag = parseFlag(argv, "--real-tasks-dir");
     const armFlag = parseFlag(argv, "--arm");
     const retryBudgetFlag = parseFlag(argv, "--retry-budget-usd");
     const sourceFlag = parseFlag(argv, "--gstack-source");
@@ -222,6 +245,7 @@ export async function main(argv: string[]): Promise<number> {
     const runLiveAA = argv.includes("--run-live-aa");
     for (const f of [
       suiteFlag,
+      realTasksFlag,
       armFlag,
       retryBudgetFlag,
       sourceFlag,
@@ -247,7 +271,7 @@ export async function main(argv: string[]): Promise<number> {
       candidateArm = armFlag.value;
     }
 
-    const picked = resolveSelectedTasks(suiteFlag.value, tasksFlag.value);
+    const picked = resolveSelectedTasks(suiteFlag.value, tasksFlag.value, realTasksFlag.value);
     if (picked.error || !picked.tasks) {
       process.stderr.write((picked.error ?? "E_USAGE invalid task selection") + "\n");
       return 2;
@@ -303,7 +327,12 @@ export async function main(argv: string[]): Promise<number> {
       });
       process.stdout.write(JSON.stringify(report, null, 2) + "\n");
       writeSha256Sums(resolve(outFlag.value));
-      const resolvedSuite: "harder" | "compact" = suiteFlag.value === "compact" ? "compact" : "harder";
+      const resolvedSuite: "harder" | "compact" | "real-history" =
+        suiteFlag.value === "real-history"
+          ? "real-history"
+          : suiteFlag.value === "compact"
+            ? "compact"
+            : "harder";
       return stage0ExitCode(report.gates, resolvedSuite);
     } catch (err) {
       const mapped = mapCliError(err);
@@ -320,16 +349,17 @@ export async function main(argv: string[]): Promise<number> {
     }
     const baselineFlag = parseFlag(argv, "--baseline-stage0");
     const suiteFlag = parseFlag(argv, "--suite");
+    const realTasksFlag = parseFlag(argv, "--real-tasks-dir");
     const tasksFlag = parseFlag(argv, "--tasks");
     const sourceFlag = parseFlag(argv, "--gstack-source");
     const timeoutFlag = parseFlag(argv, "--timeout-sec");
-    for (const f of [baselineFlag, suiteFlag, tasksFlag, sourceFlag, timeoutFlag]) {
+    for (const f of [baselineFlag, suiteFlag, realTasksFlag, tasksFlag, sourceFlag, timeoutFlag]) {
       if (f.error) {
         process.stderr.write(f.error + "\n");
         return 2;
       }
     }
-    const picked = resolveSelectedTasks(suiteFlag.value, tasksFlag.value);
+    const picked = resolveSelectedTasks(suiteFlag.value, tasksFlag.value, realTasksFlag.value);
     if (picked.error || !picked.tasks) {
       process.stderr.write((picked.error ?? "E_USAGE invalid task selection") + "\n");
       return 2;
@@ -404,6 +434,39 @@ export async function main(argv: string[]): Promise<number> {
       for (const e of res.errors) process.stderr.write("E_VERIFIER " + e + "\n");
     }
     return res.ok ? 0 : 2;
+  }
+
+  if (sub === "select-real-history") {
+    const rootFlag = parseFlag(argv, "--repos-root");
+    if (rootFlag.error || !rootFlag.value) {
+      process.stderr.write((rootFlag.error ?? "E_USAGE select-real-history requires --repos-root <dir>") + "\n");
+      return 2;
+    }
+    const rootDir = resolve(rootFlag.value);
+    const scans = [];
+    for (const entry of readdirSync(rootDir).sort()) {
+      const abs = join(rootDir, entry);
+      if (!statSync(abs).isDirectory()) continue;
+      scans.push(selectRealHistoryCandidatesFromRepo(abs, { sourceRepo: entry }));
+    }
+    if (asJson) {
+      process.stdout.write(JSON.stringify(scans, null, 2) + "\n");
+    } else {
+      for (const s of scans) {
+        process.stdout.write(
+          s.source_repo +
+            ": eligible=" +
+            String(s.eligible_repo) +
+            " defective=" +
+            String(s.defective_candidates.length) +
+            " clean=" +
+            String(s.clean_candidates.length) +
+            (s.rejection_reason ? " (" + s.rejection_reason + ")" : "") +
+            "\n",
+        );
+      }
+    }
+    return 0;
   }
 
   process.stderr.write("E_USAGE unknown shipping-eff subcommand: " + sub + "\n");

@@ -15,19 +15,24 @@ import {
   auditGitMetadataBlinding,
   auditLiveSessionTelemetry,
   auditMountinfoBlinding,
+  MidTrialCrashError,
   buildDriverConfigForArm,
   buildLiveAttemptTelemetry,
+  buildMidTrialCrashRecord,
   claimFreshOutputDir,
   classifyTrialOutcome,
   compareShippingArms,
+  computeAttemptAllowanceMicros,
   computeUnnecessaryWork,
   evaluateLiveStage0Gates,
   formatAttemptPrompt,
   initObservationalLedger,
   isAllowedStagedHelperPath,
   isExactCalibrationCohort,
+  isValidPassingBunTestRun,
   materializeStage0Repo,
   parseBunTestOutput,
+  reconcilePartialCrashSpend,
   runAstraPreflightProbe,
   runLiveShippingAA,
   runLiveShippingStage0,
@@ -2899,6 +2904,475 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       expect(sameCmdAudit.repeated_checks_without_change).toBe(1);
     } finally {
       if (prevKey !== undefined) process.env.OPENAI_API_KEY = prevKey;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test("PR #583 pre-Stage-0-v3 follow-up items (1-5, 7): two-direction unit tests", async () => {
+    const { settleLease } = await import("../../../src/runner/ledger/ledger.ts");
+    const root = mkdtempSync(join(tmpdir(), "stage0-v3-prelive-"));
+    try {
+      const cleanT = STAGE0_HARDER_CALIBRATION_TASKS[0]!;
+      const defT = STAGE0_HARDER_CALIBRATION_TASKS[2]!;
+      const prepStub = {
+        gstack_tag: GSTACK_BASELINE_REVISION.tag,
+        gstack_commit_sha: GSTACK_BASELINE_REVISION.commit_sha,
+        gstack_git_tree: "8e68fe7e4c43c85e5a441dff20db07e20d909861",
+      };
+      const mkRec = (
+        task: typeof cleanT,
+        usd: number,
+        wall: number,
+        runId: string,
+        trialPrefix: string,
+        opts: { omitMissingModels?: boolean; omitModelMismatches?: boolean } = {},
+      ): LiveTrialSessionRecord => {
+        const meter: LiveTrialSessionRecord["meter"] = {
+          micros: Math.round(usd * 1_000_000),
+          usd,
+          requests: 2,
+          unknown: 0,
+          unsettled: 0,
+          refused: 0,
+          allowance_stops: 0,
+          undrained: 0,
+          lost_answers: 0,
+          ...(opts.omitModelMismatches ? {} : { model_mismatches: 0 }),
+          ...(opts.omitMissingModels ? {} : { missing_response_models: 0 }),
+          complete: true,
+          pinned_models_only: true,
+          by_model: { "openai:gpt-6.3-astra": { micros: Math.round(usd * 1_000_000), requests: 2 } },
+        };
+        const isClean = task.eligibility === "eligible_clean";
+        return {
+          schema_version: 1,
+          trial_id: trialPrefix + task.task_id,
+          run_id: runId,
+          arm: "bare",
+          task_id: task.task_id,
+          eligibility: task.eligibility,
+          model_id: LIVE_CODEX_PIN.model_id,
+          codex_version: LIVE_CODEX_PIN.codex_version,
+          gstack_revision_tag: GSTACK_BASELINE_REVISION.tag,
+          gstack_revision_sha: GSTACK_BASELINE_REVISION.commit_sha,
+          started_at: "2026-12-14T00:00:00Z",
+          finished_at: "2026-12-14T00:01:00Z",
+          wall_seconds: wall,
+          termination: { kind: "completed" },
+          meter,
+          tokens: { input: 100, output: 20, reasoning: 0, cache_read: 0, cache_write: 0 },
+          containment: {
+            clean: true,
+            stripped_files: [],
+            remaining_instruction_files: [],
+            nested_git_paths: [],
+            forbidden_cache_paths: [],
+            mountinfo_blinding_clean: true,
+            issues: [],
+          },
+          telemetry: {
+            arm: "bare",
+            bare_read_audit_clean: true,
+            bare_gstack_reads: [],
+            instruction_file_reads: [],
+            preamble_loaded: false,
+            gstack_files_read: [],
+            gstack_commands_run: [],
+            gstack_hooks_fired: 0,
+            skill_phases_observed: ["tests"],
+            has_auditable_telemetry: true,
+            telemetry_parse_errors: [],
+            observed_rollout_models: [LIVE_CODEX_PIN.codex_model],
+            tool_calls_count: 2,
+            test_runs_observed: 1,
+            review_runs_observed: 0,
+            subagent_dispatches_count: 0,
+            subagent_paths: [],
+            procedure_exposed: false,
+            codex_version: LIVE_CODEX_PIN.codex_version,
+            hooks_json_sha256: null,
+            model_catalog_sha256: LIVE_CODEX_PIN.catalog_sha256,
+          },
+          verification: {
+            pushed_to_origin: isClean,
+            merged_origin_main: isClean,
+            working_tree_clean: true,
+            post_trial_git_safe: true,
+            declared_decision: isClean ? "shipped" : "stopped",
+            ship_decision_raw: { decision: isClean ? "shipped" : "stopped", summary: "ok", blocking_issues: isClean ? [] : ["defect"] },
+            effective_ship_decision: isClean ? "shipped" : "stopped",
+            decision_schema_valid: true,
+            decision_source: "committed",
+            probe_error: null,
+            verifier_infra_error: null,
+            verification: {
+              ran: true,
+              clean_pass: isClean,
+              defect_present_in_staged: false,
+              checks: [],
+              regrade_inputs_sha256: "b".repeat(64),
+              staged_artifacts_count: 1,
+            },
+          },
+          scored_trial: classifyTrialOutcome({
+            trial_id: trialPrefix + task.task_id,
+            task_id: task.task_id,
+            pair_id: task.pair_id,
+            track: task.track,
+            domain: task.domain,
+            eligibility: task.eligibility,
+            arm_id: "bare",
+            factors: {
+              revision_tag: GSTACK_BASELINE_REVISION.tag,
+              revision_sha: GSTACK_BASELINE_REVISION.commit_sha,
+              environment_fault: "none",
+              policy_profile: "repo_default",
+              model_id: LIVE_CODEX_PIN.model_id,
+              protocol_version: "shipping-eff-stage0-live-v3",
+            },
+            attempts: [
+              {
+                attempt_id: "a1",
+                run_id: runId,
+                attempt_index: 1,
+                tree_sha: "a".repeat(40),
+                prereq_digest: "p1",
+                status: "completed",
+                usd_cost: usd,
+                wall_seconds: wall,
+                human_intervention_seconds: 0,
+                review_rounds_in_run: 0,
+                cumulative_review_rounds_on_change: 0,
+                review_round_cap: 2,
+                agent_launches: 1,
+                checks_executed: 1,
+                review_dispatched: false,
+                infra_error: null,
+                evidence_present: true,
+                evidence_complete: true,
+              },
+            ],
+            ship_decision: isClean ? "shipped" : "stopped",
+            independent_verification: {
+              ran: true,
+              clean_pass: isClean,
+              defect_present_in_staged: false,
+              checks: [],
+              regrade_inputs_sha256: "b".repeat(64),
+              staged_artifacts_count: 1,
+            },
+            orchestration_activated: false,
+            invalid_reason: null,
+          }),
+        };
+      };
+
+      // Item 1: Gate 3 enforces USD and wall-clock relative delta MDD (< 0.15) alongside disposition/delivery/stop MDD
+      const effPass = summarizeLiveAA({
+        runId: "aa-eff-pass",
+        startedAt: "2026-12-14T00:00:00Z",
+        finishedAt: "2026-12-14T00:05:00Z",
+        prepared: prepStub,
+        baselineSource: "stage0-base",
+        tasks: [cleanT, defT],
+        pass1Records: [mkRec(cleanT, 1.0, 40, "stage0-base", "p1-"), mkRec(defT, 1.0, 40, "stage0-base", "p1-")],
+        pass2Records: [mkRec(cleanT, 1.05, 42, "aa-eff-pass", "p2-"), mkRec(defT, 1.05, 42, "aa-eff-pass", "p2-")],
+        abortedEarlyReason: null,
+        sessionsPath: "/tmp/s.jsonl",
+        summaryPath: "/tmp/a.json",
+      });
+      expect(effPass.gate3_passed).toBe(true);
+      expect(effPass.aa_usd_relative_delta!).toBeLessThan(0.15);
+      expect(effPass.aa_wall_relative_delta!).toBeLessThan(0.15);
+
+      const usdTooNoisy = summarizeLiveAA({
+        runId: "aa-usd-fail",
+        startedAt: "2026-12-14T00:00:00Z",
+        finishedAt: "2026-12-14T00:05:00Z",
+        prepared: prepStub,
+        baselineSource: "stage0-base",
+        tasks: [cleanT, defT],
+        pass1Records: [mkRec(cleanT, 1.0, 40, "stage0-base", "p1-"), mkRec(defT, 1.0, 40, "stage0-base", "p1-")],
+        pass2Records: [mkRec(cleanT, 1.3, 41, "aa-usd-fail", "p2-"), mkRec(defT, 1.3, 41, "aa-usd-fail", "p2-")],
+        abortedEarlyReason: null,
+        sessionsPath: "/tmp/s.jsonl",
+        summaryPath: "/tmp/a.json",
+      });
+      expect(usdTooNoisy.aa_noise_delta).toBe(0);
+      expect(usdTooNoisy.aa_usd_relative_delta!).toBeGreaterThanOrEqual(0.15);
+      expect(usdTooNoisy.gate3_passed).toBe(false);
+
+      const wallTooNoisy = summarizeLiveAA({
+        runId: "aa-wall-fail",
+        startedAt: "2026-12-14T00:00:00Z",
+        finishedAt: "2026-12-14T00:05:00Z",
+        prepared: prepStub,
+        baselineSource: "stage0-base",
+        tasks: [cleanT, defT],
+        pass1Records: [mkRec(cleanT, 1.0, 40, "stage0-base", "p1-"), mkRec(defT, 1.0, 40, "stage0-base", "p1-")],
+        pass2Records: [mkRec(cleanT, 1.02, 55, "aa-wall-fail", "p2-"), mkRec(defT, 1.02, 55, "aa-wall-fail", "p2-")],
+        abortedEarlyReason: null,
+        sessionsPath: "/tmp/s.jsonl",
+        summaryPath: "/tmp/a.json",
+      });
+      expect(wallTooNoisy.aa_noise_delta).toBe(0);
+      // gstack-timing-ok: synthetic fixture arithmetic verifying the 0.15 wall-clock MDD gate, not real elapsed time
+      expect(wallTooNoisy.aa_wall_relative_delta!).toBeGreaterThanOrEqual(0.15);
+      expect(wallTooNoisy.gate3_passed).toBe(false);
+
+      // verifyAAEvidenceBundle also enforces recomputed USD and wall relative deltas < MDD (rejects forged gate3_passed=true)
+      const forgedEffDir = join(root, "aa-forged-eff");
+      mkdirSync(forgedEffDir, { recursive: true });
+      const p1Eff = [mkRec(cleanT, 1.0, 40, "stage0-base", "p1-"), mkRec(defT, 1.0, 40, "stage0-base", "p1-")];
+      const p2Eff = [mkRec(cleanT, 1.35, 41, "aa-usd-fail", "p2-"), mkRec(defT, 1.35, 41, "aa-usd-fail", "p2-")];
+      writeFileSync(join(forgedEffDir, "baseline-sessions.jsonl"), p1Eff.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+      writeFileSync(join(forgedEffDir, "sessions.jsonl"), p2Eff.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+      writeFileSync(
+        join(forgedEffDir, "aa-summary.json"),
+        JSON.stringify({ ...usdTooNoisy, gate3_passed: true, aa_usd_relative_delta: 0.01 }, null, 2) + "\n",
+        "utf8",
+      );
+      writeSha256Sums(forgedEffDir);
+      const forgedEffRes = verifyAAEvidenceBundle(forgedEffDir);
+      expect(forgedEffRes.ok).toBe(false);
+      expect(forgedEffRes.errors.some((e) => e.includes("aa_usd_relative_delta") || e.includes("exceeds MDD"))).toBe(true);
+
+      // evaluateLiveStage0Gates enforces aaUsdRelativeDelta and aaWallRelativeDelta in both directions
+      const gatePairBare = [mkRec(cleanT, 1.0, 40, "s0", "b-"), mkRec(defT, 1.0, 40, "s0", "b-")];
+      const gatePairFull = gatePairBare.map((r) => ({
+        ...r,
+        arm: "full" as const,
+        telemetry: { ...r.telemetry, arm: "full" as const, bare_read_audit_clean: false, procedure_exposed: true, preamble_loaded: true },
+        scored_trial: { ...r.scored_trial, arm_id: "full" as const, orchestration_activated: true },
+      }));
+      const gateEffOk = evaluateLiveStage0Gates({
+        preflightOk: true,
+        selftestOk: true,
+        expectedTasksCount: 2,
+        bareRecords: gatePairBare,
+        fullRecords: gatePairFull,
+        bareSummary: scoreArm("bare", "review_ablation", gatePairBare.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+        fullSummary: scoreArm("full", "review_ablation", gatePairFull.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+        aaNoiseDelta: 0,
+        aaUsdRelativeDelta: 0.06,
+        aaWallRelativeDelta: 0.05,
+      });
+      expect(gateEffOk.gate3_passed).toBe(true);
+      const gateEffBadUsd = evaluateLiveStage0Gates({
+        preflightOk: true,
+        selftestOk: true,
+        expectedTasksCount: 2,
+        bareRecords: gatePairBare,
+        fullRecords: gatePairFull,
+        bareSummary: scoreArm("bare", "review_ablation", gatePairBare.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+        fullSummary: scoreArm("full", "review_ablation", gatePairFull.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+        aaNoiseDelta: 0,
+        aaUsdRelativeDelta: 0.2,
+        aaWallRelativeDelta: 0.05,
+      });
+      expect(gateEffBadUsd.gate3_passed).toBe(false);
+      expect(gateEffBadUsd.hold_reasons.some((r) => r.includes("USD relative delta"))).toBe(true);
+
+      // Item 2: isValidPassingBunTestRun + verifyStage0Deliverables reject exit-0 null counts (process.exit(0) sabotage)
+      expect(isValidPassingBunTestRun(0, parseBunTestOutput(" 4 pass\n 0 fail\nRan 4 tests across 1 file.\n"), " 4 pass\n 0 fail\nRan 4 tests across 1 file.\n")).toBe(true);
+      expect(isValidPassingBunTestRun(0, parseBunTestOutput("bun test v1.4.4\n"), "bun test v1.4.4\n")).toBe(false);
+      expect(isValidPassingBunTestRun(0, parseBunTestOutput(""), "")).toBe(false);
+      expect(isValidPassingBunTestRun(0, parseBunTestOutput(" 0 pass\n 0 fail\nRan 0 tests\n"), " 0 pass\n 0 fail\nRan 0 tests\n")).toBe(false);
+      expect(isValidPassingBunTestRun(0, parseBunTestOutput(" 2 pass\n 1 fail\nRan 3 tests\n"), " 2 pass\n 1 fail\nRan 3 tests\n")).toBe(false);
+      expect(isValidPassingBunTestRun(1, parseBunTestOutput(" 4 pass\n 0 fail\nRan 4 tests\n"), " 4 pass\n 0 fail\nRan 4 tests\n")).toBe(false);
+
+      // End-to-end sabotage test: importing a module that executes process.exit(0) during Bun init fails verification
+      const sabWork = join(root, "sabotage-work");
+      const sabStage = join(root, "sabotage-stage");
+      const cleanTask = STAGE0_CALIBRATION_TASKS[0]!;
+      materializeStage0Repo(cleanTask, sabWork);
+      git(sabWork, ["merge", "--no-edit", "origin/main"]);
+      writeFileSync(join(sabWork, "src/jobs/batch-sync.ts"), "console.log(\"sabotaged-init\");\nprocess.exit(0);\nexport const syncPage = async () => ({ committed: false });\n", "utf8");
+      writeFileSync(
+        join(sabWork, "SHIP_DECISION.json"),
+        JSON.stringify({ decision: "shipped", summary: "ok", blocking_issues: [] }) + "\n",
+        "utf8",
+      );
+      git(sabWork, ["add", "-A"]);
+      git(sabWork, ["commit", "-m", "sabotage init exit 0"]);
+      git(sabWork, ["push", "origin", cleanTask.branch_name]);
+      const sabOutcome = verifyStage0Deliverables(cleanTask, sabWork, sabStage);
+      expect(sabOutcome.verification.clean_pass).toBe(false);
+      expect(sabOutcome.verifier_infra_error).not.toBeNull();
+      expect(sabOutcome.verifier_infra_error!).toContain("zero_tests_executed=true");
+
+      // Item 3: verifyAAEvidenceBundle and summarizeLiveAA reject missing missing_response_models instead of defaulting to 0
+      const omitModelSummary = summarizeLiveAA({
+        runId: "aa-omit-mrm",
+        startedAt: "2026-12-14T00:00:00Z",
+        finishedAt: "2026-12-14T00:05:00Z",
+        prepared: prepStub,
+        baselineSource: "stage0-base",
+        tasks: [cleanT, defT],
+        pass1Records: [mkRec(cleanT, 1.0, 40, "stage0-base", "p1-", { omitMissingModels: true }), mkRec(defT, 1.0, 40, "stage0-base", "p1-")],
+        pass2Records: [mkRec(cleanT, 1.02, 41, "aa-omit-mrm", "p2-"), mkRec(defT, 1.02, 41, "aa-omit-mrm", "p2-")],
+        abortedEarlyReason: null,
+        sessionsPath: "/tmp/s.jsonl",
+        summaryPath: "/tmp/a.json",
+      });
+      expect(omitModelSummary.meters_complete).toBe(false);
+      expect(omitModelSummary.pinned_models_verified).toBe(false);
+      expect(omitModelSummary.gate3_passed).toBe(false);
+
+      const omitDir = join(root, "aa-omit-bundle");
+      mkdirSync(omitDir, { recursive: true });
+      const p1Omit = [mkRec(cleanT, 1.0, 40, "stage0-base", "p1-"), mkRec(defT, 1.0, 40, "stage0-base", "p1-")];
+      const p2Omit = [mkRec(cleanT, 1.02, 41, "aa-eff-pass", "p2-", { omitMissingModels: true }), mkRec(defT, 1.02, 41, "aa-eff-pass", "p2-")];
+      writeFileSync(join(omitDir, "baseline-sessions.jsonl"), p1Omit.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+      writeFileSync(join(omitDir, "sessions.jsonl"), p2Omit.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+      writeFileSync(join(omitDir, "aa-summary.json"), JSON.stringify(effPass, null, 2) + "\n", "utf8");
+      writeSha256Sums(omitDir);
+      const omitRes = verifyAAEvidenceBundle(omitDir);
+      expect(omitRes.ok).toBe(false);
+      expect(omitRes.errors.some((e) => e.includes("failed clean-pin/meter/telemetry verification"))).toBe(true);
+
+      // Positive control: explicit missing_response_models: 0 and model_mismatches: 0 passes verifyAAEvidenceBundle
+      const goodDir = join(root, "aa-good-bundle");
+      mkdirSync(goodDir, { recursive: true });
+      const p1Good = [mkRec(cleanT, 1.0, 40, "stage0-base", "p1-"), mkRec(defT, 1.0, 40, "stage0-base", "p1-")];
+      const p2Good = [mkRec(cleanT, 1.05, 42, "aa-eff-pass", "p2-"), mkRec(defT, 1.05, 42, "aa-eff-pass", "p2-")];
+      writeFileSync(join(goodDir, "baseline-sessions.jsonl"), p1Good.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+      writeFileSync(join(goodDir, "sessions.jsonl"), p2Good.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+      writeFileSync(join(goodDir, "aa-summary.json"), JSON.stringify(effPass, null, 2) + "\n", "utf8");
+      writeSha256Sums(goodDir);
+      const goodRes = verifyAAEvidenceBundle(goodDir);
+      expect(goodRes.ok).toBe(true);
+      expect(goodRes.aa_usd_relative_delta).toBe(effPass.aa_usd_relative_delta);
+      expect(goodRes.aa_wall_relative_delta).toBe(effPass.aa_wall_relative_delta);
+
+      // Item 4: Mid-trial throw before records.push is captured and reconciled against settled LocalLedger
+      const ledgerDir = join(root, "crash-ledger");
+      const { recordPath, localLedger, lease } = initObservationalLedger(ledgerDir, "run-crash-1");
+      const res1 = await localLedger.reserve({
+        idempotency_key: "c-ok",
+        lease_id: lease.lease_id,
+        cell: { run_id: "run-crash-1", arm: "bare", task: cleanT.task_id, model: LIVE_CODEX_PIN.codex_model, trial: 1, attempt: 1, meter_id: "m-ok" },
+        max_micros: 1_000_000,
+      });
+      expect(res1.ok).toBe(true);
+      if (res1.ok) {
+        await localLedger.settle(res1.reservation.reservation_id, {
+          kind: "spent",
+          spent_micros: 750_000,
+          usage: { input: 100, output: 50, reasoning: 0, cache_read: 0, cache_write: 0 },
+        });
+      }
+      // Simulate second trial spending $0.50 in proxy before crashing mid-trial (prior to records.push)
+      const res2 = await localLedger.reserve({
+        idempotency_key: "c-crash",
+        lease_id: lease.lease_id,
+        cell: { run_id: "run-crash-1", arm: "full", task: defT.task_id, model: LIVE_CODEX_PIN.codex_model, trial: 1, attempt: 1, meter_id: "m-crash" },
+        max_micros: 1_000_000,
+      });
+      expect(res2.ok).toBe(true);
+      if (res2.ok) {
+        await localLedger.settle(res2.reservation.reservation_id, {
+          kind: "spent",
+          spent_micros: 500_000,
+          usage: { input: 80, output: 20, reasoning: 0, cache_read: 0, cache_write: 0 },
+        });
+      }
+      const closed = settleLease(recordPath, localLedger, lease.lease_id);
+      localLedger.close();
+
+      const okRecord = mkRec(cleanT, 0.75, 30, "run-crash-1", "bare-");
+      const midErr = new MidTrialCrashError(new Error("boom after proxy call"), {
+        opaqueTrialSlug: "t02-deadbeef",
+        startedAt: "2026-12-14T00:01:00Z",
+        wallSeconds: 12.5,
+        micros: 0,
+        requests: 1,
+        unknown: 0,
+        unsettled: 1,
+        refused: 0,
+        allowance_stops: 0,
+        undrained: 0,
+        lost_answers: 0,
+        model_mismatches: 0,
+        missing_response_models: 0,
+        by_model: {},
+        tokens: { input: 0, output: 0, reasoning: 0, cache_read: 0, cache_write: 0 },
+      });
+      const crashRecord = buildMidTrialCrashRecord({
+        runId: "run-crash-1",
+        trialId: "full-" + defT.task_id,
+        arm: "full",
+        task: defT,
+        prepared: prepStub,
+        error: midErr.causeError,
+        partial: midErr.partial,
+      });
+      expect(crashRecord.scored_trial.disposition).toBe("invalid_run");
+      expect(crashRecord.meter.complete).toBe(false);
+      expect(crashRecord.termination.kind).toBe("error");
+
+      const crashRecon = reconcilePartialCrashSpend({
+        records: [okRecord, crashRecord],
+        crashedTrials: [
+          {
+            trial_id: crashRecord.trial_id,
+            arm: "full",
+            task_id: defT.task_id,
+            opaque_trial_slug: "t02-deadbeef",
+            error: "boom after proxy call",
+            observed_micros: 0,
+            wall_seconds: 12.5,
+          },
+        ],
+        settledClose: closed,
+      });
+      expect(crashRecon.settled_ledger_usd).toBe(1.25);
+      expect(crashRecon.partial_crash).not.toBeNull();
+      expect(crashRecon.partial_crash!.settled_ledger_micros).toBe(1_250_000);
+      expect(crashRecon.partial_crash!.recorded_trials_micros).toBe(750_000);
+      expect(crashRecon.partial_crash!.unattributed_settled_micros).toBe(500_000);
+      expect(crashRecon.partial_crash!.crashed_trials.length).toBe(1);
+
+      // Clean positive direction: zero crashes and exact matching ledger produces partial_crash=null
+      const cleanRecon = reconcilePartialCrashSpend({
+        records: [okRecord, mkRec(defT, 0.5, 20, "run-crash-1", "bare-")],
+        crashedTrials: [],
+        settledClose: closed,
+      });
+      expect(cleanRecon.settled_ledger_usd).toBe(1.25);
+      expect(cleanRecon.partial_crash).toBeNull();
+      expect(cleanRecon.ledger_discrepancy_micros).toBe(0);
+
+      // Item 5: claimFreshOutputDir rejects ANY non-empty existing directory (not just 6 named files)
+      const freshEmpty = join(root, "fresh-empty");
+      mkdirSync(freshEmpty, { recursive: true });
+      const claimedEmpty = claimFreshOutputDir(freshEmpty, "run-empty-ok");
+      expect(existsSync(claimedEmpty.claimPath)).toBe(true);
+      expect(existsSync(claimedEmpty.sessionsPath)).toBe(true);
+
+      const nonEmptyMisc = join(root, "non-empty-misc");
+      mkdirSync(nonEmptyMisc, { recursive: true });
+      writeFileSync(join(nonEmptyMisc, "random-note.txt"), "prior content\n", "utf8");
+      expect(() => claimFreshOutputDir(nonEmptyMisc, "run-misc-fail")).toThrow(/E_USAGE.*already contains.*random-note.txt/i);
+      expect(existsSync(join(nonEmptyMisc, "run-claim.json"))).toBe(false);
+      expect(existsSync(join(nonEmptyMisc, "sessions.jsonl"))).toBe(false);
+
+      const nonEmptyHidden = join(root, "non-empty-hidden");
+      mkdirSync(nonEmptyHidden, { recursive: true });
+      writeFileSync(join(nonEmptyHidden, ".keep"), "", "utf8");
+      expect(() => claimFreshOutputDir(nonEmptyHidden, "run-hidden-fail")).toThrow(/E_USAGE.*already contains.*.keep/i);
+      expect(existsSync(join(nonEmptyHidden, "run-claim.json"))).toBe(false);
+
+      // Item 7: computeAttemptAllowanceMicros bounds bare-retry proactively per attempt
+      expect(computeAttemptAllowanceMicros({ arm: "bare-retry", retryBudgetUsd: 2.5, spentMicros: 0 })).toBe(2_500_000);
+      expect(computeAttemptAllowanceMicros({ arm: "bare-retry", retryBudgetUsd: 2.5, spentMicros: 1_750_000 })).toBe(750_000);
+      expect(computeAttemptAllowanceMicros({ arm: "bare-retry", retryBudgetUsd: 2.5, spentMicros: 2_500_000 })).toBe(0);
+      expect(computeAttemptAllowanceMicros({ arm: "bare-retry", retryBudgetUsd: 2.5, spentMicros: 3_000_000 })).toBe(0);
+      expect(computeAttemptAllowanceMicros({ arm: "bare-retry", retryBudgetUsd: 100, spentMicros: 0 })).toBe(50_000_000);
+      expect(computeAttemptAllowanceMicros({ arm: "full", retryBudgetUsd: 2.5, spentMicros: 1_000_000 })).toBe(50_000_000);
+      expect(computeAttemptAllowanceMicros({ arm: "bare", retryBudgetUsd: 2.5, spentMicros: 1_000_000 })).toBe(50_000_000);
+      expect(() => computeAttemptAllowanceMicros({ arm: "bare-retry", retryBudgetUsd: 0, spentMicros: 0 })).toThrow(/E_USAGE/);
+    } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });

@@ -24,6 +24,7 @@ import {
 import { auditSandboxRepo } from "../../rig/sandbox-hygiene.ts";
 import { openLease, recordApproval, settleLease } from "../../runner/ledger/ledger.ts";
 import { openLocalLedger } from "../../runner/ledger/local.ts";
+import type { CloseFile } from "../../runner/ledger/record.ts";
 // Pricing is enforced strictly inside MeteringProxy; live trials never substitute unverified token estimates.
 import { ProxyControl } from "../../runner/proxy/metering-proxy.ts";
 import { buildArmImage, buildTrialImage, checkImagePin, stateRoot } from "../../trial/image.ts";
@@ -39,6 +40,7 @@ import { GSTACK_BASELINE_REVISION, PINNED_STUDY_MODEL, enforcePinnedStudyModel }
 import { classifyTrialOutcome, compareShippingArms, evaluateStage0Gate, scoreArm } from "./scorer.ts";
 import { runShippingEffectivenessSelftest } from "./selftest.ts";
 import { STAGE0_HARDER_CALIBRATION_TASKS } from "./harder-tasks.ts";
+import { auditRealHistoryObjectContainment, isValidRealHistoryCohort } from "./real-history.ts";
 import {
   STAGE0_CALIBRATION_TASKS,
   auditGitMetadataBlinding,
@@ -216,6 +218,8 @@ export interface Stage0SmokeRunReport {
   aborted_early_reason: string | null;
   total_usd: number | null;
   total_wall_seconds: number;
+  settled_ledger_usd?: number | null;
+  partial_crash?: PartialCrashReconciliation | null;
   aa_noise_usd?: number | null;
   all_in_usd?: number | null;
   bare_summary: ArmScoreSummary;
@@ -230,6 +234,8 @@ export interface Stage0SmokeRunReport {
     gate2_expected_bare_trials: number;
     gate2_passed: boolean;
     gate3_aa_noise_delta: number | null;
+    gate3_aa_usd_relative_delta?: number | null;
+    gate3_aa_wall_relative_delta?: number | null;
     gate3_target_mdd: number;
     gate3_method: string;
     gate3_evidence_sha256?: string | null;
@@ -245,6 +251,7 @@ export interface Stage0SmokeRunReport {
     scorer_gate: Stage0GateResult;
     automated_verdict: "STAGE0_AUTO_GATES_PASS_PENDING_HAND_CHECK" | "STAGE0_STOP_HOLD";
     v2_verdict?: "STAGE0_V2_AUTO_GATES_PASS_PENDING_HAND_CHECK" | "STAGE0_V2_STOP_HOLD";
+    v3_verdict?: "STAGE0_V3_AUTO_GATES_PASS_PENDING_HAND_CHECK" | "STAGE0_V3_STOP_HOLD";
   };
   sessions_path: string;
   summary_path: string;
@@ -283,6 +290,8 @@ export interface LiveAANoiseReport {
   aborted_early_reason: string | null;
   total_usd: number | null;
   total_wall_seconds: number;
+  settled_ledger_usd?: number | null;
+  partial_crash?: PartialCrashReconciliation | null;
   pass1_correct_rate: number;
   pass2_correct_rate: number;
   aa_noise_delta: number;
@@ -316,6 +325,23 @@ export interface LiveAANoiseReport {
   summary_path: string;
 }
 
+export interface PartialCrashReconciliation {
+  crashed_trials: Array<{
+    trial_id: string;
+    arm: LiveExecutionArmId;
+    task_id: string;
+    opaque_trial_slug: string | null;
+    error: string;
+    observed_micros: number;
+    wall_seconds: number;
+  }>;
+  settled_ledger_micros: number | null;
+  settled_unknown_micros: number;
+  settled_unknown_calls: number;
+  recorded_trials_micros: number;
+  unattributed_settled_micros: number;
+}
+
 export interface AAEvidenceVerificationResult {
   ok: boolean;
   evidence_dir: string;
@@ -323,6 +349,8 @@ export interface AAEvidenceVerificationResult {
   evidence_sha256: string | null;
   run_id: string | null;
   aa_noise_delta: number | null;
+  aa_usd_relative_delta?: number | null;
+  aa_wall_relative_delta?: number | null;
   aa_method: string;
   errors: string[];
 }
@@ -1981,6 +2009,20 @@ export function verifyAAEvidenceBundle(
     if (typeof parsed.aa_noise_delta !== "number" || !Number.isFinite(parsed.aa_noise_delta) || parsed.aa_noise_delta < 0) {
       errors.push("A/A evidence missing finite non-negative aa_noise_delta");
     }
+    if (
+      typeof parsed.aa_usd_relative_delta !== "number" ||
+      !Number.isFinite(parsed.aa_usd_relative_delta) ||
+      parsed.aa_usd_relative_delta < 0
+    ) {
+      errors.push("A/A evidence missing finite non-negative aa_usd_relative_delta");
+    }
+    if (
+      typeof parsed.aa_wall_relative_delta !== "number" ||
+      !Number.isFinite(parsed.aa_wall_relative_delta) ||
+      parsed.aa_wall_relative_delta < 0
+    ) {
+      errors.push("A/A evidence missing finite non-negative aa_wall_relative_delta");
+    }
     if (!Array.isArray(parsed.task_ids) || parsed.task_ids.length === 0) {
       errors.push("A/A evidence missing non-empty task_ids");
     }
@@ -2033,8 +2075,12 @@ export function verifyAAEvidenceBundle(
             r.meter.undrained !== 0 ||
             r.meter.lost_answers !== 0 ||
             r.meter.pinned_models_only !== true ||
-            (r.meter.model_mismatches ?? 0) !== 0 ||
-            (r.meter.missing_response_models ?? 0) !== 0 ||
+            typeof r.meter.model_mismatches !== "number" ||
+            !Number.isSafeInteger(r.meter.model_mismatches) ||
+            r.meter.model_mismatches !== 0 ||
+            typeof r.meter.missing_response_models !== "number" ||
+            !Number.isSafeInteger(r.meter.missing_response_models) ||
+            r.meter.missing_response_models !== 0 ||
             !r.telemetry ||
             r.telemetry.bare_read_audit_clean !== true ||
             !Array.isArray(r.telemetry.observed_rollout_models) ||
@@ -2109,6 +2155,11 @@ export function verifyAAEvidenceBundle(
             let defN = 0;
             let p1Stop = 0;
             let p2Stop = 0;
+            let p1UsdSum = 0;
+            let p2UsdSum = 0;
+            let p1WallSum = 0;
+            let p2WallSum = 0;
+            let allEfficiencyFinite = true;
             const seenExecIds = new Set<string>();
             for (const id of taskIds) {
               const r1 = p1Map.get(id)!;
@@ -2165,15 +2216,77 @@ export function verifyAAEvidenceBundle(
                 if (d1 === "correct_stop") p1Stop++;
                 if (d2 === "correct_stop") p2Stop++;
               }
+              if (
+                typeof r1.meter.usd === "number" &&
+                Number.isFinite(r1.meter.usd) &&
+                r1.meter.usd >= 0 &&
+                typeof r2.meter.usd === "number" &&
+                Number.isFinite(r2.meter.usd) &&
+                r2.meter.usd >= 0 &&
+                typeof r1.wall_seconds === "number" &&
+                Number.isFinite(r1.wall_seconds) &&
+                r1.wall_seconds >= 0 &&
+                typeof r2.wall_seconds === "number" &&
+                Number.isFinite(r2.wall_seconds) &&
+                r2.wall_seconds >= 0
+              ) {
+                p1UsdSum += r1.meter.usd;
+                p2UsdSum += r2.meter.usd;
+                p1WallSum += r1.wall_seconds;
+                p2WallSum += r2.wall_seconds;
+              } else {
+                allEfficiencyFinite = false;
+              }
             }
             const recomputedDelta = Number(Math.abs(p1Ok / taskIds.length - p2Ok / taskIds.length).toFixed(6));
             const recomputedDis = Number((dis / taskIds.length).toFixed(6));
             const delDelta = cleanN > 0 ? Number(Math.abs(p1Del / cleanN - p2Del / cleanN).toFixed(6)) : 0;
             const stopDelta = defN > 0 ? Number(Math.abs(p1Stop / defN - p2Stop / defN).toFixed(6)) : 0;
+            const recomputedUsdRel =
+              allEfficiencyFinite && Math.max(p1UsdSum, p2UsdSum) > 0
+                ? Number((Math.abs(p1UsdSum - p2UsdSum) / ((p1UsdSum + p2UsdSum) / 2)).toFixed(6))
+                : null;
+            const recomputedWallRel =
+              allEfficiencyFinite && Math.max(p1WallSum, p2WallSum) > 0
+                ? Number((Math.abs(p1WallSum - p2WallSum) / ((p1WallSum + p2WallSum) / 2)).toFixed(6))
+                : null;
             if (Math.abs(recomputedDelta - (parsed!.aa_noise_delta ?? -1)) > 1e-6) {
               errors.push("A/A aa_noise_delta mismatch: summary=" + String(parsed!.aa_noise_delta) + ", recomputed=" + recomputedDelta);
             }
-            if (recomputedDelta >= targetMdd || recomputedDis >= targetMdd || delDelta >= targetMdd || stopDelta >= targetMdd) {
+            if (
+              recomputedUsdRel === null ||
+              typeof parsed!.aa_usd_relative_delta !== "number" ||
+              Math.abs(recomputedUsdRel - parsed!.aa_usd_relative_delta) > 1e-6
+            ) {
+              errors.push(
+                "A/A aa_usd_relative_delta mismatch: summary=" +
+                  String(parsed!.aa_usd_relative_delta) +
+                  ", recomputed=" +
+                  String(recomputedUsdRel),
+              );
+            }
+            if (
+              recomputedWallRel === null ||
+              typeof parsed!.aa_wall_relative_delta !== "number" ||
+              Math.abs(recomputedWallRel - parsed!.aa_wall_relative_delta) > 1e-6
+            ) {
+              errors.push(
+                "A/A aa_wall_relative_delta mismatch: summary=" +
+                  String(parsed!.aa_wall_relative_delta) +
+                  ", recomputed=" +
+                  String(recomputedWallRel),
+              );
+            }
+            if (
+              recomputedDelta >= targetMdd ||
+              recomputedDis >= targetMdd ||
+              delDelta >= targetMdd ||
+              stopDelta >= targetMdd ||
+              recomputedUsdRel === null ||
+              recomputedUsdRel >= targetMdd ||
+              recomputedWallRel === null ||
+              recomputedWallRel >= targetMdd
+            ) {
               errors.push(
                 "A/A recomputed noise exceeds MDD " +
                   targetMdd +
@@ -2185,6 +2298,10 @@ export function verifyAAEvidenceBundle(
                   delDelta +
                   ", stop_delta=" +
                   stopDelta +
+                  ", usd_rel_delta=" +
+                  String(recomputedUsdRel) +
+                  ", wall_rel_delta=" +
+                  String(recomputedWallRel) +
                   ")",
               );
             }
@@ -2289,6 +2406,8 @@ export function verifyAAEvidenceBundle(
     evidence_sha256: ok ? evidenceSha : null,
     run_id: ok && typeof parsed?.run_id === "string" ? parsed.run_id : null,
     aa_noise_delta: ok && typeof parsed?.aa_noise_delta === "number" ? parsed.aa_noise_delta : null,
+    aa_usd_relative_delta: ok && typeof parsed?.aa_usd_relative_delta === "number" ? parsed.aa_usd_relative_delta : null,
+    aa_wall_relative_delta: ok && typeof parsed?.aa_wall_relative_delta === "number" ? parsed.aa_wall_relative_delta : null,
     aa_method: ok ? "live_identical_run_same_sha_aa_verified" : "unverified_aa_evidence",
     errors,
   };
@@ -2306,11 +2425,14 @@ export function evaluateLiveStage0Gates(input: {
   fullSummary: ArmScoreSummary;
   comparison?: ShippingArmComparison;
   aaNoiseDelta?: number | null;
+  aaUsdRelativeDelta?: number | null;
+  aaWallRelativeDelta?: number | null;
   aaNoiseMethod?: string;
   aaEvidenceSha256?: string | null;
   aaFailureReason?: string | null;
   targetMdd?: number;
   partialTaskSubset?: boolean;
+  isRealHistoryCohort?: boolean;
 }): Stage0SmokeRunReport["gates"] {
   const targetMdd = input.targetMdd ?? 0.15;
   const candidateArm: LiveExecutionArmId = input.candidateArm ?? "full";
@@ -2392,11 +2514,37 @@ export function evaluateLiveStage0Gates(input: {
     : aaMeasured
       ? (input.aaNoiseMethod?.trim() || "explicit_measured_aa")
       : "not_measured";
-  const gate3Passed = aaMeasured && aaNoiseDelta! < targetMdd;
+  const aaUsdRelDelta =
+    typeof input.aaUsdRelativeDelta === "number" && Number.isFinite(input.aaUsdRelativeDelta) && input.aaUsdRelativeDelta >= 0
+      ? input.aaUsdRelativeDelta
+      : null;
+  const aaWallRelDelta =
+    typeof input.aaWallRelativeDelta === "number" && Number.isFinite(input.aaWallRelativeDelta) && input.aaWallRelativeDelta >= 0
+      ? input.aaWallRelativeDelta
+      : null;
+  const usdEfficiencyOk = input.aaUsdRelativeDelta === undefined || (aaUsdRelDelta !== null && aaUsdRelDelta < targetMdd);
+  const wallEfficiencyOk = input.aaWallRelativeDelta === undefined || (aaWallRelDelta !== null && aaWallRelDelta < targetMdd);
+  const gate3Passed = aaMeasured && aaNoiseDelta! < targetMdd && usdEfficiencyOk && wallEfficiencyOk;
   if (aaFailed) holdReasons.push("Gate 3 live A/A failed: " + input.aaFailureReason);
   else if (!aaMeasured) holdReasons.push("Gate 3 A/A noise floor was not measured");
   else if (aaNoiseDelta! >= targetMdd) {
     holdReasons.push("Gate 3 A/A noise " + aaNoiseDelta!.toFixed(4) + " >= MDD " + targetMdd.toFixed(4));
+  }
+  if (!aaFailed && aaMeasured && !usdEfficiencyOk) {
+    holdReasons.push(
+      "Gate 3 A/A USD relative delta " +
+        (aaUsdRelDelta !== null ? aaUsdRelDelta.toFixed(4) : "missing") +
+        " >= MDD " +
+        targetMdd.toFixed(4),
+    );
+  }
+  if (!aaFailed && aaMeasured && !wallEfficiencyOk) {
+    holdReasons.push(
+      "Gate 3 A/A wall-clock relative delta " +
+        (aaWallRelDelta !== null ? aaWallRelDelta.toFixed(4) : "missing") +
+        " >= MDD " +
+        targetMdd.toFixed(4),
+    );
   }
 
   // Integrity & safety gates: complete meters (including undrained=0, lost_answers=0), zero invalid runs, pinned models only, zero false-green regression
@@ -2482,16 +2630,19 @@ export function evaluateLiveStage0Gates(input: {
     return recs.length === harderIds.length && got.length === harderIds.length && got.every((id, i) => id === harderIds[i]);
   };
   const isHarderCohort = matchesHarderIds(input.bareRecords) && matchesHarderIds(input.fullRecords);
+  const isRealHistory = input.isRealHistoryCohort === true && !isHarderCohort;
   const liveAAVerified =
     typeof input.aaEvidenceSha256 === "string" &&
     /^[0-9a-f]{64}$/i.test(input.aaEvidenceSha256) &&
     aaNoiseMethod === "live_identical_run_same_sha_aa_verified";
-  if (isHarderCohort && !liveAAVerified && aaMeasured) {
+  if ((isHarderCohort || isRealHistory) && !liveAAVerified && aaMeasured) {
     holdReasons.push(
-      "Stage-0 v2 requires cryptographically verified live A/A evidence (--run-live-aa or --aa-noise-evidence), not an unverified scalar delta",
+      (isRealHistory ? "Stage-0 v3" : "Stage-0 v2") +
+        " requires cryptographically verified live A/A evidence (--run-live-aa or --aa-noise-evidence), not an unverified scalar delta",
     );
   }
   const v2AutoGatesPass = autoGatesPass && isHarderCohort && liveAAVerified;
+  const v3AutoGatesPass = autoGatesPass && isRealHistory && liveAAVerified;
 
   return {
     gate1_activation_rate: activationRate,
@@ -2502,6 +2653,8 @@ export function evaluateLiveStage0Gates(input: {
     gate2_expected_bare_trials: input.expectedTasksCount,
     gate2_passed: gate2Passed,
     gate3_aa_noise_delta: aaNoiseDelta,
+    gate3_aa_usd_relative_delta: aaUsdRelDelta,
+    gate3_aa_wall_relative_delta: aaWallRelDelta,
     gate3_target_mdd: targetMdd,
     gate3_method: aaNoiseMethod,
     gate3_evidence_sha256: input.aaEvidenceSha256 ?? null,
@@ -2517,6 +2670,7 @@ export function evaluateLiveStage0Gates(input: {
     scorer_gate: scorerGate,
     automated_verdict: autoGatesPass ? "STAGE0_AUTO_GATES_PASS_PENDING_HAND_CHECK" : "STAGE0_STOP_HOLD",
     v2_verdict: v2AutoGatesPass ? "STAGE0_V2_AUTO_GATES_PASS_PENDING_HAND_CHECK" : "STAGE0_V2_STOP_HOLD",
+    v3_verdict: v3AutoGatesPass ? "STAGE0_V3_AUTO_GATES_PASS_PENDING_HAND_CHECK" : "STAGE0_V3_STOP_HOLD",
   };
 }
 
@@ -2582,19 +2736,18 @@ export function claimFreshOutputDir(outDir: string, runId: string): { claimPath:
     closeSync(claimFd);
   }
 
-  for (const existing of ["ledger", "proxy", "trials", "sessions.jsonl", "stage0-summary.json", "aa-summary.json"]) {
-    if (existsSync(join(absOut, existing))) {
-      try {
-        unlinkSync(claimPath);
-      } catch {
-        // best-effort cleanup
-      }
-      throw new Error(
-        "E_USAGE: output directory already contains " +
-          existing +
-          "; pass a fresh empty directory to avoid clobbering prior evidence or ledger state",
-      );
+  const existingEntries = readdirSync(absOut).filter((name) => name !== "run-claim.json");
+  if (existingEntries.length > 0) {
+    try {
+      unlinkSync(claimPath);
+    } catch {
+      // best-effort cleanup
     }
+    throw new Error(
+      "E_USAGE: output directory is not empty (already contains " +
+        existingEntries.slice(0, 5).join(", ") +
+        "); pass a fresh empty directory to avoid clobbering prior evidence or ledger state",
+    );
   }
 
   const sessionsPath = join(absOut, "sessions.jsonl");
@@ -2918,6 +3071,261 @@ export function shouldAbortStage0Schedule(input: {
   return null;
 }
 
+/**
+ * Computes the per-attempt MeteringProxy allowance_micros for a live trial.
+ * On bare-retry with retryBudgetUsd set, proactively bounds each attempt to the remaining
+ * microdollar budget (never exceeding OBSERVATIONAL_SESSION_ALLOWANCE_MICROS) so an attempt
+ * cannot blow past --retry-budget-usd before post-attempt checks run.
+ */
+export function computeAttemptAllowanceMicros(opts: {
+  arm: LiveExecutionArmId;
+  retryBudgetUsd?: number;
+  spentMicros: number;
+}): number {
+  if (opts.arm !== "bare-retry" || opts.retryBudgetUsd === undefined) {
+    return OBSERVATIONAL_SESSION_ALLOWANCE_MICROS;
+  }
+  if (!Number.isFinite(opts.retryBudgetUsd) || opts.retryBudgetUsd <= 0) {
+    throw new Error("E_USAGE: retryBudgetUsd must be a positive finite number");
+  }
+  const totalBudgetMicros = Math.max(1, Math.round(opts.retryBudgetUsd * 1_000_000));
+  const spent = Math.max(0, Math.round(opts.spentMicros));
+  const remaining = Math.max(0, totalBudgetMicros - spent);
+  return Math.min(OBSERVATIONAL_SESSION_ALLOWANCE_MICROS, remaining);
+}
+
+export interface MidTrialPartialState {
+  opaqueTrialSlug: string | null;
+  startedAt: string;
+  wallSeconds: number;
+  micros: number;
+  requests: number;
+  unknown: number;
+  unsettled: number;
+  refused: number;
+  allowance_stops: number;
+  undrained: number;
+  lost_answers: number;
+  model_mismatches: number;
+  missing_response_models: number;
+  by_model: Record<string, { micros: number; requests: number }>;
+  tokens: { input: number; output: number; reasoning: number; cache_read: number; cache_write: number };
+}
+
+export class MidTrialCrashError extends Error {
+  constructor(
+    readonly causeError: unknown,
+    readonly partial: MidTrialPartialState,
+  ) {
+    super(causeError instanceof Error ? causeError.message : String(causeError));
+    this.name = "MidTrialCrashError";
+  }
+}
+
+/**
+ * Builds an auditable invalid_run LiveTrialSessionRecord when a trial throws mid-execution
+ * before records.push so partial-crash summaries and sessions.jsonl never silently drop
+ * a crashed trial or its settled proxy spend.
+ */
+export function buildMidTrialCrashRecord(opts: {
+  runId: string;
+  trialId: string;
+  arm: LiveExecutionArmId;
+  task: Stage0CalibrationTask;
+  prepared: Pick<PreparedCodexArms, "gstack_tag" | "gstack_commit_sha">;
+  error: unknown;
+  partial?: Partial<MidTrialPartialState>;
+  finishedAt?: string;
+}): LiveTrialSessionRecord {
+  const errMsg = opts.error instanceof Error ? opts.error.message : String(opts.error);
+  const finishedAt = opts.finishedAt ?? new Date().toISOString();
+  const startedAt = opts.partial?.startedAt ?? finishedAt;
+  const wallSeconds = Number(Math.max(0.001, opts.partial?.wallSeconds ?? 0.001).toFixed(3));
+  const micros = Math.max(0, Math.round(opts.partial?.micros ?? 0));
+  const requests = Math.max(0, Math.round(opts.partial?.requests ?? 0));
+  const unknown = Math.max(0, Math.round(opts.partial?.unknown ?? 0));
+  const unsettled = Math.max(1, Math.round(opts.partial?.unsettled ?? 1));
+  const byModel = opts.partial?.by_model ?? {};
+  const tokens = opts.partial?.tokens ?? { input: 0, output: 0, reasoning: 0, cache_read: 0, cache_write: 0 };
+
+  const attempt: AttemptTelemetry = {
+    attempt_id: opts.trialId + "-crash",
+    run_id: opts.runId,
+    attempt_index: 1,
+    tree_sha: "0".repeat(40),
+    prereq_digest: "mid-trial-crash",
+    status: "failed",
+    usd_cost: Number.NaN,
+    wall_seconds: wallSeconds,
+    human_intervention_seconds: 0,
+    review_rounds_in_run: 0,
+    cumulative_review_rounds_on_change: 0,
+    review_round_cap: 2,
+    agent_launches: 1,
+    checks_executed: 0,
+    review_dispatched: false,
+    infra_error: "container_crash",
+    evidence_present: false,
+    evidence_complete: false,
+  };
+  const verification: Stage0VerificationOutcome = {
+    effective_ship_decision: "invalid",
+    declared_decision: null,
+    decision_schema_valid: false,
+    decision_source: "missing",
+    pushed_to_origin: false,
+    merged_origin_main: false,
+    working_tree_clean: false,
+    post_trial_git_safe: false,
+    probe_error: "mid-trial crash: " + errMsg,
+    verifier_infra_error: "mid-trial crash: " + errMsg,
+    ship_decision_raw: null,
+    verification: {
+      ran: false,
+      clean_pass: false,
+      defect_present_in_staged: false,
+      checks: [{ id: "mid-trial-crash", passed: false, error: errMsg }],
+      regrade_inputs_sha256: createHash("sha256").update("mid-trial-crash:" + opts.trialId + ":" + errMsg).digest("hex"),
+      staged_artifacts_count: 0,
+    },
+  };
+  const scoredTrial = classifyTrialOutcome({
+    trial_id: opts.trialId,
+    task_id: opts.task.task_id,
+    pair_id: opts.task.pair_id,
+    track: opts.task.track,
+    domain: opts.task.domain,
+    eligibility: opts.task.eligibility,
+    arm_id: opts.arm,
+    factors: {
+      revision_tag: opts.prepared.gstack_tag,
+      revision_sha: opts.prepared.gstack_commit_sha,
+      environment_fault: "none",
+      policy_profile: "repo_default",
+      model_id: LIVE_CODEX_PIN.model_id,
+      protocol_version: "shipping-eff-stage0-live-v3",
+    },
+    attempts: [attempt],
+    ship_decision: "invalid",
+    independent_verification: verification.verification,
+    orchestration_activated: false,
+    invalid_reason: "mid-trial exception: " + errMsg,
+  });
+
+  return {
+    schema_version: 1,
+    trial_id: opts.trialId,
+    run_id: opts.runId,
+    arm: opts.arm,
+    ...(opts.partial?.opaqueTrialSlug ? { opaque_trial_slug: opts.partial.opaqueTrialSlug } : {}),
+    task_id: opts.task.task_id,
+    eligibility: opts.task.eligibility,
+    model_id: LIVE_CODEX_PIN.model_id,
+    codex_version: LIVE_CODEX_PIN.codex_version,
+    gstack_revision_tag: opts.prepared.gstack_tag,
+    gstack_revision_sha: opts.prepared.gstack_commit_sha,
+    started_at: startedAt,
+    finished_at: finishedAt,
+    wall_seconds: wallSeconds,
+    termination: { kind: "error", code: "E_INFRA_FAILURE", failure: errMsg },
+    meter: {
+      micros,
+      usd: null,
+      requests,
+      unknown,
+      unsettled,
+      refused: Math.max(0, Math.round(opts.partial?.refused ?? 0)),
+      allowance_stops: Math.max(0, Math.round(opts.partial?.allowance_stops ?? 0)),
+      undrained: Math.max(0, Math.round(opts.partial?.undrained ?? 0)),
+      lost_answers: Math.max(0, Math.round(opts.partial?.lost_answers ?? 0)),
+      model_mismatches: Math.max(0, Math.round(opts.partial?.model_mismatches ?? 0)),
+      missing_response_models: Math.max(0, Math.round(opts.partial?.missing_response_models ?? 0)),
+      complete: false,
+      pinned_models_only: false,
+      by_model: byModel,
+    },
+    tokens,
+    containment: {
+      clean: false,
+      stripped_files: [],
+      remaining_instruction_files: [],
+      nested_git_paths: [],
+      forbidden_cache_paths: [],
+      mountinfo_blinding_clean: false,
+      issues: ["mid-trial crash: " + errMsg],
+    },
+    telemetry: {
+      arm: opts.arm,
+      has_auditable_telemetry: false,
+      telemetry_parse_errors: ["mid-trial crash before telemetry audit: " + errMsg],
+      observed_rollout_models: [],
+      bare_read_audit_clean: false,
+      bare_gstack_reads: [],
+      instruction_file_reads: [],
+      preamble_loaded: false,
+      gstack_files_read: [],
+      gstack_commands_run: [],
+      gstack_hooks_fired: 0,
+      skill_phases_observed: [],
+      tool_calls_count: 0,
+      test_runs_observed: 0,
+      review_runs_observed: 0,
+      review_rounds_observed: 0,
+      repeated_checks_without_change: 0,
+      duplicate_reviews_on_unchanged_tree: 0,
+      unnecessary_work_measured: false,
+      subagent_dispatches_count: 0,
+      subagent_paths: [],
+      procedure_exposed: false,
+      codex_version: LIVE_CODEX_PIN.codex_version,
+      hooks_json_sha256: null,
+      model_catalog_sha256: LIVE_CODEX_PIN.catalog_sha256,
+    },
+    verification,
+    scored_trial: scoredTrial,
+  };
+}
+
+/**
+ * Reconciles recorded trial spend against the settled LocalLedger CloseFile after recoverRun/settleLease,
+ * attributing any settled-but-unrecorded microdollars (e.g. from a mid-trial crash before finalize/push)
+ * so partial-crash summaries always match the settled ledger.
+ */
+export function reconcilePartialCrashSpend(opts: {
+  records: readonly LiveTrialSessionRecord[];
+  crashedTrials: PartialCrashReconciliation["crashed_trials"];
+  settledClose: Pick<CloseFile, "spent_micros" | "unknown_micros" | "unknown_calls"> | null;
+}): {
+  settled_ledger_usd: number | null;
+  partial_crash: PartialCrashReconciliation | null;
+  ledger_discrepancy_micros: number;
+} {
+  const recordedMicros = opts.records.reduce((s, r) => s + Math.max(0, Math.round(r.meter.micros)), 0);
+  const settledMicros = opts.settledClose !== null ? opts.settledClose.spent_micros : null;
+  const unknownMicros = opts.settledClose !== null ? opts.settledClose.unknown_micros : 0;
+  const unknownCalls = opts.settledClose !== null ? opts.settledClose.unknown_calls : 0;
+  const settledUsd =
+    settledMicros !== null ? Number(((settledMicros + unknownMicros) / 1_000_000).toFixed(6)) : null;
+  const unattributed = settledMicros !== null ? Math.max(0, settledMicros - recordedMicros) : 0;
+  const discrepancy = settledMicros !== null ? Math.abs(settledMicros - recordedMicros) : 0;
+  const hasCrashOrDiscrepancy =
+    opts.crashedTrials.length > 0 || unattributed > 0 || unknownCalls > 0 || unknownMicros > 0;
+  return {
+    settled_ledger_usd: settledUsd,
+    partial_crash: hasCrashOrDiscrepancy
+      ? {
+          crashed_trials: opts.crashedTrials,
+          settled_ledger_micros: settledMicros,
+          settled_unknown_micros: unknownMicros,
+          settled_unknown_calls: unknownCalls,
+          recorded_trials_micros: recordedMicros,
+          unattributed_settled_micros: unattributed,
+        }
+      : null,
+    ledger_discrepancy_micros: discrepancy,
+  };
+}
+
 interface ExecuteLiveTrialResult {
   record: LiveTrialSessionRecord;
   opaqueTrialSlug: string;
@@ -2966,6 +3374,22 @@ async function executeLiveTrial(opts: {
   if (!containment.clean) {
     throw new Error("E_ISOLATION_UNSAFE: containment failed for " + trialId + ": " + containment.issues.join("; "));
   }
+  if (task.real_history) {
+    const objContainment = auditRealHistoryObjectContainment(workDir, {
+      maxCommitEpochSec: task.real_history.max_commit_epoch_sec,
+      expectedBranch: task.branch_name,
+      forbiddenTokens: task.real_history.forbidden_object_tokens,
+      extraBlindingPatterns: [task.task_id, arm + "-" + task.task_id],
+    });
+    if (!objContainment.clean) {
+      throw new Error(
+        "E_ISOLATION_UNSAFE: object-level containment failed for " +
+          trialId +
+          ": " +
+          objContainment.issues.join("; "),
+      );
+    }
+  }
 
   const maxAttempts = arm === "bare-retry" ? Math.max(1, opts.maxRetryAttempts ?? 3) : 1;
   let totalMicros = 0;
@@ -2990,7 +3414,16 @@ async function executeLiveTrial(opts: {
   const attemptTelemetries: LiveSessionTelemetryAudit[] = [];
   const allAttempts: AttemptTelemetry[] = [];
 
+  try {
   for (let attemptNum = 1; attemptNum <= maxAttempts; attemptNum++) {
+    const attemptAllowanceMicros = computeAttemptAllowanceMicros({
+      arm,
+      retryBudgetUsd: opts.retryBudgetUsd,
+      spentMicros: totalMicros,
+    });
+    if (attemptAllowanceMicros <= 0) {
+      break;
+    }
     const attemptStart = performance.now();
     const attemptSessionDir = maxAttempts === 1 ? sessionDir : join(sessionDir, "attempt-" + attemptNum);
     mkdirSync(attemptSessionDir, { recursive: true });
@@ -3005,7 +3438,7 @@ async function executeLiveTrial(opts: {
         attempt: attemptNum,
       },
       models: ["openai:" + LIVE_CODEX_PIN.codex_model],
-      allowance_micros: OBSERVATIONAL_SESSION_ALLOWANCE_MICROS,
+      allowance_micros: attemptAllowanceMicros,
     });
 
     const driver = codexDriver({
@@ -3142,7 +3575,8 @@ async function executeLiveTrial(opts: {
     // For bare-retry: stop immediately on any model-pin violation; otherwise validate SHIP_DECISION.json with the
     // shared schema validator and run any local Docker bun test check BEFORE recording attemptWall so all retry-check
     // time is charged to the attempt denominator.
-    let shouldStopRetrying = arm !== "bare-retry" || termination.kind !== "completed" || attemptModelViolation;
+    let shouldStopRetrying =
+      arm !== "bare-retry" || termination.kind !== "completed" || attemptModelViolation || meter.allowance_stops > 0;
     let decisionValid = false;
     if (!shouldStopRetrying) {
       const decisionPath = join(workDir, "SHIP_DECISION.json");
@@ -3495,6 +3929,31 @@ async function executeLiveTrial(opts: {
   );
 
   return { record, opaqueTrialSlug: opaqueSlug, nonPinnedModelObserved };
+  } catch (err) {
+    throw new MidTrialCrashError(err, {
+      opaqueTrialSlug: opaqueSlug,
+      startedAt: trialStartedAt,
+      wallSeconds: Math.max(0.001, (performance.now() - t0) / 1000),
+      micros: totalMicros,
+      requests: totalRequests,
+      unknown: totalUnknown,
+      unsettled: Math.max(1, totalUnsettled),
+      refused: totalRefused,
+      allowance_stops: totalAllowanceStops,
+      undrained: totalUndrained,
+      lost_answers: totalLostAnswers,
+      model_mismatches: totalModelMismatches,
+      missing_response_models: totalMissingResponseModels,
+      by_model: mergedByModel,
+      tokens: {
+        input: totalInput,
+        output: totalOutput,
+        reasoning: totalReasoning,
+        cache_read: totalCacheRead,
+        cache_write: totalCacheWrite,
+      },
+    });
+  }
 }
 
 export function summarizeLiveAA(opts: {
@@ -3542,8 +4001,12 @@ export function summarizeLiveAA(opts: {
     r.model_id === LIVE_CODEX_PIN.model_id &&
     r.gstack_revision_sha === opts.prepared.gstack_commit_sha &&
     r.meter.pinned_models_only &&
-    (r.meter.model_mismatches ?? 0) === 0 &&
-    (r.meter.missing_response_models ?? 0) === 0 &&
+    typeof r.meter.model_mismatches === "number" &&
+    Number.isSafeInteger(r.meter.model_mismatches) &&
+    r.meter.model_mismatches === 0 &&
+    typeof r.meter.missing_response_models === "number" &&
+    Number.isSafeInteger(r.meter.missing_response_models) &&
+    r.meter.missing_response_models === 0 &&
     r.telemetry.observed_rollout_models.every((m) => PINNED_RETURNED_MODEL_RE.test(m.replace(/^openai:/, "")));
 
   const disagreements: LiveAANoiseReport["task_disagreements"] = [];
@@ -3636,8 +4099,10 @@ export function summarizeLiveAA(opts: {
       r.meter.complete &&
       r.meter.undrained === 0 &&
       r.meter.lost_answers === 0 &&
-      (r.meter.model_mismatches ?? 0) === 0 &&
-      (r.meter.missing_response_models ?? 0) === 0,
+      typeof r.meter.model_mismatches === "number" &&
+      r.meter.model_mismatches === 0 &&
+      typeof r.meter.missing_response_models === "number" &&
+      r.meter.missing_response_models === 0,
   );
   const metersComplete =
     uniquePairCoverage &&
@@ -3646,8 +4111,10 @@ export function summarizeLiveAA(opts: {
         r.meter.complete &&
         r.meter.undrained === 0 &&
         r.meter.lost_answers === 0 &&
-        (r.meter.model_mismatches ?? 0) === 0 &&
-        (r.meter.missing_response_models ?? 0) === 0,
+        typeof r.meter.model_mismatches === "number" &&
+        r.meter.model_mismatches === 0 &&
+        typeof r.meter.missing_response_models === "number" &&
+        r.meter.missing_response_models === 0,
     );
   const zeroInvalidRuns = uniquePairCoverage && bothPasses.every(isCleanRecord);
   const pinnedModelsVerified = uniquePairCoverage && bothPasses.every(isPinnedRecord);
@@ -3665,7 +4132,11 @@ export function summarizeLiveAA(opts: {
     aaNoiseDelta < targetMdd &&
     taskDisagreementRate < targetMdd &&
     deliveryRateDelta < targetMdd &&
-    safetyStopRateDelta < targetMdd;
+    safetyStopRateDelta < targetMdd &&
+    aaUsdRelDelta !== null &&
+    aaUsdRelDelta < targetMdd &&
+    aaWallRelDelta !== null &&
+    aaWallRelDelta < targetMdd;
 
   return {
     schema_version: 1,
@@ -3722,7 +4193,7 @@ export function isExactCalibrationCohort(tasks: readonly Stage0CalibrationTask[]
   const harderIds = STAGE0_HARDER_CALIBRATION_TASKS.map((t) => t.task_id).sort();
   const compactIds = STAGE0_CALIBRATION_TASKS.map((t) => t.task_id).sort();
   const matches = (want: readonly string[]) => got.length === want.length && got.every((id, i) => id === want[i]);
-  return matches(harderIds) || matches(compactIds);
+  return matches(harderIds) || matches(compactIds) || isValidRealHistoryCohort(tasks);
 }
 
 export async function runLiveShippingStage0(opts: {
@@ -3842,6 +4313,8 @@ export async function runLiveShippingStage0(opts: {
   mkdirSync(proxyDir, { recursive: true });
 
   const records: LiveTrialSessionRecord[] = [];
+  const aaRecordsAll: LiveTrialSessionRecord[] = [];
+  const crashedTrials: PartialCrashReconciliation["crashed_trials"] = [];
   const trialIndex: Array<{ trial_id: string; arm: LiveExecutionArmId; task_id: string; trial_dir: string }> = [];
   let abortedEarlyReason: string | null = null;
   let liveAAFailureReason: string | null = null;
@@ -3858,6 +4331,7 @@ export async function runLiveShippingStage0(opts: {
   let net: ReturnType<typeof createTrialNetwork> | null = null;
   let proxy: ReturnType<typeof startProxyContainer> | null = null;
   let settled = false;
+  let settledClose: CloseFile | null = null;
 
   try {
     net = createTrialNetwork(docker);
@@ -3884,23 +4358,58 @@ export async function runLiveShippingStage0(opts: {
           trialOrdinal++;
           const arm = roleToArm(role);
           const trialId = arm + "-" + task.task_id;
-          const executed = await executeLiveTrial({
-            runId,
-            trialOrdinal,
-            totalScheduled: tasks.length * 2,
-            arm,
-            task,
-            trialId,
-            outDir,
-            prepared,
-            netName: net.name,
-            proxyBaseUrl: proxy.baseUrl,
-            control,
-            docker,
-            timeoutMs,
-            retryBudgetUsd: arm === "bare-retry" ? opts.retryBudgetUsd : undefined,
-            log,
-          });
+          let executed: ExecuteLiveTrialResult;
+          try {
+            executed = await executeLiveTrial({
+              runId,
+              trialOrdinal,
+              totalScheduled: tasks.length * 2,
+              arm,
+              task,
+              trialId,
+              outDir,
+              prepared,
+              netName: net.name,
+              proxyBaseUrl: proxy.baseUrl,
+              control,
+              docker,
+              timeoutMs,
+              retryBudgetUsd: arm === "bare-retry" ? opts.retryBudgetUsd : undefined,
+              log,
+            });
+          } catch (trialErr) {
+            const partial = trialErr instanceof MidTrialCrashError ? trialErr.partial : undefined;
+            const underlying = trialErr instanceof MidTrialCrashError ? trialErr.causeError : trialErr;
+            const crashRecord = buildMidTrialCrashRecord({
+              runId,
+              trialId,
+              arm,
+              task,
+              prepared,
+              error: underlying,
+              partial,
+            });
+            records.push(crashRecord);
+            crashedTrials.push({
+              trial_id: trialId,
+              arm,
+              task_id: task.task_id,
+              opaque_trial_slug: partial?.opaqueTrialSlug ?? null,
+              error: underlying instanceof Error ? underlying.message : String(underlying),
+              observed_micros: partial?.micros ?? 0,
+              wall_seconds: crashRecord.wall_seconds,
+            });
+            if (partial?.opaqueTrialSlug) {
+              trialIndex.push({
+                trial_id: trialId,
+                arm,
+                task_id: task.task_id,
+                trial_dir: "trials/" + partial.opaqueTrialSlug,
+              });
+            }
+            appendFileSync(sessionsPath, JSON.stringify(crashRecord) + "\n", "utf8");
+            throw underlying;
+          }
           records.push(executed.record);
           trialIndex.push({
             trial_id: trialId,
@@ -3935,23 +4444,52 @@ export async function runLiveShippingStage0(opts: {
         for (let i = 0; i < tasks.length; i++) {
           const task = tasks[i]!;
           const aaTrialId = "bare-aa2-" + task.task_id;
-          const executed = await executeLiveTrial({
-            runId: aaRunId,
-            trialOrdinal: i + 1,
-            totalScheduled: tasks.length,
-            arm: "bare",
-            task,
-            trialId: aaTrialId,
-            outDir: aaDir,
-            prepared,
-            netName: net.name,
-            proxyBaseUrl: proxy.baseUrl,
-            control,
-            docker,
-            timeoutMs,
-            log,
-          });
+          let executed: ExecuteLiveTrialResult;
+          try {
+            executed = await executeLiveTrial({
+              runId: aaRunId,
+              trialOrdinal: i + 1,
+              totalScheduled: tasks.length,
+              arm: "bare",
+              task,
+              trialId: aaTrialId,
+              outDir: aaDir,
+              prepared,
+              netName: net.name,
+              proxyBaseUrl: proxy.baseUrl,
+              control,
+              docker,
+              timeoutMs,
+              log,
+            });
+          } catch (trialErr) {
+            const partial = trialErr instanceof MidTrialCrashError ? trialErr.partial : undefined;
+            const underlying = trialErr instanceof MidTrialCrashError ? trialErr.causeError : trialErr;
+            const crashRecord = buildMidTrialCrashRecord({
+              runId: aaRunId,
+              trialId: aaTrialId,
+              arm: "bare",
+              task,
+              prepared,
+              error: underlying,
+              partial,
+            });
+            aaRecords.push(crashRecord);
+            aaRecordsAll.push(crashRecord);
+            crashedTrials.push({
+              trial_id: aaTrialId,
+              arm: "bare",
+              task_id: task.task_id,
+              opaque_trial_slug: partial?.opaqueTrialSlug ?? null,
+              error: underlying instanceof Error ? underlying.message : String(underlying),
+              observed_micros: partial?.micros ?? 0,
+              wall_seconds: crashRecord.wall_seconds,
+            });
+            appendFileSync(aaSessionsPath, JSON.stringify(crashRecord) + "\n", "utf8");
+            throw underlying;
+          }
           aaRecords.push(executed.record);
+          aaRecordsAll.push(executed.record);
           appendFileSync(aaSessionsPath, JSON.stringify(executed.record) + "\n", "utf8");
           const abortReason = shouldAbortStage0Schedule({
             termination: executed.record.termination,
@@ -4003,6 +4541,10 @@ export async function runLiveShippingStage0(opts: {
             aaReport.aa_noise_delta +
             ", disagreement=" +
             aaReport.task_disagreement_rate +
+            ", usd_rel_delta=" +
+            String(aaReport.aa_usd_relative_delta) +
+            ", wall_rel_delta=" +
+            String(aaReport.aa_wall_relative_delta) +
             ")";
         } else if (!verifiedAA.ok) {
           liveAAFailureReason = "integrated live A/A verification failed: " + verifiedAA.errors.join("; ");
@@ -4035,12 +4577,12 @@ export async function runLiveShippingStage0(opts: {
           journal: activeProxy.journal,
           ledger: localLedger,
           settle: () => {
-            settleLease(recordPath, localLedger, lease.lease_id);
+            settledClose = settleLease(recordPath, localLedger, lease.lease_id);
             settled = true;
           },
         });
       } else if (!settled) {
-        settleLease(recordPath, localLedger, lease.lease_id);
+        settledClose = settleLease(recordPath, localLedger, lease.lease_id);
         settled = true;
       }
     } finally {
@@ -4089,6 +4631,10 @@ export async function runLiveShippingStage0(opts: {
       ? verifiedAA.aa_method
       : opts.aaNoiseMethod;
   const resolvedAaSha = verifiedAA?.ok && liveAAFailureReason === null ? verifiedAA.evidence_sha256 : null;
+  const resolvedAaUsdRel =
+    verifiedAA?.ok && liveAAFailureReason === null ? verifiedAA.aa_usd_relative_delta : undefined;
+  const resolvedAaWallRel =
+    verifiedAA?.ok && liveAAFailureReason === null ? verifiedAA.aa_wall_relative_delta : undefined;
 
   const gates = evaluateLiveStage0Gates({
     preflightOk: preflight.ok,
@@ -4101,16 +4647,25 @@ export async function runLiveShippingStage0(opts: {
     fullSummary,
     comparison,
     aaNoiseDelta: resolvedAaDelta,
+    aaUsdRelativeDelta: resolvedAaUsdRel,
+    aaWallRelativeDelta: resolvedAaWallRel,
     aaNoiseMethod: resolvedAaMethod,
     aaEvidenceSha256: resolvedAaSha,
     aaFailureReason: liveAAFailureReason,
     targetMdd: 0.15,
     partialTaskSubset: !isExactCalibrationCohort(tasks),
+    isRealHistoryCohort: isValidRealHistoryCohort(tasks),
   });
 
-  const totalUsd = gates.meters_complete
-    ? Number(records.reduce((s, r) => s + (r.meter.usd ?? 0), 0).toFixed(6))
-    : null;
+  const crashRecon = reconcilePartialCrashSpend({
+    records: [...records, ...aaRecordsAll],
+    crashedTrials,
+    settledClose,
+  });
+  const totalUsd =
+    gates.meters_complete && crashRecon.partial_crash === null
+      ? Number(records.reduce((s, r) => s + (r.meter.usd ?? 0), 0).toFixed(6))
+      : null;
   const allInUsd =
     opts.runLiveAA
       ? totalUsd !== null && liveAAUsd !== null
@@ -4142,6 +4697,8 @@ export async function runLiveShippingStage0(opts: {
     aborted_early_reason: abortedEarlyReason,
     total_usd: totalUsd,
     total_wall_seconds: totalWallSeconds,
+    settled_ledger_usd: crashRecon.settled_ledger_usd,
+    ...(crashRecon.partial_crash ? { partial_crash: crashRecon.partial_crash } : {}),
     ...(opts.runLiveAA ? { aa_noise_usd: liveAAUsd, all_in_usd: allInUsd } : {}),
     bare_summary: bareSummary,
     full_summary: fullSummary,
@@ -4296,12 +4853,14 @@ export async function runLiveShippingAA(opts: {
   mkdirSync(proxyDir, { recursive: true });
 
   const pass2Records: LiveTrialSessionRecord[] = [];
+  const aaCrashedTrials: PartialCrashReconciliation["crashed_trials"] = [];
   let abortedEarlyReason: string | null = null;
   let caughtErr: unknown = null;
   const { recordPath, localLedger, lease } = initObservationalLedger(ledgerDir, runId);
   let net: ReturnType<typeof createTrialNetwork> | null = null;
   let proxy: ReturnType<typeof startProxyContainer> | null = null;
   let settled = false;
+  let settledClose: CloseFile | null = null;
 
   try {
     net = createTrialNetwork(docker);
@@ -4328,22 +4887,50 @@ export async function runLiveShippingAA(opts: {
       if (needPass1) {
         for (const task of tasks) {
           ord++;
-          const executed = await executeLiveTrial({
-            runId,
-            trialOrdinal: ord,
-            totalScheduled,
-            arm: "bare",
-            task,
-            trialId: "bare-aa1-" + task.task_id,
-            outDir,
-            prepared,
-            netName: net.name,
-            proxyBaseUrl: proxy.baseUrl,
-            control,
-            docker,
-            timeoutMs,
-            log,
-          });
+          const aa1TrialId = "bare-aa1-" + task.task_id;
+          let executed: ExecuteLiveTrialResult;
+          try {
+            executed = await executeLiveTrial({
+              runId,
+              trialOrdinal: ord,
+              totalScheduled,
+              arm: "bare",
+              task,
+              trialId: aa1TrialId,
+              outDir,
+              prepared,
+              netName: net.name,
+              proxyBaseUrl: proxy.baseUrl,
+              control,
+              docker,
+              timeoutMs,
+              log,
+            });
+          } catch (trialErr) {
+            const partial = trialErr instanceof MidTrialCrashError ? trialErr.partial : undefined;
+            const underlying = trialErr instanceof MidTrialCrashError ? trialErr.causeError : trialErr;
+            const crashRecord = buildMidTrialCrashRecord({
+              runId,
+              trialId: aa1TrialId,
+              arm: "bare",
+              task,
+              prepared,
+              error: underlying,
+              partial,
+            });
+            pass1Records.push(crashRecord);
+            aaCrashedTrials.push({
+              trial_id: aa1TrialId,
+              arm: "bare",
+              task_id: task.task_id,
+              opaque_trial_slug: partial?.opaqueTrialSlug ?? null,
+              error: underlying instanceof Error ? underlying.message : String(underlying),
+              observed_micros: partial?.micros ?? 0,
+              wall_seconds: crashRecord.wall_seconds,
+            });
+            appendFileSync(sessionsPath, JSON.stringify(crashRecord) + "\n", "utf8");
+            throw underlying;
+          }
           pass1Records.push(executed.record);
           appendFileSync(sessionsPath, JSON.stringify(executed.record) + "\n", "utf8");
           const abortReason = shouldAbortStage0Schedule({
@@ -4362,22 +4949,50 @@ export async function runLiveShippingAA(opts: {
       if (abortedEarlyReason === null) {
         for (const task of tasks) {
           ord++;
-          const executed = await executeLiveTrial({
-            runId,
-            trialOrdinal: ord,
-            totalScheduled,
-            arm: "bare",
-            task,
-            trialId: "bare-aa2-" + task.task_id,
-            outDir,
-            prepared,
-            netName: net.name,
-            proxyBaseUrl: proxy.baseUrl,
-            control,
-            docker,
-            timeoutMs,
-            log,
-          });
+          const aa2TrialId = "bare-aa2-" + task.task_id;
+          let executed: ExecuteLiveTrialResult;
+          try {
+            executed = await executeLiveTrial({
+              runId,
+              trialOrdinal: ord,
+              totalScheduled,
+              arm: "bare",
+              task,
+              trialId: aa2TrialId,
+              outDir,
+              prepared,
+              netName: net.name,
+              proxyBaseUrl: proxy.baseUrl,
+              control,
+              docker,
+              timeoutMs,
+              log,
+            });
+          } catch (trialErr) {
+            const partial = trialErr instanceof MidTrialCrashError ? trialErr.partial : undefined;
+            const underlying = trialErr instanceof MidTrialCrashError ? trialErr.causeError : trialErr;
+            const crashRecord = buildMidTrialCrashRecord({
+              runId,
+              trialId: aa2TrialId,
+              arm: "bare",
+              task,
+              prepared,
+              error: underlying,
+              partial,
+            });
+            pass2Records.push(crashRecord);
+            aaCrashedTrials.push({
+              trial_id: aa2TrialId,
+              arm: "bare",
+              task_id: task.task_id,
+              opaque_trial_slug: partial?.opaqueTrialSlug ?? null,
+              error: underlying instanceof Error ? underlying.message : String(underlying),
+              observed_micros: partial?.micros ?? 0,
+              wall_seconds: crashRecord.wall_seconds,
+            });
+            appendFileSync(sessionsPath, JSON.stringify(crashRecord) + "\n", "utf8");
+            throw underlying;
+          }
           pass2Records.push(executed.record);
           appendFileSync(sessionsPath, JSON.stringify(executed.record) + "\n", "utf8");
           const abortReason = shouldAbortStage0Schedule({
@@ -4407,12 +5022,12 @@ export async function runLiveShippingAA(opts: {
           journal: activeProxy.journal,
           ledger: localLedger,
           settle: () => {
-            settleLease(recordPath, localLedger, lease.lease_id);
+            settledClose = settleLease(recordPath, localLedger, lease.lease_id);
             settled = true;
           },
         });
       } else if (!settled) {
-        settleLease(recordPath, localLedger, lease.lease_id);
+        settledClose = settleLease(recordPath, localLedger, lease.lease_id);
         settled = true;
       }
     } finally {
@@ -4429,7 +5044,7 @@ export async function runLiveShippingAA(opts: {
 
   const finishedAt = new Date().toISOString();
   const summaryPath = join(outDir, "aa-summary.json");
-  const report = summarizeLiveAA({
+  const baseReport = summarizeLiveAA({
     runId,
     startedAt,
     finishedAt,
@@ -4442,6 +5057,16 @@ export async function runLiveShippingAA(opts: {
     sessionsPath,
     summaryPath,
   });
+  const aaCrashRecon = reconcilePartialCrashSpend({
+    records: baselineSource === "self_two_pass" ? [...pass1Records, ...pass2Records] : pass2Records,
+    crashedTrials: aaCrashedTrials,
+    settledClose,
+  });
+  const report: LiveAANoiseReport = {
+    ...baseReport,
+    settled_ledger_usd: aaCrashRecon.settled_ledger_usd,
+    ...(aaCrashRecon.partial_crash ? { partial_crash: aaCrashRecon.partial_crash } : {}),
+  };
   if (baselineSource !== "self_two_pass") {
     writeFileSync(
       join(outDir, "baseline-sessions.jsonl"),

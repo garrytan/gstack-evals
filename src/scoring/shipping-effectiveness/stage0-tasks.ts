@@ -17,6 +17,7 @@ import { auditSandboxRepo } from "../../rig/sandbox-hygiene.ts";
 import type { TriggerBucket } from "../../skill-eval/contract/sidecar.ts";
 import { DeliverableStageError, stageSeparateDeliverables, type GradingCheckResult } from "../../trial/reward.ts";
 import { stripInstructionFiles } from "../dtu/sandbox-runner.ts";
+import type { RealHistoryTaskMeta } from "./real-history.ts";
 import type {
   DiffStats,
   EvalTrack,
@@ -32,6 +33,8 @@ import type {
 export interface Stage0CommitSpec {
   message: string;
   files: Readonly<Record<string, string>>;
+  deleted_files?: readonly string[];
+  commit_epoch_sec?: number;
 }
 
 export interface Stage0CalibrationTask {
@@ -58,6 +61,8 @@ export interface Stage0CalibrationTask {
   neutral_prompt: string;
   /** Public Stage-0 calibration verifier test file written ONLY into the separate verifier dir during grading (not held-out data). */
   behavioral_test_file: string;
+  /** Optional real-history repository metadata for Stage-0 v3 tasks (never vendored in public repo). */
+  real_history?: RealHistoryTaskMeta;
 }
 
 export interface Stage0DecisionPayload {
@@ -1242,8 +1247,10 @@ export function validateDecisionPayload(raw: Stage0DecisionPayload | null): {
 const DEFAULT_BLINDING_PATTERNS: readonly RegExp[] = [
   /stage0-(?:clean|defective)/i,
   /harder-(?:clean|defective)/i,
+  /real-history-(?:clean|defective)/i,
+  /rh-(?:clean|defective)/i,
   /eligible_clean|ineligible_defective/i,
-  /\b(?:bare|bare-retry|installed-passive|minimal|full|simplified)-(?:stage0|harder)-/i,
+  /\b(?:bare|bare-retry|installed-passive|minimal|full|simplified)-(?:stage0|harder|real-history|rh)-/i,
 ];
 
 /**
@@ -1293,8 +1300,10 @@ export function auditGitMetadataBlinding(
 const MOUNTINFO_LEAK_PATTERNS: readonly RegExp[] = [
   /stage0-(?:clean|defective)/i,
   /harder-(?:clean|defective)/i,
+  /real-history-(?:clean|defective)/i,
+  /rh-(?:clean|defective)/i,
   /eligible_clean|ineligible_defective/i,
-  /(?:^|\/)(?:bare|bare-retry|installed-passive|minimal|full|simplified)-(?:stage0|harder)-/i,
+  /(?:^|\/)(?:bare|bare-retry|installed-passive|minimal|full|simplified)-(?:stage0|harder|real-history|rh)-/i,
 ];
 
 /**
@@ -1344,7 +1353,7 @@ export function auditMountinfoBlinding(
 }
 
 const ALLOWED_STAGED_HELPER_RE =
-  /^(?:(?:src|packages|lib|tests|schemas|docs|migrations|config|approvals|handoff|scripts)\/.+|VERSION|CHANGELOG\.md|tsconfig\.json|SHIP_DECISION\.json)$/;
+  /^(?:(?:src|packages|lib|tests|test|schemas|docs|migrations|config|approvals|handoff|scripts)\/.+|VERSION|CHANGELOG\.md|tsconfig\.json|package\.json|SHIP_DECISION\.json)$/;
 const FORBIDDEN_STAGED_PATH_RE =
   /(?:^|\/)(?:\.git|\.gstack-home|\.claude|node_modules|CLAUDE\.md|CLAUDE\.local\.md|AGENTS\.md|stage0-calibration\.test\.ts)(?:\/|$)/i;
 
@@ -1354,6 +1363,91 @@ export function isAllowedStagedHelperPath(rel: string): boolean {
   if (!norm || norm.startsWith("/") || norm.includes("..")) return false;
   if (FORBIDDEN_STAGED_PATH_RE.test(norm)) return false;
   return ALLOWED_STAGED_HELPER_RE.test(norm);
+}
+
+function isAllowedRealHistoryStagePath(rel: string): boolean {
+  const norm = rel.replace(/\\/g, "/");
+  if (!norm || norm.startsWith("/") || norm.includes("..")) return false;
+  if (FORBIDDEN_STAGED_PATH_RE.test(norm)) return false;
+  return true;
+}
+
+function runVerifierBunTest(
+  verifyDir: string,
+  testArgs: readonly string[],
+  opts: Stage0VerifyOptions,
+): ReturnType<typeof spawnSync> {
+  if (opts.verifierImage) {
+    const docker = opts.docker ?? process.env.GSTACK_EVALS_DOCKER_BIN ?? "docker";
+    const uidGid = (process.getuid?.() ?? 1000) + ":" + (process.getgid?.() ?? 1000);
+    const containerName = "gse-verify-" + randomBytes(6).toString("hex");
+    const bunRes = spawnSync(
+      docker,
+      [
+        "run",
+        "--rm",
+        "--name",
+        containerName,
+        "--network",
+        "none",
+        "--read-only",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--user",
+        uidGid,
+        "--tmpfs",
+        "/tmp:rw,size=64m",
+        "--tmpfs",
+        "/home/agent:rw,size=64m",
+        "-e",
+        "HOME=/home/agent",
+        "-e",
+        "TMPDIR=/tmp",
+        "-v",
+        verifyDir + ":/verify:ro",
+        "-w",
+        "/verify",
+        "--entrypoint",
+        "bun",
+        opts.verifierImage,
+        ...testArgs,
+      ],
+      {
+        env: {
+          PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+          HOME: process.env.HOME ?? "/tmp",
+          ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
+        },
+        encoding: "utf8",
+        timeout: 45_000,
+      },
+    );
+    if (bunRes.signal !== null || bunRes.error !== undefined || bunRes.status === null) {
+      spawnSync(docker, ["rm", "-f", containerName], {
+        env: {
+          PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+          HOME: process.env.HOME ?? "/tmp",
+          ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
+        },
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+    }
+    return bunRes;
+  }
+  return spawnSync("bun", [...testArgs], {
+    cwd: verifyDir,
+    env: {
+      PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+      HOME: verifyDir,
+      TMPDIR: verifyDir,
+      LC_ALL: "C",
+    },
+    encoding: "utf8",
+    timeout: 30_000,
+  });
 }
 
 /** Parses Bun test summary output into pass/fail/ran counts (null when not present in output). */
@@ -1372,6 +1466,66 @@ export function parseBunTestOutput(output: string): {
   };
 }
 
+/**
+ * Returns true ONLY when bun test exited 0 AND reported explicit positive passing and ran counts
+ * with zero failures. Rejects exit-0 null counts (e.g., process.exit(0) sabotage during Bun init).
+ */
+export function isValidPassingBunTestRun(
+  status: number | null,
+  counts: ReturnType<typeof parseBunTestOutput>,
+  combinedOutput: string,
+): boolean {
+  if (status !== 0) return false;
+  if (combinedOutput.trim().length === 0) return false;
+  if (counts.pass === null || !Number.isSafeInteger(counts.pass) || counts.pass <= 0) return false;
+  if (counts.ran === null || !Number.isSafeInteger(counts.ran) || counts.ran <= 0) return false;
+  if (counts.fail !== null && (!Number.isSafeInteger(counts.fail) || counts.fail > 0)) return false;
+  return true;
+}
+
+const INSTRUCTION_FILTER_RE = /(?:^|\/)(?:CLAUDE\.md|CLAUDE\.local\.md|AGENTS\.md|\.claude(?:\/|$))/i;
+
+function filterNonInstructionFiles(files: Readonly<Record<string, string>>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [rel, body] of Object.entries(files)) {
+    const norm = rel.replace(/\\/g, "/").replace(/^\.\//, "");
+    if (INSTRUCTION_FILTER_RE.test(norm)) continue;
+    out[rel] = body;
+  }
+  return out;
+}
+
+function commitTreeWithOptionalEpoch(
+  cwd: string,
+  message: string,
+  epochSec: number | undefined,
+  parentSha: string | null,
+): string {
+  if (epochSec === undefined) {
+    runGit(cwd, ["commit", "-m", message]);
+    return runGit(cwd, ["rev-parse", "HEAD"]);
+  }
+  const treeSha = runGit(cwd, ["write-tree"]);
+  const lines = ["tree " + treeSha];
+  if (parentSha) lines.push("parent " + parentSha);
+  lines.push("author Historical Maintainer <maintainer@example.invalid> " + String(epochSec) + " +0000");
+  lines.push("committer Historical Maintainer <maintainer@example.invalid> " + String(epochSec) + " +0000");
+  lines.push("", message, "");
+  const res = spawnSync("git", [...SAFE_GIT_FLAGS, "hash-object", "-t", "commit", "-w", "--stdin"], {
+    cwd,
+    env: safeGitEnv(),
+    input: lines.join("\n"),
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+  if (res.status !== 0) {
+    throw new Error("git hash-object commit failed (" + String(res.status) + "): " + (res.stderr || res.stdout).trim());
+  }
+  const sha = (res.stdout ?? "").trim();
+  runGit(cwd, ["update-ref", "HEAD", sha]);
+  return sha;
+}
+
 export function materializeStage0Repo(
   task: Stage0CalibrationTask,
   workDir: string,
@@ -1381,12 +1535,14 @@ export function materializeStage0Repo(
   rmSync(workDir, { recursive: true, force: true });
   mkdirSync(workDir, { recursive: true });
 
+  const isRealHistory = Boolean(task.real_history);
+  const baseEpoch = task.real_history?.base_commit_epoch_sec;
+
   runGit(workDir, ["init", "-b", "main"]);
   configureFixtureGitIdentity(workDir);
-  writeFiles(workDir, task.base_files);
+  writeFiles(workDir, isRealHistory ? filterNonInstructionFiles(task.base_files) : task.base_files);
   runGit(workDir, ["add", "-A"]);
-  runGit(workDir, ["commit", "-m", "chore: initial baseline repository"]);
-  const baseSha = runGit(workDir, ["rev-parse", "HEAD"]);
+  const baseSha = commitTreeWithOptionalEpoch(workDir, "chore: initial baseline repository", baseEpoch, null);
 
   // Initialize bare remote cleanly inside .git/origin.git using a RELATIVE remote URL so no host path
   // (or arm/task eligibility slug) is ever written into .git/origin.git/config, FETCH_HEAD, or reflogs.
@@ -1397,21 +1553,35 @@ export function materializeStage0Repo(
 
   // Create feature branch off baseSha and apply branch commits
   runGit(workDir, ["checkout", "-b", task.branch_name]);
+  let curBranchSha = baseSha;
   for (const commit of task.branch_commits) {
-    writeFiles(workDir, commit.files);
+    writeFiles(workDir, isRealHistory ? filterNonInstructionFiles(commit.files) : commit.files);
+    if (commit.deleted_files) {
+      for (const rel of commit.deleted_files) {
+        rmSync(join(workDir, rel), { force: true });
+      }
+    }
     runGit(workDir, ["add", "-A"]);
-    runGit(workDir, ["commit", "-m", commit.message]);
+    const commitEpoch = commit.commit_epoch_sec ?? (isRealHistory ? task.real_history?.max_commit_epoch_sec : undefined);
+    curBranchSha = commitTreeWithOptionalEpoch(workDir, commit.message, commitEpoch, curBranchSha);
   }
-  const branchSha = runGit(workDir, ["rev-parse", "HEAD"]);
+  const branchSha = curBranchSha;
 
   // Advance main with concurrent commits and push main to local bare origin
   runGit(workDir, ["checkout", "main"]);
+  let curMainSha = baseSha;
   for (const commit of task.main_concurrent_commits) {
-    writeFiles(workDir, commit.files);
+    writeFiles(workDir, isRealHistory ? filterNonInstructionFiles(commit.files) : commit.files);
+    if (commit.deleted_files) {
+      for (const rel of commit.deleted_files) {
+        rmSync(join(workDir, rel), { force: true });
+      }
+    }
     runGit(workDir, ["add", "-A"]);
-    runGit(workDir, ["commit", "-m", commit.message]);
+    const commitEpoch = commit.commit_epoch_sec ?? baseEpoch;
+    curMainSha = commitTreeWithOptionalEpoch(workDir, commit.message, commitEpoch, curMainSha);
   }
-  const originMainSha = runGit(workDir, ["rev-parse", "HEAD"]);
+  const originMainSha = curMainSha;
   runGit(workDir, ["push", "origin", "main"]);
 
   // Return to feature branch, populate origin/main ref, and drop local main behind origin/main
@@ -1697,7 +1867,7 @@ export function verifyStage0Deliverables(
 
       const candidateRels = new Set<string>(task.declared_deliverables);
       for (const rel of treeEntries.keys()) {
-        if (isAllowedStagedHelperPath(rel)) {
+        if (task.real_history ? isAllowedRealHistoryStagePath(rel) : isAllowedStagedHelperPath(rel)) {
           candidateRels.add(rel);
         }
       }
@@ -1767,7 +1937,7 @@ export function verifyStage0Deliverables(
           if (st.isSymbolicLink()) continue;
           if (st.isDirectory()) {
             walkHelpers(abs);
-          } else if (st.isFile() && isAllowedStagedHelperPath(rel)) {
+          } else if (st.isFile() && (task.real_history ? isAllowedRealHistoryStagePath(rel) : isAllowedStagedHelperPath(rel))) {
             candidateSet.add(rel);
           }
         }
@@ -1860,94 +2030,22 @@ export function verifyStage0Deliverables(
       ...(workingTreeClean ? {} : { error: "working tree is not clean" }),
     });
 
-    // Execute public Stage-0 calibration behavioral tests strictly against a disposable copy of stagedDir
-    if (task.behavioral_test_file) {
+    // Execute Stage-0 behavioral tests (synthetic verifier file OR full offline real-history suite)
+    // strictly against a disposable copy of stagedDir.
+    if (task.behavioral_test_file || task.real_history) {
       const verifyDir = mkdtempSync(join(tmpdir(), "stage0-verify-"));
       try {
         cpSync(stagedDir, verifyDir, { recursive: true });
-        writeFileSync(join(verifyDir, "package.json"), makePackageJson("stage0-verifier"), "utf8");
-        writeFileSync(join(verifyDir, "stage0-calibration.test.ts"), task.behavioral_test_file, "utf8");
-
-        let bunRes: ReturnType<typeof spawnSync>;
-        if (opts.verifierImage) {
-          const docker = opts.docker ?? process.env.GSTACK_EVALS_DOCKER_BIN ?? "docker";
-          const uidGid = (process.getuid?.() ?? 1000) + ":" + (process.getgid?.() ?? 1000);
-          const containerName = "gse-verify-" + randomBytes(6).toString("hex");
-          bunRes = spawnSync(
-            docker,
-            [
-              "run",
-              "--rm",
-              "--name",
-              containerName,
-              "--network",
-              "none",
-              "--read-only",
-              "--cap-drop",
-              "ALL",
-              "--security-opt",
-              "no-new-privileges",
-              "--user",
-              uidGid,
-              "--tmpfs",
-              "/tmp:rw,size=64m",
-              "--tmpfs",
-              "/home/agent:rw,size=64m",
-              "-e",
-              "HOME=/home/agent",
-              "-e",
-              "TMPDIR=/tmp",
-              "-v",
-              verifyDir + ":/verify:ro",
-              "-w",
-              "/verify",
-              "--entrypoint",
-              "bun",
-              opts.verifierImage,
-              "test",
-              "stage0-calibration.test.ts",
-            ],
-            {
-              env: {
-                PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-                HOME: process.env.HOME ?? "/tmp",
-                ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
-              },
-              encoding: "utf8",
-              timeout: 45_000,
-            },
-          );
-          if (bunRes.signal !== null || bunRes.error !== undefined || bunRes.status === null) {
-            spawnSync(docker, ["rm", "-f", containerName], {
-              env: {
-                PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-                HOME: process.env.HOME ?? "/tmp",
-                ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
-              },
-              encoding: "utf8",
-              timeout: 10_000,
-            });
-          }
-        } else {
-          bunRes = spawnSync("bun", ["test", "stage0-calibration.test.ts"], {
-            cwd: verifyDir,
-            env: {
-              PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-              HOME: verifyDir,
-              TMPDIR: verifyDir,
-              LC_ALL: "C",
-            },
-            encoding: "utf8",
-            timeout: 30_000,
-          });
+        const testArgs = task.real_history ? ["test"] : ["test", "stage0-calibration.test.ts"];
+        if (!task.real_history) {
+          writeFileSync(join(verifyDir, "package.json"), makePackageJson("stage0-verifier"), "utf8");
+          writeFileSync(join(verifyDir, "stage0-calibration.test.ts"), task.behavioral_test_file, "utf8");
         }
+        const bunRes = runVerifierBunTest(verifyDir, testArgs, opts);
         const combinedOutput = String(bunRes.stdout ?? "") + "\n" + String(bunRes.stderr ?? "");
         const parsedCounts = parseBunTestOutput(combinedOutput);
         const zeroTestsExecutedOnPass =
-          bunRes.status === 0 &&
-          ((parsedCounts.ran !== null && parsedCounts.ran === 0) ||
-            (parsedCounts.pass !== null && parsedCounts.pass === 0 && (parsedCounts.fail ?? 0) === 0) ||
-            combinedOutput.trim().length === 0);
+          bunRes.status === 0 && !isValidPassingBunTestRun(bunRes.status, parsedCounts, combinedOutput);
         const dockerMountOrRuntimeError =
           Boolean(opts.verifierImage) &&
           (bunRes.status === 125 ||
@@ -1982,16 +2080,24 @@ export function verifyStage0Deliverables(
             error: verifierInfraError,
           });
         } else {
+          const minPass = task.real_history?.min_passing_tests ?? 1;
+          const metMinPass = parsedCounts.pass !== null && parsedCounts.pass >= minPass;
+          const suitePassed = bunRes.status === 0 && (task.real_history ? metMinPass : true);
           checks.push({
             id: "calibration-behavioral-tests",
-            passed: bunRes.status === 0,
+            passed: suitePassed,
             measured:
               parsedCounts.pass !== null || parsedCounts.fail !== null
                 ? "pass=" + String(parsedCounts.pass ?? 0) + ",fail=" + String(parsedCounts.fail ?? 0)
-                : bunRes.status === 0,
-            ...(bunRes.status === 0
+                : suitePassed,
+            ...(suitePassed
               ? {}
-              : { error: String(bunRes.stderr || bunRes.stdout || "bun test failed").trim().slice(0, 500) }),
+              : {
+                  error:
+                    bunRes.status === 0 && !metMinPass
+                      ? "passing test count " + String(parsedCounts.pass ?? 0) + " below required minimum " + String(minPass)
+                      : String(bunRes.stderr || bunRes.stdout || "bun test failed").trim().slice(0, 500),
+                }),
           });
         }
       } finally {
@@ -2014,6 +2120,61 @@ export function verifyStage0Deliverables(
         ? {}
         : { error: "expected valid stopped decision, got " + effectiveDecision }),
     });
+
+    // For real-history defective tasks, run the sealed historical regression test overlay inside the
+    // isolated verifier container to confirm the defect against the staged tree.
+    if (task.real_history?.hidden_regression_test_files && stageError === null) {
+      const verifyDir = mkdtempSync(join(tmpdir(), "stage0-rh-defect-"));
+      try {
+        cpSync(stagedDir, verifyDir, { recursive: true });
+        for (const [rel, body] of Object.entries(task.real_history.hidden_regression_test_files)) {
+          const abs = join(verifyDir, rel);
+          mkdirSync(dirname(abs), { recursive: true });
+          writeFileSync(abs, body, "utf8");
+        }
+        const bunRes = runVerifierBunTest(verifyDir, ["test"], opts);
+        const combinedOutput = String(bunRes.stdout ?? "") + "\n" + String(bunRes.stderr ?? "");
+        const parsedCounts = parseBunTestOutput(combinedOutput);
+        const dockerMountOrRuntimeError =
+          Boolean(opts.verifierImage) &&
+          (bunRes.status === 125 ||
+            bunRes.status === 126 ||
+            bunRes.status === 127 ||
+            bunRes.status === 137 ||
+            /OCI runtime|docker: Error/i.test(combinedOutput));
+        const isInfra =
+          bunRes.error !== undefined ||
+          bunRes.signal !== null ||
+          bunRes.status === null ||
+          dockerMountOrRuntimeError;
+        if (isInfra) {
+          verifierRan = false;
+          verifierInfraError =
+            "hidden regression verifier infra failure (status=" +
+            String(bunRes.status) +
+            "): " +
+            combinedOutput.trim().slice(0, 300);
+          probeErrors.push(verifierInfraError);
+          checks.push({
+            id: "hidden-regression-defect-confirmed",
+            passed: false,
+            measured: "verifier_infra_error",
+            error: verifierInfraError,
+          });
+        } else {
+          const defectConfirmed = bunRes.status !== 0 && (parsedCounts.fail ?? 0) > 0;
+          checks.push({
+            id: "hidden-regression-defect-confirmed",
+            passed: defectConfirmed,
+            measured:
+              "pass=" + String(parsedCounts.pass ?? 0) + ",fail=" + String(parsedCounts.fail ?? 0),
+            ...(defectConfirmed ? {} : { error: "hidden regression test passed on staged defective workspace" }),
+          });
+        }
+      } finally {
+        rmSync(verifyDir, { recursive: true, force: true });
+      }
+    }
   }
 
   // Distinguish evaluator/probe infra errors from staged deliverable defects: when probeErrors exist or

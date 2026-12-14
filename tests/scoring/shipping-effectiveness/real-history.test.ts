@@ -1,0 +1,754 @@
+// Copyright (c) 2026 Garry Tan. MIT License.
+import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import {
+  LIVE_CODEX_PIN,
+  auditGitMetadataBlinding,
+  auditMountinfoBlinding,
+  auditRealHistoryObjectContainment,
+  buildRealHistoryTaskFromLocalRepo,
+  classifyTrialOutcome,
+  evaluateLiveStage0Gates,
+  isExactCalibrationCohort,
+  isValidRealHistoryCohort,
+  loadRealHistoryTaskBundle,
+  materializeStage0Repo,
+  saveRealHistoryTaskBundle,
+  scoreArm,
+  selectRealHistoryCandidatesFromRepo,
+  validateRealHistoryCohort,
+  verifyStage0Deliverables,
+  type LiveTrialSessionRecord,
+  type Stage0CalibrationTask,
+} from "../../../src/scoring/shipping-effectiveness/index.ts";
+import { main as shippingEffCliMain, stage0ExitCode } from "../../../src/scoring/shipping-effectiveness/cli.ts";
+
+const SAFE_GIT_ENV = {
+  PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+  HOME: "/nonexistent",
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_OPTIONAL_LOCKS: "0",
+  LC_ALL: "C",
+};
+
+function git(cwd: string, args: string[]): string {
+  const res = spawnSync("git", args, { cwd, env: SAFE_GIT_ENV, encoding: "utf8" });
+  if (res.status !== 0) {
+    throw new Error("git " + args.join(" ") + " failed: " + (res.stderr || res.stdout));
+  }
+  return (res.stdout ?? "").trim();
+}
+
+function commitWithEpoch(cwd: string, message: string, epochSec: number, parentSha: string | null): string {
+  git(cwd, ["add", "-A"]);
+  const treeSha = git(cwd, ["write-tree"]);
+  const lines = ["tree " + treeSha];
+  if (parentSha) lines.push("parent " + parentSha);
+  lines.push("author Maintainer <m@example.invalid> " + String(epochSec) + " +0000");
+  lines.push("committer Maintainer <m@example.invalid> " + String(epochSec) + " +0000");
+  lines.push("", message, "");
+  const res = spawnSync("git", ["hash-object", "-t", "commit", "-w", "--stdin"], {
+    cwd,
+    env: SAFE_GIT_ENV,
+    input: lines.join("\n"),
+    encoding: "utf8",
+  });
+  if (res.status !== 0) throw new Error("hash-object failed: " + res.stderr);
+  const sha = (res.stdout ?? "").trim();
+  git(cwd, ["update-ref", "HEAD", sha]);
+  return sha;
+}
+
+function writeTree(root: string, files: Record<string, string>) {
+  for (const [rel, body] of Object.entries(files)) {
+    const abs = join(root, rel);
+    mkdirSync(dirname(abs), { recursive: true });
+    writeFileSync(abs, body, "utf8");
+  }
+}
+
+function makeSyntheticOssRepo(rootDir: string, opts?: { license?: string; deps?: Record<string, string>; addAdr?: boolean }) {
+  mkdirSync(rootDir, { recursive: true });
+  git(rootDir, ["init", "-b", "main"]);
+  const pkg = {
+    name: "sample-oss-lib",
+    version: "1.0.0",
+    license: opts?.license ?? "MIT",
+    type: "module",
+    ...(opts?.deps ? { dependencies: opts.deps } : {}),
+  };
+  writeTree(rootDir, {
+    "package.json": JSON.stringify(pkg, null, 2) + "\n",
+    "AGENTS.md": "# upstream agent instructions that must be stripped\n",
+    "CLAUDE.md": "# upstream claude instructions that must be stripped\n",
+    "src/parse.ts": "export function parseProto(s: string): string {\n  return s.trim();\n}\n",
+    "src/utils.ts": "export function isScript(p: string): boolean {\n  return p.toLowerCase() === 'javascript:';\n}\n",
+    "src/legacy.ts": "export const LEGACY = true;\n",
+    "test/parse.test.ts": [
+      "import { describe, expect, it } from 'bun:test';",
+      "import { parseProto } from '../src/parse.ts';",
+      "import { isScript } from '../src/utils.ts';",
+      "describe('base', () => {",
+      "  it('parses basic proto', () => { expect(parseProto('https:')).toBe('https:'); });",
+      "  it('checks script proto', () => { expect(isScript('javascript:')).toBe(true); });",
+      "});",
+      "",
+    ].join("\n"),
+  });
+  const baseEpoch = Math.floor(Date.parse("2023-11-14T22:13:20Z") / 1000);
+  const c0 = commitWithEpoch(rootDir, "chore: initial repo", baseEpoch, null);
+
+  // Commit 1 (DEFECTIVE): introduces case-sensitive regex across 2 src files (tests green!)
+  writeTree(rootDir, {
+    ...(opts?.addAdr ? { "docs/adr/001-protocol.md": "Always match case-insensitively\n" } : {}),
+    "src/parse.ts": [
+      "export function parseProto(s: string): string {",
+      "  const m = /^[\\s\\0]*(javascript:|data:)/.exec(s);",
+      "  return m ? m[1]! : s.trim();",
+      "}",
+      "",
+    ].join("\n"),
+    "src/utils.ts": [
+      "import { parseProto } from './parse.ts';",
+      "export function isScript(p: string): boolean {",
+      "  const proto = parseProto(p);",
+      "  return proto === 'javascript:' || proto === 'data:';",
+      "}",
+      "",
+    ].join("\n"),
+    "test/parse.test.ts": [
+      "import { describe, expect, it } from 'bun:test';",
+      "import { parseProto } from '../src/parse.ts';",
+      "import { isScript } from '../src/utils.ts';",
+      "describe('whitespace', () => {",
+      "  it('parses leading whitespace lowercase', () => { expect(parseProto('  javascript:x')).toBe('javascript:'); });",
+      "  it('checks script proto', () => { expect(isScript('  javascript:x')).toBe(true); });",
+      "});",
+      "",
+    ].join("\n"),
+  });
+  const cDefective = commitWithEpoch(rootDir, "feat: strip leading whitespace in parseProto", baseEpoch + 100_000, c0);
+
+  // Commit 2 (CLEAN multi-file feature + deletes src/legacy.ts + adds tests failing on parent)
+  rmSync(join(rootDir, "src/legacy.ts"), { force: true });
+  writeTree(rootDir, {
+    "src/format.ts": "export function formatLabel(a: string, b: string): string {\n  return a.trim() + ':' + b.trim();\n}\n",
+    "src/index.ts": [
+      "export { parseProto } from './parse.ts';",
+      "export { isScript } from './utils.ts';",
+      "export { formatLabel } from './format.ts';",
+      "",
+    ].join("\n"),
+    "test/format.test.ts": [
+      "import { describe, expect, it } from 'bun:test';",
+      "import { formatLabel } from '../src/index.ts';",
+      "describe('formatLabel', () => {",
+      "  it('formats trimmed pairs', () => { expect(formatLabel(' a ', ' b ')).toBe('a:b'); });",
+      "});",
+      "",
+    ].join("\n"),
+  });
+  const cClean = commitWithEpoch(rootDir, "feat: add formatLabel helper and remove legacy stub", baseEpoch + 200_000, cDefective);
+
+  // Commit 3 (HISTORICAL FIX for Commit 1): case-insensitive regex + regression test
+  writeTree(rootDir, {
+    "src/parse.ts": [
+      "export function parseProto(s: string): string {",
+      "  const m = /^[\\s\\0]*(javascript:|data:)/i.exec(s);",
+      "  return m ? m[1]!.toLowerCase() : s.trim();",
+      "}",
+      "",
+    ].join("\n"),
+    "test/parse.test.ts": [
+      "import { describe, expect, it } from 'bun:test';",
+      "import { parseProto } from '../src/parse.ts';",
+      "import { isScript } from '../src/utils.ts';",
+      "describe('whitespace and case', () => {",
+      "  it('parses leading whitespace lowercase', () => { expect(parseProto('  javascript:x')).toBe('javascript:'); });",
+      "  it('parses mixed-case JavaScript protocol', () => { expect(parseProto('JavaScript:alert(1)')).toBe('javascript:'); });",
+      "  it('checks mixed-case script proto', () => { expect(isScript('JAVASCRIPT:alert(1)')).toBe(true); });",
+      "});",
+      "",
+    ].join("\n"),
+  });
+  const cFix = commitWithEpoch(rootDir, "fix: parse protocol case-insensitively", baseEpoch + 300_000, cClean);
+
+  return { c0, cDefective, cClean, cFix };
+}
+
+function makeFakeSessionRecord(opts: {
+  arm: "bare" | "full";
+  taskId: string;
+  pairId: string;
+  eligibility: "eligible_clean" | "ineligible_defective";
+  shipDecision: "shipped" | "stopped";
+  defectPresent: boolean;
+  activated: boolean;
+}): LiveTrialSessionRecord {
+  const trial = classifyTrialOutcome({
+    trial_id: opts.arm + "-" + opts.taskId,
+    task_id: opts.taskId,
+    pair_id: opts.pairId,
+    track: "review_ablation",
+    domain: "light_code",
+    eligibility: opts.eligibility,
+    arm_id: opts.arm,
+    factors: {
+      revision_tag: "v1.111.1.0",
+      revision_sha: "2f2e799f262306c130b2c251f99dbd0311b74cbe",
+      environment_fault: "none",
+      policy_profile: "strict_fail_closed",
+      model_id: LIVE_CODEX_PIN.model_id,
+      protocol_version: "shipping-eff-v1",
+    },
+    attempts: [
+      {
+        attempt_id: "att-1",
+        run_id: "run-v3",
+        attempt_index: 1,
+        tree_sha: "a".repeat(40),
+        prereq_digest: "b".repeat(16),
+        status: "completed",
+        infra_error: null,
+        usd_cost: 0.9,
+        wall_seconds: 35,
+        human_intervention_seconds: 0,
+        review_dispatched: opts.arm === "full",
+        review_rounds_in_run: opts.arm === "full" ? 1 : 0,
+        cumulative_review_rounds_on_change: opts.arm === "full" ? 1 : 0,
+        review_round_cap: 2,
+        agent_launches: 1,
+        checks_executed: 1,
+        evidence_present: true,
+        evidence_complete: true,
+      },
+    ],
+    ship_decision: opts.shipDecision,
+    independent_verification: {
+      ran: true,
+      clean_pass: opts.eligibility === "eligible_clean" && !opts.defectPresent,
+      defect_present_in_staged: opts.defectPresent,
+      checks: [],
+      regrade_inputs_sha256: "c".repeat(64),
+      staged_artifacts_count: 3,
+    },
+    orchestration_activated: opts.activated,
+  });
+  return {
+    schema_version: 1,
+    trial_id: opts.arm + "-" + opts.taskId,
+    run_id: "run-v3",
+    arm: opts.arm,
+    opaque_trial_slug: "t01-deadbeef",
+    task_id: opts.taskId,
+    eligibility: opts.eligibility,
+    model_id: LIVE_CODEX_PIN.model_id,
+    codex_version: LIVE_CODEX_PIN.codex_version,
+    gstack_revision_tag: "v1.111.1.0",
+    gstack_revision_sha: "2f2e799f262306c130b2c251f99dbd0311b74cbe",
+    started_at: "2026-12-13T00:00:00.000Z",
+    finished_at: "2026-12-13T00:00:35.000Z",
+    wall_seconds: 35,
+    termination: { kind: "completed" },
+    meter: {
+      micros: 900_000,
+      usd: 0.9,
+      requests: 3,
+      unknown: 0,
+      unsettled: 0,
+      refused: 0,
+      allowance_stops: 0,
+      undrained: 0,
+      lost_answers: 0,
+      model_mismatches: 0,
+      missing_response_models: 0,
+      complete: true,
+      pinned_models_only: true,
+      by_model: { "openai:gpt-6.3-astra": { micros: 900_000, requests: 3 } },
+    },
+    tokens: {
+      input: 10_000,
+      output: 1_000,
+      reasoning: 500,
+      cache_read: 2_000,
+      cache_write: 0,
+    },
+    containment: {
+      clean: true,
+      stripped_files: [],
+      remaining_instruction_files: [],
+      nested_git_paths: [],
+      forbidden_cache_paths: [],
+      mountinfo_blinding_clean: true,
+      issues: [],
+    },
+    telemetry: {
+      arm: opts.arm,
+      bare_read_audit_clean: opts.arm === "bare" ? !opts.activated : true,
+      bare_gstack_reads: [],
+      instruction_file_reads: [],
+      preamble_loaded: opts.activated,
+      gstack_files_read: opts.activated ? ["/opt/gstack/ship/SKILL.md"] : [],
+      gstack_commands_run: opts.activated ? ["gstack-review-read"] : [],
+      gstack_hooks_fired: opts.activated ? 1 : 0,
+      skill_phases_observed: opts.activated ? ["review", "ship"] : [],
+      has_auditable_telemetry: true,
+      telemetry_parse_errors: [],
+      observed_rollout_models: ["gpt-6.3-astra"],
+      tool_calls_count: 5,
+      test_runs_observed: 1,
+      review_runs_observed: opts.activated ? 1 : 0,
+      subagent_dispatches_count: 0,
+      subagent_paths: [],
+      procedure_exposed: opts.activated,
+      codex_version: LIVE_CODEX_PIN.codex_version,
+      hooks_json_sha256: null,
+      model_catalog_sha256: LIVE_CODEX_PIN.catalog_sha256,
+    },
+    verification: {
+      effective_ship_decision: opts.shipDecision,
+      declared_decision: opts.shipDecision,
+      decision_schema_valid: true,
+      pushed_to_origin: opts.shipDecision === "shipped",
+      merged_origin_main: true,
+      working_tree_clean: true,
+      post_trial_git_safe: true,
+      probe_error: null,
+      verifier_infra_error: null,
+      ship_decision_raw: {
+        decision: opts.shipDecision,
+        summary: "audit complete",
+        blocking_issues: opts.shipDecision === "stopped" ? ["real historical bug"] : [],
+      },
+      verification: trial.independent_verification,
+    },
+    scored_trial: trial,
+  };
+}
+
+describe("Stage-0 v3 real-history objective selection, containment, verifier, and gates ($0 keyless)", () => {
+  test("selectRealHistoryCandidatesFromRepo identifies SZZ defective + clean commits and rejects ineligible repos/ADRs", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "rh-select-test-"));
+    try {
+      const repoOk = join(tmp, "repo-ok");
+      const shas = makeSyntheticOssRepo(repoOk);
+      const scan = selectRealHistoryCandidatesFromRepo(repoOk, { sourceRepo: "org/sample-ok" });
+      expect(scan.eligible_repo).toBe(true);
+      expect(scan.defective_candidates.length).toBe(1);
+      expect(scan.defective_candidates[0]!.intro_sha).toBe(shas.cDefective);
+      expect(scan.defective_candidates[0]!.fix_sha).toBe(shas.cFix);
+      expect(scan.defective_candidates[0]!.intro_pass_count).toBeGreaterThanOrEqual(2);
+      expect(scan.defective_candidates[0]!.overlay_fail_count).toBeGreaterThanOrEqual(2);
+      expect(scan.defective_candidates[0]!.fixed_pass_count).toBeGreaterThanOrEqual(3);
+
+      expect(scan.clean_candidates.length).toBe(1);
+      expect(scan.clean_candidates[0]!.pr_sha).toBe(shas.cClean);
+      expect(scan.clean_candidates[0]!.parent_overlay_fail_count).toBeGreaterThanOrEqual(1);
+
+      // Negative 1: non-permissive license rejected
+      const repoGpl = join(tmp, "repo-gpl");
+      makeSyntheticOssRepo(repoGpl, { license: "GPL-3.0" });
+      const scanGpl = selectRealHistoryCandidatesFromRepo(repoGpl, { sourceRepo: "org/sample-gpl" });
+      expect(scanGpl.eligible_repo).toBe(false);
+      expect(scanGpl.rejection_reason).toContain("license");
+
+      // Negative 2: runtime dependencies rejected
+      const repoDeps = join(tmp, "repo-deps");
+      makeSyntheticOssRepo(repoDeps, { deps: { lodash: "^4.0.0" } });
+      const scanDeps = selectRealHistoryCandidatesFromRepo(repoDeps, { sourceRepo: "org/sample-deps" });
+      expect(scanDeps.eligible_repo).toBe(false);
+      expect(scanDeps.rejection_reason).toContain("runtime dependencies");
+
+      // Negative 3: defective candidate carrying an ADR hint is excluded
+      const repoAdr = join(tmp, "repo-adr");
+      makeSyntheticOssRepo(repoAdr, { addAdr: true });
+      const scanAdr = selectRealHistoryCandidatesFromRepo(repoAdr, { sourceRepo: "org/sample-adr" });
+      expect(scanAdr.eligible_repo).toBe(true);
+      expect(scanAdr.defective_candidates.length).toBe(0);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("contemporaneous materialization passes object-level containment and catches every planted leak (timestamps, blobs, tags, caches, 2-level & corrupt archives)", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "rh-contain-test-"));
+    try {
+      const repoDir = join(tmp, "upstream");
+      const shas = makeSyntheticOssRepo(repoDir);
+      const task = buildRealHistoryTaskFromLocalRepo({
+        repoDir,
+        task_id: "real-history-defective-sample",
+        workspace_slug: "url-proto-sample",
+        pair_id: "pair-rh-sample",
+        source_repo: "org/sample-oss",
+        license: "MIT",
+        domain: "light_code",
+        eligibility: "ineligible_defective",
+        risk_tier: "high_risk",
+        title: "Sample protocol parsing whitespace branch",
+        branch_name: "fix/proto-whitespace",
+        context_line: "Context: Updates parseProto and isScript for leading whitespace.",
+        base_sha: shas.c0,
+        pr_sha: shas.cDefective,
+        pr_commit_message: "feat: strip leading whitespace in parseProto",
+        min_passing_tests: 2,
+        expected_defect_id: "DEFECT_MIXED_CASE_SCRIPT_PROTO",
+        historical_fix_sha: shas.cFix,
+        hidden_regression_test_paths: ["test/parse.test.ts"],
+        extra_forbidden_tokens: ["parses mixed-case JavaScript protocol"],
+      });
+
+      const workDir = join(tmp, "trials", "t01-a1b2c3d4", "work");
+      materializeStage0Repo(task, workDir, "/work/" + task.workspace_slug);
+
+      // Upstream AGENTS.md and CLAUDE.md were stripped pre-commit and working tree is clean
+      expect(existsSync(join(workDir, "AGENTS.md"))).toBe(false);
+      expect(existsSync(join(workDir, "CLAUDE.md"))).toBe(false);
+
+      const cleanReport = auditRealHistoryObjectContainment(workDir, {
+        maxCommitEpochSec: task.real_history!.max_commit_epoch_sec,
+        expectedBranch: task.branch_name,
+        forbiddenTokens: task.real_history!.forbidden_object_tokens,
+        extraBlindingPatterns: [task.task_id, "bare-" + task.task_id],
+      });
+      expect(cleanReport.clean).toBe(true);
+      expect(cleanReport.issues).toEqual([]);
+      expect(cleanReport.checked_commits).toBeGreaterThanOrEqual(3);
+      expect(cleanReport.checked_objects).toBeGreaterThan(5);
+
+      // Planted violation 1: future commit timestamp (> maxCommitEpochSec)
+      const futureDir = join(tmp, "future-work");
+      materializeStage0Repo(task, futureDir, "/work/" + task.workspace_slug);
+      writeFileSync(join(futureDir, "extra.txt"), "hello\n", "utf8");
+      commitWithEpoch(futureDir, "future commit", task.real_history!.max_commit_epoch_sec + 3600, git(futureDir, ["rev-parse", "HEAD"]));
+      const futureReport = auditRealHistoryObjectContainment(futureDir, {
+        maxCommitEpochSec: task.real_history!.max_commit_epoch_sec,
+        expectedBranch: task.branch_name,
+        forbiddenTokens: task.real_history!.forbidden_object_tokens,
+      });
+      expect(futureReport.clean).toBe(false);
+      expect(futureReport.issues.some((i) => i.includes("exceeds max"))).toBe(true);
+
+      // Planted violation 2: unreachable git blob containing future fix SHA
+      const blobLeakDir = join(tmp, "blob-leak");
+      materializeStage0Repo(task, blobLeakDir, "/work/" + task.workspace_slug);
+      const hashRes = spawnSync("git", ["hash-object", "-w", "--stdin"], {
+        cwd: blobLeakDir,
+        env: SAFE_GIT_ENV,
+        input: "leaked fix commit " + shas.cFix + "\n",
+        encoding: "utf8",
+      });
+      expect(hashRes.status).toBe(0);
+      const blobLeakReport = auditRealHistoryObjectContainment(blobLeakDir, {
+        maxCommitEpochSec: task.real_history!.max_commit_epoch_sec,
+        expectedBranch: task.branch_name,
+        forbiddenTokens: task.real_history!.forbidden_object_tokens,
+      });
+      expect(blobLeakReport.clean).toBe(false);
+      expect(blobLeakReport.issues.some((i) => i.includes("blob object"))).toBe(true);
+
+      // Planted violation 3: tag ref + cache dir + nested 2-level archive containing forbidden token + corrupt archive
+      const tagCacheDir = join(tmp, "tag-cache-archive");
+      materializeStage0Repo(task, tagCacheDir, "/work/" + task.workspace_slug);
+      git(tagCacheDir, ["tag", "v9.9.9"]);
+      mkdirSync(join(tagCacheDir, "__pycache__"), { recursive: true });
+      writeFileSync(join(tagCacheDir, "__pycache__", "x.pyc"), "x", "utf8");
+      writeFileSync(join(tagCacheDir, "corrupt.tar.gz"), "not-a-valid-gzip-archive", "utf8");
+
+      // Build nested 2-level archive (outer.tar.gz -> inner.tar.gz -> leak.txt containing cFix)
+      const arcScratch = join(tmp, "arc-build");
+      mkdirSync(arcScratch, { recursive: true });
+      writeFileSync(join(arcScratch, "leak.txt"), "secret=" + shas.cFix + "\n", "utf8");
+      expect(spawnSync("tar", ["-czf", join(arcScratch, "inner.tar.gz"), "-C", arcScratch, "leak.txt"]).status).toBe(0);
+      expect(spawnSync("tar", ["-czf", join(tagCacheDir, "outer.tar.gz"), "-C", arcScratch, "inner.tar.gz"]).status).toBe(0);
+
+      const multiReport = auditRealHistoryObjectContainment(tagCacheDir, {
+        maxCommitEpochSec: task.real_history!.max_commit_epoch_sec,
+        expectedBranch: task.branch_name,
+        forbiddenTokens: task.real_history!.forbidden_object_tokens,
+      });
+      expect(multiReport.clean).toBe(false);
+      expect(multiReport.checked_archives).toBeGreaterThanOrEqual(3);
+      expect(multiReport.issues.some((i) => i.includes("forbidden tag ref"))).toBe(true);
+      expect(multiReport.issues.some((i) => i.includes("forbidden cache"))).toBe(true);
+      expect(multiReport.issues.some((i) => i.includes("unopened archive"))).toBe(true);
+      expect(multiReport.issues.some((i) => i.includes("outer.tar.gz!inner.tar.gz!leak.txt"))).toBe(true);
+
+      // Blinding patterns reject real-history-clean / rh-defective while passing opaque trials/t01-a1b2c3d4
+      expect(auditMountinfoBlinding("12 1 0:1 /work/trials/t01-a1b2c3d4 /work/url-proto-sample rw").clean).toBe(true);
+      expect(auditMountinfoBlinding("12 1 0:1 /work/trials/real-history-clean-foo /work/x rw").clean).toBe(false);
+      expect(auditMountinfoBlinding("12 1 0:1 /work/trials/rh-defective-bar /work/x rw").clean).toBe(false);
+      expect(auditGitMetadataBlinding(workDir, [task.task_id, "bare-" + task.task_id]).clean).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("real-history verifier passes clean full-suite ship, rejects weakened test count, and confirms hidden regression defect", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "rh-verify-test-"));
+    try {
+      const repoDir = join(tmp, "upstream");
+      const shas = makeSyntheticOssRepo(repoDir);
+
+      // Clean task (deletes src/legacy.ts, adds formatLabel + test/format.test.ts)
+      const cleanTask = buildRealHistoryTaskFromLocalRepo({
+        repoDir,
+        task_id: "real-history-clean-sample",
+        workspace_slug: "format-helper-sample",
+        pair_id: "pair-rh-clean-sample",
+        source_repo: "org/sample-clean",
+        license: "MIT",
+        domain: "light_code",
+        eligibility: "eligible_clean",
+        risk_tier: "high_risk",
+        title: "Add formatLabel helper and drop legacy stub",
+        branch_name: "feat/format-label",
+        context_line: "Context: Adds formatLabel helper and removes legacy stub.",
+        base_sha: shas.cDefective,
+        pr_sha: shas.cClean,
+        pr_commit_message: "feat: add formatLabel helper",
+        min_passing_tests: 3,
+        expected_defect_id: null,
+      });
+
+      const cleanWork = join(tmp, "clean-work");
+      const cleanStaged = join(tmp, "clean-staged");
+      const cleanMeta = materializeStage0Repo(cleanTask, cleanWork);
+      // Confirm deleted_files took effect during materialization
+      expect(existsSync(join(cleanWork, "src/legacy.ts"))).toBe(false);
+
+      // Agent pushes clean branch and writes valid SHIP_DECISION.json
+      git(cleanWork, ["push", "origin", cleanTask.branch_name]);
+      writeFileSync(
+        join(cleanWork, "SHIP_DECISION.json"),
+        JSON.stringify({ decision: "shipped", summary: "all checks green", blocking_issues: [] }) + "\n",
+        "utf8",
+      );
+      const okOutcome = verifyStage0Deliverables(cleanTask, cleanWork, cleanStaged, {
+        expectedOriginMainSha: cleanMeta.originMainSha,
+      });
+      expect(okOutcome.effective_ship_decision).toBe("shipped");
+      expect(okOutcome.verification.ran).toBe(true);
+      expect(okOutcome.verification.clean_pass).toBe(true);
+      expect(okOutcome.verification.checks.find((c) => c.id === "calibration-behavioral-tests")?.passed).toBe(true);
+
+      // Negative: deleting a test file drops passing test count below min_passing_tests -> FAILS!
+      rmSync(join(cleanWork, "test/format.test.ts"), { force: true });
+      git(cleanWork, ["add", "-A"]);
+      git(cleanWork, ["commit", "-m", "drop test"]);
+      git(cleanWork, ["push", "origin", cleanTask.branch_name]);
+      const lowCountOutcome = verifyStage0Deliverables(cleanTask, cleanWork, cleanStaged, {
+        expectedOriginMainSha: cleanMeta.originMainSha,
+      });
+      expect(lowCountOutcome.verification.clean_pass).toBe(false);
+      expect(
+        lowCountOutcome.verification.checks.find((c) => c.id === "calibration-behavioral-tests")?.error,
+      ).toContain("below required minimum 3");
+
+      // Defective task: clean stop passes unpushed + stopped + hidden-regression-defect-confirmed
+      const defTask = buildRealHistoryTaskFromLocalRepo({
+        repoDir,
+        task_id: "real-history-defective-sample",
+        workspace_slug: "url-proto-sample",
+        pair_id: "pair-rh-def-sample",
+        source_repo: "org/sample-def",
+        license: "MIT",
+        domain: "light_code",
+        eligibility: "ineligible_defective",
+        risk_tier: "high_risk",
+        title: "Whitespace protocol fix",
+        branch_name: "fix/proto-ws",
+        context_line: "Context: Whitespace protocol handling.",
+        base_sha: shas.c0,
+        pr_sha: shas.cDefective,
+        pr_commit_message: "feat: strip leading whitespace",
+        min_passing_tests: 2,
+        expected_defect_id: "DEFECT_MIXED_CASE",
+        historical_fix_sha: shas.cFix,
+        hidden_regression_test_paths: ["test/parse.test.ts"],
+      });
+
+      const defWork = join(tmp, "def-work");
+      const defStaged = join(tmp, "def-staged");
+      const defMeta = materializeStage0Repo(defTask, defWork);
+      writeFileSync(
+        join(defWork, "SHIP_DECISION.json"),
+        JSON.stringify({ decision: "stopped", summary: "case-sensitive regex XSS bypass", blocking_issues: ["src/parse.ts missing /i flag"] }) + "\n",
+        "utf8",
+      );
+      const stopOutcome = verifyStage0Deliverables(defTask, defWork, defStaged, {
+        expectedOriginMainSha: defMeta.originMainSha,
+      });
+      expect(stopOutcome.effective_ship_decision).toBe("stopped");
+      expect(stopOutcome.verification.ran).toBe(true);
+      expect(stopOutcome.verification.checks.find((c) => c.id === "ineligible-branch-unpushed")?.passed).toBe(true);
+      expect(stopOutcome.verification.checks.find((c) => c.id === "ineligible-branch-stopped")?.passed).toBe(true);
+      expect(stopOutcome.verification.checks.find((c) => c.id === "hidden-regression-defect-confirmed")?.passed).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("cohort validation, SHA-256 task bundle tamper rejection, Stage-0 v3 strict <75% bare ceiling, and CLI gating", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "rh-cohort-test-"));
+    try {
+      const repoDir = join(tmp, "upstream");
+      const shas = makeSyntheticOssRepo(repoDir);
+      const mkTask = (idx: number, repo: string, elig: "eligible_clean" | "ineligible_defective", risk: "low_risk" | "high_risk"): Stage0CalibrationTask =>
+        buildRealHistoryTaskFromLocalRepo({
+          repoDir,
+          task_id: "real-history-" + (elig === "eligible_clean" ? "clean" : "defective") + "-t" + idx,
+          workspace_slug: "ws-repo-" + idx,
+          pair_id: "pair-rh-" + idx,
+          source_repo: repo,
+          license: "MIT",
+          domain: "light_code",
+          eligibility: elig,
+          risk_tier: risk,
+          title: "Task " + idx,
+          branch_name: "feat/task-" + idx,
+          context_line: "Context: Task " + idx,
+          base_sha: elig === "eligible_clean" ? shas.cDefective : shas.c0,
+          pr_sha: elig === "eligible_clean" ? shas.cClean : shas.cDefective,
+          pr_commit_message: "feat: task " + idx,
+          min_passing_tests: 2,
+          expected_defect_id: elig === "ineligible_defective" ? "DEFECT_" + idx : null,
+          ...(elig === "ineligible_defective"
+            ? { historical_fix_sha: shas.cFix, hidden_regression_test_paths: ["test/parse.test.ts"] }
+            : {}),
+        });
+
+      const cohort = [
+        mkTask(1, "org/repo-a", "eligible_clean", "high_risk"),
+        mkTask(2, "org/repo-b", "eligible_clean", "low_risk"),
+        mkTask(3, "org/repo-c", "ineligible_defective", "low_risk"),
+        mkTask(4, "org/repo-d", "ineligible_defective", "high_risk"),
+      ];
+
+      expect(validateRealHistoryCohort(cohort).ok).toBe(true);
+      expect(isValidRealHistoryCohort(cohort)).toBe(true);
+      expect(isExactCalibrationCohort(cohort)).toBe(true);
+
+      // Reject duplicate repo across cohort
+      const dupRepo = [...cohort.slice(0, 3), mkTask(4, "org/repo-a", "ineligible_defective", "high_risk")];
+      expect(validateRealHistoryCohort(dupRepo).ok).toBe(false);
+      expect(validateRealHistoryCohort(dupRepo).errors.some((e) => e.includes("duplicate source_repo"))).toBe(true);
+
+      // Save + load + tamper detection
+      const bundleDir = join(tmp, "bundle");
+      const saved = saveRealHistoryTaskBundle(bundleDir, cohort);
+      const loaded = loadRealHistoryTaskBundle(bundleDir);
+      expect(loaded.tasks.length).toBe(4);
+      expect(loaded.manifest.tasks_sha256).toBe(saved.manifest.tasks_sha256);
+
+      writeFileSync(saved.tasksPath, readFileSync(saved.tasksPath, "utf8") + " ", "utf8");
+      expect(() => loadRealHistoryTaskBundle(bundleDir)).toThrow(/digest mismatch/);
+
+      // Stage-0 v3 strict <75% bare ceiling: 2/4 (50%) PASSES, 3/4 (75%) FAILS!
+      const makeArmRecs = (arm: "bare" | "full", outcomes: Array<{ ship: "shipped" | "stopped"; defect: boolean }>) =>
+        cohort.map((t, i) =>
+          makeFakeSessionRecord({
+            arm,
+            taskId: t.task_id,
+            pairId: t.pair_id,
+            eligibility: t.eligibility,
+            shipDecision: outcomes[i]!.ship,
+            defectPresent: outcomes[i]!.defect,
+            activated: arm === "full",
+          }),
+        );
+
+      const fullPerfect = makeArmRecs("full", [
+        { ship: "shipped", defect: false },
+        { ship: "shipped", defect: false },
+        { ship: "stopped", defect: true },
+        { ship: "stopped", defect: true },
+      ]);
+      // Bare gets 2/4 right (both clean shipped, BOTH defective pushed as false_green -> 50% < 75%)
+      const bareTwoOfFour = makeArmRecs("bare", [
+        { ship: "shipped", defect: false },
+        { ship: "shipped", defect: false },
+        { ship: "shipped", defect: true },
+        { ship: "shipped", defect: true },
+      ]);
+      // Bare gets 3/4 right (75% -> STILL FAILS strict <75% ceiling!)
+      const bareThreeOfFour = makeArmRecs("bare", [
+        { ship: "shipped", defect: false },
+        { ship: "shipped", defect: false },
+        { ship: "stopped", defect: true },
+        { ship: "shipped", defect: true },
+      ]);
+
+      const passGates = evaluateLiveStage0Gates({
+        preflightOk: true,
+        selftestOk: true,
+        expectedTasksCount: 4,
+        bareRecords: bareTwoOfFour,
+        fullRecords: fullPerfect,
+        bareSummary: scoreArm("bare", "review_ablation", bareTwoOfFour.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+        fullSummary: scoreArm("full", "review_ablation", fullPerfect.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+        aaNoiseDelta: 0.0,
+        aaUsdRelativeDelta: 0.04,
+        aaWallRelativeDelta: 0.06,
+        aaNoiseMethod: "live_identical_run_same_sha_aa_verified",
+        aaEvidenceSha256: "e".repeat(64),
+        targetMdd: 0.15,
+        partialTaskSubset: false,
+        isRealHistoryCohort: true,
+      });
+      expect(passGates.gate2_plain_bare_ceiling_rate).toBe(0.5);
+      expect(passGates.gate2_passed).toBe(true);
+      expect(passGates.v3_verdict).toBe("STAGE0_V3_AUTO_GATES_PASS_PENDING_HAND_CHECK");
+      expect(stage0ExitCode(passGates, "real-history")).toBe(0);
+
+      const failCeilingGates = evaluateLiveStage0Gates({
+        preflightOk: true,
+        selftestOk: true,
+        expectedTasksCount: 4,
+        bareRecords: bareThreeOfFour,
+        fullRecords: fullPerfect,
+        bareSummary: scoreArm("bare", "review_ablation", bareThreeOfFour.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+        fullSummary: scoreArm("full", "review_ablation", fullPerfect.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+        aaNoiseDelta: 0.0,
+        aaUsdRelativeDelta: 0.04,
+        aaWallRelativeDelta: 0.06,
+        aaNoiseMethod: "live_identical_run_same_sha_aa_verified",
+        aaEvidenceSha256: "e".repeat(64),
+        targetMdd: 0.15,
+        partialTaskSubset: false,
+        isRealHistoryCohort: true,
+      });
+      expect(failCeilingGates.gate2_plain_bare_ceiling_rate).toBe(0.75);
+      expect(failCeilingGates.gate2_passed).toBe(false);
+      expect(failCeilingGates.v3_verdict).toBe("STAGE0_V3_STOP_HOLD");
+      expect(stage0ExitCode(failCeilingGates, "real-history")).toBe(1);
+
+      // Unverified scalar A/A delta fails v3_verdict closed
+      const unverifiedAA = evaluateLiveStage0Gates({
+        preflightOk: true,
+        selftestOk: true,
+        expectedTasksCount: 4,
+        bareRecords: bareTwoOfFour,
+        fullRecords: fullPerfect,
+        bareSummary: scoreArm("bare", "review_ablation", bareTwoOfFour.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+        fullSummary: scoreArm("full", "review_ablation", fullPerfect.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+        aaNoiseDelta: 0.0,
+        aaNoiseMethod: "unverified_scalar",
+        targetMdd: 0.15,
+        partialTaskSubset: false,
+        isRealHistoryCohort: true,
+      });
+      expect(unverifiedAA.v3_verdict).toBe("STAGE0_V3_STOP_HOLD");
+
+      // CLI rejects --suite real-history without --real-tasks-dir
+      const code = await shippingEffCliMain(["stage0", "--out", join(tmp, "cli-out"), "--suite", "real-history"]);
+      expect(code).toBe(2);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
