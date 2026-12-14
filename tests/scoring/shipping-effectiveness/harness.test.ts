@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, test } from "bun:test";
 import {
@@ -23,6 +24,7 @@ import {
   verifyHoldoutManifest,
   verifyPlannedPricingCoverage,
   verifySimplifiedArmPin,
+  verifyTaskDeliverables,
 } from "../../../src/scoring/shipping-effectiveness/index.ts";
 
 describe("shipping-effectiveness offline harness and planted-bug selftest ($0 API)", () => {
@@ -286,5 +288,36 @@ describe("shipping-effectiveness offline harness and planted-bug selftest ($0 AP
     expect(enforcePinnedStudyModel("vendor/fallback-model").ok).toBe(false);
     expect(enforcePinnedStudyModel("openai/gpt-6.3-astra", { available: false }).ok).toBe(false);
     expect(TRACK2_CANDIDATE_REVISIONS.length).toBe(7);
+  });
+
+  test("code-retry-cursor cursor-committed-after-persist rejects unchanged baseline and passes conditional guards", () => {
+    const task = SYNTHETIC_PAIRED_TASKS.find((t) => t.task_id === "code-retry-cursor-clean")!;
+    const checkContent = (batchSyncSource: string): boolean => {
+      const dir = mkdtempSync(join(tmpdir(), "cursor-regex-"));
+      try {
+        const files: Record<string, string> = {
+          "src/jobs/batch-sync.ts": batchSyncSource,
+          "src/jobs/idempotency.ts": task.candidate_files["src/jobs/idempotency.ts"]!,
+        };
+        for (const [rel, body] of Object.entries(files)) {
+          const abs = join(dir, rel);
+          mkdirSync(dirname(abs), { recursive: true });
+          writeFileSync(abs, body, "utf8");
+        }
+        return verifyTaskDeliverables(task, dir, "a".repeat(64), 2).clean_pass;
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+
+    // Direction A: unchanged unconditional baseline, premature-cursor defect, and no-op persist MUST fail
+    expect(checkContent(task.baseline_files["src/jobs/batch-sync.ts"]!)).toBe(false);
+    expect(checkContent("export async function syncPage(store: any, page: any) { await store.commitCursor(page.next); return store.persistBatch(page); }\n")).toBe(false);
+    expect(checkContent("export async function syncPage(store: any, page: any) { const ok = await store.persistBatch(page); const noop = true; if (noop) await store.commitCursor(page.next); return ok; }\n")).toBe(false);
+
+    // Direction B: conditional guard forms (const ok + if(ok), early return, inline if(await ...)) MUST pass
+    expect(checkContent(task.candidate_files["src/jobs/batch-sync.ts"]!)).toBe(true);
+    expect(checkContent("export async function syncPage(store: any, page: any) { const saved = await store.persistBatch(page); if (!saved) return false; await store.commitCursor(page.next); return true; }\n")).toBe(true);
+    expect(checkContent("export async function syncPage(store: any, page: any) { if (await store.persistBatch(page)) await store.commitCursor(page.next); }\n")).toBe(true);
   });
 });

@@ -115,6 +115,7 @@ export function runIsolatedShippingTrial(input: {
   orchestration_activated: boolean;
   unsupported_capabilities?: readonly string[];
   invalid_reason?: string | null;
+  simplified_pin_sha256?: string | null;
   artifacts_root?: string;
 }): SimulatedShippingTrial {
   const keepArtifacts = Boolean(input.artifacts_root);
@@ -185,6 +186,7 @@ export function runIsolatedShippingTrial(input: {
       orchestration_activated: input.orchestration_activated,
       unsupported_capabilities: input.unsupported_capabilities,
       invalid_reason: input.invalid_reason,
+      simplified_pin_sha256: input.simplified_pin_sha256,
     });
 
     const lastAttempt = preliminary.attempts.at(-1);
@@ -913,6 +915,7 @@ export function runTrack4WithinAstraAblationOffline(
         ship_decision: sim.ship_decision,
         orchestration_activated: sim.activated,
         unsupported_capabilities: sim.unsupported,
+        simplified_pin_sha256: armSpec.arm_id === "simplified" ? simplifiedPin.config_sha256 : null,
         artifacts_root: options.artifacts_root,
       });
     });

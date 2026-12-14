@@ -211,6 +211,8 @@ export interface TrialClassificationInput {
   orchestration_activated: boolean;
   unsupported_capabilities?: readonly string[];
   invalid_reason?: string | null;
+  /** Required for Track 4 simplified arm: SHA-256 of the frozen SimplifiedArmPin that produced this trial. */
+  simplified_pin_sha256?: string | null;
   reward_bundle?: { reward: RewardJson; grading: GradingJson };
 }
 
@@ -242,6 +244,8 @@ export interface SimulatedShippingTrial {
   spend_complete: boolean;
   /** False if any attempt had missing/non-finite/negative wall time; withholds wall totals & deliveries/hour until reconciled. */
   wall_time_complete: boolean;
+  /** Recorded SHA-256 of the frozen SimplifiedArmPin when executed under a frozen simplified arm. */
+  simplified_pin_sha256?: string | null;
   reward_bundle?: { reward: RewardJson; grading: GradingJson };
 }
 

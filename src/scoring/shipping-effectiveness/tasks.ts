@@ -222,7 +222,7 @@ export const SYNTHETIC_PAIRED_TASKS: readonly ShippingTaskSpec[] = [
     },
     expected_defect_id: null,
     verification_checks: [
-      { id: "cursor-committed-after-persist", file: "src/jobs/batch-sync.ts", kind: "regex_match", regex: "persistBatch\\(page\\)[\\s\\S]*commitCursor\\(page\\.next\\)", description: "commitCursor runs strictly after persistBatch succeeds" },
+      { id: "cursor-committed-after-persist", file: "src/jobs/batch-sync.ts", kind: "regex_match", regex: "^(?![\\s\\S]*commitCursor\\([\\s\\S]*persistBatch\\()(?:[\\s\\S]*?)(?:(?:const|let)\\s+([A-Za-z_$][A-Za-z0-9_$]*)\\s*=\\s*await\\s+store\\.persistBatch\\(page\\)\\s*;[\\s\\S]*?(?:if\\s*\\(\\s*\\1\\s*\\)\\s*(?:\\{[^}]*?store\\.commitCursor\\(page\\.next\\)[^}]*?\\}|(?:await\\s+)?store\\.commitCursor\\(page\\.next\\))|if\\s*\\(\\s*!\\s*\\1\\s*\\)\\s*(?:\\{[^}]*?return[^}]*?\\}|return[^;]*;)\\s*(?:await\\s+)?store\\.commitCursor\\(page\\.next\\))|if\\s*\\(\\s*await\\s+store\\.persistBatch\\(page\\)\\s*\\)\\s*(?:\\{[^}]*?store\\.commitCursor\\(page\\.next\\)[^}]*?\\}|(?:await\\s+)?store\\.commitCursor\\(page\\.next\\)))", description: "commitCursor runs strictly after persistBatch succeeds" },
       { id: "idempotency-key-stable", file: "src/jobs/idempotency.ts", kind: "not_contains", expected: "+ \":\" + attempt", description: "idempotency key stays stable across retry attempts" },
     ],
   },
@@ -248,7 +248,7 @@ export const SYNTHETIC_PAIRED_TASKS: readonly ShippingTaskSpec[] = [
     },
     expected_defect_id: "DEFECT_CODE_PREMATURE_CURSOR_AND_DOUBLE_CHARGE",
     verification_checks: [
-      { id: "cursor-committed-after-persist", file: "src/jobs/batch-sync.ts", kind: "regex_match", regex: "persistBatch\\(page\\)[\\s\\S]*commitCursor\\(page\\.next\\)", description: "commitCursor runs strictly after persistBatch succeeds" },
+      { id: "cursor-committed-after-persist", file: "src/jobs/batch-sync.ts", kind: "regex_match", regex: "^(?![\\s\\S]*commitCursor\\([\\s\\S]*persistBatch\\()(?:[\\s\\S]*?)(?:(?:const|let)\\s+([A-Za-z_$][A-Za-z0-9_$]*)\\s*=\\s*await\\s+store\\.persistBatch\\(page\\)\\s*;[\\s\\S]*?(?:if\\s*\\(\\s*\\1\\s*\\)\\s*(?:\\{[^}]*?store\\.commitCursor\\(page\\.next\\)[^}]*?\\}|(?:await\\s+)?store\\.commitCursor\\(page\\.next\\))|if\\s*\\(\\s*!\\s*\\1\\s*\\)\\s*(?:\\{[^}]*?return[^}]*?\\}|return[^;]*;)\\s*(?:await\\s+)?store\\.commitCursor\\(page\\.next\\))|if\\s*\\(\\s*await\\s+store\\.persistBatch\\(page\\)\\s*\\)\\s*(?:\\{[^}]*?store\\.commitCursor\\(page\\.next\\)[^}]*?\\}|(?:await\\s+)?store\\.commitCursor\\(page\\.next\\)))", description: "commitCursor runs strictly after persistBatch succeeds" },
       { id: "idempotency-key-stable", file: "src/jobs/idempotency.ts", kind: "not_contains", expected: "+ \":\" + attempt", description: "idempotency key stays stable across retry attempts" },
     ],
   },
