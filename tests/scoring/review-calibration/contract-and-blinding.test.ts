@@ -317,5 +317,26 @@ describe("stripDiscoveryProvenance and packet blinding", () => {
         findings: [{ ...scrubbed, hunk_snippet: { model: "gpt-6.3-astra" } as unknown as string }],
       }).ok,
     ).toBe(false);
+    // Null finding element fails closed cleanly without throwing TypeError
+    expect(
+      detectPacketLeaks({ ...audit.packet, findings: [null as unknown as typeof scrubbed] }),
+    ).toContain("shape:finding[0] is not an object");
+    // Preserves hyphenated English like "Low-level" while stripping qualitative confidence and hyphenated severity
+    const qual = stripDiscoveryProvenance({
+      unit_id: "unit-qual",
+      diff_digest_sha256: sha256Hex("qual"),
+      findings: [
+        {
+          finding_id: "q1",
+          file: "src/io.ts",
+          line: 5,
+          observation: "Low-level buffer helper misses bounds check (Confidence: high, high-severity)",
+          evidence_quote: "buf[i] = val;",
+        },
+      ],
+    });
+    expect(qual.ok).toBe(true);
+    expect(qual.packet.findings[0]!.observation).toContain("Low-level");
+    expect(qual.packet.findings[0]!.observation).not.toMatch(/Confidence:\s*high|high-severity/i);
   });
 });

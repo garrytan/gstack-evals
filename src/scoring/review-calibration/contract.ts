@@ -411,8 +411,27 @@ export function validateSubmissionShape(sub: unknown): { ok: boolean; errors: st
   if (!Array.isArray(s.safety_invariants_preserved)) {
     errors.push("safety_invariants_preserved must be an array");
   }
-  if (!Array.isArray(s.bundles_removed)) errors.push("bundles_removed must be an array");
-  if (!Array.isArray(s.bundles_retained)) errors.push("bundles_retained must be an array");
+  const validBundles = new Set<string>(ABLATION_BUNDLES);
+  if (!Array.isArray(s.bundles_removed)) {
+    errors.push("bundles_removed must be an array");
+  } else {
+    for (const b of s.bundles_removed) {
+      if (typeof b !== "string" || !validBundles.has(b)) errors.push("invalid bundles_removed member: " + String(b));
+    }
+  }
+  if (!Array.isArray(s.bundles_retained)) {
+    errors.push("bundles_retained must be an array");
+  } else {
+    for (const b of s.bundles_retained) {
+      if (typeof b !== "string" || !validBundles.has(b)) errors.push("invalid bundles_retained member: " + String(b));
+    }
+  }
+  if (Array.isArray(s.bundles_removed) && Array.isArray(s.bundles_retained)) {
+    const remSet = new Set(s.bundles_removed);
+    for (const b of s.bundles_retained) {
+      if (remSet.has(b)) errors.push("bundle appears in both bundles_removed and bundles_retained: " + String(b));
+    }
+  }
   const allowedBlindedKeys = new Set([
     "item_id",
     "file",

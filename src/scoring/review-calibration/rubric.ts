@@ -443,13 +443,20 @@ export function validateCohortManifest(manifest: CohortManifest): {
   const errors: string[] = [];
   const counts = { clean_pr: 0, large_diff: 0, serious_defect: 0 };
 
+  if (!manifest || typeof manifest !== "object") {
+    return { ok: false, errors: ["E_COHORT_SCHEMA: manifest must be an object"], stratum_counts: counts };
+  }
   if (manifest.schema_version !== CONTRACT_SCHEMA_VERSION) {
     errors.push("E_COHORT_SCHEMA: invalid schema_version " + String(manifest.schema_version));
   }
-  if (!SHA256_HEX_RE.test(manifest.suite_sha256)) {
+  if (typeof manifest.suite_sha256 !== "string" || !SHA256_HEX_RE.test(manifest.suite_sha256)) {
     errors.push("E_COHORT_SCHEMA: suite_sha256 must be a 64-char hex sha256");
   }
-  const excludedSuites = new Set(manifest.excluded_suite_sha256s.map((s) => s.toLowerCase()));
+  if (!Array.isArray(manifest.excluded_suite_sha256s) || !Array.isArray(manifest.excluded_unit_ids) || !Array.isArray(manifest.units)) {
+    errors.push("E_COHORT_SCHEMA: excluded_suite_sha256s, excluded_unit_ids, and units must be arrays");
+    return { ok: false, errors, stratum_counts: counts };
+  }
+  const excludedSuites = new Set(manifest.excluded_suite_sha256s.map((s) => String(s).toLowerCase()));
   if (manifest.suite_sha256.toLowerCase() === PRIOR_OPENED_HELDOUT_SHA256) {
     errors.push(
       "E_HELDOUT_CONTAMINATION: suite_sha256 matches previously opened confirmation cohort " +
@@ -536,11 +543,23 @@ export function validateCohortManifest(manifest: CohortManifest): {
       continue;
     }
 
+    if (!Number.isFinite(unit.diff_lines) || unit.diff_lines < 0) {
+      errors.push("E_COHORT_SCHEMA: unit " + unit.unit_id + " diff_lines must be a finite non-negative number");
+    }
+    if (!Array.isArray(unit.defects)) {
+      errors.push("E_COHORT_SCHEMA: unit " + unit.unit_id + " defects must be an array");
+      continue;
+    }
+    for (const d of unit.defects) {
+      if (d.severity !== "severe" && d.severity !== "moderate") {
+        errors.push("E_COHORT_SCHEMA: unit " + unit.unit_id + " invalid defect severity: " + String(d.severity));
+      }
+    }
     counts[unit.stratum]++;
     if (unit.stratum === "clean_pr" && unit.defects.length !== 0) {
       errors.push("E_COHORT_STRATUM_MISMATCH: clean_pr unit " + unit.unit_id + " must have 0 ground-truth defects");
     }
-    if (unit.stratum === "large_diff" && unit.diff_lines <= 300) {
+    if (unit.stratum === "large_diff" && !(Number.isFinite(unit.diff_lines) && unit.diff_lines > 300)) {
       errors.push("E_COHORT_STRATUM_MISMATCH: large_diff unit " + unit.unit_id + " must have diff_lines > 300");
     }
     if (unit.stratum === "serious_defect" && !unit.defects.some((d) => d.severity === "severe")) {

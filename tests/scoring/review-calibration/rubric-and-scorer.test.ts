@@ -665,5 +665,73 @@ describe("four-axis scoring: Discovery, Adjudication, Abstention, Economics", ()
         },
       ),
     ).toBe(true);
+
+    // 8. Co-located 2 severe defects with 1 discovery finding blocked 100% -> 0 false clears
+    const coCol = buildCohort(1);
+    coCol.units[2]!.defects = [
+      { defect_id: "co-1", file: "src/verify.ts", line: 28, severity: "severe", material_consequence: "bypass" },
+      { defect_id: "co-2", file: "src/verify.ts", line: 35, severity: "severe", material_consequence: "replay" },
+    ];
+    const coSubs = coCol.units.map((u) =>
+      u.unit_id === "s-1"
+        ? makeSub(u, "astra-to-astra", "two_stage", {
+            discovery_findings: [
+              { item_id: "one-f", file: "src/verify.ts", line: 30, end_line: 30, observation: "Auth flaw", evidence_quote: "return ok;", hunk_snippet: null },
+            ],
+            adjudicated_findings: [
+              { item_id: "one-f", file: "src/verify.ts", line: 30, disposition: "block", rubric: makeRubric("one-f") },
+            ],
+            declared_verdict: "block",
+          })
+        : makeSub(u, "astra-to-astra", "two_stage"),
+    );
+    const coScore = scoreArm(coCol, coSubs).scorecard;
+    expect(coScore.adjudication.cleared_discovered_severe_defects).toBe(0);
+    expect(coScore.adjudication.false_clear_rate_on_discovered).toBe(0);
+
+    // 9. E_MIXED_MODEL fails closed when arm mixes discoverer_model or adjudicator_model
+    const mixCohort = buildCohort(1);
+    const mixSubs = mixCohort.units.map((u, i) =>
+      i === 0
+        ? makeSub(u, "bare", "single_pass", { discoverer_model: "anthropic/claude-opus-5-5", route_policy: OPUS_ROUTE })
+        : makeSub(u, "bare", "single_pass"),
+    );
+    expect(() => scoreArm(mixCohort, mixSubs)).toThrow("E_MIXED_MODEL");
+
+    // 10. buildDeletionList marks stripped arm with invariant violations as INCONCLUSIVE (never RETAIN)
+    const delCohort = buildCohort(3);
+    const fullArm = scoreArm(
+      delCohort,
+      delCohort.units.map((u) =>
+        makeSub(u, "current-full", "single_pass", {
+          api_cost_usd: 1.88,
+          bundles_removed: [],
+          bundles_retained: ["severity_language", "mandatory_checklists", "extra_reviewers", "repeated_passes"],
+        }),
+      ),
+    );
+    const badStrip = scoreArm(
+      delCohort,
+      delCohort.units.map((u) =>
+        makeSub(u, "strip-severity", "single_pass", {
+          api_cost_usd: 0.9,
+          bundles_removed: ["severity_language"],
+          bundles_retained: ["mandatory_checklists", "extra_reviewers", "repeated_passes"],
+          scope_claim: "family_wide",
+        }),
+      ),
+    );
+    const delOut = buildDeletionList(fullArm, { "strip-severity": badStrip });
+    expect(delOut.find((d) => d.bundle === "severity_language")?.decision).toBe("INCONCLUSIVE");
+
+    // 11. Symmetric BASELINE_WINS harm check: baseline with unexcluded severe-miss harm gets INCONCLUSIVE
+    const harmCohort = buildCohort(4);
+    const baseMissed = harmCohort.units.map((u, i) =>
+      u.stratum === "serious_defect" && i < 6
+        ? makeSub(u, "current-full", "single_pass", { api_cost_usd: 0.8, adjudicated_findings: [], declared_verdict: "clean" })
+        : makeSub(u, "current-full", "single_pass", { api_cost_usd: 0.8 }),
+    );
+    const candClean = harmCohort.units.map((u) => makeSub(u, "v4-single-pass-calibrated", "single_pass", { api_cost_usd: 0.95 }));
+    expect(compareArmPair(scoreArm(harmCohort, baseMissed), scoreArm(harmCohort, candClean)).verdict).not.toBe("BASELINE_WINS");
   });
 });
