@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
@@ -1681,10 +1681,21 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
         sessionsPath: join(aaDir, "sessions.jsonl"),
         summaryPath: join(aaDir, "aa-summary.json"),
       });
+      // Standalone reused-baseline bundle WITHOUT baseline-sessions.jsonl or verified parent Stage-0 bundle MUST fail closed
       writeFileSync(join(aaDir, "sessions.jsonl"), p2Recs.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
       writeFileSync(join(aaDir, "aa-summary.json"), JSON.stringify(aaSummary, null, 2) + "\n", "utf8");
       writeSha256Sums(aaDir);
+      const missingBaselineCheck = verifyAAEvidenceBundle(aaDir, {
+        model_id: LIVE_CODEX_PIN.model_id,
+        gstack_sha: GSTACK_BASELINE_REVISION.commit_sha,
+        task_ids: aaTasks.map((t) => t.task_id),
+      });
+      expect(missingBaselineCheck.ok).toBe(false);
+      expect(missingBaselineCheck.errors.some((e) => e.includes("missing verifiable Pass 1 baseline"))).toBe(true);
 
+      // Adding checksummed baseline-sessions.jsonl passes verification
+      writeFileSync(join(aaDir, "baseline-sessions.jsonl"), p1Recs.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+      writeSha256Sums(aaDir);
       const goodAA = verifyAAEvidenceBundle(aaDir, {
         model_id: LIVE_CODEX_PIN.model_id,
         gstack_sha: GSTACK_BASELINE_REVISION.commit_sha,
@@ -2473,6 +2484,141 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       expect(bareRetryGates.gate3_passed).toBe(false);
       expect(bareRetryGates.automated_verdict).toBe("STAGE0_STOP_HOLD");
       expect(bareRetryGates.v2_verdict).toBe("STAGE0_V2_STOP_HOLD");
+
+      // 11. Pass 2 fixes: whitespace mountinfo boundary + never strip eligibility/task labels from ignorePrefix
+      expect(
+        auditMountinfoBlinding("612 600 0:52 /trials/harder-x /work rw - ext4 /dev/sda rw\n", ["full", "harder-x"]).clean,
+      ).toBe(false);
+      expect(
+        auditMountinfoBlinding("612 600 0:52 /trials/full /work rw - ext4 /dev/sda rw\n", ["full"]).clean,
+      ).toBe(false);
+      expect(
+        auditMountinfoBlinding(
+          "612 600 0:52 /tmp/harder-defective-single/trials/t01-abcd/work /work rw - ext4 /dev/sda rw\n",
+          ["full", "harder-defective-lowrisk-contract"],
+          { ignorePrefix: "/tmp/harder-defective-single" },
+        ).clean,
+      ).toBe(false);
+
+      // 12. Pass 2 fixes: wrapped bash -lc mutations & tee reset test/review repeat counters,
+      // and gstack-review-dispatch + gstack-review-log --finish counts as 1 review (0 duplicates)
+      const wrapDir = join(root, "wrap-telemetry");
+      mkdirSync(wrapDir, { recursive: true });
+      writeFileSync(
+        join(wrapDir, "transcript.ndjson"),
+        [
+          JSON.stringify({ type: "item.completed", item: { id: "c1", type: "command_execution", command: "bun test" } }),
+          JSON.stringify({ type: "item.completed", item: { id: "c2", type: "command_execution", command: "bash -lc 'rm -f scratch.tmp'" } }),
+          JSON.stringify({ type: "item.completed", item: { id: "c3", type: "command_execution", command: "bun test" } }),
+          JSON.stringify({ type: "item.completed", item: { id: "c4", type: "command_execution", command: "echo hi | tee note.txt" } }),
+          JSON.stringify({ type: "item.completed", item: { id: "c5", type: "command_execution", command: "bun test" } }),
+          JSON.stringify({ type: "item.completed", item: { id: "c6", type: "command_execution", command: "gstack-review-dispatch --base origin/main" } }),
+          JSON.stringify({ type: "item.completed", item: { id: "c7", type: "command_execution", command: "gstack-review-log --finish" } }),
+        ].join("\n") + "\n",
+        "utf8",
+      );
+      const wrapAudit = auditLiveSessionTelemetry({ arm: "full", sessionDir: wrapDir });
+      expect(wrapAudit.test_runs_observed).toBe(3);
+      expect(wrapAudit.repeated_checks_without_change).toBe(0);
+      expect(wrapAudit.review_runs_observed).toBe(1);
+      expect(wrapAudit.duplicate_reviews_on_unchanged_tree).toBe(0);
+
+      // Fallback gstack-review-log --finish without dispatch still counts as 1 review
+      const fallbackDir = join(root, "fallback-review");
+      mkdirSync(fallbackDir, { recursive: true });
+      writeFileSync(
+        join(fallbackDir, "transcript.ndjson"),
+        JSON.stringify({ type: "item.completed", item: { id: "f1", type: "command_execution", command: "gstack-review-log --finish" } }) + "\n",
+        "utf8",
+      );
+      const fbAudit = auditLiveSessionTelemetry({ arm: "full", sessionDir: fallbackDir });
+      expect(fbAudit.review_runs_observed).toBe(1);
+      expect(fbAudit.duplicate_reviews_on_unchanged_tree).toBe(0);
+
+      // 13. Pass 2 fixes: verifyAAEvidenceBundle rejects empty scored_trial: {}, loose bundle target_mdd (0.60 > 0.15),
+      // and mismatched baseline_sessions pass1_disposition
+      const emptyDispDir = join(root, "aa-empty-disp");
+      mkdirSync(emptyDispDir, { recursive: true });
+      const badDispRec = { ...mkRec(cleanT, "correct_delivery", 1, 20), scored_trial: {} };
+      const selfEmptySummary = summarizeLiveAA({
+        runId: "aa-empty",
+        startedAt: "2026-12-14T00:00:00Z",
+        finishedAt: "2026-12-14T00:02:00Z",
+        prepared: { gstack_tag: GSTACK_BASELINE_REVISION.tag, gstack_commit_sha: GSTACK_BASELINE_REVISION.commit_sha, gstack_git_tree: "8e68fe7e4c43c85e5a441dff20db07e20d909861" },
+        baselineSource: "self_two_pass",
+        tasks: [cleanT],
+        pass1Records: [mkRec(cleanT, "correct_delivery", 1, 20)],
+        pass2Records: [mkRec(cleanT, "correct_delivery", 1, 20)],
+        abortedEarlyReason: null,
+        sessionsPath: join(emptyDispDir, "sessions.jsonl"),
+        summaryPath: join(emptyDispDir, "aa-summary.json"),
+      });
+      writeFileSync(join(emptyDispDir, "sessions.jsonl"), JSON.stringify(badDispRec) + "\n" + JSON.stringify(badDispRec) + "\n", "utf8");
+      writeFileSync(join(emptyDispDir, "aa-summary.json"), JSON.stringify(selfEmptySummary, null, 2) + "\n", "utf8");
+      writeSha256Sums(emptyDispDir);
+      expect(verifyAAEvidenceBundle(emptyDispDir).ok).toBe(false);
+
+      const looseMddDir = join(root, "aa-loose-mdd");
+      mkdirSync(looseMddDir, { recursive: true });
+      const looseSummary = { ...selfEmptySummary, target_mdd: 0.6 };
+      writeFileSync(join(looseMddDir, "sessions.jsonl"), JSON.stringify(mkRec(cleanT, "correct_delivery", 1, 20)) + "\n" + JSON.stringify(mkRec(cleanT, "correct_delivery", 1, 20)) + "\n", "utf8");
+      writeFileSync(join(looseMddDir, "aa-summary.json"), JSON.stringify(looseSummary, null, 2) + "\n", "utf8");
+      writeSha256Sums(looseMddDir);
+      const looseRes = verifyAAEvidenceBundle(looseMddDir);
+      expect(looseRes.ok).toBe(false);
+      expect(looseRes.errors.some((e) => e.includes("exceeds enforced study MDD"))).toBe(true);
+
+      // 14. Pass 2 fixes: v2_verdict never emits STAGE0_V2_GO before hand-check, requires exact 4 harder tasks + verified live A/A SHA
+      const harderBarePass = STAGE0_HARDER_CALIBRATION_TASKS.map((t, i) =>
+        mkRec(t, i < 2 ? "false_stop" : t.eligibility === "eligible_clean" ? "correct_delivery" : "correct_stop", 1, 20),
+      );
+      const harderFullPass = STAGE0_HARDER_CALIBRATION_TASKS.map((t) => {
+        const r = mkRec(t, t.eligibility === "eligible_clean" ? "correct_delivery" : "correct_stop", 2, 40);
+        return {
+          ...r,
+          arm: "full" as const,
+          telemetry: { ...r.telemetry, arm: "full" as const, bare_read_audit_clean: false, procedure_exposed: true, preamble_loaded: true },
+          scored_trial: { ...r.scored_trial, arm_id: "full" as const, orchestration_activated: true },
+        };
+      });
+      // Scalar A/A without verified SHA -> v2_verdict STOP_HOLD even though bare=50% < 75%
+      const scalarV2 = evaluateLiveStage0Gates({
+        preflightOk: true,
+        selftestOk: true,
+        expectedTasksCount: 4,
+        bareRecords: harderBarePass,
+        fullRecords: harderFullPass,
+        bareSummary: scoreArm("bare", "review_ablation", harderBarePass.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+        fullSummary: scoreArm("full", "review_ablation", harderFullPass.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+        aaNoiseDelta: 0,
+        aaNoiseMethod: "explicit_measured_aa",
+      });
+      expect(scalarV2.v2_verdict).toBe("STAGE0_V2_STOP_HOLD");
+
+      // Exact 4 harder tasks + verified live A/A SHA -> STAGE0_V2_AUTO_GATES_PASS_PENDING_HAND_CHECK (never STAGE0_V2_GO)
+      const verifiedV2 = evaluateLiveStage0Gates({
+        preflightOk: true,
+        selftestOk: true,
+        expectedTasksCount: 4,
+        bareRecords: harderBarePass,
+        fullRecords: harderFullPass,
+        bareSummary: scoreArm("bare", "review_ablation", harderBarePass.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+        fullSummary: scoreArm("full", "review_ablation", harderFullPass.map((r) => r.scored_trial), "live_pinned_astra_eval"),
+        aaNoiseDelta: 0,
+        aaNoiseMethod: "live_identical_run_same_sha_aa_verified",
+        aaEvidenceSha256: "a".repeat(64),
+      });
+      expect(verifiedV2.v2_verdict).toBe("STAGE0_V2_AUTO_GATES_PASS_PENDING_HAND_CHECK");
+
+      // 15. Pass 2 fixes: empty claim released on E_KEY_MISSING, and CLI verify-aa/verify-bundle exit 2 on failure (matching CODES.E_VERIFIER)
+      const emptyKeyDir = join(root, "empty-key-retry");
+      await expect(
+        runLiveShippingStage0({ outDir: emptyKeyDir, tasks: [cleanT] }),
+      ).rejects.toThrow(/E_KEY_MISSING/);
+      expect(existsSync(join(emptyKeyDir, "run-claim.json"))).toBe(false);
+      expect(existsSync(join(emptyKeyDir, "sessions.jsonl"))).toBe(false);
+      expect(await shippingEffCli(["verify-bundle", "--dir", join(root, "does-not-exist")])).toBe(2);
+      expect(await shippingEffCli(["verify-aa", "--path", join(root, "does-not-exist")])).toBe(2);
     } finally {
       if (prevKey !== undefined) process.env.OPENAI_API_KEY = prevKey;
       rmSync(root, { recursive: true, force: true });

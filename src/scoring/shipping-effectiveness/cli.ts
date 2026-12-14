@@ -144,7 +144,7 @@ export async function main(argv: string[]): Promise<number> {
         if (!c.passed) process.stderr.write("E_RIG_RED failed check: " + c.id + " (" + c.detail + ")\n");
       }
     }
-    return report.ok ? 0 : 1;
+    return report.ok ? 0 : 2;
   }
 
   if (sub === "preflight") {
@@ -370,7 +370,7 @@ export async function main(argv: string[]): Promise<number> {
       );
       for (const e of res.errors) process.stderr.write("E_VERIFIER " + e + "\n");
     }
-    return res.ok ? 0 : 1;
+    return res.ok ? 0 : 2;
   }
 
   if (sub === "verify-aa") {
@@ -394,7 +394,7 @@ export async function main(argv: string[]): Promise<number> {
       );
       for (const e of res.errors) process.stderr.write("E_VERIFIER " + e + "\n");
     }
-    return res.ok ? 0 : 1;
+    return res.ok ? 0 : 2;
   }
 
   process.stderr.write("E_USAGE unknown shipping-eff subcommand: " + sub + "\n");

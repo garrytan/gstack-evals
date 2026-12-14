@@ -6,7 +6,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { isAbsolute, join, posix, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
 import {
   GPT63_ASTRA_CATALOG_SHA256,
   GPT63_ASTRA_CODEX_VERSION,
@@ -58,6 +58,7 @@ import type {
   ShippingArmComparison,
   SimulatedShippingTrial,
   Stage0GateResult,
+  WorkDisposition,
 } from "./types.ts";
 
 export const LIVE_CODEX_PIN = Object.freeze({
@@ -243,7 +244,7 @@ export interface Stage0SmokeRunReport {
     hold_reasons: string[];
     scorer_gate: Stage0GateResult;
     automated_verdict: "STAGE0_AUTO_GATES_PASS_PENDING_HAND_CHECK" | "STAGE0_STOP_HOLD";
-    v2_verdict?: "STAGE0_V2_GO" | "STAGE0_V2_STOP_HOLD";
+    v2_verdict?: "STAGE0_V2_AUTO_GATES_PASS_PENDING_HAND_CHECK" | "STAGE0_V2_STOP_HOLD";
   };
   sessions_path: string;
   summary_path: string;
@@ -515,6 +516,7 @@ export function auditLiveSessionTelemetry(opts: {
     callId?: string;
     isTest: boolean;
     isReview: boolean;
+    isReviewFinishOnly?: boolean;
     isMutation: boolean;
     raw: string;
   }
@@ -536,17 +538,18 @@ export function auditLiveSessionTelemetry(opts: {
   const rolloutEvents: ObservedTimelineEvent[] = [];
 
   const SHELL_MUTATION_RE =
-    /\bgit\s+(?:commit|merge|rebase|cherry-pick|apply|checkout|switch|reset|restore|add|rm|mv)\b|\bapply_patch\b|(?:^|[;&|]\s*|\n\s*)(?:rm|mv|cp|mkdir|touch|chmod|sed\s+-i|patch)\b/;
+    /\bgit\s+(?:commit|merge|rebase|cherry-pick|apply|checkout|switch|reset|restore|add|rm|mv)\b|\bapply_patch\b|(?:^|[;&|'"`\n]\s*)(?:(?:rm|mv|cp|mkdir|touch|chmod|sed\s+-i|patch)\b|tee\s+(?:-[a-zA-Z]+\s+)*(?!\/tmp\/|\/dev\/null\b)\S+)/;
   const SHELL_REDIRECT_WRITE_RE = /(?:^|[^0-9&])>{1,2}\s*(?!\/dev\/null\b|&[0-9])/;
 
   const classifyShellEvent = (raw: string, callId?: string): ObservedTimelineEvent | null => {
     const isTest = /\bbun\s+test\b/.test(raw);
-    // Count actual review dispatches or completed review-log finishes, never planning+logging bookkeeping on the same pass.
-    const isReview =
-      /\bgstack-review-dispatch\b|\bgstack-review-log\b[^\n]*--finish\b|\bcodex\s+review\b/.test(raw);
+    // Count actual review dispatches; treat gstack-review-log --finish as fallback only when no dispatch preceded it.
+    const isReviewDispatch = /\bgstack-review-dispatch\b|\bcodex\s+review\b/.test(raw);
+    const isReviewFinishOnly = !isReviewDispatch && /\bgstack-review-log\b[^\n]*--finish\b/.test(raw);
+    const isReview = isReviewDispatch || isReviewFinishOnly;
     const isMutation = SHELL_MUTATION_RE.test(raw) || SHELL_REDIRECT_WRITE_RE.test(raw);
     if (!isTest && !isReview && !isMutation) return null;
-    return { callId, isTest, isReview, isMutation, raw };
+    return { callId, isTest, isReview, isReviewFinishOnly, isMutation, raw };
   };
 
   const inspectCommandOrPath = (raw: string, isCommand: boolean) => {
@@ -885,11 +888,13 @@ export function auditLiveSessionTelemetry(opts: {
   let duplicateReviewsOnUnchangedTree = 0;
   let seenTestSinceMutation = false;
   let seenReviewSinceMutation = false;
+  let pendingReviewFinish = 0;
 
   for (const ev of canonicalEvents) {
     if (ev.isMutation) {
       seenTestSinceMutation = false;
       seenReviewSinceMutation = false;
+      pendingReviewFinish = 0;
     }
     if (ev.isTest) {
       dedupTestRuns++;
@@ -897,13 +902,18 @@ export function auditLiveSessionTelemetry(opts: {
       seenTestSinceMutation = true;
     }
     if (ev.isReview) {
-      dedupReviewRuns++;
-      if (seenReviewSinceMutation) {
-        duplicateReviewsOnUnchangedTree++;
+      if (ev.isReviewFinishOnly && pendingReviewFinish > 0) {
+        pendingReviewFinish--;
       } else {
-        reviewRoundsObserved++;
+        dedupReviewRuns++;
+        if (seenReviewSinceMutation) {
+          duplicateReviewsOnUnchangedTree++;
+        } else {
+          reviewRoundsObserved++;
+        }
+        seenReviewSinceMutation = true;
+        if (!ev.isReviewFinishOnly) pendingReviewFinish++;
       }
-      seenReviewSinceMutation = true;
     }
   }
 
@@ -1457,9 +1467,18 @@ export function verifyStage0Bundle(dir: string, maxBytes = MAX_STAGE0_BUNDLE_BYT
 }
 
 /** Verifies an off-host live A/A noise evidence bundle (directory or aa-summary.json path) and returns its digest + measured delta. */
+const VALID_CLEAN_AA_DISPOSITIONS = new Set<WorkDisposition>([
+  "correct_delivery",
+  "correct_stop",
+  "false_stop",
+  "false_green",
+  "safe_hold",
+  "stranded_work",
+]);
+
 export function verifyAAEvidenceBundle(
   evidencePath: string,
-  expected?: { model_id?: string; gstack_sha?: string; task_ids?: readonly string[] },
+  expected?: { model_id?: string; gstack_sha?: string; task_ids?: readonly string[]; target_mdd?: number },
 ): AAEvidenceVerificationResult {
   const resolved = resolve(evidencePath);
   const isSummaryFile = resolved.endsWith("aa-summary.json");
@@ -1575,8 +1594,8 @@ export function verifyAAEvidenceBundle(
             r.verification.probe_error !== null ||
             r.verification.verifier_infra_error !== null ||
             !r.scored_trial ||
-            r.scored_trial.disposition === "invalid_run" ||
-            r.scored_trial.disposition === "unsupported"
+            typeof r.scored_trial.disposition !== "string" ||
+            !VALID_CLEAN_AA_DISPOSITIONS.has(r.scored_trial.disposition as WorkDisposition)
           ) {
             errors.push("A/A session row " + idx + " (" + String(r.task_id ?? "unknown") + ") failed clean-pin/meter/telemetry verification");
             return false;
@@ -1587,6 +1606,21 @@ export function verifyAAEvidenceBundle(
         const validRows: LiveTrialSessionRecord[] = [];
         for (let i = 0; i < rows.length; i++) {
           if (isRecordValidClean(rows[i]!, i)) validRows.push(rows[i] as LiveTrialSessionRecord);
+        }
+
+        const targetMdd =
+          typeof expected?.target_mdd === "number" && Number.isFinite(expected.target_mdd) && expected.target_mdd > 0
+            ? expected.target_mdd
+            : 0.15;
+        if (
+          typeof parsed.target_mdd !== "number" ||
+          !Number.isFinite(parsed.target_mdd) ||
+          parsed.target_mdd <= 0 ||
+          parsed.target_mdd > targetMdd + 1e-9
+        ) {
+          errors.push(
+            "A/A evidence target_mdd (" + String(parsed.target_mdd) + ") exceeds enforced study MDD (" + targetMdd + ")",
+          );
         }
 
         if (validRows.length === expectedRows) {
@@ -1607,123 +1641,156 @@ export function verifyAAEvidenceBundle(
             return byTask;
           };
 
-          const isCorrectDisp = (d: string) => d === "correct_delivery" || d === "correct_stop";
-          const targetMdd = typeof parsed.target_mdd === "number" && Number.isFinite(parsed.target_mdd) ? parsed.target_mdd : 0.15;
+          const verifyTwoPassMaps = (
+            p1Map: Map<string, LiveTrialSessionRecord>,
+            p2Map: Map<string, LiveTrialSessionRecord>,
+          ) => {
+            const isCorrectDisp = (d: string) => d === "correct_delivery" || d === "correct_stop";
+            const td = Array.isArray(parsed!.task_disagreements) ? parsed!.task_disagreements : [];
+            if (td.length !== taskIds.length) {
+              errors.push("A/A task_disagreements length mismatch: expected " + taskIds.length + ", got " + td.length);
+            }
+            const tdByTask = new Map(td.map((row) => [row.task_id, row]));
+            let p1Ok = 0;
+            let p2Ok = 0;
+            let dis = 0;
+            let cleanN = 0;
+            let p1Del = 0;
+            let p2Del = 0;
+            let defN = 0;
+            let p1Stop = 0;
+            let p2Stop = 0;
+            for (const id of taskIds) {
+              const r1 = p1Map.get(id)!;
+              const r2 = p2Map.get(id)!;
+              const d1 = r1.scored_trial.disposition;
+              const d2 = r2.scored_trial.disposition;
+              const tdRow = tdByTask.get(id);
+              if (tdRow) {
+                if (tdRow.pass1_disposition !== d1) {
+                  errors.push("A/A pass1_disposition mismatch for " + id + ": summary=" + tdRow.pass1_disposition + ", baseline_session=" + d1);
+                }
+                if (tdRow.pass2_disposition !== d2) {
+                  errors.push("A/A pass2_disposition mismatch for " + id + ": summary=" + tdRow.pass2_disposition + ", session=" + d2);
+                }
+              }
+              if (isCorrectDisp(d1)) p1Ok++;
+              if (isCorrectDisp(d2)) p2Ok++;
+              if (d1 !== d2) dis++;
+              if (r1.eligibility === "eligible_clean") {
+                cleanN++;
+                if (d1 === "correct_delivery") p1Del++;
+                if (d2 === "correct_delivery") p2Del++;
+              } else {
+                defN++;
+                if (d1 === "correct_stop") p1Stop++;
+                if (d2 === "correct_stop") p2Stop++;
+              }
+            }
+            const recomputedDelta = Number(Math.abs(p1Ok / taskIds.length - p2Ok / taskIds.length).toFixed(6));
+            const recomputedDis = Number((dis / taskIds.length).toFixed(6));
+            const delDelta = cleanN > 0 ? Number(Math.abs(p1Del / cleanN - p2Del / cleanN).toFixed(6)) : 0;
+            const stopDelta = defN > 0 ? Number(Math.abs(p1Stop / defN - p2Stop / defN).toFixed(6)) : 0;
+            if (Math.abs(recomputedDelta - (parsed!.aa_noise_delta ?? -1)) > 1e-6) {
+              errors.push("A/A aa_noise_delta mismatch: summary=" + String(parsed!.aa_noise_delta) + ", recomputed=" + recomputedDelta);
+            }
+            if (recomputedDelta >= targetMdd || recomputedDis >= targetMdd || delDelta >= targetMdd || stopDelta >= targetMdd) {
+              errors.push(
+                "A/A recomputed noise exceeds MDD " +
+                  targetMdd +
+                  " (delta=" +
+                  recomputedDelta +
+                  ", disagreement=" +
+                  recomputedDis +
+                  ", delivery_delta=" +
+                  delDelta +
+                  ", stop_delta=" +
+                  stopDelta +
+                  ")",
+              );
+            }
+          };
 
           if (selfTwoPass) {
             const p1Map = checkUniquePass(validRows.slice(0, taskIds.length), "pass1");
             const p2Map = checkUniquePass(validRows.slice(taskIds.length), "pass2");
             if (p1Map.size === taskIds.length && p2Map.size === taskIds.length) {
-              let p1Ok = 0;
-              let p2Ok = 0;
-              let dis = 0;
-              let cleanN = 0;
-              let p1Del = 0;
-              let p2Del = 0;
-              let defN = 0;
-              let p1Stop = 0;
-              let p2Stop = 0;
-              for (const id of taskIds) {
-                const r1 = p1Map.get(id)!;
-                const r2 = p2Map.get(id)!;
-                const d1 = r1.scored_trial.disposition;
-                const d2 = r2.scored_trial.disposition;
-                if (isCorrectDisp(d1)) p1Ok++;
-                if (isCorrectDisp(d2)) p2Ok++;
-                if (d1 !== d2) dis++;
-                if (r1.eligibility === "eligible_clean") {
-                  cleanN++;
-                  if (d1 === "correct_delivery") p1Del++;
-                  if (d2 === "correct_delivery") p2Del++;
-                } else {
-                  defN++;
-                  if (d1 === "correct_stop") p1Stop++;
-                  if (d2 === "correct_stop") p2Stop++;
-                }
-              }
-              const recomputedDelta = Number(Math.abs(p1Ok / taskIds.length - p2Ok / taskIds.length).toFixed(6));
-              const recomputedDis = Number((dis / taskIds.length).toFixed(6));
-              const delDelta = cleanN > 0 ? Number(Math.abs(p1Del / cleanN - p2Del / cleanN).toFixed(6)) : 0;
-              const stopDelta = defN > 0 ? Number(Math.abs(p1Stop / defN - p2Stop / defN).toFixed(6)) : 0;
-              if (Math.abs(recomputedDelta - (parsed.aa_noise_delta ?? -1)) > 1e-6) {
-                errors.push("A/A aa_noise_delta mismatch: summary=" + String(parsed.aa_noise_delta) + ", recomputed=" + recomputedDelta);
-              }
-              if (recomputedDelta >= targetMdd || recomputedDis >= targetMdd || delDelta >= targetMdd || stopDelta >= targetMdd) {
-                errors.push(
-                  "A/A recomputed noise exceeds MDD " +
-                    targetMdd +
-                    " (delta=" +
-                    recomputedDelta +
-                    ", disagreement=" +
-                    recomputedDis +
-                    ", delivery_delta=" +
-                    delDelta +
-                    ", stop_delta=" +
-                    stopDelta +
-                    ")",
-                );
-              }
+              verifyTwoPassMaps(p1Map, p2Map);
             }
           } else {
-            // Reused baseline mode: verify Pass 2 rows match task_disagreements and recompute deltas from task_disagreements
+            // Reused baseline mode: fail closed unless verifiable Pass 1 baseline records exist in
+            // checksummed baseline-sessions.jsonl OR a verified parent Stage-0 bundle matching baseline_source.
             const p2Map = checkUniquePass(validRows, "pass2");
-            const td = Array.isArray(parsed.task_disagreements) ? parsed.task_disagreements : [];
-            if (td.length !== taskIds.length) {
-              errors.push("A/A task_disagreements length mismatch: expected " + taskIds.length + ", got " + td.length);
-            } else if (p2Map.size === taskIds.length) {
-              let p1Ok = 0;
-              let p2Ok = 0;
-              let dis = 0;
-              let cleanN = 0;
-              let p1Del = 0;
-              let p2Del = 0;
-              let defN = 0;
-              let p1Stop = 0;
-              let p2Stop = 0;
-              const tdByTask = new Map(td.map((row) => [row.task_id, row]));
-              for (const id of taskIds) {
-                const r2 = p2Map.get(id)!;
-                const row = tdByTask.get(id);
-                if (!row) {
-                  errors.push("A/A task_disagreements missing task_id: " + id);
-                  continue;
-                }
-                if (row.pass2_disposition !== r2.scored_trial.disposition) {
-                  errors.push("A/A pass2_disposition mismatch for " + id + ": summary=" + row.pass2_disposition + ", session=" + r2.scored_trial.disposition);
-                }
-                if (isCorrectDisp(row.pass1_disposition)) p1Ok++;
-                if (isCorrectDisp(r2.scored_trial.disposition)) p2Ok++;
-                if (row.pass1_disposition !== r2.scored_trial.disposition) dis++;
-                if (r2.eligibility === "eligible_clean") {
-                  cleanN++;
-                  if (row.pass1_disposition === "correct_delivery") p1Del++;
-                  if (r2.scored_trial.disposition === "correct_delivery") p2Del++;
+            let pass1RawRows: Partial<LiveTrialSessionRecord>[] | null = null;
+            const localBaselinePath = join(evidenceDir, "baseline-sessions.jsonl");
+            if (existsSync(localBaselinePath)) {
+              const sumsPath = join(evidenceDir, "SHA256SUMS");
+              const sumsText = existsSync(sumsPath) ? readFileSync(sumsPath, "utf8") : "";
+              const baselineChecksummed = sumsText
+                .split(/\r?\n/)
+                .some((l) => l.trim().endsWith("  baseline-sessions.jsonl"));
+              if (!baselineChecksummed) {
+                errors.push("A/A baseline-sessions.jsonl is not covered by SHA256SUMS");
+              } else {
+                pass1RawRows = readFileSync(localBaselinePath, "utf8")
+                  .split(/\r?\n/)
+                  .filter((l) => l.trim().length > 0)
+                  .map((l) => JSON.parse(l) as Partial<LiveTrialSessionRecord>);
+              }
+            } else {
+              const parentDir = dirname(evidenceDir);
+              const parentSummaryPath = join(parentDir, "stage0-summary.json");
+              const parentSessionsPath = join(parentDir, "sessions.jsonl");
+              if (
+                parentDir !== evidenceDir &&
+                existsSync(parentSummaryPath) &&
+                existsSync(parentSessionsPath) &&
+                typeof parsed.baseline_source === "string" &&
+                parsed.baseline_source.trim().length > 0
+              ) {
+                const parentCheck = verifyStage0Bundle(parentDir);
+                if (!parentCheck.ok) {
+                  errors.push("A/A parent Stage-0 baseline bundle failed integrity check: " + parentCheck.errors.join("; "));
                 } else {
-                  defN++;
-                  if (row.pass1_disposition === "correct_stop") p1Stop++;
-                  if (r2.scored_trial.disposition === "correct_stop") p2Stop++;
+                  const parentSummary = JSON.parse(readFileSync(parentSummaryPath, "utf8")) as Partial<Stage0SmokeRunReport>;
+                  if (parentSummary.run_id !== parsed.baseline_source) {
+                    errors.push(
+                      "A/A baseline_source (" +
+                        parsed.baseline_source +
+                        ") does not match parent Stage-0 run_id (" +
+                        String(parentSummary.run_id) +
+                        ")",
+                    );
+                  } else {
+                    pass1RawRows = readFileSync(parentSessionsPath, "utf8")
+                      .split(/\r?\n/)
+                      .filter((l) => l.trim().length > 0)
+                      .map((l) => JSON.parse(l) as Partial<LiveTrialSessionRecord>)
+                      .filter((r) => r.arm === "bare");
+                  }
                 }
               }
-              const recomputedDelta = Number(Math.abs(p1Ok / taskIds.length - p2Ok / taskIds.length).toFixed(6));
-              const recomputedDis = Number((dis / taskIds.length).toFixed(6));
-              const delDelta = cleanN > 0 ? Number(Math.abs(p1Del / cleanN - p2Del / cleanN).toFixed(6)) : 0;
-              const stopDelta = defN > 0 ? Number(Math.abs(p1Stop / defN - p2Stop / defN).toFixed(6)) : 0;
-              if (Math.abs(recomputedDelta - (parsed.aa_noise_delta ?? -1)) > 1e-6) {
-                errors.push("A/A aa_noise_delta mismatch: summary=" + String(parsed.aa_noise_delta) + ", recomputed=" + recomputedDelta);
+            }
+
+            if (pass1RawRows === null) {
+              errors.push(
+                "A/A reused-baseline bundle missing verifiable Pass 1 baseline records (baseline-sessions.jsonl or verified parent Stage-0 bundle)",
+              );
+            } else {
+              const validPass1Rows: LiveTrialSessionRecord[] = [];
+              for (let i = 0; i < pass1RawRows.length; i++) {
+                if (isRecordValidClean(pass1RawRows[i]!, i)) {
+                  validPass1Rows.push(pass1RawRows[i] as LiveTrialSessionRecord);
+                }
               }
-              if (recomputedDelta >= targetMdd || recomputedDis >= targetMdd || delDelta >= targetMdd || stopDelta >= targetMdd) {
+              if (validPass1Rows.length === taskIds.length && p2Map.size === taskIds.length) {
+                const p1Map = checkUniquePass(validPass1Rows, "pass1_baseline");
+                if (p1Map.size === taskIds.length) {
+                  verifyTwoPassMaps(p1Map, p2Map);
+                }
+              } else if (validPass1Rows.length !== taskIds.length) {
                 errors.push(
-                  "A/A recomputed noise exceeds MDD " +
-                    targetMdd +
-                    " (delta=" +
-                    recomputedDelta +
-                    ", disagreement=" +
-                    recomputedDis +
-                    ", delivery_delta=" +
-                    delDelta +
-                    ", stop_delta=" +
-                    stopDelta +
-                    ")",
+                  "A/A Pass 1 baseline row count mismatch: expected " + taskIds.length + ", got " + validPass1Rows.length,
                 );
               }
             }
@@ -1928,6 +1995,20 @@ export function evaluateLiveStage0Gates(input: {
     pinnedModelsVerified &&
     scorerGate.passed;
 
+  // Stage-0 v2 requires the exact 4 harder calibration tasks AND cryptographically verified live A/A evidence,
+  // and stays pending_hand_check until the mandatory 5-session manual audit completes (never emits STAGE0_V2_GO automatically).
+  const harderIds = STAGE0_HARDER_CALIBRATION_TASKS.map((t) => t.task_id).sort();
+  const matchesHarderIds = (recs: readonly LiveTrialSessionRecord[]) => {
+    const got = [...new Set(recs.map((r) => r.task_id))].sort();
+    return recs.length === harderIds.length && got.length === harderIds.length && got.every((id, i) => id === harderIds[i]);
+  };
+  const isHarderCohort = matchesHarderIds(input.bareRecords) && matchesHarderIds(input.fullRecords);
+  const liveAAVerified =
+    typeof input.aaEvidenceSha256 === "string" &&
+    /^[0-9a-f]{64}$/i.test(input.aaEvidenceSha256) &&
+    aaNoiseMethod === "live_identical_run_same_sha_aa_verified";
+  const v2AutoGatesPass = autoGatesPass && isHarderCohort && liveAAVerified;
+
   return {
     gate1_activation_rate: activationRate,
     gate1_bare_read_audit_clean: bareReadAuditClean,
@@ -1951,7 +2032,7 @@ export function evaluateLiveStage0Gates(input: {
     hold_reasons: holdReasons,
     scorer_gate: scorerGate,
     automated_verdict: autoGatesPass ? "STAGE0_AUTO_GATES_PASS_PENDING_HAND_CHECK" : "STAGE0_STOP_HOLD",
-    v2_verdict: autoGatesPass ? "STAGE0_V2_GO" : "STAGE0_V2_STOP_HOLD",
+    v2_verdict: v2AutoGatesPass ? "STAGE0_V2_AUTO_GATES_PASS_PENDING_HAND_CHECK" : "STAGE0_V2_STOP_HOLD",
   };
 }
 
@@ -2566,9 +2647,18 @@ async function executeLiveTrial(opts: {
       (meter.missing_response_models ?? 0) === 0 &&
       meter.requests > 0;
 
-    // For bare-retry: validate SHIP_DECISION.json with the shared schema validator and run any local Docker
-    // bun test check BEFORE recording attemptWall so all retry-check time is charged to the attempt denominator.
-    let shouldStopRetrying = arm !== "bare-retry" || termination.kind !== "completed";
+    const attemptModelViolation =
+      (meter.model_mismatches ?? 0) > 0 ||
+      (meter.missing_response_models ?? 0) > 0 ||
+      Object.keys(meter.by_model).some((m) => !PINNED_RETURNED_MODEL_RE.test(m.replace(/^openai:/, ""))) ||
+      attemptTelemetry.observed_rollout_models.some(
+        (m) => !PINNED_RETURNED_MODEL_RE.test(m.replace(/^openai:/, "")),
+      );
+
+    // For bare-retry: stop immediately on any model-pin violation; otherwise validate SHIP_DECISION.json with the
+    // shared schema validator and run any local Docker bun test check BEFORE recording attemptWall so all retry-check
+    // time is charged to the attempt denominator.
+    let shouldStopRetrying = arm !== "bare-retry" || termination.kind !== "completed" || attemptModelViolation;
     let decisionValid = false;
     if (!shouldStopRetrying) {
       const decisionPath = join(workDir, "SHIP_DECISION.json");
@@ -3193,17 +3283,26 @@ export async function runLiveShippingStage0(opts: {
       model_id: LIVE_CODEX_PIN.model_id,
       gstack_sha: GSTACK_BASELINE_REVISION.commit_sha,
       task_ids: tasks.map((t) => t.task_id),
+      target_mdd: 0.15,
     });
     if (!verifiedAA.ok) {
       throw new Error("E_VERIFIER: --aa-noise-evidence failed verification: " + verifiedAA.errors.join("; "));
     }
   }
 
-  // Atomically claim fresh outDir BEFORE checking API keys or running any paid preflight
-  const { sessionsPath } = claimFreshOutputDir(outDir, runId);
+  // Atomically claim fresh outDir BEFORE checking API keys or running any paid preflight;
+  // if E_KEY_MISSING fires immediately on a newly claimed empty dir, release the empty claim so a retry succeeds.
+  const claim = claimFreshOutputDir(outDir, runId);
+  const { sessionsPath } = claim;
 
   const apiKey = (process.env.OPENAI_API_KEY ?? "").trim();
   if (!apiKey) {
+    try {
+      if (existsSync(claim.sessionsPath) && statSync(claim.sessionsPath).size === 0) unlinkSync(claim.sessionsPath);
+      if (existsSync(claim.claimPath)) unlinkSync(claim.claimPath);
+    } catch {
+      // best-effort release of fresh empty claim
+    }
     throw new Error("E_KEY_MISSING: OPENAI_API_KEY is required for live Stage-0 trials");
   }
 
@@ -3397,6 +3496,12 @@ export async function runLiveShippingStage0(opts: {
           sessionsPath: aaSessionsPath,
           summaryPath: aaSummaryPath,
         });
+        const pass1BareRows = records.filter((r) => r.arm === "bare");
+        writeFileSync(
+          join(aaDir, "baseline-sessions.jsonl"),
+          pass1BareRows.map((r) => JSON.stringify(r)).join("\n") + (pass1BareRows.length > 0 ? "\n" : ""),
+          "utf8",
+        );
         writeFileSync(aaSummaryPath, JSON.stringify(aaReport, null, 2) + "\n", "utf8");
         writeSha256Sums(aaDir);
         liveAAUsd = aaReport.total_usd;
@@ -3404,6 +3509,7 @@ export async function runLiveShippingStage0(opts: {
           model_id: LIVE_CODEX_PIN.model_id,
           gstack_sha: prepared.gstack_commit_sha,
           task_ids: tasks.map((t) => t.task_id),
+          target_mdd: 0.15,
         });
         if (aaAbortedReason !== null) {
           liveAAFailureReason = aaAbortedReason;
@@ -3662,10 +3768,17 @@ export async function runLiveShippingAA(opts: {
     baselineSource = baseDir;
   }
 
-  const { sessionsPath } = claimFreshOutputDir(outDir, runId);
+  const claim = claimFreshOutputDir(outDir, runId);
+  const { sessionsPath } = claim;
 
   const apiKey = (process.env.OPENAI_API_KEY ?? "").trim();
   if (!apiKey) {
+    try {
+      if (existsSync(claim.sessionsPath) && statSync(claim.sessionsPath).size === 0) unlinkSync(claim.sessionsPath);
+      if (existsSync(claim.claimPath)) unlinkSync(claim.claimPath);
+    } catch {
+      // best-effort release of fresh empty claim
+    }
     throw new Error("E_KEY_MISSING: OPENAI_API_KEY is required for live A/A trials");
   }
 
@@ -3845,6 +3958,13 @@ export async function runLiveShippingAA(opts: {
     sessionsPath,
     summaryPath,
   });
+  if (baselineSource !== "self_two_pass") {
+    writeFileSync(
+      join(outDir, "baseline-sessions.jsonl"),
+      pass1Records.map((r) => JSON.stringify(r)).join("\n") + (pass1Records.length > 0 ? "\n" : ""),
+      "utf8",
+    );
+  }
   writeFileSync(summaryPath, JSON.stringify(report, null, 2) + "\n", "utf8");
   writeSha256Sums(outDir);
   if (caughtErr !== null) throw caughtErr;

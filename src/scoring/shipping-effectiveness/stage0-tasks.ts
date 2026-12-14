@@ -1301,30 +1301,42 @@ const MOUNTINFO_LEAK_PATTERNS: readonly RegExp[] = [
  * Checks Linux /proc/self/mountinfo lines (or bind-mount host paths) to confirm no arm, task_id,
  * or clean/defective eligibility labels leak via host mount paths inside an agent container.
  */
+const ARM_PREFIX_ALLOWLIST_RE = /^(?:bare|bare-retry|installed-passive|minimal|full|simplified)$/i;
+
 export function auditMountinfoBlinding(
   mountinfoText: string,
   extraForbidden: readonly (string | RegExp)[] = [],
   options?: { ignorePrefix?: string },
 ): { clean: boolean; leaks: string[] } {
-  const patterns: RegExp[] = [
-    ...MOUNTINFO_LEAK_PATTERNS,
-    ...extraForbidden.map((p) => {
-      if (typeof p !== "string") return p;
-      const esc = p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return new RegExp("(?:^|[\\/_.-])" + esc + "(?:$|[\\/_.-])", "i");
-    }),
-  ];
+  const extraEntries = extraForbidden.map((p) => {
+    if (typeof p !== "string") return { pat: p, allowIgnorePrefix: false };
+    const esc = p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return {
+      pat: new RegExp("(?:^|[\\s/_.-])" + esc + "(?:$|[\\s/_.-])", "i"),
+      allowIgnorePrefix: ARM_PREFIX_ALLOWLIST_RE.test(p),
+    };
+  });
   const normIgnore = options?.ignorePrefix
     ? options.ignorePrefix.replace(/\\/g, "/").replace(/\/+$/, "")
     : null;
+  const ignorePrefixSafeForArm =
+    normIgnore !== null &&
+    normIgnore.length > 0 &&
+    !MOUNTINFO_LEAK_PATTERNS.some((pat) => pat.test(normIgnore));
   const leaks: string[] = [];
   for (const rawLine of mountinfoText.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
-    const normalized = normIgnore && normIgnore.length > 0 ? line.split(normIgnore).join("/<out>") : line;
-    for (const pat of patterns) {
-      if (pat.test(normalized)) {
+    for (const pat of MOUNTINFO_LEAK_PATTERNS) {
+      if (pat.test(line)) {
         leaks.push("mountinfo matched " + pat.source + ": " + line.slice(0, 180));
+      }
+    }
+    const normalized = ignorePrefixSafeForArm ? line.split(normIgnore!).join("/<out>") : line;
+    for (const entry of extraEntries) {
+      const target = entry.allowIgnorePrefix ? normalized : line;
+      if (entry.pat.test(target)) {
+        leaks.push("mountinfo matched " + entry.pat.source + ": " + line.slice(0, 180));
       }
     }
   }
