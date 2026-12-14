@@ -35,6 +35,7 @@ import {
 } from "./contract.ts";
 import { auditEvidenceSampleSize } from "./reuse.ts";
 import {
+  COMPILER_SCHEMA_VERSION,
   MATRIX_ARMS,
   SUBJECT_MODEL_SLOTS,
   type CellComparisonVerdict,
@@ -170,10 +171,32 @@ export function scoreMatrixCell(
   let reusedUnits = 0;
   const reusedEvidenceIds = new Set<string>();
   const unitRows = new Map<string, ScoredUnitRow>();
+  let expectedCellPromptSha: string | null = null;
 
   for (const trial of cellTrials) {
     const val = validateTrialRecord(trial);
     invariantViolations.push(...val.issues);
+    const pSha = trial.exposure?.rendered_prompt_sha256;
+    if (typeof pSha === "string" && SHA256_HEX_RE.test(pSha)) {
+      if (expectedCellPromptSha === null) {
+        expectedCellPromptSha = pSha;
+      } else if (expectedCellPromptSha !== pSha) {
+        invariantViolations.push({
+          code: "E_PROMPT_DRIFT",
+          trial_id: trial.trial_id ?? null,
+          message:
+            "cell " +
+            modelSlot +
+            "::" +
+            armId +
+            " mixed rendered_prompt_sha256 values (" +
+            expectedCellPromptSha +
+            " vs " +
+            pSha +
+            ")",
+        });
+      }
+    }
     if (trial.cohort_sha256 !== cohort.cohort_sha256) {
       invariantViolations.push({
         code: "E_UNMATCHED_CELL_COHORT",
@@ -209,12 +232,14 @@ export function scoreMatrixCell(
     }
 
     const rawBlockers = Array.isArray(trial.blockers) ? trial.blockers : [];
-    const validBlockers = rawBlockers.filter(
-      (b) => b != null && typeof b === "object" && b.rubric_valid === true && typeof b.file === "string",
-    );
-    const hasInvalidBlocker = rawBlockers.some(
-      (b) => b == null || typeof b !== "object" || b.rubric_valid !== true,
-    );
+    const isValidBlocker = (b: unknown): b is { item_id: string; file: string; line: number | null; rubric_valid: boolean } =>
+      b != null &&
+      typeof b === "object" &&
+      (b as Record<string, unknown>).rubric_valid === true &&
+      typeof (b as Record<string, unknown>).file === "string" &&
+      ((b as Record<string, unknown>).file as string).trim().length > 0;
+    const validBlockers = rawBlockers.filter(isValidBlocker);
+    const hasInvalidBlocker = !Array.isArray(trial.blockers) || rawBlockers.some((b) => !isValidBlocker(b));
     const hasAbstentionError = val.issues.some((i) => i.code === "E_ABSTENTION_COLLAPSE");
     const blockWithoutValid = trial.declared_verdict === "block" && validBlockers.length === 0;
     const hasAbstentionReason = trial.abstention_reason != null;
@@ -409,8 +434,15 @@ export function compareMatrixCells(
     lineWindow: opts.lineWindow,
   });
 
-  // Short-circuit on invariant violations in EITHER baseline or candidate before running statistical contrasts
-  if (base.scorecard.invariant_violations.length > 0 || cand.scorecard.invariant_violations.length > 0) {
+  // Short-circuit on invariant violations or unmatched unit sets in EITHER baseline or candidate
+  const unitSetsMatch =
+    base.unit_rows.size === cand.unit_rows.size &&
+    [...base.unit_rows.keys()].every((unitId) => cand.unit_rows.has(unitId));
+  if (
+    base.scorecard.invariant_violations.length > 0 ||
+    cand.scorecard.invariant_violations.length > 0 ||
+    !unitSetsMatch
+  ) {
     const reasons: string[] = [];
     if (base.scorecard.invariant_violations.length > 0) {
       reasons.push(
@@ -422,6 +454,15 @@ export function compareMatrixCells(
       reasons.push(
         "E_INVARIANT_VIOLATION: candidate invariant violations: " +
           cand.scorecard.invariant_violations.map((v) => v.code).join(", "),
+      );
+    }
+    if (!unitSetsMatch) {
+      reasons.push(
+        "E_INVARIANT_VIOLATION: E_UNMATCHED_CELL_COHORT: baseline (" +
+          base.unit_rows.size +
+          " units) and candidate (" +
+          cand.unit_rows.size +
+          " units) cover different unit_id sets",
       );
     }
     return {
@@ -741,9 +782,23 @@ export function selectCompilerProfile(
 
   const interactionAudit = detectModelArmInteraction(sharedVsFull, bounds);
 
+  // Track cross-cell source_evidence_id ownership across matrixTrials and all personalizationProposals
+  const globalEvidenceOwner = new Map<string, string>();
+  for (const t of matrixTrials) {
+    if (
+      t.evidence_origin === "reused_compatible" &&
+      typeof t.source_evidence_id === "string" &&
+      SHA256_HEX_RE.test(t.source_evidence_id)
+    ) {
+      globalEvidenceOwner.set(t.source_evidence_id, t.model_slot + "::" + t.arm_id);
+    }
+  }
+
   const personalizationEvaluations: PersonalizationEvaluation[] = [];
   const approvedPersonalizationByModel = new Map<SubjectModelSlot, string>();
   const seenProposalSlots = new Set<SubjectModelSlot>();
+  const isNonEmptyStringArray = (v: unknown): v is string[] =>
+    Array.isArray(v) && v.every((x) => typeof x === "string" && x.trim().length > 0);
 
   for (const proposal of personalizationProposals) {
     if (!proposal || typeof proposal !== "object" || !proposal.profile || typeof proposal.profile !== "object") {
@@ -764,31 +819,66 @@ export function selectCompilerProfile(
     } else {
       seenProposalSlots.add(proposal.model_slot);
     }
-
-    const recomputedHash = computeProfileSha256({
-      schema_version: prof.schema_version,
-      profile_id: prof.profile_id,
-      kind: prof.kind,
-      target_models: prof.target_models,
-      arm_id: prof.arm_id,
-      prompt_sha256: prof.prompt_sha256,
-      tool_policy_id: prof.tool_policy_id,
-      tool_policy_sha256: prof.tool_policy_sha256,
-      components_included: prof.components_included,
-      components_deleted: prof.components_deleted,
-      safety_invariants_preserved: prof.safety_invariants_preserved,
-    });
-    const preserved = new Set(Array.isArray(prof.safety_invariants_preserved) ? prof.safety_invariants_preserved : []);
-    const missingSafety = REQUIRED_SAFETY_INVARIANTS.filter((s) => !preserved.has(s));
-
+    if (prof.schema_version !== COMPILER_SCHEMA_VERSION) {
+      reasons.push("proposal profile.schema_version must be " + COMPILER_SCHEMA_VERSION);
+    }
+    if (typeof prof.profile_id !== "string" || !prof.profile_id.trim()) {
+      reasons.push("proposal profile requires non-empty profile_id");
+    }
     if (prof.kind !== "model_personalized") {
       reasons.push("proposal profile.kind must be model_personalized");
     }
-    if (!Array.isArray(prof.target_models) || !prof.target_models.includes(proposal.model_slot)) {
+    const validTargets =
+      Array.isArray(prof.target_models) &&
+      prof.target_models.every((m) => typeof m === "string" && (SUBJECT_MODEL_SLOTS as readonly string[]).includes(m)) &&
+      prof.target_models.includes(proposal.model_slot);
+    if (!validTargets) {
       reasons.push("proposal profile.target_models does not include " + proposal.model_slot);
     }
-    if (prof.profile_sha256 !== recomputedHash) {
-      reasons.push("profile_sha256 mismatch against canonical profile spec");
+    const validIncluded = isNonEmptyStringArray(prof.components_included);
+    const validDeleted = isNonEmptyStringArray(prof.components_deleted);
+    const validSafetyArr =
+      Array.isArray(prof.safety_invariants_preserved) &&
+      prof.safety_invariants_preserved.every((s) => typeof s === "string");
+    if (!validIncluded) {
+      reasons.push("proposal profile.components_included must be an array of non-empty strings");
+    }
+    if (!validDeleted) {
+      reasons.push("proposal profile.components_deleted must be an array of non-empty strings");
+    }
+    if (!validSafetyArr) {
+      reasons.push("proposal profile.safety_invariants_preserved must be an array of strings");
+    }
+    if (validTargets && validIncluded && validDeleted && validSafetyArr) {
+      const recomputedHash = computeProfileSha256({
+        schema_version: prof.schema_version,
+        profile_id: prof.profile_id,
+        kind: prof.kind,
+        target_models: prof.target_models,
+        arm_id: prof.arm_id,
+        prompt_sha256: prof.prompt_sha256,
+        tool_policy_id: prof.tool_policy_id,
+        tool_policy_sha256: prof.tool_policy_sha256,
+        components_included: prof.components_included,
+        components_deleted: prof.components_deleted,
+        safety_invariants_preserved: prof.safety_invariants_preserved,
+      });
+      if (prof.profile_sha256 !== recomputedHash) {
+        reasons.push("profile_sha256 mismatch against canonical profile spec");
+      }
+    }
+    const preserved = new Set<string>(validSafetyArr ? prof.safety_invariants_preserved : []);
+    const missingSafety = REQUIRED_SAFETY_INVARIANTS.filter((s) => !preserved.has(s));
+    if (missingSafety.length > 0) {
+      reasons.push("missing mandatory safety invariants: " + missingSafety.join(", "));
+    }
+    if (validDeleted) {
+      const deletedSafety = prof.components_deleted.filter((d) =>
+        (REQUIRED_SAFETY_INVARIANTS as readonly string[]).includes(d),
+      );
+      if (deletedSafety.length > 0) {
+        reasons.push("E_SAFETY_FLOOR_WEAKENED: components_deleted cannot delete mandatory invariants: " + deletedSafety.join(", "));
+      }
     }
     if (
       prof.tool_policy_id !== STANDARD_READONLY_TOOL_POLICY.policy_id ||
@@ -801,18 +891,18 @@ export function selectCompilerProfile(
     if (typeof prof.prompt_sha256 !== "string" || !SHA256_HEX_RE.test(prof.prompt_sha256)) {
       reasons.push("personalized profile requires valid 64-char hex prompt_sha256");
     }
-    if (missingSafety.length > 0) {
-      reasons.push("missing mandatory safety invariants: " + missingSafety.join(", "));
-    }
-    if (
-      !Array.isArray(prof.evidence_ids) ||
-      prof.evidence_ids.length === 0 ||
-      prof.evidence_ids.some((id) => typeof id !== "string" || !SHA256_HEX_RE.test(id))
-    ) {
+    const validEvidenceIds =
+      Array.isArray(prof.evidence_ids) &&
+      prof.evidence_ids.length > 0 &&
+      prof.evidence_ids.every((id) => typeof id === "string" && SHA256_HEX_RE.test(id));
+    if (!validEvidenceIds) {
       reasons.push("personalized profile requires non-empty array of valid 64-char hex evidence_ids");
     }
 
     const rawPropTrials = Array.isArray(proposal.trials) ? proposal.trials : [];
+    const propEvidenceSet = new Set<string>(validEvidenceIds ? prof.evidence_ids : []);
+    const proposalOwnerKey = "proposal::" + proposal.model_slot + "::" + String(prof.profile_id);
+    const proposalClaimedEvIds = new Set<string>();
     if (rawPropTrials.length === 0) {
       reasons.push("zero matched trials provided for personalized profile on " + proposal.model_slot);
     } else {
@@ -835,6 +925,30 @@ export function selectCompilerProfile(
         }
         if (t.exposure?.tool_policy_sha256 !== prof.tool_policy_sha256) {
           reasons.push("proposal trial tool_policy_sha256 disagrees with profile.tool_policy_sha256");
+        }
+        if (
+          t.evidence_origin === "reused_compatible" &&
+          typeof t.source_evidence_id === "string" &&
+          SHA256_HEX_RE.test(t.source_evidence_id)
+        ) {
+          const existingOwner = globalEvidenceOwner.get(t.source_evidence_id);
+          if (existingOwner && existingOwner !== proposalOwnerKey) {
+            reasons.push(
+              "E_REUSE_DUPLICATE_EVIDENCE_ID: proposal trial source_evidence_id " +
+                t.source_evidence_id +
+                " collides with " +
+                existingOwner,
+            );
+          } else {
+            proposalClaimedEvIds.add(t.source_evidence_id);
+          }
+          if (validEvidenceIds && !propEvidenceSet.has(t.source_evidence_id)) {
+            reasons.push(
+              "proposal trial source_evidence_id " +
+                t.source_evidence_id +
+                " is not listed in profile.evidence_ids",
+            );
+          }
         }
       }
       const scoredProp = scoreMatrixCell(cohort, rawPropTrials, proposal.model_slot, prof.arm_id, {
@@ -860,7 +974,7 @@ export function selectCompilerProfile(
     if (reasons.length > 0) {
       personalizationEvaluations.push({
         model_slot: proposal.model_slot,
-        profile_id: prof.profile_id,
+        profile_id: typeof prof.profile_id === "string" ? prof.profile_id : "unknown",
         approved: false,
         verdict: "REJECT_UNJUSTIFIED_PERSONALIZATION",
         comparison_vs_shared_short: null,
@@ -869,8 +983,15 @@ export function selectCompilerProfile(
       continue;
     }
 
+    for (const evId of proposalClaimedEvIds) {
+      globalEvidenceOwner.set(evId, proposalOwnerKey);
+    }
+
     const sharedTrials = matrixTrials.filter(
       (t) => t.model_slot === proposal.model_slot && t.arm_id === "identical-stripped-calibrated",
+    );
+    const fullTrials = matrixTrials.filter(
+      (t) => t.model_slot === proposal.model_slot && t.arm_id === "full-gstack",
     );
 
     const cmp = compareMatrixCells(cohort, sharedTrials, rawPropTrials, {
@@ -882,8 +1003,45 @@ export function selectCompilerProfile(
       draws: opts.draws,
       lineWindow: opts.lineWindow,
     });
+    // Also verify directly against full-gstack to block two-hop harm creep or INCONCLUSIVE bypass
+    const cmpVsFull = compareMatrixCells(cohort, fullTrials, rawPropTrials, {
+      modelSlot: proposal.model_slot,
+      baselineArm: "full-gstack",
+      candidateArm: prof.arm_id,
+      harmBounds: bounds,
+      seed: opts.seed,
+      draws: opts.draws,
+      lineWindow: opts.lineWindow,
+    });
 
-    if (cmp.verdict === "CANDIDATE_WINS") {
+    if (cmpVsFull.verdict === "REJECT_HARM") {
+      personalizationEvaluations.push({
+        model_slot: proposal.model_slot,
+        profile_id: prof.profile_id,
+        approved: false,
+        verdict: "REJECT_HARM",
+        comparison_vs_shared_short: cmp,
+        reasons: ["direct comparison vs full-gstack rejected for harm: " + cmpVsFull.reasons.join("; ")],
+      });
+    } else if (cmpVsFull.verdict === "INCONCLUSIVE") {
+      personalizationEvaluations.push({
+        model_slot: proposal.model_slot,
+        profile_id: prof.profile_id,
+        approved: false,
+        verdict: "INCONCLUSIVE",
+        comparison_vs_shared_short: cmp,
+        reasons: ["direct comparison vs full-gstack cannot exclude harm (INCONCLUSIVE)"],
+      });
+    } else if (cmpVsFull.verdict === "BASELINE_WINS") {
+      personalizationEvaluations.push({
+        model_slot: proposal.model_slot,
+        profile_id: prof.profile_id,
+        approved: false,
+        verdict: "REJECT_UNJUSTIFIED_PERSONALIZATION",
+        comparison_vs_shared_short: cmp,
+        reasons: ["direct comparison vs full-gstack lost to baseline: " + cmpVsFull.reasons.join("; ")],
+      });
+    } else if (cmp.verdict === "CANDIDATE_WINS") {
       approvedPersonalizationByModel.set(proposal.model_slot, prof.profile_id);
       personalizationEvaluations.push({
         model_slot: proposal.model_slot,
@@ -891,7 +1049,7 @@ export function selectCompilerProfile(
         approved: true,
         verdict: "ADMIT_PERSONALIZATION",
         comparison_vs_shared_short: cmp,
-        reasons: ["demonstrated CI-verified gain over shared short profile excluding harm"],
+        reasons: ["demonstrated CI-verified gain over shared short profile with full-gstack harm bounds excluded"],
       });
     } else if (cmp.verdict === "REJECT_HARM") {
       personalizationEvaluations.push({
@@ -991,16 +1149,28 @@ export function selectCompilerProfile(
     summary = "Shared short profile did not demonstrate a CI-verified win over baseline.";
   }
 
-  // Compute selected_profile_by_model strictly AFTER resolving decision so HOLD_BASELINE and INCONCLUSIVE never switch profiles
+  // Compute selected_profile_by_model strictly AFTER resolving decision so HOLD_BASELINE and INCONCLUSIVE never switch profiles.
+  // Under INTERACTION_BLOCKED_AGGREGATION, never select a simpler control arm or personalization unless it independently
+  // excludes harm against full-gstack and does not lose to full-gstack.
   const selectedProfileByModel = {} as Record<SubjectModelSlot, string>;
   for (const slot of SUBJECT_MODEL_SLOTS) {
     if (decision === "HOLD_BASELINE" || decision === "INCONCLUSIVE") {
       selectedProfileByModel[slot] = "full-gstack";
     } else if (decision === "INTERACTION_BLOCKED_AGGREGATION") {
-      if (interactionAudit.harmed_models.includes(slot)) {
+      if (interactionAudit.harmed_models.includes(slot) || sharedVsFull[slot].verdict === "INCONCLUSIVE") {
         selectedProfileByModel[slot] = "full-gstack";
       } else if (simplerArmBeatingShared.has(slot)) {
-        selectedProfileByModel[slot] = simplerArmBeatingShared.get(slot)!;
+        const simplerArm = simplerArmBeatingShared.get(slot)!;
+        const simplerVsFull = compareMatrixCells(
+          cohort,
+          matrixTrials,
+          matrixTrials,
+          cmpOpts(slot, "full-gstack", simplerArm),
+        );
+        selectedProfileByModel[slot] =
+          simplerVsFull.verdict === "CANDIDATE_WINS" || simplerVsFull.verdict === "NO_GAIN"
+            ? simplerArm
+            : "full-gstack";
       } else if (approvedPersonalizationByModel.has(slot)) {
         selectedProfileByModel[slot] = approvedPersonalizationByModel.get(slot)!;
       } else if (sharedVsFull[slot].verdict === "CANDIDATE_WINS") {

@@ -2,17 +2,29 @@
 import { describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { FROZEN_RUBRIC_SHA256 } from "../../../src/scoring/review-calibration/contract.ts";
+import { FROZEN_RUBRIC_SHA256, sha256Hex } from "../../../src/scoring/review-calibration/contract.ts";
+import { REQUIRED_SAFETY_INVARIANTS } from "../../../src/scoring/review-calibration/types.ts";
 import {
+  COMPATIBLE_REUSE_CELLS_BY_SPLIT,
   COMPILER_MATRIX_CONTRACT,
+  COMPILER_SCHEMA_VERSION,
+  MATRIX_ARM_SPECS,
   STANDARD_READONLY_TOOL_POLICY,
+  SUBJECT_MODEL_SPECS,
   VERIFICATION_TOOLS_POLICY,
   cellPerPrUsd,
   computeCompilerMatrixQuote,
+  computeEvidenceId,
+  computeProfileSha256,
+  planCompatibleReuse,
   priceMatrixTokensUsd,
   resolveCompilerModelPricing,
   runCompilerMatrixSelftest,
+  validateEvidenceReuse,
   type CompilerPricingModelKey,
+  type EvidenceManifestEntry,
+  type MatrixArmId,
+  type SubjectModelSlot,
 } from "../../../src/scoring/compiler-matrix/index.ts";
 
 const REPO_ROOT = join(import.meta.dir, "../../..");
@@ -119,6 +131,150 @@ describe("standalone vs incremental marginal USD quote", () => {
     expect(() =>
       resolveCompilerModelPricing("unknown:missing-model" as unknown as CompilerPricingModelKey),
     ).toThrow("E_MISSING_PRICE");
+  });
+
+  test("all 96 reused sessions behind the $95.96 incremental saving satisfy exact evidence-identity requirements with zero confirmation reuse", () => {
+    const quote = computeCompilerMatrixQuote();
+    const mkReusePair = (
+      split: "stage0" | "calibration",
+      slot: SubjectModelSlot,
+      arm: MatrixArmId,
+      unitCount: number,
+    ) => {
+      const modelSpec = SUBJECT_MODEL_SPECS[slot];
+      const armSpec = MATRIX_ARM_SPECS[arm];
+      const cohortSha = sha256Hex("quote-reuse-cohort-" + split);
+      const promptSha = sha256Hex("quote-reuse-prompt-" + arm);
+      const unitIds = Array.from({ length: unitCount }, (_, i) => split + "-unit-" + (i + 1));
+      const profileSha = computeProfileSha256({
+        schema_version: COMPILER_SCHEMA_VERSION,
+        profile_id: "prior-" + slot + "-" + arm,
+        kind: "shared_short",
+        target_models: [slot],
+        arm_id: arm,
+        prompt_sha256: promptSha,
+        tool_policy_id: armSpec.tool_policy_id,
+        tool_policy_sha256: armSpec.tool_policy_sha256,
+        components_included: ["evidence_rubric"],
+        components_deleted: ["severity_language"],
+        safety_invariants_preserved: [...REQUIRED_SAFETY_INVARIANTS],
+      });
+      const base = {
+        schema_version: COMPILER_SCHEMA_VERSION,
+        contract_sha256: COMPILER_MATRIX_CONTRACT.contract_sha256,
+        study_id: "prior-calibration-study",
+        split,
+        cohort_sha256: cohortSha,
+        cohort_sealed: false,
+        cohort_unsealed_at_utc: null,
+        model_slot: slot,
+        pinned_model_id: modelSpec.pinned_model_id,
+        served_model_id: modelSpec.pinned_model_id,
+        route_policy: { ...modelSpec.route_policy },
+        arm_id: arm,
+        profile_id: "prior-" + slot + "-" + arm,
+        profile_sha256: profileSha,
+        prompt_sha256: promptSha,
+        tool_policy_id: armSpec.tool_policy_id,
+        tool_policy_sha256: armSpec.tool_policy_sha256,
+        rubric_sha256: FROZEN_RUBRIC_SHA256,
+        unit_count: unitIds.length,
+        unit_ids: unitIds,
+        settled_at_utc: "2026-12-14T10:00:00Z",
+        budget_transfer_usd: 0,
+        draws_from_prior_study_budget: false,
+        lookahead_contamination: false,
+      };
+      const source: EvidenceManifestEntry = {
+        ...base,
+        evidence_id: computeEvidenceId({
+          contract_sha256: base.contract_sha256,
+          study_id: base.study_id,
+          split: base.split,
+          cohort_sha256: base.cohort_sha256,
+          model_slot: base.model_slot,
+          pinned_model_id: base.pinned_model_id,
+          served_model_id: base.served_model_id,
+          arm_id: base.arm_id,
+          profile_sha256: base.profile_sha256,
+          prompt_sha256: base.prompt_sha256,
+          tool_policy_sha256: base.tool_policy_sha256,
+          rubric_sha256: base.rubric_sha256,
+        }),
+      };
+      const target = {
+        study_id: "compiler-3x5",
+        split,
+        cohort_sha256: cohortSha,
+        model_slot: slot,
+        pinned_model_id: modelSpec.pinned_model_id,
+        route_policy: { ...modelSpec.route_policy },
+        arm_id: arm,
+        prompt_sha256: promptSha,
+        tool_policy_id: armSpec.tool_policy_id,
+        tool_policy_sha256: armSpec.tool_policy_sha256,
+        rubric_sha256: FROZEN_RUBRIC_SHA256,
+        unit_ids: unitIds,
+        budget_transfer_usd: 0,
+      };
+      return { target, source };
+    };
+
+    // Stage-0: 3 cells x 2 PRs/cell = 6 reused sessions; Calibration: 5 cells x 18 PRs/cell = 90 reused sessions
+    const stage0Pairs = COMPATIBLE_REUSE_CELLS_BY_SPLIT.stage0.map((c) =>
+      mkReusePair("stage0", c.model_slot, c.arm_id, 2),
+    );
+    const calPairs = COMPATIBLE_REUSE_CELLS_BY_SPLIT.calibration.map((c) =>
+      mkReusePair("calibration", c.model_slot, c.arm_id, 18),
+    );
+    expect(COMPATIBLE_REUSE_CELLS_BY_SPLIT.confirmation.length).toBe(0);
+
+    const allPairs = [...stage0Pairs, ...calPairs];
+    let verifiedReusedSessions = 0;
+    let verifiedSavingsUsd = 0;
+
+    for (const { target, source } of allPairs) {
+      const check = validateEvidenceReuse(target, source);
+      expect(check.compatible).toBe(true);
+      expect(check.evidence_id).toBe(source.evidence_id);
+      expect(check.reasons).toEqual([]);
+
+      // Negative proofs on each exact identity field: cohort SHA, prompt SHA, tool policy SHA, pinned model ID
+      expect(
+        validateEvidenceReuse(target, { ...source, cohort_sha256: sha256Hex("wrong-cohort") }).compatible,
+      ).toBe(false);
+      expect(
+        validateEvidenceReuse(target, { ...source, prompt_sha256: sha256Hex("wrong-prompt") }).compatible,
+      ).toBe(false);
+      expect(
+        validateEvidenceReuse(target, {
+          ...source,
+          tool_policy_id: VERIFICATION_TOOLS_POLICY.policy_id,
+          tool_policy_sha256: VERIFICATION_TOOLS_POLICY.tool_policy_sha256,
+        }).compatible,
+      ).toBe(false);
+      expect(
+        validateEvidenceReuse(target, { ...source, served_model_id: "drifted/model-snapshot" }).compatible,
+      ).toBe(false);
+
+      verifiedReusedSessions += target.unit_ids.length;
+      verifiedSavingsUsd += target.unit_ids.length * cellPerPrUsd(target.model_slot, target.arm_id);
+    }
+
+    // Plan batch reuse verifies 0 duplicate claims across all 8 cells (96 sessions)
+    const planned = planCompatibleReuse(
+      allPairs.map((p) => p.target),
+      allPairs.map((p) => p.source),
+    );
+    expect(planned.every((r) => r.status === "REUSE_COMPATIBLE")).toBe(true);
+    expect(new Set(planned.map((r) => r.source_evidence_id)).size).toBe(allPairs.length);
+
+    // Exact reconciliation: 6 + 90 = 96 reused sessions and $95.96 expected savings, 0 confirmation reuse
+    expect(verifiedReusedSessions).toBe(96);
+    expect(verifiedReusedSessions).toBe(quote.totals.reused_sessions);
+    expect(verifiedSavingsUsd).toBeCloseTo(quote.totals.reuse_savings_expected_usd, 2);
+    expect(quote.waves.sealed_confirmation_3x5.reused_sessions).toBe(0);
+    expect(quote.waves.sealed_confirmation_3x5.reuse_savings_expected_usd).toBe(0);
   });
 });
 

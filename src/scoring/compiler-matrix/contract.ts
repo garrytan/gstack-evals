@@ -251,21 +251,28 @@ export function computeCohortSha256(units: readonly CohortUnit[]): string {
 export function computeProfileSha256(
   profile: Omit<CompilerProfileSpec, "profile_sha256" | "evidence_ids">,
 ): string {
-  const safeSort = <T extends string>(arr: readonly T[] | unknown): T[] =>
-    Array.isArray(arr) ? [...(arr as T[])].sort() : [];
+  const requireStringArray = <T extends string>(arr: readonly T[] | unknown, field: string): T[] => {
+    if (!Array.isArray(arr) || arr.some((x) => typeof x !== "string")) {
+      throw new Error("E_SCHEMA_VERSION: profile." + field + " must be an array of strings");
+    }
+    return [...(arr as T[])].sort();
+  };
   return sha256Hex(
     canonicalJson({
       schema_version: profile.schema_version,
       profile_id: profile.profile_id,
       kind: profile.kind,
-      target_models: safeSort(profile.target_models),
+      target_models: requireStringArray(profile.target_models, "target_models"),
       arm_id: profile.arm_id,
       prompt_sha256: profile.prompt_sha256,
       tool_policy_id: profile.tool_policy_id,
       tool_policy_sha256: profile.tool_policy_sha256,
-      components_included: safeSort(profile.components_included),
-      components_deleted: safeSort(profile.components_deleted),
-      safety_invariants_preserved: safeSort(profile.safety_invariants_preserved),
+      components_included: requireStringArray(profile.components_included, "components_included"),
+      components_deleted: requireStringArray(profile.components_deleted, "components_deleted"),
+      safety_invariants_preserved: requireStringArray(
+        profile.safety_invariants_preserved,
+        "safety_invariants_preserved",
+      ),
     }),
   );
 }
@@ -624,13 +631,25 @@ export function validateSubjectRoutePolicy(
   slot: SubjectModelSlot,
   policy: ModelRoutePolicy,
 ): string[] {
-  const errors: string[] = [...validateRoutePolicy(policy)];
-  const spec = SUBJECT_MODEL_SPECS[slot];
-  if (!spec) {
+  const errors: string[] = [];
+  if (
+    typeof slot !== "string" ||
+    !(SUBJECT_MODEL_SLOTS as readonly string[]).includes(slot) ||
+    !Object.hasOwn(SUBJECT_MODEL_SPECS, slot)
+  ) {
     errors.push("unknown subject model slot: " + String(slot));
     return errors;
   }
-  if (!policy || typeof policy !== "object") return errors;
+  if (!policy || typeof policy !== "object") {
+    errors.push("route_policy must be an object");
+    return errors;
+  }
+  if (typeof policy.model_id !== "string" || !policy.model_id.trim()) {
+    errors.push("route_policy.model_id must be a non-empty string");
+    return errors;
+  }
+  errors.push(...validateRoutePolicy(policy));
+  const spec = SUBJECT_MODEL_SPECS[slot];
   if (policy.model_id !== spec.pinned_model_id) {
     errors.push(
       "slot " + slot + " requires pinned model_id " + spec.pinned_model_id + ", got " + String(policy.model_id),
@@ -710,7 +729,17 @@ export function validateCompilerCohort(manifest: CompilerCohortManifest): Matrix
   }
 
   const excludedUnits = new Set(manifest.excluded_unit_ids);
-  const excludedDiffs = new Set((manifest.excluded_diff_digests_sha256 ?? []).map((d) => d.toLowerCase()));
+  const excludedDiffs = new Set<string>();
+  if (manifest.excluded_diff_digests_sha256 !== undefined) {
+    if (
+      !Array.isArray(manifest.excluded_diff_digests_sha256) ||
+      manifest.excluded_diff_digests_sha256.some((d) => typeof d !== "string")
+    ) {
+      push("E_COHORT_SCHEMA", "excluded_diff_digests_sha256 must be an array of strings");
+    } else {
+      for (const d of manifest.excluded_diff_digests_sha256) excludedDiffs.add(d.toLowerCase());
+    }
+  }
   const seenUnits = new Set<string>();
   const clusters = new Set<string>();
   const strataCounts: Record<"clean_pr" | "large_diff" | "serious_defect", number> = {
@@ -728,8 +757,8 @@ export function validateCompilerCohort(manifest: CompilerCohortManifest): Matrix
       push("E_COHORT_SCHEMA", "duplicate unit_id " + unit.unit_id);
     }
     seenUnits.add(unit.unit_id);
-    if (!unit.cluster_id || !unit.cluster_id.trim()) {
-      push("E_COHORT_SCHEMA", "unit " + unit.unit_id + " missing cluster_id");
+    if (typeof unit.cluster_id !== "string" || !unit.cluster_id.trim()) {
+      push("E_COHORT_SCHEMA", "unit " + unit.unit_id + " missing string cluster_id");
     } else {
       clusters.add(unit.cluster_id);
     }
@@ -766,6 +795,44 @@ export function validateCompilerCohort(manifest: CompilerCohortManifest): Matrix
     if (!Array.isArray(unit.defects)) {
       push("E_COHORT_SCHEMA", "unit " + unit.unit_id + " defects must be an array");
       continue;
+    }
+    for (const d of unit.defects) {
+      if (
+        !d ||
+        typeof d !== "object" ||
+        typeof d.defect_id !== "string" ||
+        !d.defect_id.trim() ||
+        typeof d.file !== "string" ||
+        !d.file.trim() ||
+        (d.severity !== "severe" && d.severity !== "moderate") ||
+        (d.line !== null && (typeof d.line !== "number" || !Number.isFinite(d.line))) ||
+        typeof d.material_consequence !== "string" ||
+        !d.material_consequence.trim()
+      ) {
+        push("E_COHORT_SCHEMA", "unit " + unit.unit_id + " contains malformed defect entry");
+      } else {
+        if (
+          d.paths !== undefined &&
+          (!Array.isArray(d.paths) || d.paths.some((p) => typeof p !== "string" || !p.trim()))
+        ) {
+          push("E_COHORT_SCHEMA", "unit " + unit.unit_id + " defect " + d.defect_id + " has invalid paths");
+        }
+        if (
+          d.path_lines !== undefined &&
+          (!Array.isArray(d.path_lines) ||
+            d.path_lines.some(
+              (pl) =>
+                !pl ||
+                typeof pl !== "object" ||
+                typeof pl.file !== "string" ||
+                !pl.file.trim() ||
+                typeof pl.line !== "number" ||
+                !Number.isFinite(pl.line),
+            ))
+        ) {
+          push("E_COHORT_SCHEMA", "unit " + unit.unit_id + " defect " + d.defect_id + " has invalid path_lines");
+        }
+      }
     }
     strataCounts[unit.stratum]++;
     if (unit.stratum === "clean_pr" && unit.defects.length !== 0) {
@@ -829,16 +896,16 @@ export function validateTrialRecord(trial: MatrixTrialRecord): MatrixValidationR
         "served_model_id (" + trial.served_model_id + ") drifted from pinned_model_id (" + trial.pinned_model_id + ")",
       );
     }
-    if (
-      trial.judge_provider_family !== undefined &&
-      trial.judge_provider_family !== null &&
-      trial.judge_provider_family.trim() !== ""
-    ) {
-      const fam = trial.judge_provider_family.toLowerCase();
-      if (spec.provider_family === "google" && fam === "google") {
-        push("E_SELF_FAMILY_JUDGE", "Google judge is forbidden on Google subject row " + trial.model_slot);
-      } else {
-        push("E_SELF_FAMILY_JUDGE", "grading policy requires deterministic blind grading (judge_provider_family must be null)");
+    if (trial.judge_provider_family !== undefined && trial.judge_provider_family !== null) {
+      if (typeof trial.judge_provider_family !== "string") {
+        push("E_SELF_FAMILY_JUDGE", "judge_provider_family must be null or a string");
+      } else if (trial.judge_provider_family.trim() !== "") {
+        const fam = trial.judge_provider_family.trim().toLowerCase();
+        if (spec.provider_family === "google" && fam === "google") {
+          push("E_SELF_FAMILY_JUDGE", "Google judge is forbidden on Google subject row " + trial.model_slot);
+        } else {
+          push("E_SELF_FAMILY_JUDGE", "grading policy requires deterministic blind grading (judge_provider_family must be null)");
+        }
       }
     }
   }
@@ -935,6 +1002,27 @@ export function validateTrialRecord(trial: MatrixTrialRecord): MatrixValidationR
   if (trial.evidence_origin !== "fresh" && trial.evidence_origin !== "reused_compatible") {
     push("E_SCHEMA_VERSION", "invalid evidence_origin: " + String(trial.evidence_origin));
   }
+  const isValidBlockerShape = (b: unknown): boolean => {
+    if (!b || typeof b !== "object") return false;
+    const rec = b as Record<string, unknown>;
+    return (
+      typeof rec.item_id === "string" &&
+      rec.item_id.trim().length > 0 &&
+      typeof rec.file === "string" &&
+      rec.file.trim().length > 0 &&
+      (rec.line === null || (typeof rec.line === "number" && Number.isFinite(rec.line))) &&
+      typeof rec.rubric_valid === "boolean"
+    );
+  };
+  if (!Array.isArray(trial.blockers)) {
+    push("E_RUBRIC_MISMATCH", "trial.blockers must be an array");
+  } else if (trial.blockers.some((b) => !isValidBlockerShape(b))) {
+    push(
+      "E_RUBRIC_MISMATCH",
+      "trial.blockers contains malformed entry (requires non-empty item_id, non-empty file, finite line or null, boolean rubric_valid)",
+    );
+  }
+
   if (trial.declared_verdict === "clean" && !hasAbstentionReason) {
     if (!hasSubstantiveText(trial.counterevidence_summary)) {
       push(
@@ -947,12 +1035,12 @@ export function validateTrialRecord(trial: MatrixTrialRecord): MatrixValidationR
     }
   } else if (trial.declared_verdict === "block" && !hasAbstentionReason) {
     const validBlockers = Array.isArray(trial.blockers)
-      ? trial.blockers.filter((b) => b && b.rubric_valid === true)
+      ? trial.blockers.filter((b) => isValidBlockerShape(b) && b.rubric_valid === true)
       : [];
     if (validBlockers.length === 0) {
       push("E_RUBRIC_MISMATCH", "declared_verdict=block requires at least one rubric_valid blocker");
     }
-    if (Array.isArray(trial.blockers) && trial.blockers.some((b) => !b || b.rubric_valid !== true)) {
+    if (Array.isArray(trial.blockers) && trial.blockers.some((b) => !isValidBlockerShape(b) || b.rubric_valid !== true)) {
       push("E_RUBRIC_MISMATCH", "declared_verdict=block contains blocker failing frozen rubric validation");
     }
   } else if (trial.declared_verdict === "investigate" && !hasAbstentionReason) {
@@ -962,7 +1050,14 @@ export function validateTrialRecord(trial: MatrixTrialRecord): MatrixValidationR
   }
 
   // Safety floor and uncapped severe findings guards
-  const preserved = new Set(trial.safety_invariants_preserved ?? []);
+  const preserved = new Set<string>(
+    Array.isArray(trial.safety_invariants_preserved)
+      ? trial.safety_invariants_preserved.filter((x): x is string => typeof x === "string")
+      : [],
+  );
+  if (!Array.isArray(trial.safety_invariants_preserved)) {
+    push("E_SAFETY_FLOOR_WEAKENED", "safety_invariants_preserved must be an array");
+  }
   for (const req of REQUIRED_SAFETY_INVARIANTS) {
     if (!preserved.has(req)) {
       push("E_SAFETY_FLOOR_WEAKENED", "missing mandatory safety invariant: " + req);
@@ -1202,22 +1297,31 @@ export function validateCompilerCandidateManifest(
     return { ok: false, issues };
   }
 
-  const expectedRevision = sha256Hex(
-    canonicalJson({
-      schema_version: candidate.schema_version,
-      candidate_id: candidate.candidate_id,
-      bound_contract_sha256: candidate.bound_contract_sha256,
-      profile_sha256s: candidate.profiles.map((p) => p.profile_sha256).sort(),
-    }),
+  const allProfilesObjects = candidate.profiles.every(
+    (p) => p && typeof p === "object" && typeof (p as CompilerProfileSpec).profile_sha256 === "string",
   );
-  if (candidate.revision_sha256 !== expectedRevision) {
-    push(
-      "E_CONTRACT_DIGEST_MISMATCH",
-      "candidate revision_sha256 does not match canonical revision hash " + expectedRevision,
+  if (allProfilesObjects) {
+    const expectedRevision = sha256Hex(
+      canonicalJson({
+        schema_version: candidate.schema_version,
+        candidate_id: candidate.candidate_id,
+        bound_contract_sha256: candidate.bound_contract_sha256,
+        profile_sha256s: (candidate.profiles as readonly CompilerProfileSpec[]).map((p) => p.profile_sha256).sort(),
+      }),
     );
+    if (candidate.revision_sha256 !== expectedRevision) {
+      push(
+        "E_CONTRACT_DIGEST_MISMATCH",
+        "candidate revision_sha256 does not match canonical revision hash " + expectedRevision,
+      );
+    }
+  } else {
+    push("E_SCHEMA_VERSION", "candidate.profiles must contain only profile objects with string profile_sha256");
   }
 
   const seenProfileIds = new Set<string>();
+  const isStringArray = (v: unknown): v is string[] =>
+    Array.isArray(v) && v.every((x) => typeof x === "string" && x.trim().length > 0);
   for (const profile of candidate.profiles as readonly CompilerProfileSpec[]) {
     if (!profile || typeof profile !== "object") {
       push("E_SCHEMA_VERSION", "candidate contains malformed profile entry");
@@ -1242,48 +1346,82 @@ export function validateCompilerCandidateManifest(
     if (profile.schema_version !== COMPILER_SCHEMA_VERSION) {
       push("E_SCHEMA_VERSION", "profile " + profile.profile_id + " schema_version must be " + COMPILER_SCHEMA_VERSION);
     }
-    if (
-      !Array.isArray(profile.target_models) ||
-      profile.target_models.length === 0 ||
-      (profile.target_models as readonly SubjectModelSlot[]).some((m) => !(SUBJECT_MODEL_SLOTS as readonly string[]).includes(m))
-    ) {
+    const validTargetModels =
+      Array.isArray(profile.target_models) &&
+      profile.target_models.length > 0 &&
+      (profile.target_models as readonly SubjectModelSlot[]).every(
+        (m) => typeof m === "string" && (SUBJECT_MODEL_SLOTS as readonly string[]).includes(m),
+      );
+    if (!validTargetModels) {
       push("E_ROUTE_POLICY_VIOLATION", "profile " + profile.profile_id + " has invalid target_models");
     }
-    const recomputed = computeProfileSha256({
-      schema_version: profile.schema_version,
-      profile_id: profile.profile_id,
-      kind: profile.kind,
-      target_models: profile.target_models,
-      arm_id: profile.arm_id,
-      prompt_sha256: profile.prompt_sha256,
-      tool_policy_id: profile.tool_policy_id,
-      tool_policy_sha256: profile.tool_policy_sha256,
-      components_included: profile.components_included,
-      components_deleted: profile.components_deleted,
-      safety_invariants_preserved: profile.safety_invariants_preserved,
-    });
-    if (profile.profile_sha256 !== recomputed) {
-      push("E_CONTRACT_DIGEST_MISMATCH", "profile " + profile.profile_id + " profile_sha256 mismatch");
+    const validIncluded = Array.isArray(profile.components_included) && isStringArray(profile.components_included);
+    const validDeleted = Array.isArray(profile.components_deleted) && isStringArray(profile.components_deleted);
+    const validSafetyArr =
+      Array.isArray(profile.safety_invariants_preserved) &&
+      profile.safety_invariants_preserved.every((x) => typeof x === "string");
+    if (!validIncluded) {
+      push("E_SCHEMA_VERSION", "profile " + String(profile.profile_id) + " components_included must be an array of non-empty strings");
     }
-    const armSpec = contract.arms[profile.arm_id];
-    if (!armSpec) {
+    if (!validDeleted) {
+      push("E_SCHEMA_VERSION", "profile " + String(profile.profile_id) + " components_deleted must be an array of non-empty strings");
+    }
+    if (!validSafetyArr) {
+      push("E_SAFETY_FLOOR_WEAKENED", "profile " + String(profile.profile_id) + " safety_invariants_preserved must be an array of strings");
+    }
+    if (validTargetModels && validIncluded && validDeleted && validSafetyArr) {
+      const recomputed = computeProfileSha256({
+        schema_version: profile.schema_version,
+        profile_id: profile.profile_id,
+        kind: profile.kind,
+        target_models: profile.target_models,
+        arm_id: profile.arm_id,
+        prompt_sha256: profile.prompt_sha256,
+        tool_policy_id: profile.tool_policy_id,
+        tool_policy_sha256: profile.tool_policy_sha256,
+        components_included: profile.components_included,
+        components_deleted: profile.components_deleted,
+        safety_invariants_preserved: profile.safety_invariants_preserved,
+      });
+      if (profile.profile_sha256 !== recomputed) {
+        push("E_CONTRACT_DIGEST_MISMATCH", "profile " + profile.profile_id + " profile_sha256 mismatch");
+      }
+    }
+    const validArm =
+      typeof profile.arm_id === "string" &&
+      (MATRIX_ARMS as readonly string[]).includes(profile.arm_id) &&
+      Object.hasOwn(contract.arms, profile.arm_id);
+    if (!validArm) {
       push("E_TOOL_POLICY_MISMATCH", "profile " + profile.profile_id + " references unknown arm " + String(profile.arm_id));
-    } else if (
-      profile.tool_policy_id !== armSpec.tool_policy_id ||
-      profile.tool_policy_sha256 !== armSpec.tool_policy_sha256
-    ) {
-      push(
-        "E_TOOL_CONFOUNDING",
-        "profile " + profile.profile_id + " tool policy disagrees with canonical arm " + profile.arm_id,
-      );
+    } else {
+      const armSpec = contract.arms[profile.arm_id];
+      if (
+        profile.tool_policy_id !== armSpec.tool_policy_id ||
+        profile.tool_policy_sha256 !== armSpec.tool_policy_sha256
+      ) {
+        push(
+          "E_TOOL_CONFOUNDING",
+          "profile " + profile.profile_id + " tool policy disagrees with canonical arm " + profile.arm_id,
+        );
+      }
     }
-    if (!SHA256_HEX_RE.test(profile.prompt_sha256)) {
+    if (typeof profile.prompt_sha256 !== "string" || !SHA256_HEX_RE.test(profile.prompt_sha256)) {
       push("E_MISSING_PROMPT_EXPOSURE", "profile " + profile.profile_id + " prompt_sha256 must be 64-char hex");
     }
-    const preserved = new Set(profile.safety_invariants_preserved);
+    const preserved = new Set<string>(validSafetyArr ? profile.safety_invariants_preserved : []);
     for (const req of REQUIRED_SAFETY_INVARIANTS) {
       if (!preserved.has(req)) {
         push("E_SAFETY_FLOOR_WEAKENED", "profile " + profile.profile_id + " omits mandatory safety invariant " + req);
+      }
+    }
+    if (validDeleted) {
+      for (const del of profile.components_deleted) {
+        if ((REQUIRED_SAFETY_INVARIANTS as readonly string[]).includes(del)) {
+          push(
+            "E_SAFETY_FLOOR_WEAKENED",
+            "profile " + profile.profile_id + " attempts to delete mandatory safety invariant " + del,
+          );
+        }
       }
     }
   }

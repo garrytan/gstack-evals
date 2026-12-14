@@ -146,9 +146,12 @@ export function validateEvidenceReuse(
   }
 
   // Exact canonical pinned + served model identity and route policy
-  const canonicalModel = (SUBJECT_MODEL_SLOTS as readonly string[]).includes(target.model_slot)
-    ? SUBJECT_MODEL_SPECS[target.model_slot]
-    : null;
+  const canonicalModel =
+    typeof target.model_slot === "string" &&
+    (SUBJECT_MODEL_SLOTS as readonly string[]).includes(target.model_slot) &&
+    Object.hasOwn(SUBJECT_MODEL_SPECS, target.model_slot)
+      ? SUBJECT_MODEL_SPECS[target.model_slot]
+      : null;
   if (
     !canonicalModel ||
     target.pinned_model_id !== canonicalModel.pinned_model_id ||
@@ -172,10 +175,14 @@ export function validateEvidenceReuse(
     );
   }
 
-  const routeErrors = [
-    ...validateSubjectRoutePolicy(target.model_slot, target.route_policy),
-    ...validateSubjectRoutePolicy(source.model_slot, source.route_policy),
-  ];
+  const routeErrors = canonicalModel
+    ? [
+        ...validateSubjectRoutePolicy(target.model_slot, target.route_policy),
+        ...(source.model_slot === target.model_slot
+          ? validateSubjectRoutePolicy(source.model_slot, source.route_policy)
+          : ["source model_slot disagrees with target model_slot"]),
+      ]
+    : ["unrecognized subject model_slot prevents route validation"];
   if (routeErrors.length > 0 || canonicalJson(source.route_policy) !== canonicalJson(target.route_policy)) {
     fail(
       "E_REUSE_ROUTE_MISMATCH",
@@ -198,9 +205,12 @@ export function validateEvidenceReuse(
   }
 
   // Exact canonical tool access and budget policy SHA-256 for the arm
-  const canonicalArm = (MATRIX_ARMS as readonly string[]).includes(target.arm_id)
-    ? MATRIX_ARM_SPECS[target.arm_id]
-    : null;
+  const canonicalArm =
+    typeof target.arm_id === "string" &&
+    (MATRIX_ARMS as readonly string[]).includes(target.arm_id) &&
+    Object.hasOwn(MATRIX_ARM_SPECS, target.arm_id)
+      ? MATRIX_ARM_SPECS[target.arm_id]
+      : null;
   if (
     !canonicalArm ||
     target.tool_policy_id !== canonicalArm.tool_policy_id ||
@@ -357,56 +367,91 @@ export function auditEvidenceSampleSize(
   const overlappingUnitIds = new Set<string>();
   const seenReusedComposite = new Set<string>();
 
-  for (const t of trials) {
-    const unitKey = t.model_slot + "::" + t.arm_id + "::" + t.unit_id;
+  const safeTrials = Array.isArray(trials) ? trials : [];
+  if (!Array.isArray(trials)) {
+    issues.push({
+      code: "E_SCHEMA_VERSION",
+      trial_id: null,
+      message: "trials must be an array",
+    });
+  }
+
+  for (const t of safeTrials) {
+    if (!t || typeof t !== "object") {
+      issues.push({
+        code: "E_SCHEMA_VERSION",
+        trial_id: null,
+        message: "malformed null or non-object trial entry in sample-size audit",
+      });
+      continue;
+    }
+    const unitKey = String(t.model_slot) + "::" + String(t.arm_id) + "::" + String(t.unit_id);
     if (seenUnitKeys.has(unitKey)) {
-      overlappingUnitIds.add(t.unit_id);
+      overlappingUnitIds.add(String(t.unit_id));
       issues.push({
         code: "E_SAMPLE_SIZE_INFLATION",
-        trial_id: t.trial_id,
+        trial_id: t.trial_id ?? null,
         message:
           "overlapping observation for unit " +
-          t.unit_id +
+          String(t.unit_id) +
           " in " +
-          t.model_slot +
+          String(t.model_slot) +
           "/" +
-          t.arm_id +
+          String(t.arm_id) +
           " (already covered by " +
           seenUnitKeys.get(unitKey) +
           ")",
       });
     } else {
-      seenUnitKeys.set(unitKey, t.trial_id);
+      seenUnitKeys.set(unitKey, String(t.trial_id ?? ""));
     }
 
     if (t.evidence_origin === "reused_compatible") {
-      if (!t.source_evidence_id || !SHA256_HEX_RE.test(t.source_evidence_id)) {
+      if (typeof t.source_evidence_id !== "string" || !SHA256_HEX_RE.test(t.source_evidence_id)) {
         issues.push({
           code: "E_REUSE_MISSING_EVIDENCE_ID",
-          trial_id: t.trial_id,
+          trial_id: t.trial_id ?? null,
           message: "reused_compatible observation lacks valid 64-char hex source_evidence_id",
         });
       } else {
-        const compKey = t.source_evidence_id + "::" + t.unit_id;
+        const compKey = t.source_evidence_id + "::" + String(t.unit_id);
         if (seenReusedComposite.has(compKey)) {
           duplicateEvidenceIds.add(t.source_evidence_id);
           issues.push({
             code: "E_REUSE_DUPLICATE_EVIDENCE_ID",
-            trial_id: t.trial_id,
-            message: "duplicate reused evidence_id " + t.source_evidence_id + " on unit " + t.unit_id,
+            trial_id: t.trial_id ?? null,
+            message: "duplicate reused evidence_id " + t.source_evidence_id + " on unit " + String(t.unit_id),
           });
         } else {
           seenReusedComposite.add(compKey);
           reusedIds.add(t.source_evidence_id);
         }
       }
+    } else if (t.evidence_origin === "fresh") {
+      freshIds.add(String(t.trial_id ?? ""));
     } else {
-      freshIds.add(t.trial_id);
+      issues.push({
+        code: "E_SCHEMA_VERSION",
+        trial_id: t.trial_id ?? null,
+        message: "unrecognized evidence_origin: " + String(t.evidence_origin),
+      });
     }
   }
 
   const independentN = seenUnitKeys.size;
-  const effectiveReportedN = reportedN ?? trials.length;
+  let effectiveReportedN = safeTrials.length;
+  if (reportedN !== undefined) {
+    if (typeof reportedN !== "number" || !Number.isSafeInteger(reportedN) || reportedN < 0) {
+      issues.push({
+        code: "E_SAMPLE_SIZE_INFLATION",
+        trial_id: null,
+        message: "reportedN must be a finite non-negative integer, got " + String(reportedN),
+      });
+      effectiveReportedN = Number.isFinite(reportedN) ? reportedN : -1;
+    } else {
+      effectiveReportedN = reportedN;
+    }
+  }
   if (effectiveReportedN > independentN) {
     issues.push({
       code: "E_SAMPLE_SIZE_INFLATION",
@@ -424,7 +469,7 @@ export function auditEvidenceSampleSize(
     ok: issues.length === 0,
     reported_n: effectiveReportedN,
     independent_n: independentN,
-    raw_observation_rows: trials.length,
+    raw_observation_rows: safeTrials.length,
     fresh_evidence_ids: [...freshIds].sort(),
     reused_evidence_ids: [...reusedIds].sort(),
     duplicate_evidence_ids: [...duplicateEvidenceIds].sort(),

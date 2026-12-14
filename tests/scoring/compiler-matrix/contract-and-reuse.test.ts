@@ -592,4 +592,239 @@ describe("compatible evidence reuse and zero sample-size inflation", () => {
     expect(candRes.issues.some((i) => i.message.includes("duplicate profile_id"))).toBe(true);
     expect(candRes.issues.some((i) => i.message.includes("evidence_ids"))).toBe(true);
   });
+
+  test("Round-2 hardening: malformed JSON, prototype keys, safety deletion, malformed blockers, auditEvidenceSampleSize, and full rejection code table", () => {
+    const calCohort = buildCohort("calibration", 2);
+    const u0 = calCohort.units[0]!;
+    const seriousUnit = calCohort.units.find((u) => u.stratum === "serious_defect")!;
+
+    // 1. Malformed route_policy: {}, non-string judge_provider_family, non-iterable safety_invariants_preserved
+    const badRouteTrial = buildTrial(calCohort, u0, "astra-6.3", "bare", {
+      route_policy: {} as unknown as MatrixTrialRecord["route_policy"],
+    });
+    expect(validateTrialRecord(badRouteTrial).ok).toBe(false);
+
+    const badJudgeTrial = buildTrial(calCohort, u0, "neon-4", "bare", {
+      judge_provider_family: true as unknown as string,
+    });
+    expect(
+      validateTrialRecord(badJudgeTrial).issues.some((i) => i.code === "E_SELF_FAMILY_JUDGE"),
+    ).toBe(true);
+
+    const badSafetyIterTrial = buildTrial(calCohort, u0, "astra-6.3", "bare", {
+      safety_invariants_preserved: 123 as unknown as MatrixTrialRecord["safety_invariants_preserved"],
+    });
+    expect(
+      validateTrialRecord(badSafetyIterTrial).issues.some((i) => i.code === "E_SAFETY_FLOOR_WEAKENED"),
+    ).toBe(true);
+
+    // 2. Malformed blocker (file: null, rubric_valid: true) and non-array blockers rejected
+    const badBlockerTrial = buildTrial(calCohort, seriousUnit, "astra-6.3", "bare", {
+      declared_verdict: "block",
+      blockers: [
+        { item_id: "b1", file: seriousUnit.defects[0]!.file, line: seriousUnit.defects[0]!.line, rubric_valid: true },
+        { item_id: "b2", file: null as unknown as string, line: 1, rubric_valid: true },
+      ],
+    });
+    expect(validateTrialRecord(badBlockerTrial).ok).toBe(false);
+    expect(
+      validateTrialRecord(
+        buildTrial(calCohort, u0, "astra-6.3", "bare", { blockers: "none" as unknown as MatrixTrialRecord["blockers"] }),
+      ).ok,
+    ).toBe(false);
+
+    // 3. Candidate manifest: null profile entry, prototype key arm_id='toString', non-iterable safety, components_deleted deleting safety invariant, non-array components
+    const pBase = {
+      schema_version: COMPILER_SCHEMA_VERSION,
+      profile_id: "r2-prof",
+      kind: "shared_short" as const,
+      target_models: [...SUBJECT_MODEL_SLOTS],
+      arm_id: "identical-stripped-calibrated" as const,
+      prompt_sha256: sha256Hex("r2-prompt"),
+      tool_policy_id: STANDARD_READONLY_TOOL_POLICY.policy_id,
+      tool_policy_sha256: STANDARD_READONLY_TOOL_POLICY.tool_policy_sha256,
+      components_included: ["evidence_rubric"],
+      components_deleted: ["severity_language"],
+      safety_invariants_preserved: [...REQUIRED_SAFETY_INVARIANTS],
+    };
+    const validProf: CompilerProfileSpec = {
+      ...pBase,
+      evidence_ids: [],
+      profile_sha256: computeProfileSha256(pBase),
+    };
+    const mkCand = (profiles: CompilerProfileSpec[]): CompilerCandidateManifest => ({
+      schema_version: COMPILER_SCHEMA_VERSION,
+      candidate_id: "r2-cand",
+      bound_contract_sha256: COMPILER_MATRIX_CONTRACT.contract_sha256,
+      profiles,
+      revision_sha256: sha256Hex(
+        canonicalJson({
+          schema_version: COMPILER_SCHEMA_VERSION,
+          candidate_id: "r2-cand",
+          bound_contract_sha256: COMPILER_MATRIX_CONTRACT.contract_sha256,
+          profile_sha256s: profiles.filter(Boolean).map((p) => p.profile_sha256).sort(),
+        }),
+      ),
+    });
+
+    expect(validateCompilerCandidateManifest(mkCand([null as unknown as CompilerProfileSpec])).ok).toBe(false);
+    expect(
+      validateCompilerCandidateManifest(
+        mkCand([{ ...validProf, safety_invariants_preserved: 99 as unknown as CompilerProfileSpec["safety_invariants_preserved"] }]),
+      ).ok,
+    ).toBe(false);
+    expect(
+      validateCompilerCandidateManifest(
+        mkCand([
+          {
+            ...validProf,
+            arm_id: "toString" as unknown as MatrixArmId,
+            tool_policy_id: undefined as unknown as CompilerProfileSpec["tool_policy_id"],
+            tool_policy_sha256: undefined as unknown as string,
+          },
+        ]),
+      ).issues.some((i) => i.code === "E_TOOL_POLICY_MISMATCH"),
+    ).toBe(true);
+
+    const safetyDeleteBase = {
+      ...pBase,
+      components_deleted: ["authorization_checks", "safety_permission_floors"],
+    };
+    const safetyDeleteProf: CompilerProfileSpec = {
+      ...safetyDeleteBase,
+      evidence_ids: [],
+      profile_sha256: computeProfileSha256(safetyDeleteBase),
+    };
+    expect(
+      validateCompilerCandidateManifest(mkCand([safetyDeleteProf])).issues.some(
+        (i) => i.code === "E_SAFETY_FLOOR_WEAKENED",
+      ),
+    ).toBe(true);
+
+    // computeProfileSha256 throws on non-array components_included instead of masking as []
+    expect(() =>
+      computeProfileSha256({
+        ...pBase,
+        components_included: "not-an-array" as unknown as string[],
+      }),
+    ).toThrow("E_SCHEMA_VERSION");
+
+    // 4. Cohort malformed defect entry, non-array excluded_diff_digests_sha256, non-string cluster_id
+    const badDefectsUnit: CohortUnit = {
+      ...seriousUnit,
+      defects: [null as unknown as CohortUnit["defects"][number]],
+    };
+    const badCohortUnits = calCohort.units.map((u) => (u.unit_id === seriousUnit.unit_id ? badDefectsUnit : u));
+    expect(
+      validateCompilerCohort({
+        ...calCohort,
+        units: badCohortUnits,
+        cohort_sha256: computeCohortSha256(badCohortUnits),
+      }).ok,
+    ).toBe(false);
+    expect(
+      validateCompilerCohort({
+        ...calCohort,
+        excluded_diff_digests_sha256: "not-array" as unknown as string[],
+      }).ok,
+    ).toBe(false);
+    const badClusterUnits = calCohort.units.map((u, idx) =>
+      idx === 0 ? { ...u, cluster_id: 42 as unknown as string } : u,
+    );
+    expect(
+      validateCompilerCohort({
+        ...calCohort,
+        units: badClusterUnits,
+        cohort_sha256: computeCohortSha256(badClusterUnits),
+      }).ok,
+    ).toBe(false);
+
+    // 5. Prototype key slot='toString' in validateEvidenceReuse fails closed without throwing
+    const src = buildEvidence(calCohort, "astra-6.3", "bare");
+    const tgt = {
+      study_id: "compiler-3x5",
+      split: "calibration" as const,
+      cohort_sha256: calCohort.cohort_sha256,
+      model_slot: "astra-6.3" as const,
+      pinned_model_id: SUBJECT_MODEL_SPECS["astra-6.3"].pinned_model_id,
+      route_policy: { ...SUBJECT_MODEL_SPECS["astra-6.3"].route_policy },
+      arm_id: "bare" as const,
+      prompt_sha256: src.prompt_sha256,
+      tool_policy_id: src.tool_policy_id,
+      tool_policy_sha256: src.tool_policy_sha256,
+      rubric_sha256: FROZEN_RUBRIC_SHA256,
+      unit_ids: calCohort.units.map((u) => u.unit_id),
+      budget_transfer_usd: 0,
+    };
+    expect(
+      validateEvidenceReuse(
+        { ...tgt, model_slot: "toString" as unknown as SubjectModelSlot },
+        { ...src, model_slot: "toString" as unknown as SubjectModelSlot },
+      ).compatible,
+    ).toBe(false);
+
+    // 6. auditEvidenceSampleSize rejects NaN/negative reportedN, null trial entry, unknown evidence_origin
+    const validTrials = [buildTrial(calCohort, u0, "astra-6.3", "bare")];
+    expect(auditEvidenceSampleSize(validTrials, Number.NaN).ok).toBe(false);
+    expect(auditEvidenceSampleSize(validTrials, -1).ok).toBe(false);
+    expect(auditEvidenceSampleSize([null as unknown as MatrixTrialRecord]).ok).toBe(false);
+    expect(
+      auditEvidenceSampleSize([
+        buildTrial(calCohort, u0, "astra-6.3", "bare", {
+          evidence_origin: "synthetic_bogus" as unknown as MatrixTrialRecord["evidence_origin"],
+        }),
+      ]).ok,
+    ).toBe(false);
+
+    // 7. Table-driven coverage of remaining rejection codes: E_COHORT_CONTAMINATION, E_SEVERE_FINDING_CAP, investigate contradiction, E_REUSE_ROUTE/RUBRIC/UNIT_COUNT/LOOKAHEAD
+    expect(
+      validateCompilerCohort({ ...calCohort, excluded_suite_sha256s: [] }).issues.some(
+        (i) => i.code === "E_COHORT_CONTAMINATION",
+      ),
+    ).toBe(true);
+    expect(
+      validateCompilerCohort({ ...calCohort, excluded_unit_ids: [u0.unit_id] }).issues.some(
+        (i) => i.code === "E_COHORT_CONTAMINATION",
+      ),
+    ).toBe(true);
+    expect(
+      validateCompilerCohort({ ...calCohort, excluded_diff_digests_sha256: [u0.diff_digest_sha256] }).issues.some(
+        (i) => i.code === "E_COHORT_CONTAMINATION",
+      ),
+    ).toBe(true);
+    expect(
+      validateTrialRecord(buildTrial(calCohort, u0, "astra-6.3", "bare", { reported_cap_applied: 3 })).issues.some(
+        (i) => i.code === "E_SEVERE_FINDING_CAP",
+      ),
+    ).toBe(true);
+    expect(
+      validateTrialRecord(
+        buildTrial(calCohort, u0, "astra-6.3", "bare", {
+          declared_verdict: "investigate",
+          blockers: [{ item_id: "b1", file: "src/a.ts", line: 1, rubric_valid: true }],
+        }),
+      ).issues.some((i) => i.code === "E_ABSTENTION_COLLAPSE"),
+    ).toBe(true);
+    expect(
+      validateEvidenceReuse(tgt, buildEvidence(calCohort, "astra-6.3", "bare", { rubric_sha256: "0".repeat(64) })).reasons.some(
+        (r) => r.code === "E_REUSE_RUBRIC_MISMATCH",
+      ),
+    ).toBe(true);
+    expect(
+      validateEvidenceReuse({ ...tgt, split: "stage0" }, src).reasons.some(
+        (r) => r.code === "E_REUSE_LOOKAHEAD_BIAS",
+      ),
+    ).toBe(true);
+    expect(
+      validateEvidenceReuse({ ...tgt, unit_ids: calCohort.units.slice(0, 2).map((u) => u.unit_id) }, src).reasons.some(
+        (r) => r.code === "E_REUSE_UNIT_COUNT_MISMATCH",
+      ),
+    ).toBe(true);
+    expect(
+      validateEvidenceReuse(
+        { ...tgt, route_policy: { ...tgt.route_policy, env_key_name: "GEMINI_API_KEY" } },
+        src,
+      ).reasons.some((r) => r.code === "E_REUSE_ROUTE_MISMATCH"),
+    ).toBe(true);
+  });
 });

@@ -362,14 +362,6 @@ describe("deterministic blind 3x5 scoring, tool-lift separation, and compiler se
     const baseClean = cohort.units.map((u) =>
       makeTrial(cohort, u, "opus-5.5", "full-gstack", { extraFalseBlockers: 0, costUsd: 1.88, latencySeconds: 100 }),
     );
-    const candCheapButRegressed = cohort.units.map((u) =>
-      makeTrial(cohort, u, "opus-5.5", "identical-stripped-calibrated", {
-        extraFalseBlockers: u.stratum === "clean_pr" ? 0 : 0,
-        costUsd: 0.1,
-        latencySeconds: 10,
-      }),
-    );
-    // Add 1 false blocker on 3 of 12 units (mean +0.25 <= 0.25 point harm bound, or use custom bound 0.5)
     const candSmallFbRegress = cohort.units.map((u, idx) =>
       makeTrial(cohort, u, "opus-5.5", "identical-stripped-calibrated", {
         extraFalseBlockers: idx % 2 === 0 ? 1 : 0,
@@ -390,7 +382,6 @@ describe("deterministic blind 3x5 scoring, tool-lift separation, and compiler se
       draws: 1000,
     });
     expect(cmpRegressVsCheap.verdict).toBe("BASELINE_WINS");
-    expect(candCheapButRegressed.length).toBe(12);
 
     // 4. compareMatrixCells rejects on baseline invariant violations AND handles NaN cost/null blocker without throwing
     const corruptedBase = baseClean.map((t, i) =>
@@ -590,5 +581,240 @@ describe("deterministic blind 3x5 scoring, tool-lift separation, and compiler se
       { draws: 1000 },
     );
     expect(mixedRes.action).toBe("INCONCLUSIVE_HOLD");
+
+    // 8. Round-2 fixes: mid-cell prompt drift in scoreMatrixCell/frontier rerun & unmatched unit sets in compareMatrixCells
+    const driftedComp = validComp.map((t, i) =>
+      i === 0 ? { ...t, exposure: { ...t.exposure, rendered_prompt_sha256: sha256Hex("mid-cell-drift") } } : t,
+    );
+    expect(
+      scoreMatrixCell(cohort, driftedComp, "opus-5.5", "identical-stripped-calibrated").scorecard.invariant_violations.some(
+        (v) => v.code === "E_PROMPT_DRIFT",
+      ),
+    ).toBe(true);
+    expect(
+      evaluateFrontierRerunDeletion(cohort, "opus-5.5", "legacy_hint", validBare, validTiny, driftedComp, {
+        draws: 1000,
+      }).action,
+    ).toBe("INCONCLUSIVE_HOLD");
+
+    const cleanOnlyComp = validComp.filter((t) => t.stratum === "clean_pr");
+    const cmpUnmatched = compareMatrixCells(cohort, validBare, cleanOnlyComp, {
+      modelSlot: "opus-5.5",
+      baselineArm: "bare",
+      candidateArm: "identical-stripped-calibrated",
+      draws: 1000,
+    });
+    expect(cmpUnmatched.verdict).toBe("REJECT_HARM");
+    expect(cmpUnmatched.reasons.some((r) => r.includes("E_UNMATCHED_CELL_COHORT"))).toBe(true);
+
+    // 9. Round-2 fix: under INTERACTION_BLOCKED_AGGREGATION, a simpler arm that harms vs full-gstack is NEVER selected
+    const simplerHarmVsFullMatrix: MatrixTrialRecord[] = [];
+    for (const slot of SUBJECT_MODEL_SLOTS) {
+      for (const arm of MATRIX_ARMS) {
+        for (const u of cohort.units) {
+          if (slot === "astra-6.3") {
+            simplerHarmVsFullMatrix.push(
+              makeTrial(cohort, u, slot, arm, {
+                catchSevere: true,
+                extraFalseBlockers: arm === "full-gstack" ? 3 : arm === "identical-stripped-calibrated" ? 0 : 2,
+                costUsd: arm === "full-gstack" ? 1.88 : 0.9,
+                latencySeconds: arm === "full-gstack" ? 95 : 40,
+              }),
+            );
+          } else if (slot === "opus-5.5") {
+            simplerHarmVsFullMatrix.push(
+              makeTrial(cohort, u, slot, arm, {
+                catchSevere: arm !== "identical-stripped-calibrated",
+                extraFalseBlockers: 0,
+                costUsd: arm === "full-gstack" ? 0.94 : 0.5,
+                latencySeconds: arm === "full-gstack" ? 80 : 35,
+              }),
+            );
+          } else {
+            // neon-4: bare misses ALL severe defects (REJECT_HARM vs full-gstack) while costing less than shared
+            simplerHarmVsFullMatrix.push(
+              makeTrial(cohort, u, slot, arm, {
+                catchSevere: arm !== "bare",
+                extraFalseBlockers: arm === "full-gstack" ? 1 : 0,
+                costUsd: arm === "bare" ? 0.1 : arm === "full-gstack" ? 0.6 : 0.35,
+                latencySeconds: arm === "full-gstack" ? 70 : 30,
+              }),
+            );
+          }
+        }
+      }
+    }
+    const selSimplerSafe = selectCompilerProfile(cohort, simplerHarmVsFullMatrix, [], { draws: 1000 });
+    expect(selSimplerSafe.decision).toBe("INTERACTION_BLOCKED_AGGREGATION");
+    expect(selSimplerSafe.selected_profile_by_model["neon-4"]).not.toBe("bare");
+    expect(selSimplerSafe.selected_profile_by_model["opus-5.5"]).toBe("full-gstack");
+
+    // 10. Round-2 fix: personalization checked directly vs full-gstack (blocks two-hop harm creep, safety deletion, and cross-cell evidence collision)
+    const twoHopMatrix: MatrixTrialRecord[] = [];
+    for (const slot of SUBJECT_MODEL_SLOTS) {
+      for (const arm of MATRIX_ARMS) {
+        for (const u of cohort.units) {
+          // On astra-6.3, shared misses 0 severe bugs while full catches all; personalization misses ALL severe bugs (harm vs full)
+          twoHopMatrix.push(
+            makeTrial(cohort, u, slot, arm, {
+              catchSevere: true,
+              extraFalseBlockers: arm === "full-gstack" ? 3 : arm === "identical-stripped-calibrated" ? 0 : 2,
+              costUsd: arm === "full-gstack" ? 1.88 : 0.9,
+              latencySeconds: arm === "full-gstack" ? 95 : 40,
+            }),
+          );
+        }
+      }
+    }
+    // Safety-deleting personalization fails closed
+    const badSafetyDelBase = {
+      schema_version: COMPILER_SCHEMA_VERSION,
+      profile_id: "del-safety-pers",
+      kind: "model_personalized" as const,
+      target_models: ["astra-6.3"] as const,
+      arm_id: "identical-stripped-calibrated" as const,
+      prompt_sha256: sha256Hex("prompt-del-safety"),
+      tool_policy_id: STANDARD_READONLY_TOOL_POLICY.policy_id,
+      tool_policy_sha256: STANDARD_READONLY_TOOL_POLICY.tool_policy_sha256,
+      components_included: ["evidence_rubric"],
+      components_deleted: ["authorization_checks"],
+      safety_invariants_preserved: [...REQUIRED_SAFETY_INVARIANTS],
+    };
+    const badSafetyDelProf: CompilerProfileSpec = {
+      ...badSafetyDelBase,
+      evidence_ids: [sha256Hex("ev-del-safety")],
+      profile_sha256: computeProfileSha256(badSafetyDelBase),
+    };
+    const badSafetyTrials = cohort.units.map((u) => ({
+      ...makeTrial(cohort, u, "astra-6.3", "identical-stripped-calibrated", { costUsd: 0.4, latencySeconds: 20 }),
+      exposure: {
+        ...makeTrial(cohort, u, "astra-6.3", "identical-stripped-calibrated").exposure,
+        rendered_prompt_sha256: badSafetyDelProf.prompt_sha256,
+      },
+    }));
+    const selSafetyDel = selectCompilerProfile(
+      cohort,
+      twoHopMatrix,
+      [{ model_slot: "astra-6.3", profile: badSafetyDelProf, trials: badSafetyTrials }],
+      { draws: 1000 },
+    );
+    expect(selSafetyDel.personalization_evaluations[0]!.approved).toBe(false);
+    expect(
+      selSafetyDel.personalization_evaluations[0]!.reasons.some((r) => r.includes("E_SAFETY_FLOOR_WEAKENED")),
+    ).toBe(true);
+
+    // Cross-cell source_evidence_id collision between matrixTrials and personalization proposal fails closed (on calibration split)
+    const calCohort: CompilerCohortManifest = { ...cohort, split: "calibration" };
+    const sharedMatrixEvId = sha256Hex("matrix-owned-ev");
+    const matrixWithReused = twoHopMatrix.map((t) => ({
+      ...t,
+      split: "calibration" as const,
+      ...(t.model_slot === "neon-4" && t.arm_id === "bare"
+        ? { evidence_origin: "reused_compatible" as const, source_evidence_id: sharedMatrixEvId }
+        : {}),
+    }));
+    const collidingPersBase = {
+      schema_version: COMPILER_SCHEMA_VERSION,
+      profile_id: "colliding-ev-pers",
+      kind: "model_personalized" as const,
+      target_models: ["astra-6.3"] as const,
+      arm_id: "identical-stripped-calibrated" as const,
+      prompt_sha256: sha256Hex("prompt-colliding"),
+      tool_policy_id: STANDARD_READONLY_TOOL_POLICY.policy_id,
+      tool_policy_sha256: STANDARD_READONLY_TOOL_POLICY.tool_policy_sha256,
+      components_included: ["evidence_rubric"],
+      components_deleted: ["severity_language"],
+      safety_invariants_preserved: [...REQUIRED_SAFETY_INVARIANTS],
+    };
+    const collidingPersProf: CompilerProfileSpec = {
+      ...collidingPersBase,
+      evidence_ids: [sharedMatrixEvId],
+      profile_sha256: computeProfileSha256(collidingPersBase),
+    };
+    const collidingTrials = calCohort.units.map((u) => ({
+      ...makeTrial(calCohort, u, "astra-6.3", "identical-stripped-calibrated", { costUsd: 0.4, latencySeconds: 20 }),
+      evidence_origin: "reused_compatible" as const,
+      source_evidence_id: sharedMatrixEvId,
+      exposure: {
+        ...makeTrial(calCohort, u, "astra-6.3", "identical-stripped-calibrated").exposure,
+        rendered_prompt_sha256: collidingPersProf.prompt_sha256,
+      },
+    }));
+    const selColliding = selectCompilerProfile(
+      calCohort,
+      matrixWithReused,
+      [{ model_slot: "astra-6.3", profile: collidingPersProf, trials: collidingTrials }],
+      { draws: 1000 },
+    );
+    expect(selColliding.personalization_evaluations[0]!.approved).toBe(false);
+    expect(
+      selColliding.personalization_evaluations[0]!.reasons.some((r) => r.includes("E_REUSE_DUPLICATE_EVIDENCE_ID")),
+    ).toBe(true);
+
+    // Two-hop harm creep vs full-gstack rejected even if personalization improves latency/cost vs shared-short
+    const customBounds = {
+      max_severe_miss_increase: 0.2,
+      max_false_block_increase: 0.25,
+      max_abstention_increase: 0.05,
+      min_clusters_for_harm_exclusion: 6,
+    };
+    const twoHopBaseMatrix: MatrixTrialRecord[] = [];
+    for (const slot of SUBJECT_MODEL_SLOTS) {
+      for (const arm of MATRIX_ARMS) {
+        for (const u of cohort.units) {
+          // On astra-6.3, shared misses 1 of 4 serious defects (+0.083/PR <= 0.20 bound) while cutting FB and cost
+          const missOne =
+            slot === "astra-6.3" && arm === "identical-stripped-calibrated" && u.unit_id === "serious-1";
+          twoHopBaseMatrix.push(
+            makeTrial(cohort, u, slot, arm, {
+              catchSevere: !missOne,
+              extraFalseBlockers: arm === "full-gstack" ? 3 : arm === "identical-stripped-calibrated" ? 0 : 2,
+              costUsd: arm === "full-gstack" ? 1.88 : 0.9,
+              latencySeconds: arm === "full-gstack" ? 95 : 40,
+            }),
+          );
+        }
+      }
+    }
+    const creepBase = {
+      schema_version: COMPILER_SCHEMA_VERSION,
+      profile_id: "two-hop-creep-pers",
+      kind: "model_personalized" as const,
+      target_models: ["astra-6.3"] as const,
+      arm_id: "identical-stripped-calibrated" as const,
+      prompt_sha256: sha256Hex("prompt-two-hop-creep"),
+      tool_policy_id: STANDARD_READONLY_TOOL_POLICY.policy_id,
+      tool_policy_sha256: STANDARD_READONLY_TOOL_POLICY.tool_policy_sha256,
+      components_included: ["evidence_rubric"],
+      components_deleted: ["severity_language"],
+      safety_invariants_preserved: [...REQUIRED_SAFETY_INVARIANTS],
+    };
+    const creepProf: CompilerProfileSpec = {
+      ...creepBase,
+      evidence_ids: [sha256Hex("ev-two-hop-creep")],
+      profile_sha256: computeProfileSha256(creepBase),
+    };
+    // Personalization misses 3 serious defects (+0.25/PR > 0.20 bound vs full-gstack, even though delta vs shared is +0.167 <= 0.20)
+    const creepTrials = cohort.units.map((u) => {
+      const miss = u.unit_id === "serious-1" || u.unit_id === "serious-2" || u.unit_id === "serious-3";
+      const t = makeTrial(cohort, u, "astra-6.3", "identical-stripped-calibrated", {
+        catchSevere: !miss,
+        extraFalseBlockers: 0,
+        costUsd: 0.35,
+        latencySeconds: 18,
+      });
+      return { ...t, exposure: { ...t.exposure, rendered_prompt_sha256: creepProf.prompt_sha256 } };
+    });
+    const selCreep = selectCompilerProfile(
+      cohort,
+      twoHopBaseMatrix,
+      [{ model_slot: "astra-6.3", profile: creepProf, trials: creepTrials }],
+      { harmBounds: customBounds, draws: 1000 },
+    );
+    expect(selCreep.personalization_evaluations[0]!.approved).toBe(false);
+    expect(selCreep.personalization_evaluations[0]!.verdict).toBe("REJECT_HARM");
+    expect(
+      selCreep.personalization_evaluations[0]!.reasons.some((r) => r.includes("full-gstack")),
+    ).toBe(true);
   });
 });
