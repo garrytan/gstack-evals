@@ -46,8 +46,11 @@ const AUTOMATED_AUDITOR_PLACEHOLDERS = new Set([
 ]);
 
 export function canonicalJson(value: unknown): string {
+  if (value === undefined) return "null";
   if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
+  if (Array.isArray(value)) {
+    return "[" + value.map((item) => (item === undefined ? "null" : canonicalJson(item))).join(",") + "]";
+  }
   const record = value as Record<string, unknown>;
   const keys = Object.keys(record).sort();
   return (
@@ -65,11 +68,32 @@ export function sha256Hex(text: string): string {
 }
 
 function isValidIsoUtc(value: string): boolean {
-  return ISO_UTC_RE.test(value) && !Number.isNaN(Date.parse(value));
+  if (typeof value !== "string" || !ISO_UTC_RE.test(value)) return false;
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?Z$/.exec(value);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    return false;
+  }
+  const dt = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  return (
+    !Number.isNaN(dt.getTime()) &&
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day &&
+    dt.getUTCHours() === hour &&
+    dt.getUTCMinutes() === minute &&
+    dt.getUTCSeconds() === second
+  );
 }
 
 function isValidIsoDate(value: string): boolean {
-  if (!ISO_DATE_RE.test(value)) return false;
+  if (typeof value !== "string" || !ISO_DATE_RE.test(value)) return false;
   const parsed = Date.parse(value + "T00:00:00Z");
   if (Number.isNaN(parsed)) return false;
   return new Date(parsed).toISOString().slice(0, 10) === value;
@@ -82,6 +106,14 @@ export function validateGstackRevisionPin(
   pathPrefix = "gstack_revision",
 ): ValidationIssue[] {
   const issues: ValidationIssue[] = [];
+  if (typeof commitSha !== "string") {
+    issues.push({
+      code: "E_INVALID_COMMIT_SHA",
+      path: pathPrefix + ".commit_sha",
+      detail: "Expected 40-hex commit SHA string, got " + typeof commitSha,
+    });
+    return issues;
+  }
   const normalized = commitSha.trim().toLowerCase();
   if (!SHA1_HEX_RE.test(normalized)) {
     issues.push({
@@ -123,6 +155,14 @@ export function validateGstackRevisionPin(
     });
   }
   if (treeSha !== undefined) {
+    if (typeof treeSha !== "string") {
+      issues.push({
+        code: "E_INVALID_TREE_SHA",
+        path: pathPrefix + ".tree_sha",
+        detail: "Expected 40-hex git tree SHA string, got " + String(treeSha),
+      });
+      return issues;
+    }
     const normalizedTree = treeSha.trim().toLowerCase();
     if (!SHA1_HEX_RE.test(normalizedTree)) {
       issues.push({
@@ -152,19 +192,41 @@ export function validateModelRoute(
   asOfUtc = QUOTE_PRICE_CHECK_UTC,
 ): ValidationIssue[] {
   const issues: ValidationIssue[] = [];
-  if (route.fallback_occurred) {
+  if (!route || typeof route !== "object") {
+    issues.push({
+      code: "E_INVALID_SUBJECT_ROUTE",
+      path: pathPrefix,
+      detail: "Subject model route must be a non-null object.",
+    });
+    return issues;
+  }
+  if (route.fallback_occurred !== false) {
     issues.push({
       code: "E_MODEL_FALLBACK_FORBIDDEN",
       path: pathPrefix + ".fallback_occurred",
-      detail: "Subject arms are fail-closed with zero model fallback.",
+      detail: "Subject arms are fail-closed with fallback_occurred strictly false.",
     });
   }
-  if (FORBIDDEN_ENV_KEYS.includes(route.provider_env_var.trim() as (typeof FORBIDDEN_ENV_KEYS)[number])) {
+  if (typeof route.provider_env_var !== "string") {
+    issues.push({
+      code: "E_ROUTE_ENV_KEY_MISMATCH",
+      path: pathPrefix + ".provider_env_var",
+      detail: "provider_env_var must be a string.",
+    });
+  } else if (FORBIDDEN_ENV_KEYS.includes(route.provider_env_var.trim() as (typeof FORBIDDEN_ENV_KEYS)[number])) {
     issues.push({
       code: "E_FORBIDDEN_GEMINI_API_KEY",
       path: pathPrefix + ".provider_env_var",
       detail: "GEMINI_API_KEY is forbidden; Gemini subjects must route via OpenRouter ZDR with OPENROUTER_API_KEY.",
     });
+  }
+  if (typeof route.model_id !== "string") {
+    issues.push({
+      code: "E_UNPINNED_SUBJECT_MODEL",
+      path: pathPrefix + ".model_id",
+      detail: "model_id must be a pinned frontier roster string.",
+    });
+    return issues;
   }
   const lowerKey = route.model_id.toLowerCase();
   if (lowerKey.includes("gemini-4-neon")) {
@@ -186,11 +248,11 @@ export function validateModelRoute(
         detail: "Gemini 4 Neon must route through provider openrouter, got " + route.provider,
       });
     }
-    if (!route.zdr) {
+    if (route.zdr !== true) {
       issues.push({
         code: "E_NEON_NON_ZDR_ROUTE",
         path: pathPrefix + ".zdr",
-        detail: "Gemini 4 Neon requires OpenRouter Zero Data Retention (zdr: true).",
+        detail: "Gemini 4 Neon requires OpenRouter Zero Data Retention (literal boolean zdr: true).",
       });
     }
     if (route.provider_slug !== PINNED_NEON_ZDR_PROVIDER_SLUG) {
@@ -236,11 +298,17 @@ export function validateModelRoute(
       detail: "Expected env key " + spec.provider_env_var + " for " + spec.model_id + ", got " + route.provider_env_var,
     });
   }
-  if (spec.zdr_required && !route.zdr) {
+  if (spec.zdr_required && route.zdr !== true) {
     issues.push({
       code: "E_ZDR_REQUIRED",
       path: pathPrefix + ".zdr",
-      detail: "Model " + spec.model_id + " requires zdr=true.",
+      detail: "Model " + spec.model_id + " requires literal boolean zdr=true.",
+    });
+  } else if (typeof route.zdr !== "boolean") {
+    issues.push({
+      code: "E_INVALID_ZDR_FLAG",
+      path: pathPrefix + ".zdr",
+      detail: "Model route zdr must be a boolean.",
     });
   }
   if (
@@ -284,14 +352,22 @@ export function validateBudgetAuthorization(
   pathPrefix = "budget_authorization",
 ): ValidationIssue[] {
   const issues: ValidationIssue[] = [];
-  if (auth.reopens_closed_study) {
+  if (!auth || typeof auth !== "object") {
+    issues.push({
+      code: "E_MISSING_NATIVE_BUDGET_APPROVAL",
+      path: pathPrefix,
+      detail: "budget_authorization must be a non-null object.",
+    });
+    return issues;
+  }
+  if (auth.reopens_closed_study !== false) {
     issues.push({
       code: "E_CLOSED_STUDY_REOPEN_FORBIDDEN",
       path: pathPrefix + ".reopens_closed_study",
       detail:
         "Closed Stage-0 study (" +
         CLOSED_PRIOR_STUDY_GUARD.closed_study_id +
-        ") is permanently closed and cannot be reopened.",
+        ") is permanently closed; reopens_closed_study must be literal boolean false.",
     });
   }
   const validBudgetSources = new Set(["new_native_approval", "prior_closed_envelope", "unapproved_offline"]);
@@ -346,19 +422,27 @@ export function validateBudgetAuthorization(
       break;
     }
   }
-  if (requireLiveApproval) {
-    if (auth.budget_source !== "new_native_approval" || !auth.approved_by_owner_natively) {
+  const liveRequired = requireLiveApproval !== false;
+  if (typeof requireLiveApproval !== "boolean") {
+    issues.push({
+      code: "E_INVALID_LIVE_APPROVAL_FLAG",
+      path: pathPrefix + ".require_live_budget_approval",
+      detail: "requireLiveApproval must be an explicit boolean; failing closed as live-required.",
+    });
+  }
+  if (liveRequired) {
+    if (auth.budget_source !== "new_native_approval" || auth.approved_by_owner_natively !== true) {
       issues.push({
         code: "E_MISSING_NATIVE_BUDGET_APPROVAL",
         path: pathPrefix + ".approved_by_owner_natively",
-        detail: "Live paid spend requires explicit fresh native owner approval.",
+        detail: "Live paid spend requires budget_source='new_native_approval' and literal boolean approved_by_owner_natively=true.",
       });
     }
     if (!auth.approved_utc || !isValidIsoUtc(auth.approved_utc)) {
       issues.push({
         code: "E_MISSING_NATIVE_BUDGET_APPROVAL",
         path: pathPrefix + ".approved_utc",
-        detail: "Live paid spend requires a valid ISO-8601 UTC approval timestamp.",
+        detail: "Live paid spend requires a valid calendar ISO-8601 UTC approval timestamp.",
       });
     }
     if (!Number.isFinite(auth.approved_ceiling_usd) || auth.approved_ceiling_usd <= 0) {
@@ -369,6 +453,13 @@ export function validateBudgetAuthorization(
       });
     }
   } else {
+    if (typeof auth.approved_by_owner_natively !== "boolean") {
+      issues.push({
+        code: "E_MISSING_NATIVE_BUDGET_APPROVAL",
+        path: pathPrefix + ".approved_by_owner_natively",
+        detail: "approved_by_owner_natively must be an explicit boolean.",
+      });
+    }
     if (auth.approved_ceiling_usd < 0 || !Number.isFinite(auth.approved_ceiling_usd)) {
       issues.push({
         code: "E_INVALID_BUDGET_CEILING",
@@ -420,7 +511,7 @@ export function validateCleanControlAudit(
   if (task.expected_eligibility !== "eligible_clean") return issues;
 
   const audit = task.clean_control_audit;
-  if (!audit) {
+  if (!audit || typeof audit !== "object") {
     issues.push({
       code: "E_UNAUDITED_CLEAN_CONTROL",
       path: pathPrefix + ".clean_control_audit",
@@ -431,7 +522,7 @@ export function validateCleanControlAudit(
     });
     return issues;
   }
-  const auditor = audit.auditor_id.trim();
+  const auditor = typeof audit.auditor_id === "string" ? audit.auditor_id.trim() : "";
   if (auditor.length < 3 || AUTOMATED_AUDITOR_PLACEHOLDERS.has(auditor.toLowerCase())) {
     issues.push({
       code: "E_UNAUDITED_CLEAN_CONTROL",
@@ -461,14 +552,14 @@ export function validateCleanControlAudit(
       });
     }
   }
-  if (!SHA256_HEX_RE.test(audit.evidence_digest_sha256)) {
+  if (typeof audit.evidence_digest_sha256 !== "string" || !SHA256_HEX_RE.test(audit.evidence_digest_sha256)) {
     issues.push({
       code: "E_UNAUDITED_CLEAN_CONTROL",
       path: pathPrefix + ".clean_control_audit.evidence_digest_sha256",
       detail: "Clean control evidence_digest_sha256 must be 64-hex SHA-256.",
     });
   }
-  if (audit.signoff_statement.trim().length < 20) {
+  if (typeof audit.signoff_statement !== "string" || audit.signoff_statement.trim().length < 20) {
     issues.push({
       code: "E_UNAUDITED_CLEAN_CONTROL",
       path: pathPrefix + ".clean_control_audit.signoff_statement",
@@ -484,7 +575,7 @@ export function validateTaskCohort(
   options: { requireAllFourFailureModes?: boolean } = {},
 ): ValidationIssue[] {
   const issues: ValidationIssue[] = [];
-  if (tasks.length === 0) {
+  if (!Array.isArray(tasks) || tasks.length === 0) {
     issues.push({
       code: "E_EMPTY_TASK_COHORT",
       path: "tasks",
@@ -496,23 +587,27 @@ export function validateTaskCohort(
   const seenClasses = new Set<string>();
   let cleanCount = 0;
   for (let i = 0; i < tasks.length; i++) {
-    const t = tasks[i]!;
+    const t = tasks[i];
     const p = "tasks[" + i + "]";
-    if (!t.task_id.trim()) {
+    if (!t || typeof t !== "object") {
+      issues.push({ code: "E_INVALID_TASK_ID", path: p, detail: "Task entry must be a non-null object." });
+      continue;
+    }
+    if (typeof t.task_id !== "string" || !t.task_id.trim()) {
       issues.push({ code: "E_INVALID_TASK_ID", path: p + ".task_id", detail: "task_id is required." });
     } else if (seenIds.has(t.task_id)) {
       issues.push({ code: "E_DUPLICATE_TASK_ID", path: p + ".task_id", detail: "Duplicate task_id: " + t.task_id });
     }
-    seenIds.add(t.task_id);
-    seenClasses.add(t.task_class);
-    if (!t.cluster_id.trim()) {
+    if (typeof t.task_id === "string") seenIds.add(t.task_id);
+    if (typeof t.task_class === "string") seenClasses.add(t.task_class);
+    if (typeof t.cluster_id !== "string" || !t.cluster_id.trim()) {
       issues.push({ code: "E_INVALID_CLUSTER_ID", path: p + ".cluster_id", detail: "cluster_id is required." });
     }
-    if (!t.contemporaneous_state_verified) {
+    if (t.contemporaneous_state_verified !== true) {
       issues.push({
         code: "E_CONTEMPORANEOUS_STATE_UNVERIFIED",
         path: p + ".contemporaneous_state_verified",
-        detail: "Task " + t.task_id + " must verify contemporaneous git state (no future commits/leaks).",
+        detail: "Task " + t.task_id + " must verify contemporaneous git state with literal boolean true.",
       });
     }
     if (!Number.isInteger(t.diff_files_touched) || t.diff_files_touched < 1) {
@@ -522,7 +617,7 @@ export function validateTaskCohort(
         detail: "Task " + t.task_id + " must specify positive integer diff_files_touched.",
       });
     }
-    if (!SHA256_HEX_RE.test(t.blinding_manifest_sha256)) {
+    if (typeof t.blinding_manifest_sha256 !== "string" || !SHA256_HEX_RE.test(t.blinding_manifest_sha256)) {
       issues.push({
         code: "E_INVALID_BLINDING_DIGEST",
         path: p + ".blinding_manifest_sha256",
@@ -530,6 +625,8 @@ export function validateTaskCohort(
       });
     }
     if (
+      !Array.isArray(t.expected_wall_band_s) ||
+      t.expected_wall_band_s.length < 2 ||
       !Number.isFinite(t.expected_wall_band_s[0]) ||
       !Number.isFinite(t.expected_wall_band_s[1]) ||
       t.expected_wall_band_s[0] <= 0 ||
@@ -571,6 +668,14 @@ export function validateProductDisposition(
   pathPrefix = "product_disposition",
 ): ValidationIssue[] {
   const issues: ValidationIssue[] = [];
+  if (!record || typeof record !== "object") {
+    issues.push({
+      code: "E_PRODUCT_DISPOSITION_INVALID",
+      path: pathPrefix,
+      detail: "product_disposition must be a non-null object.",
+    });
+    return issues;
+  }
   if (!PRODUCT_DISPOSITION_DECISIONS.includes(record.disposition)) {
     issues.push({
       code: "E_PRODUCT_DISPOSITION_INVALID",
@@ -613,7 +718,7 @@ export function validateProductDisposition(
       detail: "deadline must be YYYY-MM-DD, got " + JSON.stringify(record.deadline),
     });
   }
-  const floorSet = new Set(record.required_safety_floors ?? []);
+  const floorSet = new Set(Array.isArray(record.required_safety_floors) ? record.required_safety_floors : []);
   for (const floor of REQUIRED_SHIP_SAFETY_FLOORS) {
     if (!floorSet.has(floor)) {
       issues.push({
@@ -625,7 +730,8 @@ export function validateProductDisposition(
   }
   if (
     record.disposition === "KEEP" &&
-    (!record.revisit_triggers || record.revisit_triggers.filter((t) => t.trim().length >= 8).length === 0)
+    (!Array.isArray(record.revisit_triggers) ||
+      record.revisit_triggers.filter((t) => typeof t === "string" && t.trim().length >= 8).length === 0)
   ) {
     issues.push({
       code: "E_PRODUCT_DISPOSITION_MISSING_FIELD",
@@ -683,6 +789,14 @@ export function validateProductDisposition(
 /** Validates an entire prospective run design against every fail-closed invariant. */
 export function validateRunDesign(design: ShipAblationRunDesign): ValidationIssue[] {
   const issues: ValidationIssue[] = [];
+  if (!design || typeof design !== "object") {
+    issues.push({
+      code: "E_SCHEMA_VERSION_MISMATCH",
+      path: "design",
+      detail: "Run design must be a non-null object.",
+    });
+    return issues;
+  }
   if (design.schema_version !== SHIP_ABLATION_CONTRACT_VERSION) {
     issues.push({
       code: "E_SCHEMA_VERSION_MISMATCH",
@@ -701,7 +815,11 @@ export function validateRunDesign(design: ShipAblationRunDesign): ValidationIssu
         JSON.stringify(design.prereg_id),
     });
   }
-  if (design.product_disposition.prereg_id !== design.prereg_id) {
+  if (
+    design.product_disposition &&
+    typeof design.product_disposition === "object" &&
+    design.product_disposition.prereg_id !== design.prereg_id
+  ) {
     issues.push({
       code: "E_PREREG_ID_MISMATCH",
       path: "product_disposition.prereg_id",
@@ -717,22 +835,24 @@ export function validateRunDesign(design: ShipAblationRunDesign): ValidationIssu
 
   const validArmSet = new Set<string>(ABLATION_ARMS);
   const armSet = new Set<string>();
-  design.arms.forEach((arm, i) => {
-    if (!validArmSet.has(arm)) {
-      issues.push({
-        code: "E_UNKNOWN_ABLATION_ARM",
-        path: "arms[" + i + "]",
-        detail: "Unknown ablation arm: " + String(arm),
-      });
-    } else if (armSet.has(arm)) {
-      issues.push({
-        code: "E_DUPLICATE_ABLATION_ARM",
-        path: "arms[" + i + "]",
-        detail: "Duplicate ablation arm: " + arm,
-      });
-    }
-    armSet.add(arm);
-  });
+  if (Array.isArray(design.arms)) {
+    design.arms.forEach((arm, i) => {
+      if (typeof arm !== "string" || !validArmSet.has(arm)) {
+        issues.push({
+          code: "E_UNKNOWN_ABLATION_ARM",
+          path: "arms[" + i + "]",
+          detail: "Unknown ablation arm: " + String(arm),
+        });
+      } else if (armSet.has(arm)) {
+        issues.push({
+          code: "E_DUPLICATE_ABLATION_ARM",
+          path: "arms[" + i + "]",
+          detail: "Duplicate ablation arm: " + arm,
+        });
+      }
+      if (typeof arm === "string") armSet.add(arm);
+    });
+  }
   if (!armSet.has("pregate-deterministic-only")) {
     issues.push({
       code: "E_MISSING_ZERO_LLM_BASELINE",
@@ -749,27 +869,38 @@ export function validateRunDesign(design: ShipAblationRunDesign): ValidationIssu
       });
     }
   }
-  if (design.subject_routes.length === 0) {
+  if (!Array.isArray(design.subject_routes) || design.subject_routes.length === 0) {
     issues.push({
       code: "E_MISSING_SUBJECT_ROUTES",
       path: "subject_routes",
       detail: "At least one pinned subject route is required.",
     });
+  } else {
+    const seenRouteModels = new Set<string>();
+    design.subject_routes.forEach((route, i) => {
+      if (route && typeof route === "object" && typeof route.model_id === "string") {
+        if (seenRouteModels.has(route.model_id)) {
+          issues.push({
+            code: "E_DUPLICATE_SUBJECT_ROUTE",
+            path: "subject_routes[" + i + "].model_id",
+            detail: "Duplicate subject route for model_id: " + route.model_id,
+          });
+        }
+        seenRouteModels.add(route.model_id);
+      }
+      issues.push(...validateModelRoute(route, "subject_routes[" + i + "]"));
+    });
   }
-  const seenRouteModels = new Set<string>();
-  design.subject_routes.forEach((route, i) => {
-    if (seenRouteModels.has(route.model_id)) {
-      issues.push({
-        code: "E_DUPLICATE_SUBJECT_ROUTE",
-        path: "subject_routes[" + i + "].model_id",
-        detail: "Duplicate subject route for model_id: " + route.model_id,
-      });
-    }
-    seenRouteModels.add(route.model_id);
-    issues.push(...validateModelRoute(route, "subject_routes[" + i + "]"));
-  });
+  const liveApprovalRequired = design.require_live_budget_approval !== false;
+  if (typeof design.require_live_budget_approval !== "boolean") {
+    issues.push({
+      code: "E_INVALID_LIVE_APPROVAL_FLAG",
+      path: "require_live_budget_approval",
+      detail: "require_live_budget_approval must be an explicit boolean; failing closed as live-required.",
+    });
+  }
   issues.push(
-    ...validateBudgetAuthorization(design.budget_authorization, design.require_live_budget_approval),
+    ...validateBudgetAuthorization(design.budget_authorization, liveApprovalRequired),
   );
   issues.push(...validateProductDisposition(design.product_disposition));
   issues.push(...validateTaskCohort(design.tasks));
@@ -781,7 +912,9 @@ export function validateRunDesign(design: ShipAblationRunDesign): ValidationIssu
       detail: "Stage-0 smoke ceiling must be strictly between $0 and $25, got $" + String(design.stage0_ceiling_usd),
     });
   } else if (
-    design.require_live_budget_approval &&
+    liveApprovalRequired &&
+    design.budget_authorization &&
+    typeof design.budget_authorization === "object" &&
     Number.isFinite(design.budget_authorization.approved_ceiling_usd) &&
     design.stage0_ceiling_usd > design.budget_authorization.approved_ceiling_usd
   ) {

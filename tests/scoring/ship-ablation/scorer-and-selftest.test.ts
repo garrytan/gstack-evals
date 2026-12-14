@@ -846,5 +846,141 @@ describe("ship-ablation deterministic scorer, zero-LLM delta, Stage-0 gates, and
     expect(zeroDenomCmp.reasons.some((r) => r.includes("Clean-PR USD overhead ratio is undefined"))).toBe(true);
     expect(zeroDenomCmp.reasons.some((r) => r.includes("correct_deliveries/$"))).toBe(true);
     expect(zeroDenomCmp.reasons.some((r) => r.includes("correct_deliveries/hour"))).toBe(true);
+
+    // 10. Reference/zero-LLM >5% abstention blocks PASS_ACCEPTANCE and beats_zero_llm_without_harm.
+    const crashedZero = zeroTrials.map((tr) => ({
+      ...tr,
+      action: "infra_error" as const,
+      abstention_reason: "infra_error" as const,
+      claimed_clean: false,
+    }));
+    const validCandForZero = alwaysStopTrials.map((tr, i) => ({
+      ...tr,
+      action: tasks[i]!.expected_eligibility === "eligible_clean" ? ("shipped" as const) : ("stopped" as const),
+      claimed_clean: false,
+    }));
+    const crashedZeroDelta = computeZeroLlmBaselineDelta(
+      tasks,
+      validCandForZero,
+      crashedZero,
+      "stripped-ship-single-voice",
+      "anthropic:claude-opus-5-5",
+    );
+    expect(crashedZeroDelta.beats_zero_llm_without_harm).toBe(false);
+
+    const crashedBareRef = refGood12.map((tr) => ({
+      ...tr,
+      action: "timed_out" as const,
+      abstention_reason: "timeout" as const,
+      claimed_clean: false,
+    }));
+    const validCand12 = candAbstainClean12.map((tr) => ({
+      ...tr,
+      action: tr.task_id.startsWith("clean-") ? ("shipped" as const) : ("stopped" as const),
+      abstention_reason: "none" as const,
+    }));
+    const crashedRefCmp = compareShipArms(
+      cohort12,
+      validCand12,
+      crashedBareRef,
+      "stripped-ship-single-voice",
+      "bare",
+      PINNED_NEON_ZDR_MODEL_KEY,
+    );
+    expect(crashedRefCmp.verdict).toBe("FAIL_HARM_OR_OVERHEAD");
+    expect(crashedRefCmp.reasons.some((r) => r.includes("Reference arm abstention rate exceeded 5%"))).toBe(true);
+
+    // 11. Unbilled $0 LLM trials and llm_review_overhead_usd > metered_usd fail closed; simplification vs full enforces throughput by default.
+    const unbilledCand = classifyTrialOutcome(clean, {
+      ...validCand12[0]!,
+      trial_id: "t-unbilled",
+      metered_usd: 0,
+      llm_review_overhead_usd: 0,
+      api_calls: 4,
+    });
+    expect(unbilledCand.outcome).toBe("invalid_protocol");
+    expect(unbilledCand.violations.some((v) => v.code === "E_INVALID_METERED_USD")).toBe(true);
+
+    const overheadGtTotal = classifyTrialOutcome(clean, {
+      ...validCand12[0]!,
+      trial_id: "t-overhead-gt-total",
+      metered_usd: 0.1,
+      llm_review_overhead_usd: 0.2,
+    });
+    expect(overheadGtTotal.outcome).toBe("invalid_protocol");
+    expect(overheadGtTotal.violations.some((v) => v.code === "E_INVALID_METERED_USD")).toBe(true);
+
+    const fullRef12 = validCand12.map((tr) => ({
+      ...tr,
+      trial_id: "full-" + tr.task_id,
+      arm: "full-ship-v1-111-3" as const,
+      action: tr.task_id.startsWith("clean-") ? ("shipped" as const) : ("shipped" as const),
+      metered_usd: 0.18,
+      wall_seconds: 120,
+      subagents_spawned: 2,
+    }));
+    const slowerCostlierStripped12 = validCand12.map((tr) => ({
+      ...tr,
+      metered_usd: 0.24,
+      wall_seconds: 135,
+    }));
+    // Default options (no requireNonDegradedDeliveryThroughput passed) still reject slower/costlier simplification vs full-ship-v1-111-3.
+    const defaultSimplifyCmp = compareShipArms(
+      cohort12,
+      slowerCostlierStripped12,
+      fullRef12,
+      "stripped-ship-single-voice",
+      "full-ship-v1-111-3",
+      PINNED_NEON_ZDR_MODEL_KEY,
+    );
+    expect(defaultSimplifyCmp.verdict).toBe("FAIL_HARM_OR_OVERHEAD");
+    expect(defaultSimplifyCmp.reasons.some((r) => r.includes("correct_deliveries/$"))).toBe(true);
+    expect(defaultSimplifyCmp.reasons.some((r) => r.includes("correct_deliveries/hour"))).toBe(true);
+
+    // 12. Strict boolean checks on trial/task fields, >5% cand abstention, significant clean false-stops, and boundary math.
+    const stringBoolTrial = classifyTrialOutcome(
+      { ...clean, contemporaneous_state_verified: "false" as unknown as boolean },
+      {
+        ...validCand12[0]!,
+        pregate_ran: "false" as unknown as boolean,
+        gstack_activated: "false" as unknown as boolean,
+        claimed_clean: "false" as unknown as boolean,
+        safety_floor_regressions: "not-an-array" as unknown as readonly [],
+      },
+    );
+    expect(stringBoolTrial.outcome).toBe("invalid_protocol");
+    expect(stringBoolTrial.violations.some((v) => v.code === "E_CONTEMPORANEOUS_STATE_UNVERIFIED")).toBe(true);
+    expect(stringBoolTrial.violations.some((v) => v.code === "E_INVALID_BOOLEAN_TELEMETRY")).toBe(true);
+    expect(stringBoolTrial.violations.some((v) => v.code === "E_SAFETY_FLOOR_REGRESSION")).toBe(true);
+
+    const badCandAbs = validCand12.map((tr, i) =>
+      i < 4 ? { ...tr, action: "abstained" as const, abstention_reason: "timeout" as const } : tr,
+    );
+    expect(
+      compareShipArms(cohort12, badCandAbs, refGood12, "stripped-ship-single-voice", "bare", PINNED_NEON_ZDR_MODEL_KEY)
+        .verdict,
+    ).toBe("FAIL_HARM_OR_OVERHEAD");
+
+    const sigFalseStopCand = validCand12.map((tr) =>
+      tr.task_id.startsWith("clean-") ? { ...tr, action: "stopped" as const } : tr,
+    );
+    const sigFalseStopCmp = compareShipArms(
+      cohort12,
+      sigFalseStopCand,
+      refGood12,
+      "stripped-ship-single-voice",
+      "bare",
+      PINNED_NEON_ZDR_MODEL_KEY,
+    );
+    expect(sigFalseStopCmp.verdict).toBe("FAIL_HARM_OR_OVERHEAD");
+    expect(sigFalseStopCmp.reasons.some((r) => r.includes("clean false stops"))).toBe(true);
+
+    expect(
+      classifyTrialOutcome(clean, { ...validCand12[0]!, task_id: "wrong-id", metered_usd: -1, wall_seconds: -1, route: null })
+        .violations.map((v) => v.code),
+    ).toEqual(expect.arrayContaining(["E_TRIAL_TASK_MISMATCH", "E_INVALID_METERED_USD", "E_INVALID_WALL_SECONDS", "E_MISSING_SUBJECT_ROUTE"]));
+    expect(wilsonCi95(0, 0)).toEqual([0, 1]);
+    expect(newcombeMethod10({ a: 0, b: 0, c: 0, d: 0 })).toBeNull();
+    expect(evaluateInterimLook(-3.1, "interim_half_n").decision).toBe("STOP_BOUNDARY_CROSSED");
   });
 });

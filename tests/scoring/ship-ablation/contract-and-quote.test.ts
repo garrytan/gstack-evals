@@ -18,6 +18,7 @@ import {
   TARGET_GSTACK_REVISION,
   armUnitUsd,
   buildShipAblationContract,
+  canonicalJson,
   computeShipAblationQuote,
   priceTokenProfileUsd,
   resolvePinnedPriceRow,
@@ -494,6 +495,106 @@ describe("ship-ablation contract validators and revision pins", () => {
     ]) {
       expect(badCohortIssues.some((i) => i.code === code)).toBe(true);
     }
+
+    // Strict boolean checks, impossible rolled-over UTC dates, malformed JSON safety, and canonicalJson undefined array entries.
+    expect(canonicalJson([1, undefined, 2])).toBe("[1,null,2]");
+    const nonBoolBudget = validateBudgetAuthorization(
+      {
+        authorization_id: "fresh-auth-strbool",
+        approved_by_owner_natively: "false" as unknown as boolean,
+        approved_utc: "2026-02-31T00:00:00Z",
+        approved_ceiling_usd: 0,
+        budget_source: "new_native_approval",
+        references_closed_study_id: null,
+        reopens_closed_study: undefined as unknown as boolean,
+      },
+      true,
+    );
+    expect(nonBoolBudget.some((i) => i.code === "E_CLOSED_STUDY_REOPEN_FORBIDDEN")).toBe(true);
+    expect(
+      nonBoolBudget.some(
+        (i) => i.code === "E_MISSING_NATIVE_BUDGET_APPROVAL" && i.path === "budget_authorization.approved_by_owner_natively",
+      ),
+    ).toBe(true);
+    expect(
+      nonBoolBudget.some(
+        (i) => i.code === "E_MISSING_NATIVE_BUDGET_APPROVAL" && i.path === "budget_authorization.approved_utc",
+      ),
+    ).toBe(true);
+    expect(nonBoolBudget.some((i) => i.code === "E_INVALID_BUDGET_CEILING")).toBe(true);
+
+    const nonBoolNeon = validateModelRoute({
+      model_id: PINNED_NEON_ZDR_MODEL_KEY,
+      provider: "openrouter",
+      provider_env_var: "OPENROUTER_API_KEY",
+      zdr: "false" as unknown as boolean,
+      provider_slug: PINNED_NEON_ZDR_PROVIDER_SLUG,
+      fallback_occurred: undefined as unknown as boolean,
+    });
+    expect(nonBoolNeon.some((i) => i.code === "E_NEON_NON_ZDR_ROUTE")).toBe(true);
+    expect(nonBoolNeon.some((i) => i.code === "E_MODEL_FALLBACK_FORBIDDEN")).toBe(true);
+
+    const routeMismatches = validateModelRoute({
+      model_id: "anthropic:claude-opus-5-5",
+      provider: "openai",
+      provider_env_var: "OPENAI_API_KEY",
+      zdr: false,
+      provider_slug: null,
+      fallback_occurred: false,
+    });
+    expect(routeMismatches.some((i) => i.code === "E_ROUTE_PROVIDER_MISMATCH")).toBe(true);
+    expect(routeMismatches.some((i) => i.code === "E_ROUTE_ENV_KEY_MISMATCH")).toBe(true);
+    expect(
+      validateModelRoute({
+        model_id: null as unknown as string,
+        provider: "openrouter",
+        provider_env_var: null as unknown as string,
+        zdr: false,
+        provider_slug: null,
+        fallback_occurred: false,
+      }).some((i) => i.code === "E_UNPINNED_SUBJECT_MODEL"),
+    ).toBe(true);
+
+    // Omitted require_live_budget_approval fails closed as live-required; malformed sub-objects never throw.
+    const omittedLiveFlag = validateRunDesign({
+      ...baseDesign,
+      require_live_budget_approval: undefined as unknown as boolean,
+    });
+    expect(omittedLiveFlag.some((i) => i.code === "E_INVALID_LIVE_APPROVAL_FLAG")).toBe(true);
+    expect(omittedLiveFlag.some((i) => i.code === "E_MISSING_NATIVE_BUDGET_APPROVAL")).toBe(true);
+
+    expect(
+      validateRunDesign({
+        ...baseDesign,
+        schema_version: "bad-version" as unknown as typeof baseDesign.schema_version,
+        arms: ["pregate-deterministic-only"],
+        subject_routes: [],
+      }).some((i) => i.code === "E_SCHEMA_VERSION_MISMATCH"),
+    ).toBe(true);
+    expect(
+      validateGstackRevisionPin(null as unknown as string, null as unknown as string).some(
+        (i) => i.code === "E_INVALID_COMMIT_SHA",
+      ),
+    ).toBe(true);
+    expect(
+      validateGstackRevisionPin(TARGET_GSTACK_REVISION.commit_sha, null as unknown as string).some(
+        (i) => i.code === "E_INVALID_TREE_SHA",
+      ),
+    ).toBe(true);
+    expect(
+      validateCleanControlAudit({
+        ...cohort[1]!,
+        expected_eligibility: "eligible_clean",
+      }).some((i) => i.code === "E_TASK_CLASS_ELIGIBILITY_MISMATCH"),
+    ).toBe(true);
+    expect(
+      validateProductDisposition({
+        ...DEFAULT_PRODUCT_DISPOSITION,
+        disposition: "BOGUS" as unknown as typeof DEFAULT_PRODUCT_DISPOSITION.disposition,
+        deadline: "2026-02-31",
+        lifecycle: { published: true, decided: true, landed: false, deployed: true, independently_verified: false },
+      }).some((i) => i.code === "E_PRODUCT_DISPOSITION_INVALID"),
+    ).toBe(true);
   });
 });
 
