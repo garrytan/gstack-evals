@@ -256,4 +256,84 @@ describe("fastci-replay policy validation", () => {
     expect(missingDecisionsShadow.ok).toBe(false);
     expect(missingDecisionsShadow.issues.some((i) => i.code === "INVALID_POLICY")).toBe(true);
   });
+
+  test("rejects out-of-range bounds, invalid enums, and aggregate or required-check skip specs across all four track sections", () => {
+    const ds = buildMultiStratumDataset();
+    const invalidPolicies = [
+      buildPolicy({ fast_lane: { enabled: true, intercepted_categories: [], fast_lane_wall_seconds: -1, fast_lane_runner_minutes: 0.2 } }),
+      buildPolicy({ fast_lane: { enabled: true, intercepted_categories: [], fast_lane_wall_seconds: 10, fast_lane_runner_minutes: -0.1 } }),
+      buildPolicy({ fast_lane: { enabled: true, intercepted_categories: [], fast_lane_wall_seconds: 10, fast_lane_runner_minutes: 0.2, skips_full_suite_jobs: ["aggregate"] } }),
+      buildPolicy({ fast_lane: { enabled: true, intercepted_categories: [], fast_lane_wall_seconds: 10, fast_lane_runner_minutes: 0.2, skips_full_suite_jobs: ["free-tests"] } }),
+      buildPolicy({ sharding: { enabled: true, target_shard_count: 0 } }),
+      buildPolicy({ sharding: { enabled: true, target_imbalance_ratio: 0.9 } }),
+      buildPolicy({ sharding: { enabled: true, setup_reduction_fraction: 1.2 } }),
+      buildPolicy({ sharding: { enabled: true, aggregation_wait_cap_seconds: -5 } }),
+      buildPolicy({ sharding: { enabled: true, queue_reduction_fraction: -0.1 } }),
+      buildPolicy({
+        artifact_cache: {
+          enabled: true,
+          key_components: { inputs_digest: true, base_commit_or_tree: true, toolchain_version: true, env_fingerprint: true },
+          fail_closed_on_uncertainty: true,
+          hit_rate_on_clean_controls: 1.5,
+        },
+      }),
+      buildPolicy({
+        artifact_cache: {
+          enabled: true,
+          key_components: { inputs_digest: true, base_commit_or_tree: true, toolchain_version: true, env_fingerprint: true },
+          fail_closed_on_uncertainty: true,
+          setup_hit_savings_fraction: -0.2,
+        },
+      }),
+      buildPolicy({
+        shadow_tier: {
+          enabled: true,
+          mode: "invalid" as never,
+          tier_name: "bad-mode",
+          default_action: "run",
+          decisions: {},
+        },
+      }),
+      buildPolicy({
+        shadow_tier: {
+          enabled: true,
+          mode: "shadow_only",
+          tier_name: "bad-default",
+          default_action: "invalid" as never,
+          decisions: {},
+        },
+      }),
+      buildPolicy({
+        shadow_tier: {
+          enabled: true,
+          mode: "shadow_only",
+          tier_name: "bad-frac",
+          default_action: "run",
+          decisions: {},
+          skipped_job_wall_savings_fraction: 2,
+        },
+      }),
+      buildPolicy({
+        shadow_tier: {
+          enabled: true,
+          mode: "enforce",
+          tier_name: "skip-agg",
+          default_action: "run",
+          decisions: { "fixture-clean-01": { action: "skip", skipped_jobs: ["aggregate"] } },
+        },
+      }),
+      buildPolicy({
+        shadow_tier: {
+          enabled: true,
+          mode: "enforce",
+          tier_name: "skip-req",
+          default_action: "run",
+          decisions: { "fixture-clean-01": { action: "skip", skipped_jobs: ["windows-smoke"] } },
+        },
+      }),
+    ];
+    for (const pol of invalidPolicies) {
+      expect(validateCandidatePolicy(pol, ds).ok).toBe(false);
+    }
+  });
 });

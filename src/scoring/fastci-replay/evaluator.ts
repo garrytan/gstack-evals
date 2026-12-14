@@ -435,7 +435,9 @@ export function evaluateReplayPolicy(
     const shadowMatchesAnyRecordJob =
       shadowSkipsRecord &&
       (shadowSkipsAllJobs ||
-        rec.jobs.some((j) => jobMatchesSkipSpec(j.name, j.role, shadowSkipJobs)));
+        rec.jobs.some(
+          (j) => j.role !== "aggregate" && jobMatchesSkipSpec(j.name, j.role, shadowSkipJobs)
+        ));
 
     // Check whether fast lane catches this record (aggregate summary jobs never qualify as fast-lane interception)
     let fastLaneCatches = false;
@@ -471,8 +473,13 @@ export function evaluateReplayPolicy(
       ]),
     ];
     const sentinelJobs = rec.jobs.filter((j) => j.is_sentinel_job === true);
+    const failingNonAggSentinelJobs = sentinelJobs.filter(
+      (j) =>
+        j.role !== "aggregate" &&
+        (isFailingJobConclusion(j.conclusion) || failedJobNames.includes(j.name))
+    );
     const unrepresentedGtFailedJobs = gt.failed_jobs.filter(
-      (name) => !aggregateJobNames.has(name) && !rec.jobs.some((j) => j.name === name)
+      (name) => !aggregateJobNames.has(name) && !rec.jobs.some((j) => j.name === name && j.role !== "aggregate")
     );
 
     const hasFastSkipSpecs = fastSkips.length > 0;
@@ -482,9 +489,9 @@ export function evaluateReplayPolicy(
     const jobSkippedByFast = (name: string): boolean => {
       if (fastSkipsAllJobs) return true;
       if (!hasFastSkipSpecs) return false;
-      const matchedJob = rec.jobs.find((j) => j.name === name);
-      if (matchedJob) {
-        return jobMatchesSkipSpec(name, matchedJob.role, fastSkips);
+      const matchingRows = rec.jobs.filter((j) => j.name === name && j.role !== "aggregate");
+      if (matchingRows.length > 0) {
+        return matchingRows.some((row) => jobMatchesSkipSpec(name, row.role, fastSkips));
       }
       return (
         jobMatchesSkipSpec(name, "", fastSkips) ||
@@ -495,9 +502,9 @@ export function evaluateReplayPolicy(
     const jobSkippedByShadow = (name: string): boolean => {
       if (!shadowSkipsRecord) return false;
       if (shadowSkipsAllJobs) return true;
-      const matchedJob = rec.jobs.find((j) => j.name === name);
-      if (matchedJob) {
-        return jobMatchesSkipSpec(name, matchedJob.role, shadowSkipJobs);
+      const matchingRows = rec.jobs.filter((j) => j.name === name && j.role !== "aggregate");
+      if (matchingRows.length > 0) {
+        return matchingRows.some((row) => jobMatchesSkipSpec(name, row.role, shadowSkipJobs));
       }
       return (
         jobMatchesSkipSpec(name, "", shadowSkipJobs) ||
@@ -536,7 +543,7 @@ export function evaluateReplayPolicy(
       (shadowSkipsAllJobs ||
         allFailedJobsSkippedByShadow ||
         sentinelJobs.some((j) => jobSkippedByShadow(j.name)) ||
-        (sentinelJobs.length === 0
+        (failingNonAggSentinelJobs.length === 0
           ? failedJobNames.some(jobSkippedByShadow)
           : unrepresentedGtFailedJobs.some(jobSkippedByShadow)));
 
@@ -546,7 +553,7 @@ export function evaluateReplayPolicy(
         (enforcedShadowSkipsRecord && shadowSkipsAllJobs) ||
         allFailedJobsSkippedCombined ||
         sentinelJobs.some((j) => jobSkippedByCombined(j.name)) ||
-        (sentinelJobs.length === 0
+        (failingNonAggSentinelJobs.length === 0
           ? failedJobNames.some(jobSkippedByCombined)
           : unrepresentedGtFailedJobs.some(jobSkippedByCombined)));
 
@@ -736,6 +743,24 @@ export function evaluateReplayPolicy(
       }
     }
 
+    const useDynamicQueueScale = Boolean(
+      sharding &&
+        !(sharding.queue_reduction_fraction !== undefined && sharding.queue_reduction_fraction > 0) &&
+        sharding.queue_scale_with_runner_minutes &&
+        t.runner_minutes_total > 0
+    );
+
+    // Track 4: Enforced shadow tier reductions on full-suite work apply BEFORE Track 1 so fast_lane runner-minutes are never discounted.
+    if (shadow && shadow.mode === "enforce" && shadowMatchesAnyRecordJob) {
+      const wallFrac = shadow.skipped_job_wall_savings_fraction ?? 0;
+      const runMinFrac = shadow.skipped_job_runner_min_savings_fraction ?? 0;
+      candActiveRunS = Math.max(0, candActiveRunS * (1 - wallFrac));
+      if (!useDynamicQueueScale) {
+        candQueuedS = Math.max(0, candQueuedS * (1 - wallFrac));
+      }
+      candRunnerMin = Math.max(0, candRunnerMin * (1 - runMinFrac));
+    }
+
     // Recompute surviving full-suite first failure latency when any failing job is skipped
     const anyFailedJobSkippedCombined = failedJobNames.some(jobSkippedByCombined);
     let survivingSuiteFirstFailureS: number | null = t.first_actionable_failure_seconds;
@@ -747,12 +772,21 @@ export function evaluateReplayPolicy(
         let earliestSurviving: number | null = null;
         let allMeasured = true;
         for (const name of survivingFailedNames) {
-          const row = rec.jobs.find((j) => j.name === name);
-          if (!row || row.queued_s === null || row.duration_s === null) {
+          const failingRows = rec.jobs.filter(
+            (j) => j.name === name && j.role !== "aggregate" && isFailingJobConclusion(j.conclusion)
+          );
+          const candidateRows =
+            failingRows.length > 0
+              ? failingRows
+              : rec.jobs.filter((j) => j.name === name && j.role !== "aggregate");
+          const measuredTimes = candidateRows
+            .filter((row) => row.queued_s !== null && row.duration_s !== null)
+            .map((row) => round1(row.queued_s! + row.duration_s!));
+          if (candidateRows.length === 0 || measuredTimes.length === 0) {
             allMeasured = false;
             break;
           }
-          const tFail = round1(row.queued_s + row.duration_s);
+          const tFail = Math.min(...measuredTimes);
           if (earliestSurviving === null || tFail < earliestSurviving) {
             earliestSurviving = tFail;
           }
@@ -787,34 +821,28 @@ export function evaluateReplayPolicy(
       }
     }
 
-    const useDynamicQueueScale = Boolean(
-      sharding &&
-        !(sharding.queue_reduction_fraction !== undefined && sharding.queue_reduction_fraction > 0) &&
-        sharding.queue_scale_with_runner_minutes &&
-        t.runner_minutes_total > 0
-    );
-
-    // Track 4: Enforced shadow tier savings (ONLY when skipped_jobs matches at least one job on this record; shadow_only never alters actual wall or runner-minutes)
-    if (shadow && shadow.mode === "enforce" && shadowMatchesAnyRecordJob) {
-      const wallFrac = shadow.skipped_job_wall_savings_fraction ?? 0;
-      const runMinFrac = shadow.skipped_job_runner_min_savings_fraction ?? 0;
-      candActiveRunS = Math.max(0, candActiveRunS * (1 - wallFrac));
-      if (!useDynamicQueueScale) {
-        candQueuedS = Math.max(0, candQueuedS * (1 - wallFrac));
-      }
-      candRunnerMin = Math.max(0, candRunnerMin * (1 - runMinFrac));
-    }
-
     // Track 2 dynamic queue scaling applied AFTER all tracks finish updating candRunnerMin
     if (useDynamicQueueScale) {
       const capRatio = candRunnerMin / t.runner_minutes_total;
       candQueuedS = candQueuedS * capRatio;
     }
 
-    candActiveRunS = round1(Math.max(0, candActiveRunS));
-    candQueuedS = round1(Math.max(0, candQueuedS));
-    const candCritWallS = round1(candQueuedS + candActiveRunS);
-    candRunnerMin = round2(Math.max(0, candRunnerMin));
+    const timingUnmodified =
+      Math.abs(candActiveRunS - t.critical_path_run_seconds) < 1e-9 &&
+      Math.abs(candQueuedS - t.queued_seconds) < 1e-9;
+    const runnerMinUnmodified = Math.abs(candRunnerMin - t.runner_minutes_total) < 1e-9;
+
+    let candCritWallS: number;
+    if (timingUnmodified) {
+      candActiveRunS = t.critical_path_run_seconds;
+      candQueuedS = t.queued_seconds;
+      candCritWallS = t.critical_path_wall_seconds;
+    } else {
+      candActiveRunS = round1(Math.max(0, candActiveRunS));
+      candQueuedS = round1(Math.max(0, candQueuedS));
+      candCritWallS = round1(candQueuedS + candActiveRunS);
+    }
+    candRunnerMin = runnerMinUnmodified ? t.runner_minutes_total : round2(Math.max(0, candRunnerMin));
 
     // End-to-end revision-to-merge-eligible time across ALL required checks (continuous, monotone, preserving non-primary start-lag & unmeasured floors)
     let candRevToMergeS: number | null = null;
@@ -852,9 +880,8 @@ export function evaluateReplayPolicy(
           declaredOtherChecks.some((ctx) => !measuredOtherContexts.has(ctx.toLowerCase())) ||
           otherChecks.some((rc) => rc.wall_seconds === null);
         const hasUnmeasuredNonPrimary =
-          otherChecks.some((rc) => rc.conclusion !== null && rc.wall_seconds === null) ||
-          (baseRev > basePrimaryCompletion &&
-            (hasMissingOrNullDeclaredNonPrimary || rec.required_checks.length === 0));
+          hasMissingOrNullDeclaredNonPrimary ||
+          (baseRev > basePrimaryCompletion && rec.required_checks.length === 0);
         const effectiveBasePrimary = Math.min(basePrimaryCompletion, baseRev);
         const effectiveMaxOther = Math.min(maxOtherReqS, baseRev);
         const wfStartLag = Math.max(0, baseRev - Math.max(effectiveBasePrimary, effectiveMaxOther));
@@ -1105,7 +1132,8 @@ export function evaluateReplayPolicy(
     zero_bypassed_isolation_sentinels:
       bypassedSentinelIds.length <= targets.bypassed_isolation_sentinels_max &&
       !issues.some((i) => i.code === "ISOLATION_SENTINEL_BYPASSED"),
-    required_checks_intact: droppedReqChecks.length === 0,
+    required_checks_intact:
+      droppedReqChecks.length === 0 && !issues.some((i) => i.code === "REQUIRED_CHECK_DROPPED"),
     cache_safety_ok: cacheSafetyOk,
     flake_separation_ok: !issues.some((i) => i.code === "FLAKE_CONFLATED_WITH_REAL_FAILURE"),
     merge_ready_measurement_ok: !issues.some((i) => i.code === "MEASUREMENT_BADGE_ONLY_INVALID"),

@@ -608,7 +608,7 @@ describe("fastci-replay evaluator behavior", () => {
     expect(repNull.primary_metric_revision_to_merge_eligible.candidate_p50_s).toBe(900);
     expect(repNull.primary_metric_revision_to_merge_eligible.delta_p50_s).toBe(0);
 
-    // When baseRev === basePrimaryCompletion, a null-conclusion optional check still permits crediting primary speedup
+    // Continuously holds baseRev floor even when baseRev === basePrimaryCompletion (no cliff discontinuity at baseRev === basePrimaryCompletion)
     const dsEqual = buildMultiStratumDataset();
     for (const r of dsEqual.records) {
       if (r.stratum === "clean_control" && r.is_ordinary_code_pr) {
@@ -619,7 +619,24 @@ describe("fastci-replay evaluator behavior", () => {
     }
     const repEqual = evaluateReplayPolicy(dsEqual, fastPolicy);
     expect(repEqual.verdict).toBe("PASS");
-    expect(repEqual.primary_metric_revision_to_merge_eligible.delta_p50_s!).toBeLessThan(0);
+    expect(repEqual.primary_metric_revision_to_merge_eligible.candidate_p50_s).toBe(705);
+    expect(repEqual.primary_metric_revision_to_merge_eligible.delta_p50_s).toBe(0);
+
+    // Single-check repo with required_checks: [] has no unmeasured declared non-primary checks and still credits primary speedup
+    const dsSingle = buildMultiStratumDataset("acme/single-check");
+    dsSingle.provenance.required_status_checks = ["free-tests"];
+    for (const r of dsSingle.records) {
+      r.required_checks = [];
+    }
+    const repSingle = evaluateReplayPolicy(
+      dsSingle,
+      buildPolicy({
+        required_checks_enforced: ["free-tests"],
+        sharding: { enabled: true, queue_reduction_fraction: 0.8, setup_reduction_fraction: 0.8 },
+      })
+    );
+    expect(repSingle.verdict).toBe("PASS");
+    expect(repSingle.primary_metric_revision_to_merge_eligible.delta_p50_s!).toBeLessThan(0);
   });
 
   test("prevents survivorship bias, rounding drift, zero-shard cache inflation, double queue discounting, and invalid quantile p", () => {
@@ -933,5 +950,209 @@ describe("fastci-replay evaluator behavior", () => {
     expect(unmeasuredSurviving.per_record.find((r) => r.record_id === "fixture-real-suite")!.candidate_first_failure_s).toBeNull();
     expect(unmeasuredSurviving.failure_latency.candidate_first_failure_p50_s).toBeNull();
     expect(unmeasuredSurviving.failure_latency.meets_30s_first_failure_p50_target).toBeNull();
+  });
+
+  test("covers Pass 1 review fixes: aggregate-only sentinel fallback, aggregate skip rejection, Track 4 before Track 1 ordering, retried job rows, identity tolerance, and intercepted_job_roles", () => {
+    // 1. Only aggregate job marked is_sentinel_job=true alongside co-failing shards with is_sentinel_job=false -> skipping a failing shard MUST fail closed
+    const dsAggSent = buildMultiStratumDataset();
+    const sent = dsAggSent.records.find((r) => r.record_id === "fixture-anchor-home-sentinel")!;
+    sent.ground_truth.failed_jobs = ["free-suite (5)", "free-suite (1)"];
+    sent.jobs = [
+      { ...sent.jobs[0]!, is_sentinel_job: false },
+      { ...sent.jobs[0]!, name: "free-suite (1)", is_sentinel_job: false },
+      sent.jobs[1]!,
+    ];
+    const repAggSent = evaluateReplayPolicy(
+      dsAggSent,
+      buildPolicy({
+        fast_lane: {
+          enabled: true,
+          intercepted_categories: [],
+          fast_lane_wall_seconds: 15,
+          fast_lane_runner_minutes: 0.3,
+          skips_full_suite_jobs: ["free-suite (5)"],
+        },
+      })
+    );
+    expect(repAggSent.verdict).toBe("FAIL");
+    expect(repAggSent.gates.zero_bypassed_isolation_sentinels).toBe(false);
+
+    // 2. Skipping "aggregate" or a required check name in shadow_tier/fast_lane fails closed and earns zero shadow savings
+    const repSkipAgg = evaluateReplayPolicy(
+      buildMultiStratumDataset(),
+      buildPolicy({
+        shadow_tier: {
+          enabled: true,
+          mode: "enforce",
+          tier_name: "agg-skip-exploit",
+          default_action: "run",
+          decisions: {
+            "fixture-clean-01": { action: "skip", skipped_jobs: ["aggregate"] },
+          },
+          skipped_job_wall_savings_fraction: 1,
+          skipped_job_runner_min_savings_fraction: 1,
+        },
+      })
+    );
+    expect(repSkipAgg.verdict).toBe("FAIL");
+    expect(repSkipAgg.fail_closed_reasons.some((r) => r.code === "INVALID_POLICY")).toBe(true);
+
+    const repSkipReqCheck = evaluateReplayPolicy(
+      buildMultiStratumDataset(),
+      buildPolicy({
+        shadow_tier: {
+          enabled: true,
+          mode: "enforce",
+          tier_name: "req-check-skip-exploit",
+          default_action: "run",
+          decisions: {
+            "fixture-clean-01": { action: "skip", skipped_jobs: ["free-tests"] },
+          },
+          skipped_job_wall_savings_fraction: 1,
+          skipped_job_runner_min_savings_fraction: 1,
+        },
+      })
+    );
+    expect(repSkipReqCheck.verdict).toBe("FAIL");
+    expect(repSkipReqCheck.gates.required_checks_intact).toBe(false);
+    expect(repSkipReqCheck.fail_closed_reasons.some((r) => r.code === "REQUIRED_CHECK_DROPPED")).toBe(true);
+    const cleanExploitOut = repSkipReqCheck.per_record.find((r) => r.record_id === "fixture-clean-01")!;
+    expect(cleanExploitOut.candidate_runner_minutes).toBe(cleanExploitOut.baseline_runner_minutes);
+
+    // 3. Track 4 enforced shadow_tier reductions never erase Track 1 fast_lane_runner_minutes
+    const repT1T4 = evaluateReplayPolicy(
+      buildMultiStratumDataset(),
+      buildPolicy({
+        fast_lane: {
+          enabled: true,
+          intercepted_categories: ["typecheck_failure"],
+          fast_lane_wall_seconds: 12,
+          fast_lane_runner_minutes: 0.75,
+        },
+        shadow_tier: {
+          enabled: true,
+          mode: "enforce",
+          tier_name: "full-skip-clean",
+          default_action: "run",
+          decisions: {
+            "fixture-clean-01": { action: "skip", skipped_jobs: ["free-suite (1)"] },
+          },
+          skipped_job_wall_savings_fraction: 1,
+          skipped_job_runner_min_savings_fraction: 1,
+        },
+      })
+    );
+    expect(repT1T4.verdict).toBe("PASS");
+    const c1T1T4 = repT1T4.per_record.find((r) => r.record_id === "fixture-clean-01")!;
+    expect(c1T1T4.candidate_runner_minutes).toBe(0.75);
+
+    // 4. Duplicate/retried job rows prefer failing attempts for surviving latency and match roles across all non-aggregate rows
+    const dsRetry = buildMultiStratumDataset();
+    const retryRec = dsRetry.records.find((r) => r.record_id === "fixture-real-suite")!;
+    retryRec.ground_truth.failed_jobs = ["fast-fail", "retried-shard"];
+    retryRec.jobs = [
+      {
+        name: "fast-fail",
+        role: "quick",
+        os: "linux",
+        conclusion: "failure",
+        queued_s: 0,
+        setup_s: 5,
+        test_run_s: 15,
+        duration_s: 20,
+        failed_steps: ["Quick"],
+        is_sentinel_job: false,
+        retry_attempt: 1,
+      },
+      {
+        name: "retried-shard",
+        role: "shard",
+        os: "linux",
+        conclusion: "cancelled",
+        queued_s: 0,
+        setup_s: 5,
+        test_run_s: 5,
+        duration_s: 10,
+        failed_steps: [],
+        is_sentinel_job: false,
+        retry_attempt: 1,
+      },
+      {
+        name: "retried-shard",
+        role: "shard",
+        os: "linux",
+        conclusion: "failure",
+        queued_s: 15,
+        setup_s: 35,
+        test_run_s: 200,
+        duration_s: 235,
+        failed_steps: ["Suite"],
+        is_sentinel_job: false,
+        retry_attempt: 2,
+      },
+    ];
+    const repRetry = evaluateReplayPolicy(
+      dsRetry,
+      buildPolicy({
+        fast_lane: {
+          enabled: true,
+          intercepted_categories: [],
+          fast_lane_wall_seconds: 15,
+          fast_lane_runner_minutes: 0.2,
+          skips_full_suite_jobs: ["fast-fail"],
+        },
+      })
+    );
+    expect(repRetry.per_record.find((r) => r.record_id === "fixture-real-suite")!.candidate_first_failure_s).toBe(250);
+
+    // 5. No-op identity preserves exact baseline wall and >2-decimal runner-minutes within validateRecord's <=0.25s tolerance
+    const dsTol = buildMultiStratumDataset();
+    const tolClean = dsTol.records.find((r) => r.record_id === "fixture-clean-01")!;
+    tolClean.timing.queued_seconds = 215.1;
+    tolClean.timing.critical_path_run_seconds = 490.1;
+    tolClean.timing.critical_path_wall_seconds = 705.0;
+    tolClean.timing.runner_minutes_total = 70.773;
+    const repTol = evaluateReplayPolicy(dsTol, buildPolicy());
+    expect(repTol.verdict).toBe("PASS");
+    const tolOut = repTol.per_record.find((r) => r.record_id === "fixture-clean-01")!;
+    expect(tolOut.candidate_critical_path_wall_s).toBe(705.0);
+    expect(tolOut.candidate_runner_minutes).toBe(70.773);
+    expect(repTol.primary_metric_revision_to_merge_eligible.delta_p50_s).toBe(0);
+
+    // 6. fast_lane.intercepted_job_roles catches failing non-aggregate roles, ignores passing roles, and respects miss_record_ids
+    const dsRoles = buildMultiStratumDataset();
+    const repRoles = evaluateReplayPolicy(
+      dsRoles,
+      buildPolicy({
+        fast_lane: {
+          enabled: true,
+          intercepted_categories: [],
+          intercepted_job_roles: ["typecheck"],
+          fast_lane_wall_seconds: 12,
+          fast_lane_runner_minutes: 0.2,
+        },
+      })
+    );
+    expect(repRoles.verdict).toBe("PASS");
+    expect(repRoles.per_record.find((r) => r.record_id === "fixture-real-typecheck")!.candidate_first_failure_s).toBe(17);
+    expect(repRoles.per_record.find((r) => r.record_id === "fixture-real-suite")!.candidate_first_failure_s).toBe(330);
+
+    const repRolesMiss = evaluateReplayPolicy(
+      dsRoles,
+      buildPolicy({
+        fast_lane: {
+          enabled: true,
+          intercepted_categories: [],
+          intercepted_job_roles: ["typecheck"],
+          fast_lane_wall_seconds: 12,
+          fast_lane_runner_minutes: 0.2,
+          miss_record_ids: ["fixture-real-typecheck"],
+        },
+      })
+    );
+    expect(repRolesMiss.verdict).toBe("FAIL");
+    expect(repRolesMiss.three_separate_quantities.required_check_coverage_and_failure_detection.missed_real_failure_ids).toContain(
+      "fixture-real-typecheck"
+    );
   });
 });

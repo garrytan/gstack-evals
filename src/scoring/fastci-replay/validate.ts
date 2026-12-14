@@ -692,6 +692,42 @@ export function validateCandidatePolicy(
         (r): r is ReplayRunRecord => isPlainObject(r) && isPlainObject((r as unknown as Record<string, unknown>).ground_truth)
       )
     : [];
+  const aggregateJobNames = new Set<string>();
+  for (const r of safeRecords) {
+    if (Array.isArray(r.jobs)) {
+      for (const j of r.jobs) {
+        if (isPlainObject(j) && j.role === "aggregate" && typeof j.name === "string" && j.name.length > 0) {
+          aggregateJobNames.add(j.name);
+        }
+      }
+    }
+  }
+  const matchesSkipTarget = (spec: string, target: string): boolean => {
+    const s = spec.toLowerCase();
+    const t = target.toLowerCase();
+    if (s === t) return true;
+    if (s.endsWith("*") && s.length > 1 && t.startsWith(s.slice(0, -1))) return true;
+    return false;
+  };
+  const checkSkipSpecsForAggregateOrRequired = (specs: readonly string[], fieldLabel: string): void => {
+    for (const spec of specs) {
+      if (spec.toLowerCase() === "aggregate") {
+        issues.push({
+          code: "INVALID_POLICY",
+          message: `${fieldLabel} cannot target "aggregate" summary jobs.`,
+        });
+      } else if (
+        spec !== "*" &&
+        (reqStatusChecks.some((c) => matchesSkipTarget(spec, c)) ||
+          [...aggregateJobNames].some((a) => matchesSkipTarget(spec, a)))
+      ) {
+        issues.push({
+          code: "REQUIRED_CHECK_DROPPED",
+          message: `${fieldLabel} cannot skip required status check or aggregate summary job "${spec}".`,
+        });
+      }
+    }
+  };
   if (typeof policy.enforce_isolation_sentinels !== "boolean") {
     issues.push({
       code: "INVALID_POLICY",
@@ -752,11 +788,12 @@ export function validateCandidatePolicy(
           });
         }
       }
-      if (
-        fl.skips_full_suite_jobs !== undefined &&
-        (!isStringArray(fl.skips_full_suite_jobs) || fl.skips_full_suite_jobs.some((s) => s.trim().length === 0))
-      ) {
-        issues.push({ code: "INVALID_POLICY", message: "fast_lane.skips_full_suite_jobs must be an array of non-empty strings." });
+      if (fl.skips_full_suite_jobs !== undefined) {
+        if (!isStringArray(fl.skips_full_suite_jobs) || fl.skips_full_suite_jobs.some((s) => s.trim().length === 0)) {
+          issues.push({ code: "INVALID_POLICY", message: "fast_lane.skips_full_suite_jobs must be an array of non-empty strings." });
+        } else {
+          checkSkipSpecsForAggregateOrRequired(fl.skips_full_suite_jobs, "fast_lane.skips_full_suite_jobs");
+        }
       }
       if (fl.catch_record_ids !== undefined && !isStringArray(fl.catch_record_ids)) {
         issues.push({ code: "INVALID_POLICY", message: "fast_lane.catch_record_ids must be an array of strings." });
@@ -868,14 +905,18 @@ export function validateCandidatePolicy(
               code: "INVALID_POLICY",
               message: `shadow_tier.decisions[${recId}] must be a plain object with action "run" or "skip".`,
             });
-          } else if (
-            dec.skipped_jobs !== undefined &&
-            (!isStringArray(dec.skipped_jobs) || dec.skipped_jobs.some((s) => s.trim().length === 0))
-          ) {
-            issues.push({
-              code: "INVALID_POLICY",
-              message: `shadow_tier.decisions[${recId}].skipped_jobs must be an array of non-empty strings.`,
-            });
+          } else if (dec.skipped_jobs !== undefined) {
+            if (!isStringArray(dec.skipped_jobs) || dec.skipped_jobs.some((s) => s.trim().length === 0)) {
+              issues.push({
+                code: "INVALID_POLICY",
+                message: `shadow_tier.decisions[${recId}].skipped_jobs must be an array of non-empty strings.`,
+              });
+            } else {
+              checkSkipSpecsForAggregateOrRequired(
+                dec.skipped_jobs,
+                `shadow_tier.decisions[${recId}].skipped_jobs`
+              );
+            }
           }
         }
       }
