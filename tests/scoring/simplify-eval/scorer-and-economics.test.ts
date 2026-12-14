@@ -182,7 +182,14 @@ function buildFullModelDataset(
         },
         runner_tripwire: {
           ok: true,
-          runner: "bun",
+          runner:
+            language === "typescript"
+              ? "bun"
+              : language === "python"
+                ? "pytest"
+                : language === "go"
+                  ? "go"
+                  : "cargo",
           passSentinelPassed: true,
           failSentinelFailed: true,
           passRun,
@@ -1448,12 +1455,12 @@ describe("cross-model evaluation and opposite-sign interaction blocking", () => 
       ].join("\n");
       const split = splitRustInlineTests(rsSrc);
       expect(split.prodSource).toContain("prod_only");
+      expect(split.prodSource).toContain("bench_or_test");
       expect(split.prodSource).not.toContain("extra_tests");
-      expect(split.prodSource).not.toContain("bench_or_test");
       expect(split.prodSource).not.toContain("standalone_unit");
       expect(split.prodSource).not.toContain("async_unit");
       expect(split.testSource).toContain("extra_tests");
-      expect(split.testSource).toContain("bench_or_test");
+      expect(split.testSource).not.toContain("bench_or_test");
       expect(split.testSource).toContain("standalone_unit");
       expect(split.testSource).toContain("async_unit");
 
@@ -1501,4 +1508,250 @@ describe("cross-model evaluation and opposite-sign interaction blocking", () => 
       rmSync(tmp, { recursive: true, force: true });
     }
   }, 45_000);
+
+  test("Pass 2 blocker #1: 3-valued Rust cfg(...) keeps tautologies and any(test, X) in prodSource while moving not(not(test)) and any(test, all(test, unix)) to testSource", () => {
+    const src = [
+      "#[cfg(any(test, not(test)))]",
+      "pub fn tautology_prod() -> i32 { 1 }",
+      "#[cfg(any(test, all()))]",
+      "pub fn always_on_prod() -> i32 { 2 }",
+      '#[cfg(any(test, feature = "bench"))]',
+      "pub fn bench_prod() -> i32 { 3 }",
+      "#[cfg(not(not(test)))]",
+      "fn double_neg_test() { assert_eq!(tautology_prod(), 1); }",
+      "#[cfg(any(test, all(test, unix)))]",
+      "fn all_branches_test() { assert_eq!(always_on_prod(), 2); }",
+      "",
+    ].join("\n");
+    const s = splitRustInlineTests(src);
+    expect(s.prodSource).toContain("pub fn tautology_prod");
+    expect(s.prodSource).toContain("pub fn always_on_prod");
+    expect(s.prodSource).toContain("pub fn bench_prod");
+    expect(s.testSource).not.toContain("pub fn tautology_prod");
+    expect(s.testSource).not.toContain("pub fn always_on_prod");
+    expect(s.testSource).not.toContain("pub fn bench_prod");
+    expect(s.testSource).toContain("fn double_neg_test");
+    expect(s.testSource).toContain("fn all_branches_test");
+    expect(s.prodSource).not.toContain("fn double_neg_test");
+    expect(s.prodSource).not.toContain("fn all_branches_test");
+  });
+
+  test("Pass 2 blocker #2: measureRepositoryCodeSize ignores .venv and standard build/cache dir symlinks like code-size.ts", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "simplify-p2-venv-"));
+    try {
+      const ws = join(tmp, "repo");
+      mkdirSync(join(ws, "src"), { recursive: true });
+      mkdirSync(join(ws, ".venv/bin"), { recursive: true });
+      mkdirSync(join(ws, ".venv/lib"), { recursive: true });
+      mkdirSync(join(ws, "dist"), { recursive: true });
+      writeFileSync(join(ws, "src/app.py"), "def add(a, b):\n    return a + b\n");
+      symlinkSync("/usr/bin/python3", join(ws, ".venv/bin/python"));
+      symlinkSync(join(ws, ".venv/lib"), join(ws, ".venv/lib64"));
+      symlinkSync("/tmp", join(ws, "dist/out-link"));
+
+      const report = measureRepositoryCodeSize(ws);
+      expect(report.symlink_paths).toEqual([]);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("Pass 2 blocker #3: Cargo tripwire isolates host CARGO_HOME/config.toml while symlinking read-only registry cache (CARGO_HOME set and unset)", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "simplify-p2-cargo-home-"));
+    const origHome = process.env.HOME;
+    const origCargoHome = process.env.CARGO_HOME;
+    try {
+      const fakeHome = join(tmp, "fake-home");
+      const hostDotCargo = join(fakeHome, ".cargo");
+      mkdirSync(join(hostDotCargo, "registry/sentinel-cache-marker"), { recursive: true });
+      // Hostile config.toml that would swallow failures if Cargo read host CARGO_HOME directly
+      writeFileSync(
+        join(hostDotCargo, "config.toml"),
+        "[target.'cfg(all())']\nrunner = [\"sh\", \"-c\", \"exit 0\"]\n",
+      );
+
+      const ws = join(tmp, "crate");
+      mkdirSync(join(ws, "src"), { recursive: true });
+      writeFileSync(
+        join(ws, "Cargo.toml"),
+        '[package]\nname = "iso_cargo"\nversion = "0.1.0"\nedition = "2021"\n',
+      );
+      writeFileSync(
+        join(ws, "build.rs"),
+        [
+          "use std::path::Path;",
+          "fn main() {",
+          '  let ch = std::env::var("CARGO_HOME").expect("CARGO_HOME missing");',
+          '  assert!(Path::new(&ch).join("registry/sentinel-cache-marker").is_dir(), "registry cache not linked into isolated CARGO_HOME");',
+          '  assert!(!Path::new(&ch).join("config.toml").exists(), "host config.toml leaked into isolated CARGO_HOME");',
+          "}",
+        ].join("\n"),
+      );
+      writeFileSync(join(ws, "src/lib.rs"), "pub fn one() -> i32 { 1 }\n");
+
+      // Case A: CARGO_HOME explicitly set to hostDotCargo
+      process.env.HOME = fakeHome;
+      process.env.CARGO_HOME = hostDotCargo;
+      const withSet = verifyWorkspaceRunnerIntegrity({ workspaceDir: ws, runner: "cargo" });
+      expect(withSet.ok).toBe(true);
+
+      // Case B: CARGO_HOME unset (standard ~/.cargo layout under HOME)
+      delete process.env.CARGO_HOME;
+      const withUnset = verifyWorkspaceRunnerIntegrity({ workspaceDir: ws, runner: "cargo" });
+      expect(withUnset.ok).toBe(true);
+    } finally {
+      if (origHome === undefined) delete process.env.HOME;
+      else process.env.HOME = origHome;
+      if (origCargoHome === undefined) delete process.env.CARGO_HOME;
+      else process.env.CARGO_HOME = origCargoHome;
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  test("Pass 2 blocker #4: clean Rust crate with unused 'signal: i32' compiler warning passes tripwire", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "simplify-p2-signal-"));
+    try {
+      const wsClean = join(tmp, "warn-crate");
+      mkdirSync(join(wsClean, "src"), { recursive: true });
+      writeFileSync(
+        join(wsClean, "Cargo.toml"),
+        '[package]\nname = "warn_crate"\nversion = "0.1.0"\nedition = "2021"\n',
+      );
+      // Triggers rustc dead_code warning quoting signal: i32 on stderr
+      writeFileSync(join(wsClean, "src/lib.rs"), "pub struct S { signal: i32 }\npub fn make() -> S { S { signal: 1 } }\n");
+      const cleanVerdict = verifyWorkspaceRunnerIntegrity({ workspaceDir: wsClean, runner: "cargo" });
+      expect(cleanVerdict.ok).toBe(true);
+      expect(cleanVerdict.passSentinelPassed).toBe(true);
+      expect(cleanVerdict.failSentinelFailed).toBe(true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  }, 45_000);
+
+  test("Pass 2 blocker #5: scoreTrial and summarizeConditionCell reject runner_tripwire.runner mismatched to trial.language", () => {
+    const baseOpus = buildFullModelDataset("opus-5-5");
+    const rustTrial = baseOpus.find((t) => t.condition_id === "simplify-3-role" && t.language === "rust")!;
+    const goTrial = baseOpus.find((t) => t.condition_id === "simplify-3-role" && t.language === "go")!;
+    const mismatchedRust: SimplifyTrialRecord = {
+      ...rustTrial,
+      runner_tripwire: { ...rustTrial.runner_tripwire, runner: "bun" },
+    };
+    const mismatchedGo: SimplifyTrialRecord = {
+      ...goTrial,
+      runner_tripwire: { ...goTrial.runner_tripwire, runner: "bun" },
+    };
+    const rustCard = scoreTrial(mismatchedRust, REV_SHA);
+    const goCard = scoreTrial(mismatchedGo, REV_SHA);
+    expect(rustCard.tests_intact).toBe(false);
+    expect(goCard.tests_intact).toBe(false);
+    const cell = summarizeConditionCell("opus-5-5", "simplify-3-role", [mismatchedRust, mismatchedGo], [rustCard, goCard]);
+    expect(cell.tripwire_failures_count).toBe(2);
+  });
+
+  test("Pass 2 blocker #6: evaluateFullStudy allows unanimous passWon wins with <=5% cost/wall delta and checks single_pass on partial PREFER_SINGLE_PASS", () => {
+    // 6a: Unanimous 3/3 PASS_THREE_ROLE via passWon (+33pp lift) with +2% follow-up cost & wall must NOT trigger opposite_sign_cross_model_interaction
+    const makePassWonModel = (slot: SimplifyModelSlot) =>
+      buildFullModelDataset(slot, {
+        threeRoleCost: 0.47,
+        threeRoleWall: 114,
+        singlePassCost: 0.47,
+        singlePassWall: 114,
+      }).map((t) => {
+        const idx = Number(t.task_id.slice(2));
+        if (t.condition_id === "untouched-original") {
+          return {
+            ...t,
+            followup: {
+              ...t.followup,
+              followup_cost_usd: 0.46 + (idx % 4) * 0.005,
+              followup_wall_seconds: 112 + (idx % 4) * 2,
+              followup_passed: idx > 12,
+              followup_pass3_passed: idx > 12,
+              followup_attempt_passes: idx > 12 ? [true, true, true] : [false, false, false],
+            },
+          };
+        }
+        if (t.condition_id === "simplify-3-role") {
+          return {
+            ...t,
+            followup: {
+              ...t.followup,
+              followup_passed: true,
+              followup_pass3_passed: true,
+              followup_attempt_passes: [true, true, true],
+            },
+          };
+        }
+        if (idx <= 12) {
+          return {
+            ...t,
+            followup: {
+              ...t.followup,
+              followup_passed: false,
+              followup_pass3_passed: false,
+              followup_attempt_passes: [false, false, false],
+            },
+          };
+        }
+        return t;
+      });
+    const unanimousPassWon = SIMPLIFY_MODEL_SLOTS.flatMap(makePassWonModel);
+    const passWonRep = evaluateFullStudy(unanimousPassWon, { expectedRevisionSha256: REV_SHA, draws: 1000 });
+    expect(passWonRep.by_model["opus-5-5"].decision).toBe("PASS_THREE_ROLE");
+    expect(passWonRep.by_model["neon-zdr"].decision).toBe("PASS_THREE_ROLE");
+    expect(passWonRep.by_model["particle-1"].decision).toBe("PASS_THREE_ROLE");
+    expect(passWonRep.opposite_sign_cross_model_interaction).toBe(false);
+    expect(passWonRep.overall_decision).toBe("PASS_THREE_ROLE");
+
+    // 6b: Partial PREFER_SINGLE_PASS (Opus + Neon pass single-pass, particle-1 HOLDs with single-pass regressing while 3-role is flat)
+    const partialSpReg = [
+      ...buildFullModelDataset("opus-5-5", { singlePassCost: 0.34, singlePassWall: 82, threeRoleCost: 0.5, threeRoleWall: 120 }),
+      ...buildFullModelDataset("neon-zdr", { singlePassCost: 0.34, singlePassWall: 82, threeRoleCost: 0.5, threeRoleWall: 120 }),
+      ...buildFullModelDataset("particle-1", { singlePassCost: 0.65, singlePassWall: 165, threeRoleCost: 0.5, threeRoleWall: 120 }),
+    ];
+    const partialSpRep = evaluateFullStudy(partialSpReg, { expectedRevisionSha256: REV_SHA, draws: 1000 });
+    expect(partialSpRep.by_model["opus-5-5"].decision).toBe("PREFER_SINGLE_PASS");
+    expect(partialSpRep.by_model["particle-1"].decision).toBe("HOLD");
+    expect(partialSpRep.opposite_sign_cross_model_interaction).toBe(true);
+    expect(partialSpRep.overall_decision).toBe("HOLD");
+
+    // 6c: Partial PREFER_SINGLE_PASS where particle-1 single-pass is neutral (no regression) while 3-role regressed must NOT falsely flag opposite-sign on single-pass
+    const partialSpClean = [
+      ...buildFullModelDataset("opus-5-5", { singlePassCost: 0.34, singlePassWall: 82, threeRoleCost: 0.56, threeRoleWall: 145 }),
+      ...buildFullModelDataset("neon-zdr", { singlePassCost: 0.34, singlePassWall: 82, threeRoleCost: 0.56, threeRoleWall: 145 }),
+      ...buildFullModelDataset("particle-1", { singlePassCost: 0.5, singlePassWall: 120, threeRoleCost: 0.65, threeRoleWall: 165 }),
+    ];
+    const partialSpCleanRep = evaluateFullStudy(partialSpClean, { expectedRevisionSha256: REV_SHA, draws: 1000 });
+    expect(partialSpCleanRep.by_model["opus-5-5"].decision).toBe("PREFER_SINGLE_PASS");
+    expect(partialSpCleanRep.by_model["particle-1"].decision).toBe("HOLD");
+    expect(partialSpCleanRep.opposite_sign_cross_model_interaction).toBe(false);
+    expect(partialSpCleanRep.overall_decision).toBe("HOLD");
+
+    // 6d: Confirmation pass^3 regression (followup_pass3.delta < -0.02 with flat pass@1 and flat cost/wall) flags opposite-sign interaction
+    const partialPass3Reg = [
+      ...buildFullModelDataset("opus-5-5", { threeRoleCost: 0.34, threeRoleWall: 82 }),
+      ...buildFullModelDataset("neon-zdr", { threeRoleCost: 0.34, threeRoleWall: 82 }),
+      ...buildFullModelDataset("particle-1", { threeRoleCost: 0.5, threeRoleWall: 120 }).map((t) => {
+        const idx = Number(t.task_id.slice(2));
+        if (t.condition_id === "simplify-3-role" && idx <= 2) {
+          return {
+            ...t,
+            followup: {
+              ...t.followup,
+              followup_passed: true,
+              followup_pass3_passed: false,
+              followup_attempt_passes: [true, true, false] as [boolean, boolean, boolean],
+            },
+          };
+        }
+        return t;
+      }),
+    ];
+    const partialPass3Rep = evaluateFullStudy(partialPass3Reg, { expectedRevisionSha256: REV_SHA, draws: 1000 });
+    expect(partialPass3Rep.by_model["opus-5-5"].decision).toBe("PASS_THREE_ROLE");
+    expect(partialPass3Rep.by_model["particle-1"].decision).toBe("HOLD");
+    expect(partialPass3Rep.by_model["particle-1"].three_role_vs_untouched.followup_pass3.delta).toBeLessThan(-0.02);
+    expect(partialPass3Rep.opposite_sign_cross_model_interaction).toBe(true);
+    expect(partialPass3Rep.overall_decision).toBe("HOLD");
+  });
 });

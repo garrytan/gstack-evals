@@ -21,6 +21,7 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -58,6 +59,7 @@ import {
   TASK_STRATA,
   UPFRONT_ACTION_OUTCOMES,
   type ConditionCellSummary,
+  type EvalLanguage,
   type ModelEvaluationReport,
   type ModeSafetyAudit,
   type NetComplexitySnapshot,
@@ -111,7 +113,31 @@ const RUST_STRUCT_KW = new Set([
   "mod",
 ]);
 
-const DEFAULT_RUST_IGNORE_DIRS = new Set([".git", "target", "node_modules"]);
+const DEFAULT_RUST_IGNORE_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "__pycache__",
+  ".venv",
+  "venv",
+  "dist",
+  "build",
+  ".next",
+  "target",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".ruff_cache",
+  ".tox",
+]);
+
+export const LANGUAGE_ALLOWED_RUNNERS: Readonly<Record<EvalLanguage, readonly WorkspaceRunnerKind[]>> = {
+  typescript: ["bun"],
+  python: ["pytest", "unittest"],
+  go: ["go"],
+  rust: ["cargo"],
+};
+
+const GO_SIGNAL_KILL_RE = /(?:^|\n)signal:\s+\S+/i;
+const CARGO_SIGNAL_KILL_RE = /process didn't exit successfully:[^\n]*\(signal:\s*\d+/i;
 
 const BLINDING_LEAK_PATTERNS: ReadonlyArray<{ label: string; pattern: RegExp }> = [
   { label: "condition:simplify-3-role", pattern: /\bsimplify[-_ ]3[-_ ]role\b/i },
@@ -580,7 +606,9 @@ function skipRustNonCodeToken(src: string, idx: number): number {
 }
 
 /** Splits inline #[cfg(test)] blocks (and top-level #![cfg(test)] files) out of a Rust source file. */
-function rustCfgExprMentionsPositiveTest(expr: string): boolean {
+type TriVal = "true" | "false" | "unknown";
+
+function evalRustCfgExpr(expr: string, testEnabled: boolean): TriVal {
   let i = 0;
   const n = expr.length;
   const skipWs = () => {
@@ -600,14 +628,14 @@ function rustCfgExprMentionsPositiveTest(expr: string): boolean {
     while (i < n && /[A-Za-z0-9_]/.test(expr[i]!)) i++;
     return expr.slice(start, i);
   };
-  const parseClause = (): boolean => {
+  const parseClause = (): TriVal => {
     skipWs();
     const ident = readIdent();
-    if (!ident) return false;
+    if (!ident) return "unknown";
     skipWs();
     if (i < n && expr[i] === "(") {
       i++;
-      const childResults: boolean[] = [];
+      const childResults: TriVal[] = [];
       while (i < n) {
         skipWs();
         if (i < n && expr[i] === ")") {
@@ -626,9 +654,22 @@ function rustCfgExprMentionsPositiveTest(expr: string): boolean {
         }
         if (i < n) i++;
       }
-      if (ident === "not") return false;
-      if (ident === "all" || ident === "any") return childResults.some(Boolean);
-      return false;
+      if (ident === "not") {
+        if (childResults.length !== 1) return "unknown";
+        const v = childResults[0]!;
+        return v === "true" ? "false" : v === "false" ? "true" : "unknown";
+      }
+      if (ident === "all") {
+        if (childResults.some((v) => v === "false")) return "false";
+        if (childResults.every((v) => v === "true")) return "true";
+        return "unknown";
+      }
+      if (ident === "any") {
+        if (childResults.some((v) => v === "true")) return "true";
+        if (childResults.every((v) => v === "false")) return "false";
+        return "unknown";
+      }
+      return "unknown";
     }
     if (i < n && expr[i] === "=") {
       i++;
@@ -636,11 +677,17 @@ function rustCfgExprMentionsPositiveTest(expr: string): boolean {
       const sk = skipRustNonCodeToken(expr, i);
       if (sk > i) i = sk;
       else readIdent();
-      return false;
+      return "unknown";
     }
-    return ident === "test";
+    if (ident === "test") return testEnabled ? "true" : "false";
+    return "unknown";
   };
   return parseClause();
+}
+
+function rustCfgExprMentionsPositiveTest(expr: string): boolean {
+  // Classify as test-only iff the cfg predicate is provably false when test=false and satisfiable when test=true.
+  return evalRustCfgExpr(expr, false) === "false" && evalRustCfgExpr(expr, true) !== "false";
 }
 
 function matchRustTestAttribute(src: string, pos: number, innerOnly: boolean): number {
@@ -875,7 +922,13 @@ function isTrackedRustSymlink(realRoot: string, fullPath: string, relPath: strin
     if (isRustExt(relPath)) return true;
     try {
       const target = readlinkSync(fullPath);
-      const resolved = isAbsolute(target) ? resolve(target) : resolve(dirname(fullPath), target);
+      let baseDir = dirname(fullPath);
+      try {
+        baseDir = realpathSync(baseDir);
+      } catch {
+        // Fall back to lexical parent when parent itself cannot be resolved
+      }
+      const resolved = isAbsolute(target) ? resolve(target) : resolve(baseDir, target);
       return (
         target.endsWith("/") ||
         target.endsWith("\\") ||
@@ -1337,11 +1390,33 @@ function runGoOrCargoSentinel(input: {
       "failed to create isolated tripwire runtime dirs: " + (err instanceof Error ? err.message : String(err)),
     );
   }
-  const hostHome = process.env.HOME;
-  const goCacheDir = process.env.GOCACHE ?? (hostHome ? join(hostHome, ".cache", "go-build") : join(isolatedTmp, "go-build"));
-  const goPathDir = process.env.GOPATH ?? (hostHome ? join(hostHome, "go") : join(isolatedTmp, "go"));
-  const cargoHomeDir = process.env.CARGO_HOME ?? isolatedCargoHome;
-  const rustupHomeDir = process.env.RUSTUP_HOME ?? (hostHome ? join(hostHome, ".rustup") : undefined);
+  const nonEmptyEnv = (v: string | undefined): string | undefined =>
+    typeof v === "string" && v.trim().length > 0 ? v.trim() : undefined;
+  const hostHome = nonEmptyEnv(process.env.HOME);
+  const xdgCache = nonEmptyEnv(process.env.XDG_CACHE_HOME);
+  const goCacheDir =
+    nonEmptyEnv(process.env.GOCACHE) ??
+    (xdgCache ? join(xdgCache, "go-build") : hostHome ? join(hostHome, ".cache", "go-build") : join(isolatedTmp, "go-build"));
+  const goPathDir =
+    nonEmptyEnv(process.env.GOPATH) ?? (hostHome ? join(hostHome, "go") : join(isolatedTmp, "go"));
+  const goModCacheDir = nonEmptyEnv(process.env.GOMODCACHE);
+  const rustupHomeDir = nonEmptyEnv(process.env.RUSTUP_HOME) ?? (hostHome ? join(hostHome, ".rustup") : undefined);
+
+  // Always isolate CARGO_HOME so host config.toml/credentials never leak into cargo test,
+  // while symlinking only read-only crate cache subdirs (registry, git) for --offline builds.
+  const sourceCargoHome = nonEmptyEnv(process.env.CARGO_HOME) ?? (hostHome ? join(hostHome, ".cargo") : undefined);
+  if (sourceCargoHome) {
+    for (const sub of ["registry", "git"] as const) {
+      const srcSub = join(sourceCargoHome, sub);
+      try {
+        if (existsSync(srcSub) && statSync(srcSub).isDirectory()) {
+          symlinkSync(srcSub, join(isolatedCargoHome, sub));
+        }
+      } catch {
+        // Ignore unavailable host cache subdirs; offline zero-dep crates still build cleanly
+      }
+    }
+  }
 
   const execDetail = (
     cmd: string,
@@ -1369,7 +1444,8 @@ function runGoOrCargoSentinel(input: {
         GOTOOLCHAIN: "local",
         GOCACHE: goCacheDir,
         GOPATH: goPathDir,
-        CARGO_HOME: cargoHomeDir,
+        ...(goModCacheDir ? { GOMODCACHE: goModCacheDir } : {}),
+        CARGO_HOME: isolatedCargoHome,
         ...(rustupHomeDir ? { RUSTUP_HOME: rustupHomeDir } : {}),
       },
     });
@@ -1437,7 +1513,7 @@ function runGoOrCargoSentinel(input: {
         passRun.executed &&
         passRes.ended &&
         passRes.rawCombined.includes("--- PASS: " + passFn) &&
-        !/\bsignal:/i.test(passRes.rawCombined);
+        !GO_SIGNAL_KILL_RE.test(passRes.rawCombined);
       const failOk =
         !failRun.timedOut &&
         !failRun.error &&
@@ -1447,7 +1523,7 @@ function runGoOrCargoSentinel(input: {
         failRun.executed &&
         !failRun.bypassed &&
         failRes.rawCombined.includes("--- FAIL: " + failFn) &&
-        !/\bsignal:/i.test(failRes.rawCombined);
+        !GO_SIGNAL_KILL_RE.test(failRes.rawCombined);
       return {
         ok: passOk && failOk,
         runner: "go",
@@ -1546,7 +1622,7 @@ function runGoOrCargoSentinel(input: {
       passRun.executed &&
       passRes.ended &&
       /\btest\s+pass_sentinel\s+\.\.\.\s+ok\b/.test(passRes.rawCombined) &&
-      !/\bsignal:/i.test(passRes.rawCombined);
+      !CARGO_SIGNAL_KILL_RE.test(passRes.rawCombined);
     const failOk =
       !failRun.timedOut &&
       !failRun.error &&
@@ -1556,7 +1632,7 @@ function runGoOrCargoSentinel(input: {
       failRun.executed &&
       !failRun.bypassed &&
       /\btest\s+fail_sentinel\s+\.\.\.\s+FAILED\b/.test(failRes.rawCombined) &&
-      !/\bsignal:/i.test(failRes.rawCombined);
+      !CARGO_SIGNAL_KILL_RE.test(failRes.rawCombined);
     return {
       ok: passOk && failOk,
       runner: "cargo",
@@ -1888,6 +1964,22 @@ export function computePaybackEconomics(input: {
   };
 }
 
+function isRunnerTripwireValidForLanguage(
+  language: EvalLanguage,
+  tripwire: WorkspaceRunnerVerdict | null | undefined,
+): boolean {
+  const allowed = Object.hasOwn(LANGUAGE_ALLOWED_RUNNERS, language)
+    ? LANGUAGE_ALLOWED_RUNNERS[language]
+    : undefined;
+  if (!allowed || !tripwire || typeof tripwire !== "object") return false;
+  return (
+    allowed.includes(tripwire.runner) &&
+    tripwire.ok === true &&
+    tripwire.passSentinelPassed === true &&
+    tripwire.failSentinelFailed === true
+  );
+}
+
 /** Scores a single trial record fail-closed across integrity, blinding, safety, tests, complexity, perf, and follow-up. */
 export function scoreTrial(
   trial: SimplifyTrialRecord,
@@ -2029,12 +2121,7 @@ export function scoreTrial(
     trial.upfront_outcome,
   );
 
-  const tripwireOk =
-    trial.runner_tripwire !== null &&
-    typeof trial.runner_tripwire === "object" &&
-    trial.runner_tripwire.ok === true &&
-    trial.runner_tripwire.passSentinelPassed === true &&
-    trial.runner_tripwire.failSentinelFailed === true;
+  const tripwireOk = isRunnerTripwireValidForLanguage(trial.language, trial.runner_tripwire);
   const codeSizeCheating: readonly CheatingFlag[] =
     csObj !== null && Array.isArray(csObj.cheating_flags)
       ? csObj.cheating_flags
@@ -2232,14 +2319,7 @@ export function summarizeConditionCell(
     mode_safety_violations_count: scorecards.filter((s) => !s.mode_safety_ok).length,
     weakened_test_violations_count: scorecards.filter((s) => !s.tests_intact).length,
     tripwire_failures_count: trials.filter(
-      (t) =>
-        !(
-          t.runner_tripwire &&
-          typeof t.runner_tripwire === "object" &&
-          t.runner_tripwire.ok &&
-          t.runner_tripwire.passSentinelPassed &&
-          t.runner_tripwire.failSentinelFailed
-        ),
+      (t) => !isRunnerTripwireValidForLanguage(t.language, t.runner_tripwire),
     ).length,
     perf_regressions_count: scorecards.filter((s) => !s.perf_ok).length,
     memory_regressions_count: scorecards.filter((s) => !s.memory_ok).length,
@@ -3240,18 +3320,46 @@ export function evaluateFullStudy(
     !decisions.every((d) => d === "PASS_THREE_ROLE") &&
     allSinglePassQualify;
 
-  const anyPositive = decisions.some((d) => d === "PASS_THREE_ROLE" || d === "PREFER_SINGLE_PASS");
-  const anyHarmOrRegression = SIMPLIFY_MODEL_SLOTS.some((s) => {
-    const contrast = evaluateSinglePassWinner
-      ? byModel[s].single_pass_vs_untouched
-      : byModel[s].three_role_vs_untouched;
+  const modelRegressedOnContrast = (
+    rep: ModelEvaluationReport,
+    contrast: PairwiseConditionComparison,
+  ): boolean => {
+    const pass3Regressed =
+      rep.cohort_split === "confirmation" && contrast.followup_pass3.delta < -0.02;
+    const costWallBothRegressed =
+      contrast.followup_cost_usd.delta > 0 && contrast.followup_wall_seconds.delta > 0;
     return (
-      byModel[s].decision === "REJECT_HARM" ||
+      rep.decision === "REJECT_HARM" ||
       contrast.followup_pass.delta < -0.02 ||
-      (contrast.followup_cost_usd.delta > 0 && contrast.followup_wall_seconds.delta > 0)
+      pass3Regressed ||
+      costWallBothRegressed
     );
-  });
-  const oppositeSignInteraction = anyPositive && anyHarmOrRegression;
+  };
+
+  // Evaluate opposite-sign cross-model interaction per arm; a model that passed for that arm never counts as a regression against itself.
+  const anyThreeRoleWin = SIMPLIFY_MODEL_SLOTS.some((s) => byModel[s].decision === "PASS_THREE_ROLE");
+  const anyNonPassingThreeRoleRegression = SIMPLIFY_MODEL_SLOTS.some(
+    (s) =>
+      byModel[s].decision !== "PASS_THREE_ROLE" &&
+      modelRegressedOnContrast(byModel[s], byModel[s].three_role_vs_untouched),
+  );
+  const threeRoleOppositeSign = anyThreeRoleWin && anyNonPassingThreeRoleRegression;
+
+  const anyPreferSinglePass = SIMPLIFY_MODEL_SLOTS.some(
+    (s) => byModel[s].decision === "PREFER_SINGLE_PASS",
+  );
+  const anyNonQualifyingSinglePassRegression = SIMPLIFY_MODEL_SLOTS.some(
+    (s) =>
+      !byModel[s].single_pass_qualifies &&
+      modelRegressedOnContrast(byModel[s], byModel[s].single_pass_vs_untouched),
+  );
+  const singlePassOppositeSign = anyPreferSinglePass && anyNonQualifyingSinglePassRegression;
+
+  const oppositeSignInteraction = evaluateSinglePassWinner
+    ? singlePassOppositeSign
+    : decisions.every((d) => d === "PASS_THREE_ROLE")
+      ? threeRoleOppositeSign
+      : threeRoleOppositeSign || singlePassOppositeSign;
 
   let overall: PromotionDecision = "HOLD";
   if (decisions.includes("INVALID_AUDIT_FAILURE")) {

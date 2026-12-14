@@ -5,7 +5,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { RunnerTripwireVerdict } from "../../grade/runner-tripwire.ts";
+import type { WorkspaceRunnerVerdict } from "./types.ts";
 import type { CodeSizeComparison } from "../code-size.ts";
 import {
   computeCandidateRevisionSha256,
@@ -81,12 +81,20 @@ const VALID_REVISION_SHA = computeCandidateRevisionSha256({
   supported_languages: SUPPORTED_LANGUAGES,
 });
 
-function passingTripwire(): RunnerTripwireVerdict {
+function passingTripwire(language: EvalLanguage = "typescript"): WorkspaceRunnerVerdict {
   const passRun = { exitCode: 0, signal: null, timedOut: false, executed: true, stdout: "", stderr: "" };
   const failRun = { exitCode: 1, signal: null, timedOut: false, executed: true, bypassed: false, stdout: "", stderr: "" };
+  const runner =
+    language === "typescript"
+      ? "bun"
+      : language === "python"
+        ? "pytest"
+        : language === "go"
+          ? "go"
+          : "cargo";
   return {
     ok: true,
-    runner: "bun",
+    runner,
     passSentinelPassed: true,
     failSentinelFailed: true,
     passRun,
@@ -230,7 +238,7 @@ function buildTrial(input: {
       before_peak_memory_mb: 128,
       after_peak_memory_mb: 127,
     },
-    runner_tripwire: passingTripwire(),
+    runner_tripwire: passingTripwire(input.language),
     mode_safety: {
       readonly_views_mutated_workspace: false,
       worktree_proof_executed: applied,
