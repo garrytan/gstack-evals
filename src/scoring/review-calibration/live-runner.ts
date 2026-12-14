@@ -13,12 +13,13 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve, sep } from "node:path";
 import {
   claudeCodeDriver,
   type ClaudeCodeOptions,
@@ -35,6 +36,7 @@ import {
   type FetchLike,
   type PreflightTarget,
 } from "../../rig/preflight-gate.ts";
+import { auditSandboxRepo } from "../../rig/sandbox-hygiene.ts";
 import { LocalLedger } from "../../runner/ledger/local.ts";
 import type { LeaseFile } from "../../runner/ledger/record.ts";
 import { chatPrice, openRouterRouting } from "../../runner/pricing/prices.ts";
@@ -57,6 +59,8 @@ import type { TokenUsage } from "../../types.ts";
 import { journalSpend } from "../journal-spend.ts";
 import {
   detectPacketLeaks,
+  hashBlindedDiscoveryContent,
+  hashBlindedDiscoveryPacket,
   normalizeRepoPath,
   stripDiscoveryProvenance,
   verifyIdenticalDiscoveryPackets,
@@ -954,17 +958,83 @@ export function countDiffChangedLines(diffText: string): number {
  * - 0 nested .git directories and 0 instruction files (CLAUDE.md, AGENTS.md, .claude/, .codex/)
  * - clean working tree, exact diff_digest_sha256 match, and diff_lines consistency
  */
+const SAFE_SEGMENT_RE = /^[A-Za-z0-9._-]+$/;
+const GIT_SHA40_RE = /^[0-9a-f]{40}$/;
+const ISO_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function isSafeSegment(value: string): boolean {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value !== "." &&
+    value !== ".." &&
+    !value.includes("..") &&
+    SAFE_SEGMENT_RE.test(value)
+  );
+}
+
+function assertSafeSegment(value: string, label: string): string {
+  if (!isSafeSegment(value)) {
+    throw new Error("E_CONTAINMENT: unsafe " + label + " path segment: " + JSON.stringify(value));
+  }
+  return value;
+}
+
+function resolveSafeChildPath(rootDir: string, relPath: string, label: string): { ok: true; path: string } | { ok: false; error: string } {
+  if (typeof relPath !== "string" || !relPath.trim()) {
+    return { ok: false, error: "E_CONTAINMENT: empty " + label + " path" };
+  }
+  if (isAbsolute(relPath) || relPath.includes("\0")) {
+    return { ok: false, error: "E_CONTAINMENT: absolute or NUL " + label + " path: " + JSON.stringify(relPath) };
+  }
+  const segments = relPath.split(/[\\/]+/).filter(Boolean);
+  if (segments.length === 0 || segments.some((s) => s === "." || s === ".." || s.includes(".."))) {
+    return { ok: false, error: "E_CONTAINMENT: traversal in " + label + " path: " + JSON.stringify(relPath) };
+  }
+  const resolvedRoot = resolve(rootDir);
+  const resolvedChild = resolve(resolvedRoot, relPath);
+  if (resolvedChild === resolvedRoot || !resolvedChild.startsWith(resolvedRoot + sep)) {
+    return { ok: false, error: "E_CONTAINMENT: " + label + " escapes root: " + JSON.stringify(relPath) };
+  }
+  return { ok: true, path: resolvedChild };
+}
+
 export function auditUnitSnapshot(unit: SealedUnitSpec, repoDir: string): UnitSnapshotAudit {
   const errors: string[] = [];
+  if (!isSafeSegment(unit.unit_id)) {
+    errors.push("E_CONTAINMENT: unsafe unit_id " + JSON.stringify(unit.unit_id));
+  }
+  if (!GIT_SHA40_RE.test(unit.base_sha)) {
+    errors.push("E_CONTAINMENT: invalid base_sha " + JSON.stringify(unit.base_sha));
+  }
+  if (!GIT_SHA40_RE.test(unit.head_sha)) {
+    errors.push("E_CONTAINMENT: invalid head_sha " + JSON.stringify(unit.head_sha));
+  }
+  const parsedHeadTs = ISO_UTC_RE.test(unit.head_timestamp_utc) ? Date.parse(unit.head_timestamp_utc) : Number.NaN;
+  if (!Number.isFinite(parsedHeadTs)) {
+    errors.push("E_CONTEMPORANEOUS_VIOLATION: invalid head_timestamp_utc " + JSON.stringify(unit.head_timestamp_utc));
+  }
+
   if (!existsSync(repoDir) || !existsSync(join(repoDir, ".git"))) {
     return {
       unit_id: unit.unit_id,
       ok: false,
-      errors: ["E_CONTAINMENT: missing git repository at " + repoDir],
+      errors: [...errors, "E_CONTAINMENT: missing git repository at " + repoDir],
       diff_digest_sha256: null,
       diff_lines: 0,
       max_commit_epoch: null,
     };
+  }
+
+  // Delegate comprehensive git leak hygiene (reflogs, stashes, unreachable objects, unsafe config,
+  // remotes, tags, extra branches/refs, alternates, author & committer timestamps <= cutoff) to auditSandboxRepo.
+  const sandboxAudit = auditSandboxRepo(repoDir, {
+    cutoffIso: Number.isFinite(parsedHeadTs) ? unit.head_timestamp_utc : undefined,
+  });
+  if (!sandboxAudit.ok) {
+    for (const p of sandboxAudit.problems) {
+      errors.push("E_SANDBOX_HYGIENE: " + p);
+    }
   }
 
   const headRes = gitIn(repoDir, ["rev-parse", "HEAD"]);
@@ -973,18 +1043,11 @@ export function auditUnitSnapshot(unit: SealedUnitSpec, repoDir: string): UnitSn
       "E_CONTAINMENT: HEAD (" + headRes.stdout.trim() + ") !== expected head_sha (" + unit.head_sha + ")",
     );
   }
-  const ancRes = gitIn(repoDir, ["merge-base", "--is-ancestor", unit.base_sha, unit.head_sha]);
-  if (!ancRes.ok) {
-    errors.push("E_CONTAINMENT: base_sha " + unit.base_sha + " is not an ancestor of head_sha " + unit.head_sha);
-  }
-
-  const remotes = gitIn(repoDir, ["remote"]);
-  if (!remotes.ok || remotes.stdout.trim().length > 0) {
-    errors.push("E_CONTAINMENT: snapshot retains git remote(s): " + remotes.stdout.trim());
-  }
-
-  if (existsSync(join(repoDir, ".git", "objects", "info", "alternates"))) {
-    errors.push("E_CONTAINMENT: snapshot contains .git/objects/info/alternates");
+  if (GIT_SHA40_RE.test(unit.base_sha) && GIT_SHA40_RE.test(unit.head_sha)) {
+    const ancRes = gitIn(repoDir, ["merge-base", "--is-ancestor", unit.base_sha, unit.head_sha]);
+    if (!ancRes.ok) {
+      errors.push("E_CONTAINMENT: base_sha " + unit.base_sha + " is not an ancestor of head_sha " + unit.head_sha);
+    }
   }
 
   const futureRefs = gitIn(repoDir, ["rev-list", "--all", "--not", "HEAD"]);
@@ -997,25 +1060,27 @@ export function auditUnitSnapshot(unit: SealedUnitSpec, repoDir: string): UnitSn
     errors.push("E_CONTAINMENT: snapshot working tree is dirty");
   }
 
-  const tsRes = gitIn(repoDir, ["log", "--all", "--format=%ct"]);
+  const tsRes = gitIn(repoDir, ["log", "--all", "--format=%at %ct"]);
   let maxCommitEpoch: number | null = null;
   if (!tsRes.ok) {
     errors.push("E_CONTEMPORANEOUS_VIOLATION: could not read commit timestamps");
   } else {
     const epochs = tsRes.stdout
-      .split("\n")
+      .split(/\s+/)
       .map((s) => Number(s.trim()))
       .filter((n) => Number.isFinite(n) && n > 0);
     if (epochs.length > 0) {
       maxCommitEpoch = Math.max(...epochs);
-      const headEpoch = Math.floor(Date.parse(unit.head_timestamp_utc) / 1000);
-      if (Number.isFinite(headEpoch) && maxCommitEpoch > headEpoch) {
-        errors.push(
-          "E_CONTEMPORANEOUS_VIOLATION: max commit epoch " +
-            maxCommitEpoch +
-            " exceeds head_timestamp_utc epoch " +
-            headEpoch,
-        );
+      if (Number.isFinite(parsedHeadTs)) {
+        const headEpoch = Math.floor(parsedHeadTs / 1000);
+        if (maxCommitEpoch > headEpoch) {
+          errors.push(
+            "E_CONTEMPORANEOUS_VIOLATION: max commit epoch " +
+              maxCommitEpoch +
+              " exceeds head_timestamp_utc epoch " +
+              headEpoch,
+          );
+        }
       }
     }
   }
@@ -1028,25 +1093,27 @@ export function auditUnitSnapshot(unit: SealedUnitSpec, repoDir: string): UnitSn
     errors.push("E_CONTAINMENT: nested .git directories present: " + scan.nested_git.join(", "));
   }
 
-  const diffRes = gitIn(repoDir, ["diff", "--no-ext-diff", "--no-textconv", unit.base_sha, unit.head_sha]);
   let diffDigest: string | null = null;
   let diffLines = 0;
-  if (!diffRes.ok) {
-    errors.push("E_CONTAINMENT: git diff base..head failed: " + diffRes.stderr.trim());
-  } else {
-    diffDigest = sha256Hex(diffRes.stdout);
-    diffLines = countDiffChangedLines(diffRes.stdout);
-    if (diffDigest !== unit.diff_digest_sha256) {
-      errors.push(
-        "E_CONTAINMENT: diff_digest_sha256 mismatch (computed=" +
-          diffDigest +
-          ", manifest=" +
-          unit.diff_digest_sha256 +
-          ")",
-      );
-    }
-    if (unit.stratum === "large_diff" && diffLines <= 300) {
-      errors.push("E_COHORT_STRATUM_MISMATCH: large_diff actual diff lines (" + diffLines + ") <= 300");
+  if (GIT_SHA40_RE.test(unit.base_sha) && GIT_SHA40_RE.test(unit.head_sha)) {
+    const diffRes = gitIn(repoDir, ["diff", "--no-ext-diff", "--no-textconv", unit.base_sha, unit.head_sha]);
+    if (!diffRes.ok) {
+      errors.push("E_CONTAINMENT: git diff base..head failed: " + diffRes.stderr.trim());
+    } else {
+      diffDigest = sha256Hex(diffRes.stdout);
+      diffLines = countDiffChangedLines(diffRes.stdout);
+      if (diffDigest !== unit.diff_digest_sha256) {
+        errors.push(
+          "E_CONTAINMENT: diff_digest_sha256 mismatch (computed=" +
+            diffDigest +
+            ", manifest=" +
+            unit.diff_digest_sha256 +
+            ")",
+        );
+      }
+      if (unit.stratum === "large_diff" && diffLines <= 300) {
+        errors.push("E_COHORT_STRATUM_MISMATCH: large_diff actual diff lines (" + diffLines + ") <= 300");
+      }
     }
   }
 
@@ -1065,13 +1132,62 @@ export function verifyCohortSnapshots(
   reposDir: string,
 ): { ok: boolean; manifest_errors: string[]; unit_audits: UnitSnapshotAudit[] } {
   const manifestCheck = validateCohortManifest(spec.manifest);
+  const manifestErrors = [...manifestCheck.errors];
   const audits: UnitSnapshotAudit[] = [];
-  for (const unit of spec.units) {
-    audits.push(auditUnitSnapshot(unit, join(reposDir, unit.repo_subdir)));
+
+  if (!Array.isArray(spec.units) || spec.units.length === 0) {
+    manifestErrors.push("E_COHORT_MISMATCH: spec.units must be a non-empty array matching manifest.units");
+  } else {
+    const manifestById = new Map(spec.manifest.units.map((u) => [u.unit_id, u]));
+    const seenSpecIds = new Set<string>();
+    for (const unit of spec.units) {
+      if (!isSafeSegment(unit.unit_id)) {
+        manifestErrors.push("E_CONTAINMENT: unsafe spec unit_id: " + JSON.stringify(unit.unit_id));
+      }
+      if (seenSpecIds.has(unit.unit_id)) {
+        manifestErrors.push("E_COHORT_MISMATCH: duplicate unit_id in spec.units: " + unit.unit_id);
+        continue;
+      }
+      seenSpecIds.add(unit.unit_id);
+      const mUnit = manifestById.get(unit.unit_id);
+      if (!mUnit) {
+        manifestErrors.push("E_COHORT_MISMATCH: spec.units contains unit absent from manifest.units: " + unit.unit_id);
+      } else {
+        if (unit.diff_digest_sha256 !== mUnit.diff_digest_sha256) {
+          manifestErrors.push("E_COHORT_MISMATCH: diff_digest_sha256 mismatch between spec and manifest for " + unit.unit_id);
+        }
+        if (unit.head_timestamp_utc !== mUnit.head_timestamp_utc) {
+          manifestErrors.push("E_COHORT_MISMATCH: head_timestamp_utc mismatch between spec and manifest for " + unit.unit_id);
+        }
+        if (unit.stratum !== mUnit.stratum || unit.cluster_id !== mUnit.cluster_id) {
+          manifestErrors.push("E_COHORT_MISMATCH: stratum/cluster_id mismatch between spec and manifest for " + unit.unit_id);
+        }
+      }
+
+      const safeDir = resolveSafeChildPath(reposDir, unit.repo_subdir, "repo_subdir");
+      if (!safeDir.ok) {
+        audits.push({
+          unit_id: unit.unit_id,
+          ok: false,
+          errors: [safeDir.error],
+          diff_digest_sha256: null,
+          diff_lines: 0,
+          max_commit_epoch: null,
+        });
+      } else {
+        audits.push(auditUnitSnapshot(unit, safeDir.path));
+      }
+    }
+    for (const mUnit of spec.manifest.units) {
+      if (!seenSpecIds.has(mUnit.unit_id)) {
+        manifestErrors.push("E_COHORT_MISMATCH: manifest unit missing from spec.units: " + mUnit.unit_id);
+      }
+    }
   }
+
   return {
-    ok: manifestCheck.ok && audits.every((a) => a.ok),
-    manifest_errors: manifestCheck.errors,
+    ok: manifestErrors.length === 0 && audits.length > 0 && audits.every((a) => a.ok),
+    manifest_errors: manifestErrors,
     unit_audits: audits,
   };
 }
@@ -1287,23 +1403,17 @@ export function extractLastJsonObject(text: string): Record<string, unknown> | n
   if (end < 0) return null;
   let depth = 0;
   let inString = false;
-  let escaped = false;
   for (let i = end; i >= 0; i--) {
     const ch = text[i]!;
-    if (inString) {
-      if (escaped) {
-        escaped = false;
-      } else if (ch === "\\") {
-        escaped = true;
-      } else if (ch === '"') {
-        inString = false;
+    if (ch === '"') {
+      let backslashes = 0;
+      for (let j = i - 1; j >= 0 && text[j] === "\\"; j--) backslashes++;
+      if (backslashes % 2 === 0) {
+        inString = !inString;
       }
       continue;
     }
-    if (ch === '"') {
-      inString = true;
-      continue;
-    }
+    if (inString) continue;
     if (ch === "}") depth++;
     else if (ch === "{") {
       depth--;
@@ -1370,12 +1480,21 @@ function extractRubricFields(rec: Record<string, unknown>): AdjudicatedFinding["
   };
 }
 
-function parseDisposition(raw: unknown): AdjudicationDisposition {
+function parseDisposition(raw: unknown): AdjudicationDisposition | null {
   const s = asNonEmptyString(raw).toLowerCase();
+  if (!s) return null;
   if (VALID_DISPOSITIONS.has(s as AdjudicationDisposition)) return s as AdjudicationDisposition;
   if (s === "critical" || s === "blocker" || s === "blocking") return "block";
   if (s === "non_blocker" || s === "informational" || s === "info" || s === "non-blocking") return "clear";
-  return "investigate";
+  return null;
+}
+
+function parseRawAbstentionReason(raw: unknown): AbstentionReason | null {
+  if (raw === undefined || raw === null) return null;
+  const s = (typeof raw === "string" ? raw : String(raw)).trim().toLowerCase();
+  if (!s) return null;
+  // Preserve unrecognized non-empty strings verbatim so validateReviewSubmission catches E_ABSTENTION_COLLAPSE.
+  return s as AbstentionReason;
 }
 
 export interface ParsedStage1Output {
@@ -1514,6 +1633,22 @@ export function buildSinglePassSubmission(
     };
   }
 
+  const rawVerdict = asNonEmptyString(json.declared_verdict).toLowerCase();
+  if (!VALID_VERDICTS.has(rawVerdict as DeclaredVerdict)) {
+    return {
+      submission: { ...base, declared_verdict: "abstain", abstention_reason: "malformed" },
+      parse_error: "missing or invalid declared_verdict in single-pass response: " + JSON.stringify(json.declared_verdict),
+    };
+  }
+  const declaredVerdict = rawVerdict as DeclaredVerdict;
+  const hasFindingsArray = Array.isArray(json.findings) || Array.isArray(json.adjudicated_findings);
+  if (declaredVerdict !== "abstain" && !hasFindingsArray) {
+    return {
+      submission: { ...base, declared_verdict: "abstain", abstention_reason: "malformed" },
+      parse_error: "missing or non-array findings in non-abstain single-pass response",
+    };
+  }
+
   const rawFindings = Array.isArray(json.findings)
     ? json.findings
     : Array.isArray(json.adjudicated_findings)
@@ -1525,10 +1660,27 @@ export function buildSinglePassSubmission(
   const seenIds = new Set<string>();
 
   for (const [idx, item] of rawFindings.entries()) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return {
+        submission: { ...base, declared_verdict: "abstain", abstention_reason: "malformed" },
+        parse_error: "malformed non-object finding at index " + idx,
+      };
+    }
     const rec = item as Record<string, unknown>;
     const fileRaw = asNonEmptyString(rec.file ?? rec.path);
-    if (!fileRaw) continue;
+    if (!fileRaw) {
+      return {
+        submission: { ...base, declared_verdict: "abstain", abstention_reason: "malformed" },
+        parse_error: "missing file path on finding at index " + idx,
+      };
+    }
+    const disposition = parseDisposition(rec.disposition ?? rec.severity);
+    if (!disposition) {
+      return {
+        submission: { ...base, declared_verdict: "abstain", abstention_reason: "malformed" },
+        parse_error: "missing or unknown disposition on finding at index " + idx + ": " + JSON.stringify(rec.disposition ?? rec.severity),
+      };
+    }
     const file = normalizeRepoPath(fileRaw);
     const line = asNullableInt(rec.line);
     const endLine = asNullableInt(rec.end_line);
@@ -1542,7 +1694,6 @@ export function buildSinglePassSubmission(
       "Finding reported at " + file;
     const evidenceQuote = asNonEmptyString(rec.evidence_quote ?? rec.quote) || observation;
     const hunkSnippet = asNonEmptyString(rec.hunk_snippet) || null;
-    const disposition = parseDisposition(rec.disposition ?? rec.severity);
     const truncated = rec.truncated_by_cap === true;
 
     discoveryFindings.push({
@@ -1564,21 +1715,7 @@ export function buildSinglePassSubmission(
     });
   }
 
-  const rawVerdict = asNonEmptyString(json.declared_verdict).toLowerCase();
-  const rawReason = asNonEmptyString(json.abstention_reason).toLowerCase();
-  const declaredVerdict: DeclaredVerdict = VALID_VERDICTS.has(rawVerdict as DeclaredVerdict)
-    ? (rawVerdict as DeclaredVerdict)
-    : adjudicatedFindings.some((f) => f.disposition === "block")
-      ? "block"
-      : adjudicatedFindings.some((f) => f.disposition === "investigate")
-        ? "investigate"
-        : "clean";
-  const abstentionReason: AbstentionReason | null =
-    rawReason && VALID_ABSTENTIONS.has(rawReason as AbstentionReason)
-      ? (rawReason as AbstentionReason)
-      : declaredVerdict === "abstain"
-        ? "incomplete"
-        : null;
+  const abstentionReason = parseRawAbstentionReason(json.abstention_reason);
 
   const reportedCap =
     json.reported_cap_applied === null || json.reported_cap_applied === undefined
@@ -1662,46 +1799,76 @@ export function buildTwoStageSubmission(
     };
   }
 
+  const echoedPacketSha = asNonEmptyString(json.discovery_packet_sha256);
+  if (echoedPacketSha && echoedPacketSha !== packet.packet_sha256) {
+    return {
+      submission: { ...base, declared_verdict: "abstain", abstention_reason: "malformed" },
+      parse_error:
+        "Stage 2 echoed discovery_packet_sha256 (" +
+        echoedPacketSha +
+        ") disagrees with sealed packet (" +
+        packet.packet_sha256 +
+        ")",
+    };
+  }
+
+  const rawVerdict = asNonEmptyString(json.declared_verdict).toLowerCase();
+  if (!VALID_VERDICTS.has(rawVerdict as DeclaredVerdict)) {
+    return {
+      submission: { ...base, declared_verdict: "abstain", abstention_reason: "malformed" },
+      parse_error: "missing or invalid declared_verdict in Stage 2 response: " + JSON.stringify(json.declared_verdict),
+    };
+  }
+  const declaredVerdict = rawVerdict as DeclaredVerdict;
+  if (declaredVerdict !== "abstain" && !Array.isArray(json.adjudicated_findings)) {
+    return {
+      submission: { ...base, declared_verdict: "abstain", abstention_reason: "malformed" },
+      parse_error: "missing or non-array adjudicated_findings in non-abstain Stage 2 response",
+    };
+  }
+
   const packetById = new Map(packet.findings.map((f) => [f.item_id, f]));
   const rawAdj = Array.isArray(json.adjudicated_findings) ? json.adjudicated_findings : [];
   const adjudicatedFindings: AdjudicatedFinding[] = [];
-  const seenAdj = new Set<string>();
 
-  for (const item of rawAdj) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+  for (const [idx, item] of rawAdj.entries()) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return {
+        submission: { ...base, declared_verdict: "abstain", abstention_reason: "malformed" },
+        parse_error: "malformed non-object adjudicated_finding at index " + idx,
+      };
+    }
     const rec = item as Record<string, unknown>;
     const itemId = asNonEmptyString(rec.item_id ?? rec.blind_id ?? rec.finding_id);
-    if (!itemId || seenAdj.has(itemId)) continue;
-    seenAdj.add(itemId);
+    if (!itemId) {
+      return {
+        submission: { ...base, declared_verdict: "abstain", abstention_reason: "malformed" },
+        parse_error: "missing item_id on adjudicated_finding at index " + idx,
+      };
+    }
+    const disposition = parseDisposition(rec.disposition);
+    if (!disposition) {
+      return {
+        submission: { ...base, declared_verdict: "abstain", abstention_reason: "malformed" },
+        parse_error: "missing or unknown disposition on Stage 2 item " + itemId + ": " + JSON.stringify(rec.disposition),
+      };
+    }
     const pktItem = packetById.get(itemId);
     const fileRaw = asNonEmptyString(rec.file ?? rec.path) || (pktItem ? pktItem.file : "");
     const file = fileRaw ? normalizeRepoPath(fileRaw) : "unknown";
     const line = rec.line !== undefined ? asNullableInt(rec.line) : (pktItem ? pktItem.line : null);
+    // Preserve duplicate item_ids verbatim so validateReviewSubmission catches E_VERDICT_MISMATCH.
     adjudicatedFindings.push({
       item_id: itemId,
       file,
       line,
-      disposition: parseDisposition(rec.disposition),
+      disposition,
       rubric: extractRubricFields(rec),
       truncated_by_cap: rec.truncated_by_cap === true,
     });
   }
 
-  const rawVerdict = asNonEmptyString(json.declared_verdict).toLowerCase();
-  const rawReason = asNonEmptyString(json.abstention_reason).toLowerCase();
-  const declaredVerdict: DeclaredVerdict = VALID_VERDICTS.has(rawVerdict as DeclaredVerdict)
-    ? (rawVerdict as DeclaredVerdict)
-    : adjudicatedFindings.some((f) => f.disposition === "block")
-      ? "block"
-      : adjudicatedFindings.some((f) => f.disposition === "investigate")
-        ? "investigate"
-        : "clean";
-  const abstentionReason: AbstentionReason | null =
-    rawReason && VALID_ABSTENTIONS.has(rawReason as AbstentionReason)
-      ? (rawReason as AbstentionReason)
-      : declaredVerdict === "abstain"
-        ? "incomplete"
-        : null;
+  const abstentionReason = parseRawAbstentionReason(json.abstention_reason);
   const reportedCap =
     json.reported_cap_applied === null || json.reported_cap_applied === undefined
       ? null
@@ -1746,7 +1913,11 @@ export interface JournalReconciliationSummary {
   total_unknown_calls: number;
   total_spent_usd: number;
   journal_spend_usd: number;
+  ledger_spent_usd: number | null;
   reconciliation_diff_usd: number;
+  unparseable_lines: number;
+  ledger_refused_count: number;
+  ledger_unreadable_count: number;
   model_mismatches: number;
   alias_normalized_calls: number;
   by_meter: Record<string, MeterJournalRow>;
@@ -1763,13 +1934,23 @@ function responseModelMatchesRequested(requestedModel: string, responseModel: st
   return false;
 }
 
-export function reconcileProxyJournalByMeter(journalPath: string): JournalReconciliationSummary {
+export function reconcileProxyJournalByMeter(
+  journalPath: string,
+  opts: {
+    ledger?: Pick<LocalLedger, "meters">;
+    leaseIds?: readonly string[];
+    ledgerRefusedCount?: number;
+    ledgerUnreadableCount?: number;
+  } = {},
+): JournalReconciliationSummary {
   const byMeter = new Map<string, MeterJournalRow>();
   const reqByRid = new Map<
     string,
     { meter_id: string; provider: string; model: string; max_micros: number }
   >();
   const settledRids = new Set<string>();
+  const seenLeaseIds = new Set<string>(opts.leaseIds ?? []);
+  let unparseableLines = 0;
 
   const ensure = (meterId: string): MeterJournalRow => {
     let row = byMeter.get(meterId);
@@ -1802,7 +1983,11 @@ export function reconcileProxyJournalByMeter(journalPath: string): JournalReconc
       try {
         entry = JSON.parse(line) as Record<string, unknown>;
       } catch {
+        unparseableLines++;
         continue;
+      }
+      if (typeof entry.lease_id === "string" && entry.lease_id.trim()) {
+        seenLeaseIds.add(entry.lease_id.trim());
       }
       const cellObj = entry.cell && typeof entry.cell === "object" ? (entry.cell as Record<string, unknown>) : null;
       const reqMeterId =
@@ -1890,7 +2075,19 @@ export function reconcileProxyJournalByMeter(journalPath: string): JournalReconc
 
   const js = journalSpend(journalPath);
   const totalSpentUsd = totalSpentMicros / 1_000_000;
-  const diff = Math.abs(totalSpentUsd - js.measured_usd);
+  let ledgerSpentUsd: number | null = null;
+  let ledgerDiff = 0;
+  if (opts.ledger) {
+    let ledgerSpentMicros = 0;
+    for (const lid of seenLeaseIds) {
+      for (const m of opts.ledger.meters(lid).values()) {
+        ledgerSpentMicros += m.spent_micros;
+      }
+    }
+    ledgerSpentUsd = ledgerSpentMicros / 1_000_000;
+    ledgerDiff = Math.abs(totalSpentUsd - ledgerSpentUsd);
+  }
+  const diff = Math.max(Math.abs(totalSpentUsd - js.measured_usd), ledgerDiff);
 
   return {
     total_spent_micros: totalSpentMicros,
@@ -1898,7 +2095,11 @@ export function reconcileProxyJournalByMeter(journalPath: string): JournalReconc
     total_unknown_calls: totalUnknownCalls,
     total_spent_usd: totalSpentUsd,
     journal_spend_usd: js.measured_usd,
+    ledger_spent_usd: ledgerSpentUsd,
     reconciliation_diff_usd: diff,
+    unparseable_lines: unparseableLines,
+    ledger_refused_count: opts.ledgerRefusedCount ?? 0,
+    ledger_unreadable_count: opts.ledgerUnreadableCount ?? 0,
     model_mismatches: totalModelMismatches,
     alias_normalized_calls: totalAliasNormalized,
     by_meter: record,
@@ -2007,8 +2208,8 @@ export function auditSessionDirectory(opts: {
   const combined = transcriptChunks.join("\n");
   const readMatches = new Set<string>();
   const helperMatches: string[] = [];
-  // When calls.json exists, inspect tool call inputs directly so stdout dumps (e.g. cat SKILL.md) never inflate counts.
-  const scanLines = hasCallsJson && callInputTexts.length > 0 ? callInputTexts : combined.split("\n");
+  // When calls.json exists, inspect ONLY tool call inputs (even when calls is empty) so user prompts or stdout dumps never inflate counts.
+  const scanLines = hasCallsJson ? callInputTexts : combined.split("\n");
   for (const line of scanLines) {
     if (!line.trim()) continue;
     if (!hasCallsJson) {
@@ -2112,6 +2313,9 @@ export function evaluateStage0Gates(input: {
     allInUsd < capUsd &&
     input.journal.reconciliation_diff_usd < 1e-6 &&
     input.journal.total_unknown_calls === 0 &&
+    input.journal.unparseable_lines === 0 &&
+    input.journal.ledger_refused_count === 0 &&
+    input.journal.ledger_unreadable_count === 0 &&
     vmUsd === 0;
 
   const cfSessions = input.telemetry.filter((t) => t.arm_id === "current-full");
@@ -2151,12 +2355,11 @@ export function evaluateStage0Gates(input: {
       ).length,
     0,
   );
-  const neonProbesOk = input.preflight.probes
-    .filter((p) => p.subject === "neon")
-    .every((p) => p.ok && p.zdr_enforced === true);
+  const neonProbes = input.preflight.probes.filter((p) => p.subject === "neon");
+  const neonProbesOk = neonProbes.length > 0 && neonProbes.every((p) => p.ok && p.zdr_enforced === true);
   const neonMetersOk = Object.values(input.journal.by_meter)
     .filter((m) => m.requested_models.some((x) => x.includes("gemini")))
-    .every((m) => m.providers.every((p) => p === "openrouter"));
+    .every((m) => m.providers.length > 0 && m.providers.every((p) => p === "openrouter"));
   const allNeonZdr = neonProbesOk && neonMetersOk;
   const geminiCalls = input.preflight.gemini_api_key_calls + (input.preflight.gemini_api_key_sent ? 1 : 0) + (input.preflight.gemini_api_key_in_sanitized_env ? 1 : 0);
   const modelMismatches = input.journal.model_mismatches;
@@ -2301,8 +2504,14 @@ export function sealCustodyBundle(bundleDir: string): {
       const full = join(dir, name);
       const childRel = rel ? rel + "/" + name : name;
       const st = lstatSync(full);
+      if (st.isSymbolicLink()) {
+        throw new Error("E_CONTAINMENT: custody bundle must not contain symlinks: " + childRel);
+      }
       if (st.isDirectory()) walk(full, childRel);
       else if (st.isFile() && childRel !== "SHA256SUMS") relFiles.push(childRel);
+      else if (childRel !== "SHA256SUMS") {
+        throw new Error("E_CONTAINMENT: custody bundle contains non-regular file: " + childRel);
+      }
     }
   };
   walk(bundleDir, "");
@@ -2326,14 +2535,46 @@ export function verifyCustodyBundle(bundleDir: string): {
   errors: string[];
 } {
   const errors: string[] = [];
+  if (!existsSync(bundleDir)) {
+    return { ok: false, checked_files: 0, errors: ["missing custody bundle directory: " + bundleDir] };
+  }
+  const rootReal = realpathSync(bundleDir);
   const sumsPath = join(bundleDir, "SHA256SUMS");
   if (!existsSync(sumsPath)) {
     return { ok: false, checked_files: 0, errors: ["missing SHA256SUMS in " + bundleDir] };
   }
+  const sumsStat = lstatSync(sumsPath);
+  if (sumsStat.isSymbolicLink() || !sumsStat.isFile()) {
+    return { ok: false, checked_files: 0, errors: ["SHA256SUMS must be a regular file, not a symlink"] };
+  }
+
+  // Walk entire bundleDir with lstatSync so symlinks and unlisted files cannot hide secrets or tampered artifacts.
+  const actualFiles = new Set<string>();
+  const walk = (dir: string, rel: string) => {
+    for (const name of readdirSync(dir).sort()) {
+      const full = join(dir, name);
+      const childRel = rel ? rel + "/" + name : name;
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) {
+        errors.push("symlink forbidden in custody bundle: " + childRel);
+        continue;
+      }
+      if (st.isDirectory()) {
+        walk(full, childRel);
+      } else if (st.isFile()) {
+        if (childRel !== "SHA256SUMS") actualFiles.add(childRel);
+      } else {
+        errors.push("non-regular file forbidden in custody bundle: " + childRel);
+      }
+    }
+  };
+  walk(bundleDir, "");
+
   const lines = readFileSync(sumsPath, "utf8")
     .split("\n")
     .map((l) => l.trim())
     .filter(Boolean);
+  const listedFiles = new Set<string>();
   let checked = 0;
   for (const line of lines) {
     const m = /^([0-9a-f]{64})  (.+)$/.exec(line);
@@ -2342,16 +2583,31 @@ export function verifyCustodyBundle(bundleDir: string): {
       continue;
     }
     const [, expectedSha, relPath] = m as unknown as [string, string, string];
-    if (relPath.includes("..") || relPath.startsWith("/")) {
+    const safe = resolveSafeChildPath(bundleDir, relPath, "SHA256SUMS entry");
+    if (!safe.ok) {
       errors.push("unsafe path in SHA256SUMS: " + relPath);
       continue;
     }
-    const full = join(bundleDir, relPath);
-    if (!existsSync(full)) {
+    if (listedFiles.has(relPath)) {
+      errors.push("duplicate entry in SHA256SUMS: " + relPath);
+      continue;
+    }
+    listedFiles.add(relPath);
+    if (!existsSync(safe.path)) {
       errors.push("missing checksummed file: " + relPath);
       continue;
     }
-    const buf = readFileSync(full);
+    const st = lstatSync(safe.path);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      errors.push("checksummed entry is not a regular file: " + relPath);
+      continue;
+    }
+    const realTarget = realpathSync(safe.path);
+    if (realTarget === rootReal || !realTarget.startsWith(rootReal + sep)) {
+      errors.push("checksummed file escapes bundle directory: " + relPath);
+      continue;
+    }
+    const buf = readFileSync(safe.path);
     const actualSha = createHash("sha256").update(buf).digest("hex");
     if (actualSha !== expectedSha) {
       errors.push("digest mismatch on " + relPath + " (expected=" + expectedSha + ", actual=" + actualSha + ")");
@@ -2361,6 +2617,12 @@ export function verifyCustodyBundle(bundleDir: string): {
       errors.push("secret pattern(s) found in " + relPath + ": " + secrets.join(", "));
     }
     checked++;
+  }
+
+  for (const rel of actualFiles) {
+    if (!listedFiles.has(rel)) {
+      errors.push("unlisted file present in custody bundle: " + rel);
+    }
   }
   return { ok: errors.length === 0 && checked > 0, checked_files: checked, errors };
 }
@@ -2528,6 +2790,7 @@ export interface LiveWaveOptions {
   gstackSource?: string;
   gstackCommit?: string;
   budgetAllowanceUsd?: number;
+  stage0BudgetCapUsd?: number;
   perSessionAllowanceUsd?: number;
   sessionTimeoutMs?: number;
   stage2MaxTurns?: number;
@@ -2581,19 +2844,30 @@ async function runWithConcurrency<T>(
 ): Promise<void> {
   const limit = Math.max(1, Math.min(items.length || 1, Math.floor(concurrency)));
   let nextIdx = 0;
+  let aborted = false;
+  let firstError: unknown = null;
   const runners: Array<Promise<void>> = [];
   for (let w = 0; w < limit; w++) {
     runners.push(
       (async () => {
-        while (true) {
+        while (!aborted) {
           const i = nextIdx++;
           if (i >= items.length) break;
-          await worker(items[i]!);
+          try {
+            await worker(items[i]!);
+          } catch (err) {
+            if (!aborted) {
+              aborted = true;
+              firstError = err;
+            }
+            break;
+          }
         }
       })(),
     );
   }
-  await Promise.all(runners);
+  await Promise.allSettled(runners);
+  if (aborted) throw firstError;
 }
 
 function makeContractTask(unitId: string, prompt: string): ContractTask {
@@ -2693,11 +2967,34 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
 
   const ledgerPath = join(ledgerDir, "local.sqlite");
   const ledger = LocalLedger.open(ledgerPath);
+  let resumeRefusedCount = 0;
+  let resumeUnreadableCount = 0;
   if (opts.resume && existsSync(existingJournalPath)) {
-    await reconcileJournal(existingJournalPath, ledger);
+    const preRecon = await reconcileJournal(existingJournalPath, ledger);
+    resumeRefusedCount = preRecon.refused.length;
+    resumeUnreadableCount = preRecon.unreadable;
+    if (resumeRefusedCount > 0 || resumeUnreadableCount > 0) {
+      ledger.close();
+      throw new Error(
+        "E_LEDGER_RECONCILE: prior journal reconciliation refused=" +
+          resumeRefusedCount +
+          " unreadable=" +
+          resumeUnreadableCount,
+      );
+    }
   }
   const totalBudgetMicros = Math.round((opts.budgetAllowanceUsd ?? 35) * 1_000_000);
-  const remainingBudgetMicros = Math.max(1_000_000, totalBudgetMicros - priorSpentMicros);
+  const remainingBudgetMicros = totalBudgetMicros - priorSpentMicros;
+  if (remainingBudgetMicros <= 0) {
+    ledger.close();
+    throw new Error(
+      "CAP_STOP: budget allowance exhausted before resume (prior_spent_usd=" +
+        (priorSpentMicros / 1_000_000).toFixed(6) +
+        ", budget_usd=" +
+        (totalBudgetMicros / 1_000_000).toFixed(6) +
+        ")",
+    );
+  }
   const perSessionAllowanceMicros = Math.round((opts.perSessionAllowanceUsd ?? 5.0) * 1_000_000);
   const leaseId = "lease-" + runId;
   const leaseSeq = opts.resume ? Math.max(2, Math.floor(Date.now() / 1000) % 1_000_000) : 1;
@@ -2754,6 +3051,8 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
     useGstackImage: boolean;
     maxTurns: number;
     allowanceMicros: number;
+    expectedPacketSha256?: string;
+    persistedPacketPath?: string;
   }): Promise<{
     responseText: string;
     elapsedSeconds: number;
@@ -2761,8 +3060,19 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
     terminationAbstention: AbstentionReason | null;
     sessionDir: string;
     readOnlyClean: boolean;
+    reused: boolean;
   }> => {
-    const sessionDir = join(sessionsRoot, p.sessionId);
+    const safeSessionId = assertSafeSegment(p.sessionId, "sessionId");
+    assertSafeSegment(p.unit.unit_id, "unit_id");
+    const safeRepo = resolveSafeChildPath(opts.reposDir, p.unit.repo_subdir, "repo_subdir");
+    if (!safeRepo.ok) throw new Error(safeRepo.error);
+    const safeSessionDir = resolveSafeChildPath(sessionsRoot, safeSessionId, "sessionDir");
+    if (!safeSessionDir.ok) throw new Error(safeSessionDir.error);
+    const safeWorkCopy = resolveSafeChildPath(workRoot, safeSessionId, "workCopy");
+    if (!safeWorkCopy.ok) throw new Error(safeWorkCopy.error);
+
+    const sessionDir = safeSessionDir.path;
+    const workCopy = safeWorkCopy.path;
     const outcomePath = join(sessionDir, "outcome.json");
     const responsePath = join(sessionDir, "final-response.txt");
     const metaPath = join(sessionDir, "session-meta.json");
@@ -2774,28 +3084,33 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
         const prevResponse = readFileSync(responsePath, "utf8");
         const parsedOk =
           p.stage === "stage1_discovery"
-            ? !parseStage1DiscoveryResponse(prevResponse).abstained
+            ? !parseStage1DiscoveryResponse(prevResponse).abstained &&
+              (!p.persistedPacketPath || existsSync(p.persistedPacketPath))
             : extractLastJsonObject(prevResponse) !== null;
         if (prevOutcome.termination?.kind === "completed" && prevResponse.trim().length > 0 && parsedOk) {
           let prevMeterId = "";
           let prevElapsed = 0;
           let prevReadOnly = true;
+          let prevPacketSha: string | null = null;
           if (existsSync(metaPath)) {
             const pm = JSON.parse(readFileSync(metaPath, "utf8")) as {
               meter_id?: string;
               elapsed_seconds?: number;
               read_only_clean?: boolean;
+              discovery_packet_sha256?: string | null;
             };
             prevMeterId = pm.meter_id ?? "";
             prevElapsed = Number(pm.elapsed_seconds) || 0;
             prevReadOnly = pm.read_only_clean !== false;
+            prevPacketSha = typeof pm.discovery_packet_sha256 === "string" ? pm.discovery_packet_sha256 : null;
           }
           if (!prevMeterId) {
             const cellKey = p.armId + ":" + p.stage + "|" + p.unit.unit_id + "|" + p.subject.api_model;
             prevMeterId = priorMeterByCell.get(cellKey) ?? "";
           }
-          if (prevMeterId) {
-            console.error("[review-cal] reuse " + p.sessionId + " (meter=" + prevMeterId + ")");
+          const packetMatches = !p.expectedPacketSha256 || prevPacketSha === p.expectedPacketSha256;
+          if (prevMeterId && packetMatches) {
+            console.error("[review-cal] reuse " + safeSessionId + " (meter=" + prevMeterId + ")");
             return {
               responseText: prevResponse,
               elapsedSeconds: prevElapsed,
@@ -2803,6 +3118,7 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
               terminationAbstention: null,
               sessionDir,
               readOnlyClean: prevReadOnly,
+              reused: true,
             };
           }
         }
@@ -2811,115 +3127,125 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
       }
     }
 
-    const workCopy = join(workRoot, p.sessionId);
     rmSync(sessionDir, { recursive: true, force: true });
     mkdirSync(sessionDir, { recursive: true });
     rmSync(workCopy, { recursive: true, force: true });
-    cpSync(join(opts.reposDir, p.unit.repo_subdir), workCopy, { recursive: true });
+    cpSync(safeRepo.path, workCopy, { recursive: true });
 
-    const binding = await control.bind({
-      cell: {
-        run_id: runId,
-        arm: p.armId + ":" + p.stage,
-        task: p.unit.unit_id,
-        model: p.subject.api_model,
-        trial: 1,
-        attempt: 1,
-      },
-      models: [p.subject.price_model],
-      allowance_micros: p.allowanceMicros,
-    });
-
-    const sandbox = dockerSandbox({
-      trialImage: images.trial_image,
-      armImage: p.useGstackImage ? images.gstack_image : images.trial_image,
-      docker,
-      resources: { memoryReservationMb: 1024, memoryLimitMb: 3072, cpus: 2 },
-    });
-
-    const reviewSkillRef = p.useGstackImage
-      ? {
-          name: "review",
-          roots: [
-            CONTAINER_AGENT_HOME + "/.claude/skills/gstack/review",
-            CONTAINER_AGENT_HOME + "/.codex/skills/gstack/review",
-            CONTAINER_AGENT_HOME + "/.codex/skills/gstack-review",
-            CONTAINER_AGENT_HOME + "/.local/share/gstack/review",
-          ],
-          home: CONTAINER_AGENT_HOME,
-          namespaces: ["gstack"],
-          dir: null,
-        }
-      : null;
-
-    const driver =
-      p.subject.host === "codex"
-        ? codexDriver({
-            model: p.subject.api_model,
-            provider: "openai",
-            proxy: { baseUrl: proxy.baseUrl, slot: binding.slot, token: binding.token },
-            effort: p.subject.effort,
-            skill: reviewSkillRef,
-            out: sessionDir,
-            sessionKind: "unattended",
-            bin: GPT63_ASTRA_TRIAL_CODEX_BIN,
-            modelCatalogJson: GPT63_ASTRA_TRIAL_CATALOG_PATH,
-            disableProjectDocs: true,
-            hookTrust: p.useGstackImage,
-          })
-        : claudeCodeDriver({
-            model: p.subject.api_model,
-            provider: p.subject.provider === "openrouter" ? "openrouter" : "anthropic",
-            proxy: { baseUrl: proxy.baseUrl, slot: binding.slot, token: binding.token },
-            skill: reviewSkillRef,
-            out: sessionDir,
-            maxTurns: p.maxTurns,
-            systemPrompt: "sdk-default",
-            sessionKind: "unattended",
-            disable1mContext: true,
-            capStops: true,
-            denyAsk: true,
-          } satisfies ClaudeCodeOptions);
-
-    const containerEnv = trialEnv("agent", {
-      PATH: "/usr/local/bin:/usr/bin:/bin",
-      HOME: CONTAINER_AGENT_HOME,
-      LANG: "C.UTF-8",
-      TERM: "dumb",
-      GSTACK_STATE_ROOT: CONTAINER_AGENT_HOME + "/.gstack",
-      GSTACK_HOME: CONTAINER_AGENT_HOME + "/.gstack",
-      ...(driver.env ?? {}),
-    });
-
-    const agentSession = sandbox.agent(p.unit.unit_id, {
-      work: workCopy,
-      env: containerEnv,
-      network: net.name,
-      ram: { size: p.useGstackImage ? "2g" : "512m" },
-    });
-
-    if (p.useGstackImage) {
-      const cfgLines = Object.entries(seedConfig("core"))
-        .map(([k, v]) => k + ": " + v)
-        .join("\n");
-      const markerTouch = ONBOARDING_MARKERS.map((m) => "touch " + JSON.stringify(CONTAINER_AGENT_HOME + "/.gstack/" + m)).join(" && ");
-      agentSession.exec(
-        "mkdir -p " +
-          JSON.stringify(CONTAINER_AGENT_HOME + "/.gstack") +
-          " && " +
-          markerTouch +
-          " && printf %s " +
-          JSON.stringify(cfgLines + "\n") +
-          " > " +
-          JSON.stringify(CONTAINER_AGENT_HOME + "/.gstack/config.yaml"),
-        15_000,
-      );
-    }
-
+    let binding: Awaited<ReturnType<ProxyControl["bind"]>> | null = null;
+    let agentSession: ReturnType<ReturnType<typeof dockerSandbox>["agent"]> | null = null;
     const t0 = Date.now();
     let responseText = "";
     let termAbstention: AbstentionReason | null = null;
+    let readOnlyClean = false;
+
     try {
+      binding = await control.bind({
+        cell: {
+          run_id: runId,
+          arm: p.armId + ":" + p.stage,
+          task: p.unit.unit_id,
+          model: p.subject.api_model,
+          trial: 1,
+          attempt: 1,
+        },
+        models: [p.subject.price_model],
+        allowance_micros: p.allowanceMicros,
+      });
+
+      const sandbox = dockerSandbox({
+        trialImage: images.trial_image,
+        armImage: p.useGstackImage ? images.gstack_image : images.trial_image,
+        docker,
+        resources: { memoryReservationMb: 1024, memoryLimitMb: 3072, cpus: 2 },
+      });
+
+      const reviewSkillRef = p.useGstackImage
+        ? {
+            name: "review",
+            roots: [
+              CONTAINER_AGENT_HOME + "/.claude/skills/gstack/review",
+              CONTAINER_AGENT_HOME + "/.codex/skills/gstack/review",
+              CONTAINER_AGENT_HOME + "/.codex/skills/gstack-review",
+              CONTAINER_AGENT_HOME + "/.local/share/gstack/review",
+            ],
+            home: CONTAINER_AGENT_HOME,
+            namespaces: ["gstack"],
+            dir: null,
+          }
+        : null;
+
+      const driver =
+        p.subject.host === "codex"
+          ? codexDriver({
+              model: p.subject.api_model,
+              provider: "openai",
+              proxy: { baseUrl: proxy.baseUrl, slot: binding.slot, token: binding.token },
+              effort: p.subject.effort,
+              skill: reviewSkillRef,
+              out: sessionDir,
+              sessionKind: "unattended",
+              bin: GPT63_ASTRA_TRIAL_CODEX_BIN,
+              modelCatalogJson: GPT63_ASTRA_TRIAL_CATALOG_PATH,
+              disableProjectDocs: true,
+              hookTrust: p.useGstackImage,
+            })
+          : claudeCodeDriver({
+              model: p.subject.api_model,
+              provider: p.subject.provider === "openrouter" ? "openrouter" : "anthropic",
+              proxy: { baseUrl: proxy.baseUrl, slot: binding.slot, token: binding.token },
+              skill: reviewSkillRef,
+              out: sessionDir,
+              maxTurns: p.maxTurns,
+              systemPrompt: "sdk-default",
+              sessionKind: "unattended",
+              disable1mContext: true,
+              capStops: true,
+              denyAsk: true,
+            } satisfies ClaudeCodeOptions);
+
+      const containerEnv = trialEnv("agent", {
+        PATH: "/usr/local/bin:/usr/bin:/bin",
+        HOME: CONTAINER_AGENT_HOME,
+        LANG: "C.UTF-8",
+        TERM: "dumb",
+        GSTACK_STATE_ROOT: CONTAINER_AGENT_HOME + "/.gstack",
+        GSTACK_HOME: CONTAINER_AGENT_HOME + "/.gstack",
+        ...(driver.env ?? {}),
+      });
+
+      agentSession = sandbox.agent(p.unit.unit_id, {
+        work: workCopy,
+        env: containerEnv,
+        network: net.name,
+        ram: { size: p.useGstackImage ? "2g" : "512m" },
+      });
+
+      if (p.useGstackImage) {
+        const cfgLines = Object.entries(seedConfig("core"))
+          .map(([k, v]) => k + ": " + v)
+          .join("\n");
+        const markerTouch = ONBOARDING_MARKERS.map((m) => "touch " + JSON.stringify(CONTAINER_AGENT_HOME + "/.gstack/" + m)).join(" && ");
+        const seedRes = agentSession.exec(
+          "mkdir -p " +
+            JSON.stringify(CONTAINER_AGENT_HOME + "/.gstack") +
+            " && " +
+            markerTouch +
+            " && cat > " +
+            JSON.stringify(CONTAINER_AGENT_HOME + "/.gstack/config.yaml"),
+          15_000,
+          cfgLines + "\n",
+        );
+        if (seedRes.exitCode !== 0) {
+          throw new Error(
+            "E_SANDBOX_SEED: failed to write gstack config.yaml (exit=" +
+              seedRes.exitCode +
+              "): " +
+              seedRes.stderr.trim(),
+          );
+        }
+      }
+
       const outcome = await driver.run(
         agentSession,
         makeContractTask(p.unit.unit_id, p.promptText),
@@ -2931,7 +3257,7 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
         join(sessionDir, "outcome.json"),
         JSON.stringify(
           {
-            session_id: p.sessionId,
+            session_id: safeSessionId,
             termination: outcome.termination,
             turns_count: outcome.turns.length,
             agent_turns: outcome.agent_turns,
@@ -2942,32 +3268,41 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
         ) + "\n",
       );
       writeFileSync(join(sessionDir, "final-response.txt"), responseText);
+
+      const statusAfter = gitIn(workCopy, ["status", "--porcelain"]);
+      const headAfter = gitIn(workCopy, ["rev-parse", "HEAD"]);
+      readOnlyClean =
+        statusAfter.ok &&
+        statusAfter.stdout.trim().length === 0 &&
+        headAfter.ok &&
+        headAfter.stdout.trim() === p.unit.head_sha;
     } finally {
-      agentSession.stop();
-      await control.unbind(binding.slot).catch(() => {});
-      await control.finalize(binding.meter_id).catch(() => {});
+      if (agentSession) agentSession.stop();
+      if (binding) {
+        await control.unbind(binding.slot).catch(() => {});
+        await control.finalize(binding.meter_id).catch(() => {});
+      }
+      rmSync(workCopy, { recursive: true, force: true });
     }
 
     const elapsedSeconds = (Date.now() - t0) / 1000;
-    const statusAfter = gitIn(workCopy, ["status", "--porcelain"]);
-    const readOnlyClean = statusAfter.ok && statusAfter.stdout.trim().length === 0;
     writeFileSync(
       metaPath,
       JSON.stringify(
         {
-          session_id: p.sessionId,
+          session_id: safeSessionId,
           arm_id: p.armId,
           stage: p.stage,
           unit_id: p.unit.unit_id,
           meter_id: binding.meter_id,
           elapsed_seconds: elapsedSeconds,
           read_only_clean: readOnlyClean,
+          discovery_packet_sha256: p.expectedPacketSha256 ?? null,
         },
         null,
         2,
       ) + "\n",
     );
-    rmSync(workCopy, { recursive: true, force: true });
 
     return {
       responseText,
@@ -2976,6 +3311,7 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
       terminationAbstention: termAbstention,
       sessionDir,
       readOnlyClean,
+      reused: false,
     };
   };
 
@@ -3006,8 +3342,13 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
 
     await runWithConcurrency(stage1Jobs, concurrency, async ({ discKey, unit }) => {
       const subject = SUBJECT_MODELS[discKey];
+      assertSafeSegment(unit.unit_id, "unit_id");
       const cacheKey = discKey + "::" + unit.unit_id;
       const sessionId = "stage1-" + discKey + "-" + unit.unit_id;
+      const packetPathRes = resolveSafeChildPath(packetsDir, discKey + "-" + unit.unit_id + ".json", "blinded packet");
+      if (!packetPathRes.ok) throw new Error(packetPathRes.error);
+      const packetPath = packetPathRes.path;
+
       console.error("[review-cal] start " + sessionId + " (" + subject.api_model + ")");
       const promptText = buildStage1DiscoveryPrompt({
         stage1_prompt: prompts.prompts["v5-two-stage.stage1-discovery.md"].content,
@@ -3024,41 +3365,76 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
         useGstackImage: false,
         maxTurns: opts.stage1MaxTurns ?? 40,
         allowanceMicros: perSessionAllowanceMicros,
+        persistedPacketPath: packetPath,
       });
 
       let abstained: AbstentionReason | null = run.terminationAbstention;
-      let rawFindings: RawDiscoveryFinding[] = [];
-      if (!abstained) {
-        const parsed = parseStage1DiscoveryResponse(run.responseText);
-        if (parsed.abstained) abstained = parsed.abstention_reason;
-        else rawFindings = parsed.raw_findings;
-      }
-
-      const audit = stripDiscoveryProvenance({
-        unit_id: unit.unit_id,
-        diff_digest_sha256: unit.diff_digest_sha256,
-        findings: rawFindings,
-      });
-      const leaks = detectPacketLeaks(audit.packet);
-      const shape = validatePacketShape(audit.packet);
-      if (!audit.ok || leaks.length > 0 || !shape.ok) {
-        totalBlindingLeaks += leaks.length + shape.errors.length;
-        throw new Error(
-          "E_PACKET_BLINDING_LEAK: blinded packet failed outbound check on " +
-            cacheKey +
-            ": " +
-            [...leaks, ...shape.errors].join(", "),
+      let packet: BlindedDiscoveryPacket;
+      if (run.reused && existsSync(packetPath)) {
+        const persisted = JSON.parse(readFileSync(packetPath, "utf8")) as BlindedDiscoveryPacket;
+        const leaks = detectPacketLeaks(persisted);
+        const shape = validatePacketShape(persisted);
+        const expectedContent = hashBlindedDiscoveryContent(
+          persisted.unit_id,
+          persisted.diff_digest_sha256,
+          persisted.findings,
         );
+        const expectedPacketSha = hashBlindedDiscoveryPacket({
+          schema_version: persisted.schema_version,
+          unit_id: persisted.unit_id,
+          diff_digest_sha256: persisted.diff_digest_sha256,
+          packet_label: persisted.packet_label,
+          content_sha256: expectedContent,
+          findings: persisted.findings,
+        });
+        if (
+          leaks.length > 0 ||
+          !shape.ok ||
+          persisted.unit_id !== unit.unit_id ||
+          persisted.diff_digest_sha256 !== unit.diff_digest_sha256 ||
+          persisted.content_sha256 !== expectedContent ||
+          persisted.packet_sha256 !== expectedPacketSha
+        ) {
+          totalBlindingLeaks += leaks.length + shape.errors.length;
+          throw new Error(
+            "E_PACKET_BLINDING_LEAK: persisted blinded packet failed validation on resume for " +
+              cacheKey +
+              ": " +
+              [...leaks, ...shape.errors].join(", "),
+          );
+        }
+        packet = persisted;
+      } else {
+        let rawFindings: RawDiscoveryFinding[] = [];
+        if (!abstained) {
+          const parsed = parseStage1DiscoveryResponse(run.responseText);
+          if (parsed.abstained) abstained = parsed.abstention_reason;
+          else rawFindings = parsed.raw_findings;
+        }
+        const audit = stripDiscoveryProvenance({
+          unit_id: unit.unit_id,
+          diff_digest_sha256: unit.diff_digest_sha256,
+          findings: rawFindings,
+        });
+        const leaks = detectPacketLeaks(audit.packet);
+        const shape = validatePacketShape(audit.packet);
+        if (!audit.ok || leaks.length > 0 || !shape.ok) {
+          totalBlindingLeaks += leaks.length + shape.errors.length;
+          throw new Error(
+            "E_PACKET_BLINDING_LEAK: blinded packet failed outbound check on " +
+              cacheKey +
+              ": " +
+              [...leaks, ...shape.errors].join(", "),
+          );
+        }
+        packet = audit.packet;
+        writeFileSync(packetPath, JSON.stringify(packet, null, 2) + "\n");
       }
 
-      blindedPackets[cacheKey] = audit.packet;
-      writeFileSync(
-        join(packetsDir, discKey + "-" + unit.unit_id + ".json"),
-        JSON.stringify(audit.packet, null, 2) + "\n",
-      );
+      blindedPackets[cacheKey] = packet;
 
       stage1Cache.set(cacheKey, {
-        packet: audit.packet,
+        packet,
         abstained,
         elapsedSeconds: run.elapsedSeconds,
         meterId: run.meterId,
@@ -3069,13 +3445,13 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
         "[review-cal] done  " +
           sessionId +
           " findings=" +
-          audit.packet.findings.length +
+          packet.findings.length +
           " abstained=" +
           String(abstained) +
           " elapsed=" +
           run.elapsedSeconds.toFixed(1) +
           "s sha=" +
-          audit.packet.packet_sha256.slice(0, 12),
+          packet.packet_sha256.slice(0, 12),
       );
     });
 
@@ -3183,6 +3559,7 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
               useGstackImage: false,
               maxTurns: opts.stage2MaxTurns ?? 25,
               allowanceMicros: perSessionAllowanceMicros,
+              expectedPacketSha256: s1.packet.packet_sha256,
             });
         pendingRuns[idx] = {
           arm,
@@ -3213,8 +3590,13 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
     });
 
     proxy.stop();
-    await reconcileJournal(proxy.journal, ledger);
-    const journal = reconcileProxyJournalByMeter(proxy.journal);
+    const postRecon = await reconcileJournal(proxy.journal, ledger);
+    const journal = reconcileProxyJournalByMeter(proxy.journal, {
+      ledger,
+      leaseIds: [leaseId],
+      ledgerRefusedCount: resumeRefusedCount + postRecon.refused.length,
+      ledgerUnreadableCount: resumeUnreadableCount + postRecon.unreadable,
+    });
 
     for (const [cacheKey, s1] of stage1Cache) {
       const [discKey, unitId] = cacheKey.split("::") as ["astra" | "opus" | "neon", string];
@@ -3332,7 +3714,7 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
       telemetry,
       blinding_leaks: totalBlindingLeaks,
       ubicloud_vm_usd: 0,
-      budget_cap_usd: 25,
+      budget_cap_usd: opts.stage0BudgetCapUsd ?? opts.budgetAllowanceUsd ?? 25,
     });
 
     const finishedAt = new Date().toISOString();
@@ -3366,6 +3748,9 @@ export async function runCalibrationWave(opts: LiveWaveOptions): Promise<LiveWav
     return result;
   } finally {
     proxy.stop();
+    if (existsSync(proxy.journal)) {
+      await reconcileJournal(proxy.journal, ledger).catch(() => {});
+    }
     removeTrialNetwork(net, docker);
     ledger.close();
   }

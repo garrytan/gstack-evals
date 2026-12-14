@@ -1,13 +1,15 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { run as runCli } from "../../../src/cli.ts";
-import { sha256Hex } from "../../../src/scoring/review-calibration/contract.ts";
+import { sanitizeSandboxRepo } from "../../../src/rig/sandbox-hygiene.ts";
+import { hashCohortUnits, sha256Hex } from "../../../src/scoring/review-calibration/contract.ts";
 import { stripDiscoveryProvenance } from "../../../src/scoring/review-calibration/blinding.ts";
 import {
   ARM_EXECUTION_SPECS,
+  PROMPT_BUNDLE_PIN,
   WAVE0_STAGE0_ARMS,
   auditSessionDirectory,
   auditUnitSnapshot,
@@ -24,8 +26,10 @@ import {
   sealCustodyBundle,
   stripRepoInstructionFiles,
   verifyAndLoadPromptBundle,
+  verifyCohortSnapshots,
   verifyCustodyBundle,
   type JournalReconciliationSummary,
+  type SealedCohortSpec,
   type SealedUnitSpec,
   type SessionTelemetryAudit,
   type ThreeProviderPreflightReport,
@@ -288,6 +292,12 @@ describe("review-calibration live-runner keyless checks", () => {
       head_timestamp_utc: "2026-09-10T00:00:00Z",
     };
 
+    // Unsanitized git init/commit leaves reflogs (.git/logs) -> auditUnitSnapshot delegates to auditSandboxRepo and catches it
+    const unsanitized = auditUnitSnapshot(spec, repo);
+    expect(unsanitized.ok).toBe(false);
+    expect(unsanitized.errors.some((e) => e.includes("E_SANDBOX_HYGIENE"))).toBe(true);
+
+    sanitizeSandboxRepo(repo, { cutoffIso: "2026-09-10T00:00:00Z" });
     const cleanAudit = auditUnitSnapshot(spec, repo);
     expect(cleanAudit.ok).toBe(true);
     expect(cleanAudit.errors).toEqual([]);
@@ -654,7 +664,11 @@ describe("review-calibration live-runner keyless checks", () => {
       total_unknown_calls: 0,
       total_spent_usd: 12,
       journal_spend_usd: 12,
+      ledger_spent_usd: 12,
       reconciliation_diff_usd: 0,
+      unparseable_lines: 0,
+      ledger_refused_count: 0,
+      ledger_unreadable_count: 0,
       model_mismatches: 0,
       alias_normalized_calls: 0,
       by_meter: {},
@@ -774,15 +788,329 @@ describe("review-calibration live-runner keyless checks", () => {
     expect(verifyCustodyBundle(dir).ok).toBe(false);
   });
 
-  test("CLI review-cal dispatches selftest, quote, and covers all 10 Wave-0 arms", async () => {
-    expect(WAVE0_STAGE0_ARMS).toHaveLength(10);
-    const out: string[] = [];
-    const err: string[] = [];
-    const code = await runCli(["review-cal", "selftest"], {
-      out: (s) => out.push(s),
-      err: (s) => err.push(s),
+  test("review-calibration hardening: traversal, parity, escaped JSON, fail-closed parsers, empty calls.json, non-vacuous gates, bundle symlinks/unlisted, ledger diff, preflight ZDR/Gemini leak, prompt tarball", async () => {
+    // 1. extractLastJsonObject handles escaped quotes and braces inside unfenced JSON strings
+    expect(
+      extractLastJsonObject('Analysis:\n{"observation":"missing \\" quote in {block}","ok":true}'),
+    ).toEqual({ observation: 'missing " quote in {block}', ok: true });
+
+    // 2. buildSinglePassSubmission & buildTwoStageSubmission fail closed on missing verdict / missing findings / invalid disposition / non-null abstention_reason / duplicate item_id / echoed packet sha mismatch
+    const missingVerdict = buildSinglePassSubmission(
+      JSON.stringify({ counterevidence_summary: "Checked diff briefly.", findings: [] }),
+      { arm: ARM_EXECUTION_SPECS.bare, unit: CLEAN_UNIT, elapsed_seconds: 1, api_cost_usd: 0 },
+    );
+    expect(missingVerdict.submission.declared_verdict).toBe("abstain");
+    expect(missingVerdict.submission.abstention_reason).toBe("malformed");
+
+    const missingFindings = buildSinglePassSubmission(
+      JSON.stringify({ declared_verdict: "clean", counterevidence_summary: "Checked diff briefly." }),
+      { arm: ARM_EXECUTION_SPECS.bare, unit: CLEAN_UNIT, elapsed_seconds: 1, api_cost_usd: 0 },
+    );
+    expect(missingFindings.submission.declared_verdict).toBe("abstain");
+    expect(missingFindings.submission.abstention_reason).toBe("malformed");
+
+    const unknownDisp = buildSinglePassSubmission(
+      JSON.stringify({
+        declared_verdict: "block",
+        findings: [{ file: "src/a.ts", line: 1, disposition: "maybe_bad", observation: "x", evidence_quote: "y" }],
+      }),
+      { arm: ARM_EXECUTION_SPECS.bare, unit: SAMPLE_UNIT, elapsed_seconds: 1, api_cost_usd: 0 },
+    );
+    expect(unknownDisp.submission.declared_verdict).toBe("abstain");
+    expect(unknownDisp.submission.abstention_reason).toBe("malformed");
+
+    const collapsedReason = buildSinglePassSubmission(
+      JSON.stringify({
+        declared_verdict: "clean",
+        abstention_reason: "rate_limit_exceeded",
+        findings: [],
+        counterevidence_summary: "Checked diff carefully with no blockers found.",
+      }),
+      { arm: ARM_EXECUTION_SPECS.bare, unit: CLEAN_UNIT, elapsed_seconds: 1, api_cost_usd: 0 },
+    );
+    expect(collapsedReason.submission.abstention_reason).toBe("rate_limit_exceeded" as unknown as null);
+    const valCollapsed = validateReviewSubmission(collapsedReason.submission);
+    expect(valCollapsed.effective_verdict).toBe("abstain");
+    expect(valCollapsed.issues.some((i) => i.code === "E_ABSTENTION_COLLAPSE")).toBe(true);
+
+    const pkt = stripDiscoveryProvenance({
+      unit_id: SAMPLE_UNIT.unit_id,
+      diff_digest_sha256: SAMPLE_UNIT.diff_digest_sha256,
+      findings: [{ finding_id: "f1", file: "src/auth.ts", line: 20, end_line: 20, observation: "Missing sig", evidence_quote: "return true;" }],
+    }).packet;
+    const dupS2 = buildTwoStageSubmission(
+      JSON.stringify({
+        declared_verdict: "block",
+        adjudicated_findings: [
+          { item_id: pkt.findings[0]!.item_id, disposition: "block", rubric: { triggering_condition: "a", expected_vs_actual: "b", attributable_regression: "c", material_consequence: "d", counterevidence_checked: "e" } },
+          { item_id: pkt.findings[0]!.item_id, disposition: "block", rubric: { triggering_condition: "a", expected_vs_actual: "b", attributable_regression: "c", material_consequence: "d", counterevidence_checked: "e" } },
+        ],
+      }),
+      pkt,
+      { arm: ARM_EXECUTION_SPECS["astra-to-opus"], unit: SAMPLE_UNIT, elapsed_seconds: 1, api_cost_usd: 0 },
+    );
+    expect(dupS2.submission.adjudicated_findings).toHaveLength(2);
+    expect(validateReviewSubmission(dupS2.submission).ok).toBe(false);
+
+    const badEchoS2 = buildTwoStageSubmission(
+      JSON.stringify({
+        discovery_packet_sha256: "f".repeat(64),
+        declared_verdict: "clean",
+        adjudicated_findings: [],
+      }),
+      pkt,
+      { arm: ARM_EXECUTION_SPECS["astra-to-opus"], unit: SAMPLE_UNIT, elapsed_seconds: 1, api_cost_usd: 0 },
+    );
+    expect(badEchoS2.submission.declared_verdict).toBe("abstain");
+    expect(badEchoS2.submission.abstention_reason).toBe("malformed");
+
+    // 3. verifyCustodyBundle rejects unlisted files and symlinks
+    const bundleDir = makeTempDir("custody-hard-");
+    writeFileSync(join(bundleDir, "a.json"), '{"ok":true}\n');
+    expect(sealCustodyBundle(bundleDir).ok).toBe(true);
+    writeFileSync(join(bundleDir, "unlisted.log"), "hidden artifact\n");
+    const unlistedRes = verifyCustodyBundle(bundleDir);
+    expect(unlistedRes.ok).toBe(false);
+    expect(unlistedRes.errors.some((e) => e.includes("unlisted file"))).toBe(true);
+    rmSync(join(bundleDir, "unlisted.log"));
+
+    const outside = makeTempDir("outside-");
+    writeFileSync(join(outside, "secret.txt"), "external\n");
+    symlinkSync(join(outside, "secret.txt"), join(bundleDir, "link.txt"));
+    expect(() => sealCustodyBundle(bundleDir)).toThrow("E_CONTAINMENT");
+    const symRes = verifyCustodyBundle(bundleDir);
+    expect(symRes.ok).toBe(false);
+    expect(symRes.errors.some((e) => e.includes("symlink forbidden"))).toBe(true);
+
+    // 4. verifyCohortSnapshots rejects empty units, manifest divergence, and traversal in unit_id / repo_subdir
+    const largeUnit: CohortUnit = {
+      ...SAMPLE_UNIT,
+      unit_id: "u-large-1",
+      cluster_id: "repo/large",
+      stratum: "large_diff",
+      diff_lines: 420,
+      diff_digest_sha256: "c".repeat(64),
+    };
+    const units = [CLEAN_UNIT, SAMPLE_UNIT, largeUnit];
+    const manifest: CohortManifest = {
+      schema_version: CONTRACT_SCHEMA_VERSION,
+      cohort_id: "hard-suite",
+      split: "stage0",
+      suite_sha256: hashCohortUnits(units),
+      excluded_suite_sha256s: [PRIOR_OPENED_HELDOUT_SHA256],
+      excluded_unit_ids: [],
+      units,
+    };
+    const reposRoot = makeTempDir("repos-root-");
+    expect(verifyCohortSnapshots({ manifest, units: [] }, reposRoot).ok).toBe(false);
+    const travSpec: SealedCohortSpec = {
+      manifest,
+      units: [
+        {
+          ...SAMPLE_UNIT,
+          unit_id: "../../escape",
+          repo_subdir: "../../etc",
+          base_sha: "a".repeat(40),
+          head_sha: "b".repeat(40),
+        },
+      ],
+    };
+    const travRes = verifyCohortSnapshots(travSpec, reposRoot);
+    expect(travRes.ok).toBe(false);
+    expect(travRes.manifest_errors.some((e) => e.includes("unsafe"))).toBe(true);
+    expect(travRes.unit_audits[0]!.errors.some((e) => e.includes("traversal"))).toBe(true);
+
+    // 5. auditSessionDirectory with calls.json { calls: [] } does not fall back to raw user prompt lines
+    const emptyCallsDir = makeTempDir("empty-calls-");
+    writeFileSync(join(emptyCallsDir, "init.json"), JSON.stringify({ codex_version: "0.170.0", hooks_json_sha256: null }));
+    writeFileSync(join(emptyCallsDir, "calls.json"), JSON.stringify({ opened: false, files_read: [], calls: [] }));
+    writeFileSync(
+      join(emptyCallsDir, "transcript.ndjson"),
+      JSON.stringify({ role: "user", content: "gstack-review-precision gstack-review-log review/checklist.md" }) + "\n",
+    );
+    const emptyCallsAudit = auditSessionDirectory({
+      sessionDir: emptyCallsDir,
+      sessionId: "sp-current-full-empty",
+      armId: "current-full",
+      stage: "single_pass",
+      unitId: "u1",
+      host: "codex",
+      readOnlyClean: true,
+      meterId: "m-empty",
+      meterRow: null,
     });
-    expect(code).toBe(0);
-    expect(err).toEqual([]);
+    expect(emptyCallsAudit.skill_activated).toBe(false);
+    expect(emptyCallsAudit.gstack_file_reads).toBe(0);
+    expect(emptyCallsAudit.gstack_helper_invocations).toBe(0);
+
+    // 6. reconcileProxyJournalByMeter catches unsettled requests, non-spent outcomes, model substitution, torn lines, and LocalLedger mismatch
+    const jDir = makeTempDir("journal-neg-");
+    const jPath = join(jDir, "journal.ndjson");
+    writeFileSync(
+      jPath,
+      [
+        JSON.stringify({ kind: "request", lease_id: "l1", reservation_id: "r1", meter_id: "m1", provider: "openai", model: "gpt-6.3-astra", max_micros: 200_000 }),
+        JSON.stringify({ kind: "outcome", lease_id: "l1", reservation_id: "r1", meter_id: "m1", model_mismatch: true, response_model: "gpt-4o-mini", outcome: { kind: "spent", spent_micros: 100_000, usage: { input: 10, output: 5 } } }),
+        JSON.stringify({ kind: "request", lease_id: "l1", reservation_id: "r2", meter_id: "m1", provider: "openai", model: "gpt-6.3-astra", max_micros: 300_000 }),
+        JSON.stringify({ kind: "outcome", lease_id: "l1", reservation_id: "r2", meter_id: "m1", outcome: { kind: "unknown" } }),
+        JSON.stringify({ kind: "request", lease_id: "l1", reservation_id: "r3", meter_id: "m1", provider: "openai", model: "gpt-6.3-astra", max_micros: 400_000 }),
+        "{torn-json-line",
+      ].join("\n") + "\n",
+    );
+    const fakeLedger = {
+      meters: () =>
+        new Map([
+          ["m1", { held_micros: 50_000, spent_micros: 50_000, unknown_micros: 0, unknown_calls: 0, usage: { input: 0, output: 0, reasoning: 0, cache_read: 0, cache_write: 0 } }],
+        ]),
+    };
+    const negRec = reconcileProxyJournalByMeter(jPath, { ledger: fakeLedger, leaseIds: ["l1"], ledgerRefusedCount: 1, ledgerUnreadableCount: 1 });
+    expect(negRec.total_unknown_calls).toBe(2);
+    expect(negRec.model_mismatches).toBe(1);
+    expect(negRec.unparseable_lines).toBe(1);
+    expect(negRec.ledger_spent_usd).toBeCloseTo(0.05, 8);
+    expect(negRec.reconciliation_diff_usd).toBeCloseTo(0.05, 8);
+    expect(negRec.ledger_refused_count).toBe(1);
+    expect(negRec.ledger_unreadable_count).toBe(1);
+
+    // 7. evaluateStage0Gates non-vacuous checks: empty preflight probes or empty Gemini meter providers fail G4; unparseable/refused journal fails G1
+    const basePreflight: ThreeProviderPreflightReport = {
+      ok: true,
+      verdict: "READY",
+      checked_at_utc: "2026-12-14T00:00:00Z",
+      gemini_api_key_in_sanitized_env: false,
+      gemini_api_key_calls: 0,
+      gemini_api_key_sent: false,
+      total_estimated_usd: 0.001,
+      probes: [],
+    };
+    const dummyScore = scoreArm(
+      manifest,
+      units.map(
+        (u) =>
+          buildSinglePassSubmission(
+            JSON.stringify({ declared_verdict: "clean", findings: [], counterevidence_summary: "No blockers found after checking." }),
+            {
+              arm: ARM_EXECUTION_SPECS.bare,
+              unit: u,
+              elapsed_seconds: 1,
+              api_cost_usd: 0.1,
+            },
+          ).submission,
+      ),
+    ).scorecard;
+    const vacuousEval = evaluateStage0Gates({
+      preflight: basePreflight,
+      journal: negRec,
+      scorecards: { bare: dummyScore },
+      cross_judge: {
+        discoverer_model: "openai/gpt-6.3-astra",
+        units_compared: 1,
+        packet_identity_verified: true,
+        mismatched_units: [],
+        judges: [],
+        pairwise_blocker_kappa: [],
+      },
+      telemetry: [],
+      blinding_leaks: 0,
+    });
+    expect(vacuousEval.gates.find((g) => g.gate_id === "G4_BLINDING_ZDR_AND_INVARIANTS")!.passed).toBe(false);
+    expect(vacuousEval.gates.find((g) => g.gate_id === "G1_BUDGET_AND_LEDGER")!.passed).toBe(false);
+
+    // 8. runThreeProviderPreflight strips GEMINI_API_KEY from env, pins OpenRouter ZDR, and catches Neon substitution
+    const seenAuthHeaders: string[] = [];
+    const syntheticEnv: Record<string, string> = {
+      OPENAI_API_KEY: "k1",
+      ANTHROPIC_API_KEY: "k2",
+      OPENROUTER_API_KEY: "k3",
+      [["GEMINI", "API", "KEY"].join("_")]: ["do", "not", "send"].join("-"),
+    };
+    const neonSubFail = await runThreeProviderPreflight({
+      env: syntheticEnv,
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        const hdrs = new Headers(init?.headers);
+        seenAuthHeaders.push(hdrs.get("authorization") ?? hdrs.get("x-api-key") ?? "");
+        if (u.includes("openrouter")) {
+          const reqBody = JSON.parse(String(init?.body ?? "{}")) as { provider?: Record<string, unknown> };
+          expect(reqBody.provider?.zdr).toBe(true);
+          expect(reqBody.provider?.data_collection).toBe("deny");
+          expect(reqBody.provider?.allow_fallbacks).toBe(false);
+          return new Response(
+            JSON.stringify({
+              model: "google/gemini-2.5-pro",
+              content: [{ type: "text", text: "ok" }],
+              usage: { input_tokens: 5, output_tokens: 2 },
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (u.includes("anthropic")) {
+          return new Response(
+            JSON.stringify({ model: "claude-opus-5-5", content: [{ type: "text", text: "ok" }], usage: { input_tokens: 5, output_tokens: 2 } }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ model: "gpt-6.3-astra", output_text: "ok", usage: { input_tokens: 5, output_tokens: 2, total_tokens: 7 } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    expect(neonSubFail.ok).toBe(false);
+    expect(neonSubFail.gemini_api_key_in_sanitized_env).toBe(false);
+    expect(neonSubFail.gemini_api_key_calls).toBe(0);
+    expect(neonSubFail.gemini_api_key_sent).toBe(false);
+    expect(seenAuthHeaders.some((h) => h.includes(["do", "not", "send"].join("-")))).toBe(false);
+    expect(neonSubFail.probes.find((p) => p.subject === "neon")!.failure_kind).toBe("model_substitution");
+
+    // 9. verifyAndLoadPromptBundle rejects tampered tarball cleanly
+    const tarDir = makeTempDir("tar-bad-");
+    const badTar = join(tarDir, "bad.tar.gz");
+    writeFileSync(join(tarDir, "dummy.txt"), "not valid\n");
+    spawnSync("tar", ["-C", tarDir, "-czf", badTar, "dummy.txt"]);
+    expect(() => verifyAndLoadPromptBundle(badTar)).toThrow("E_PROMPT_PIN_MISMATCH");
+    expect(Object.keys(PROMPT_BUNDLE_PIN.variant_sha256)).toHaveLength(12);
+  });
+
+  test("CLI review-cal dispatches subcommands and returns exit 2 on invalid flags", async () => {
+    expect(WAVE0_STAGE0_ARMS).toHaveLength(10);
+    const runOne = async (argv: string[]) => {
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runCli(["review-cal", ...argv], {
+        out: (s) => out.push(s),
+        err: (s) => err.push(s),
+      });
+      return { code, out: out.join("\n"), err: err.join("\n") };
+    };
+
+    expect((await runOne(["selftest"])).code).toBe(0);
+    expect((await runOne(["quote"])).code).toBe(0);
+    expect((await runOne(["--help"])).code).toBe(0);
+    expect((await runOne(["verify-prompts"])).code).toBe(2);
+    expect((await runOne(["audit-cohort"])).code).toBe(2);
+    expect((await runOne(["seal-bundle"])).code).toBe(2);
+    expect((await runOne(["verify-bundle"])).code).toBe(2);
+    expect((await runOne(["run-wave"])).code).toBe(2);
+    expect((await runOne(["no-such-sub"])).code).toBe(2);
+
+    const bDir = makeTempDir("cli-bundle-");
+    writeFileSync(join(bDir, "ok.json"), '{"v":1}\n');
+    expect((await runOne(["seal-bundle", "--dir", bDir])).code).toBe(0);
+    expect((await runOne(["verify-bundle", "--dir", bDir])).code).toBe(0);
+
+    const cohortFile = join(bDir, "cohort.json");
+    writeFileSync(cohortFile, JSON.stringify({ manifest: { units: [] }, units: [] }));
+    const origErr = console.error;
+    const capturedErr: string[] = [];
+    console.error = (...args: unknown[]) => capturedErr.push(args.map(String).join(" "));
+    try {
+      expect((await runOne(["run-wave", "--cohort", cohortFile, "--repos", bDir, "--prompts", bDir, "--out", bDir, "--arms", "nonexistent-arm"])).code).toBe(2);
+      expect((await runOne(["run-wave", "--cohort", cohortFile, "--repos", bDir, "--prompts", bDir, "--out", bDir, "--budget", "not-a-number"])).code).toBe(2);
+      expect((await runOne(["run-wave", "--cohort", cohortFile, "--repos", bDir, "--prompts", bDir, "--out", bDir, "--concurrency", "1.5"])).code).toBe(2);
+    } finally {
+      console.error = origErr;
+    }
+    expect(capturedErr.filter((l) => l.startsWith("E_USAGE "))).toHaveLength(3);
   });
 });

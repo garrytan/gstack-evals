@@ -35,10 +35,40 @@ function usage(): string {
   ].join("\n");
 }
 
+class UsageError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UsageError";
+  }
+}
+
 function getFlag(argv: string[], flag: string): string | null {
   const idx = argv.indexOf(flag);
   if (idx < 0 || idx + 1 >= argv.length) return null;
   return argv[idx + 1] ?? null;
+}
+
+function parsePositiveNumberFlag(argv: string[], flag: string): number | undefined {
+  const idx = argv.indexOf(flag);
+  if (idx < 0) return undefined;
+  const raw = argv[idx + 1];
+  if (raw === undefined || !raw.trim()) {
+    throw new UsageError("E_USAGE " + flag + " requires a positive finite number");
+  }
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 0) {
+    throw new UsageError("E_USAGE invalid " + flag + " value " + JSON.stringify(raw) + ": expected positive finite number");
+  }
+  return n;
+}
+
+function parsePositiveIntFlag(argv: string[], flag: string): number | undefined {
+  const n = parsePositiveNumberFlag(argv, flag);
+  if (n === undefined) return undefined;
+  if (!Number.isInteger(n)) {
+    throw new UsageError("E_USAGE invalid " + flag + " value " + String(n) + ": expected positive integer");
+  }
+  return n;
 }
 
 function parseArmsFlag(raw: string | null): readonly ArmId[] {
@@ -47,9 +77,12 @@ function parseArmsFlag(raw: string | null): readonly ArmId[] {
     .split(",")
     .map((s) => s.trim())
     .filter(Boolean);
+  if (list.length === 0) {
+    throw new UsageError("E_USAGE --arms must list at least one arm_id");
+  }
   for (const a of list) {
     if (!(a in ARM_EXECUTION_SPECS)) {
-      throw new Error("E_USAGE: unknown arm_id " + JSON.stringify(a));
+      throw new UsageError("E_USAGE unknown arm_id " + JSON.stringify(a));
     }
   }
   return list as ArmId[];
@@ -127,18 +160,28 @@ export const main: CommandMain = async (argv) => {
       console.error("E_USAGE missing one of --cohort, --repos, --prompts, --out");
       return 2;
     }
-    const spec = JSON.parse(readFileSync(cohortPath, "utf8")) as SealedCohortSpec;
-    const arms = parseArmsFlag(getFlag(rest, "--arms"));
+    let spec: SealedCohortSpec;
+    let arms: readonly ArmId[];
+    let budgetAllowanceUsd: number | undefined;
+    let perSessionAllowanceUsd: number | undefined;
+    let sessionTimeoutMs: number | undefined;
+    let concurrency: number | undefined;
+    try {
+      spec = JSON.parse(readFileSync(cohortPath, "utf8")) as SealedCohortSpec;
+      arms = parseArmsFlag(getFlag(rest, "--arms"));
+      budgetAllowanceUsd = parsePositiveNumberFlag(rest, "--budget");
+      perSessionAllowanceUsd = parsePositiveNumberFlag(rest, "--per-session-budget");
+      sessionTimeoutMs = parsePositiveIntFlag(rest, "--timeout-ms");
+      concurrency = parsePositiveIntFlag(rest, "--concurrency");
+    } catch (err) {
+      if (err instanceof UsageError) {
+        console.error(err.message);
+        return 2;
+      }
+      throw err;
+    }
     const gstackSource = getFlag(rest, "--gstack-source") ?? undefined;
     const gstackCommit = getFlag(rest, "--gstack-commit") ?? undefined;
-    const budgetRaw = getFlag(rest, "--budget");
-    const budgetAllowanceUsd = budgetRaw ? Number(budgetRaw) : undefined;
-    const perSessionRaw = getFlag(rest, "--per-session-budget");
-    const perSessionAllowanceUsd = perSessionRaw ? Number(perSessionRaw) : undefined;
-    const timeoutRaw = getFlag(rest, "--timeout-ms");
-    const sessionTimeoutMs = timeoutRaw ? Number(timeoutRaw) : undefined;
-    const concRaw = getFlag(rest, "--concurrency");
-    const concurrency = concRaw ? Number(concRaw) : undefined;
     const resume = rest.includes("--resume");
 
     const result = await runCalibrationWave({
