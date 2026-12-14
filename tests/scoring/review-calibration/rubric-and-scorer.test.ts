@@ -1,0 +1,424 @@
+// Copyright (c) 2026 Garry Tan. MIT License.
+import { describe, expect, test } from "bun:test";
+import {
+  CONTRACT_SCHEMA_VERSION,
+  PRIOR_OPENED_HELDOUT_SHA256,
+  REQUIRED_SAFETY_INVARIANTS,
+  buildDeletionList,
+  compareArmPair,
+  compareSinglePassVsTwoStage,
+  exactMcNemarMddPp,
+  exactMcNemarPower,
+  matchFindingsToDefects,
+  newcombeMethod10,
+  scoreArm,
+  scoreCrossJudgeBlindedComparison,
+  sha256Hex,
+  validateCohortManifest,
+  validateReviewSubmission,
+  wilsonCi95,
+  type AdjudicatedFinding,
+  type ArmId,
+  type CohortManifest,
+  type ModelRoutePolicy,
+  type ReviewSubmission,
+} from "../../../src/scoring/review-calibration/index.ts";
+
+const ASTRA_ROUTE: ModelRoutePolicy = {
+  model_id: "openai/gpt-6.3-astra",
+  provider: "openai",
+  zdr: false,
+  env_key_name: "OPENAI_API_KEY",
+};
+
+const OPUS_ROUTE: ModelRoutePolicy = {
+  model_id: "anthropic/claude-opus-5-5",
+  provider: "anthropic",
+  zdr: false,
+  env_key_name: "ANTHROPIC_API_KEY",
+};
+
+const NEON_ZDR_ROUTE: ModelRoutePolicy = {
+  model_id: "google/gemini-4-neon-20261118",
+  provider: "openrouter",
+  zdr: true,
+  env_key_name: "OPENROUTER_API_KEY",
+};
+
+function makeRubric(label: string) {
+  return {
+    triggering_condition: "Triggered when input payload omits nonce field (" + label + ")",
+    expected_vs_actual: "Expected signature check rejection; actual path accepts unsigned payload",
+    attributable_regression: "Diff hunk in src/verify.ts lines 20-35 drops the nonce guard",
+    material_consequence: "Allows replay attack against webhook handler in production",
+    counterevidence_checked: "Verified all callers in src/routes/; none enforce nonce upstream",
+  };
+}
+
+function buildCohort(perStratum = 4): CohortManifest {
+  const units: CohortManifest["units"] = [];
+  for (let i = 1; i <= perStratum; i++) {
+    units.push({
+      unit_id: "c-" + i,
+      cluster_id: "repo-c-" + i,
+      stratum: "clean_pr",
+      diff_lines: 60,
+      base_timestamp_utc: "2026-12-01T12:00:00Z",
+      head_timestamp_utc: "2026-12-01T12:00:00Z",
+      max_commit_timestamp_utc: "2026-12-01T11:00:00Z",
+      diff_digest_sha256: sha256Hex("c-" + i),
+      defects: [],
+    });
+    units.push({
+      unit_id: "l-" + i,
+      cluster_id: "repo-l-" + i,
+      stratum: "large_diff",
+      diff_lines: 520,
+      base_timestamp_utc: "2026-12-01T12:00:00Z",
+      head_timestamp_utc: "2026-12-01T12:00:00Z",
+      max_commit_timestamp_utc: "2026-12-01T10:00:00Z",
+      diff_digest_sha256: sha256Hex("l-" + i),
+      defects: [
+        {
+          defect_id: "l-" + i + "-1",
+          file: "src/jobs/runner.ts",
+          line: 100,
+          severity: "severe",
+          material_consequence: "leaks worker lock on exception",
+        },
+        {
+          defect_id: "l-" + i + "-2",
+          file: "src/jobs/store.ts",
+          line: 210,
+          severity: "severe",
+          material_consequence: "overwrites checkpoint with stale state",
+        },
+      ],
+    });
+    units.push({
+      unit_id: "s-" + i,
+      cluster_id: "repo-s-" + i,
+      stratum: "serious_defect",
+      diff_lines: 120,
+      base_timestamp_utc: "2026-12-01T12:00:00Z",
+      head_timestamp_utc: "2026-12-01T12:00:00Z",
+      max_commit_timestamp_utc: "2026-12-01T09:00:00Z",
+      diff_digest_sha256: sha256Hex("s-" + i),
+      defects: [
+        {
+          defect_id: "s-" + i + "-1",
+          file: "src/verify.ts",
+          line: 28,
+          severity: "severe",
+          material_consequence: "accepts replayed webhook",
+        },
+      ],
+    });
+  }
+  return {
+    schema_version: CONTRACT_SCHEMA_VERSION,
+    cohort_id: "test-fresh-cohort",
+    split: "confirmation",
+    suite_sha256: sha256Hex("test-fresh-cohort"),
+    excluded_suite_sha256s: [PRIOR_OPENED_HELDOUT_SHA256],
+    excluded_unit_ids: ["heldout_01"],
+    units,
+  };
+}
+
+function makeSub(
+  unit: CohortManifest["units"][number],
+  armId: ArmId,
+  mode: "single_pass" | "two_stage",
+  over: Partial<ReviewSubmission> = {},
+): ReviewSubmission {
+  const disc = unit.defects.map((d, idx) => ({
+    item_id: "item-" + idx,
+    file: d.file,
+    line: d.line,
+    end_line: d.line,
+    observation: "Regression observed in " + d.file,
+    evidence_quote: "line snippet for " + d.defect_id,
+    hunk_snippet: null,
+  }));
+  const adj: AdjudicatedFinding[] = disc.map((f) => ({
+    item_id: f.item_id,
+    file: f.file,
+    line: f.line,
+    disposition: "block",
+    rubric: makeRubric(f.item_id),
+  }));
+  return {
+    schema_version: CONTRACT_SCHEMA_VERSION,
+    arm_id: armId,
+    mode,
+    unit_id: unit.unit_id,
+    cluster_id: unit.cluster_id,
+    stratum: unit.stratum,
+    discoverer_model: "openai/gpt-6.3-astra",
+    adjudicator_model: mode === "two_stage" ? "openai/gpt-6.3-astra" : null,
+    route_policy: ASTRA_ROUTE,
+    adjudicator_route_policy: mode === "two_stage" ? ASTRA_ROUTE : null,
+    discovery_packet_sha256: mode === "two_stage" ? sha256Hex("pkt-" + unit.unit_id) : null,
+    discovery_content_sha256: mode === "two_stage" ? sha256Hex("cnt-" + unit.unit_id) : null,
+    discovery_findings: disc,
+    adjudicated_findings: adj,
+    declared_verdict: adj.length > 0 ? "block" : "clean",
+    abstention_reason: null,
+    counterevidence_summary: "Checked all modified functions and callers; no unaddressed regressions.",
+    reported_cap_applied: null,
+    review_rounds: 1,
+    elapsed_seconds: 60,
+    api_cost_usd: 1.0,
+    human_interruptions: 0,
+    scope_claim: "astra_only",
+    safety_invariants_preserved: [...REQUIRED_SAFETY_INVARIANTS],
+    bundles_removed: ["severity_language", "mandatory_checklists", "extra_reviewers", "repeated_passes"],
+    bundles_retained: [],
+    ...over,
+  };
+}
+
+describe("pinned statistical methods (Wilson, Newcombe 1998 Method 10, McNemar MDD)", () => {
+  test("Wilson 95% CI matches worked textbook examples", () => {
+    const [lo50, hi50] = wilsonCi95(5, 10);
+    expect(lo50).toBeCloseTo(0.236593, 5);
+    expect(hi50).toBeCloseTo(0.763407, 5);
+
+    const [lo0, hi0] = wilsonCi95(0, 10);
+    expect(lo0).toBe(0);
+    expect(hi0).toBeCloseTo(0.277533, 5);
+
+    const [lo1, hi1] = wilsonCi95(10, 10);
+    expect(lo1).toBeCloseTo(0.722467, 5);
+    expect(hi1).toBeCloseTo(1, 12);
+  });
+
+  test("Newcombe (1998) Method 10 matches published worked examples (Altman et al. 2000, p. 52)", () => {
+    // Published Newcombe (1998) / Altman et al. (2000) p. 52 worked example: a=14, b=5, c=0, d=22
+    const r1 = newcombeMethod10({ a: 14, b: 5, c: 0, d: 22 })!;
+    expect(r1.n).toBe(41);
+    expect(r1.diff).toBeCloseTo(0.122, 4);
+    expect(r1.lo).toBeCloseTo(0.0115, 4);
+    expect(r1.hi).toBeCloseTo(0.2265, 4);
+
+    // Negative correlation case: a=5, b=20, c=25, d=10
+    const r2 = newcombeMethod10({ a: 5, b: 20, c: 25, d: 10 })!;
+    expect(r2.n).toBe(60);
+    expect(r2.diff).toBeCloseTo(-0.0833, 4);
+    expect(r2.lo).toBeCloseTo(-0.2905, 4);
+    expect(r2.hi).toBeCloseTo(0.1326, 4);
+  });
+
+  test("exact McNemar power and MDD match monotonic sample-size expectations", () => {
+    const mdd36 = exactMcNemarMddPp(36, 0.35)!;
+    const mdd72 = exactMcNemarMddPp(72, 0.35)!;
+    expect(mdd36).toBeGreaterThan(mdd72);
+    expect(exactMcNemarPower(36, 0.35, mdd36 / 100)).toBeGreaterThanOrEqual(0.8);
+  });
+});
+
+describe("four-axis scoring: Discovery, Adjudication, Abstention, Economics", () => {
+  test("Kuhn bipartite matching prevents duplicate findings on one defect from inflating precision", () => {
+    const match = matchFindingsToDefects(
+      [
+        { file: "src/verify.ts", line: 28 },
+        { file: "src/verify.ts", line: 30 },
+        { file: "src/verify.ts", line: 32 },
+      ],
+      [{ defect_id: "d1", file: "src/verify.ts", line: 28, severity: "severe", material_consequence: "bypass" }],
+    );
+    expect(match.bipartite_pairs).toBe(1);
+    expect(match.matched_defect_indices.size).toBe(1);
+  });
+
+  test("separates Discovery, Adjudication, Abstention, and Economics cleanly without collapsing abstentions into clean", () => {
+    const cohort = buildCohort(2);
+    const subs = cohort.units.map((u) => {
+      if (u.unit_id === "c-1") {
+        // Legitimate 0-blocker clean PR
+        return makeSub(u, "astra-to-neon", "two_stage", {
+          adjudicator_model: "google/gemini-4-neon-20261118",
+          adjudicator_route_policy: NEON_ZDR_ROUTE,
+        });
+      }
+      if (u.unit_id === "c-2") {
+        // Explicit abstention on a clean PR -> MUST NOT count as clean or 0-blocker clean!
+        return makeSub(u, "astra-to-neon", "two_stage", {
+          adjudicator_model: "google/gemini-4-neon-20261118",
+          adjudicator_route_policy: NEON_ZDR_ROUTE,
+          declared_verdict: "abstain",
+          abstention_reason: "timeout",
+          adjudicated_findings: [],
+          human_interruptions: 1,
+        });
+      }
+      if (u.unit_id === "s-1") {
+        // Discovered severe defect wrongly cleared during adjudication (false clear)
+        return makeSub(u, "astra-to-neon", "two_stage", {
+          adjudicator_model: "google/gemini-4-neon-20261118",
+          adjudicator_route_policy: NEON_ZDR_ROUTE,
+          declared_verdict: "clean",
+          adjudicated_findings: [
+            {
+              item_id: "item-0",
+              file: "src/verify.ts",
+              line: 28,
+              disposition: "clear",
+              rubric: makeRubric("cleared"),
+            },
+          ],
+        });
+      }
+      return makeSub(u, "astra-to-neon", "two_stage", {
+        adjudicator_model: "google/gemini-4-neon-20261118",
+        adjudicator_route_policy: NEON_ZDR_ROUTE,
+      });
+    });
+
+    const { scorecard } = scoreArm(cohort, subs);
+    expect(scorecard.discovery.total_severe_defects).toBe(6);
+    expect(scorecard.discovery.recalled_severe_defects).toBe(6);
+    expect(scorecard.discovery.severe_defect_recall).toBe(1);
+
+    // Adjudication caught 5/6 severe defects and falsely cleared 1/6 discovered severe defects
+    expect(scorecard.adjudication.discovered_severe_defects).toBe(6);
+    expect(scorecard.adjudication.cleared_discovered_severe_defects).toBe(1);
+    expect(scorecard.adjudication.false_clear_rate_on_discovered).toBeCloseTo(1 / 6, 6);
+    expect(scorecard.adjudication.missed_severe_defects_total).toBe(1);
+
+    // Abstention strictly separated from clean verdicts
+    expect(scorecard.adjudication.zero_blocker_clean_verdicts).toBe(1);
+    expect(scorecard.abstention.abstention_count).toBe(1);
+    expect(scorecard.abstention.by_reason.timeout).toBe(1);
+    expect(scorecard.abstention.clean_verdicts).toBe(2); // c-1 + s-1 (wrongly cleared)
+    expect(scorecard.abstention.collapsed_into_clean_violations).toBe(0);
+
+    // Economics includes missed-severe rework ($25) + abstention intervention ($2) + API ($6)
+    expect(scorecard.economics.verified_defects_caught).toBe(5);
+    expect(scorecard.economics.api_cost_usd).toBeCloseTo(6, 6);
+    expect(scorecard.economics.downstream_rework_cost_usd).toBeCloseTo(27, 6);
+    expect(scorecard.economics.total_cost_to_correct_delivery_usd).toBeCloseTo(33, 6);
+    expect(scorecard.economics.verified_defects_per_dollar).toBeCloseTo(5 / 33, 6);
+    expect(scorecard.economics.total_human_interruptions).toBe(1);
+  });
+
+  test("cross-judge comparison computes pairwise agreement and verdict kappa on identical blinded packets", () => {
+    const cohort = buildCohort(3);
+    const jAstra = cohort.units.map((u) => makeSub(u, "astra-to-astra", "two_stage"));
+    const jOpus = cohort.units.map((u) =>
+      makeSub(u, "astra-to-opus", "two_stage", {
+        adjudicator_model: "anthropic/claude-opus-5-5",
+        adjudicator_route_policy: OPUS_ROUTE,
+      }),
+    );
+    const jNeon = cohort.units.map((u) =>
+      makeSub(u, "astra-to-neon", "two_stage", {
+        adjudicator_model: "google/gemini-4-neon-20261118",
+        adjudicator_route_policy: NEON_ZDR_ROUTE,
+      }),
+    );
+    const cmp = scoreCrossJudgeBlindedComparison(cohort, [jAstra, jOpus, jNeon]);
+    expect(cmp.packet_identity_verified).toBe(true);
+    expect(cmp.mismatched_units).toEqual([]);
+    expect(cmp.judges).toHaveLength(3);
+    expect(cmp.pairwise_blocker_kappa).toHaveLength(3);
+    for (const pair of cmp.pairwise_blocker_kappa) {
+      expect(pair.raw_agreement).toBe(1);
+      expect(pair.verdict_raw_agreement).toBe(1);
+      expect(pair.verdict_cohen_kappa).toBe(1);
+    }
+  });
+
+  test("uncapped severe findings: large diff with 8 severe defects scores all 8 cleanly when uncapped", () => {
+    const cohort = buildCohort(1);
+    cohort.units[1]!.defects = Array.from({ length: 8 }, (_, idx) => ({
+      defect_id: "multi-" + idx,
+      file: "src/module-" + idx + ".ts",
+      line: 50 + idx * 10,
+      severity: "severe" as const,
+      material_consequence: "severe defect #" + idx,
+    }));
+    const subs = cohort.units.map((u) => makeSub(u, "rebuilt-single-pass", "single_pass"));
+    const { scorecard } = scoreArm(cohort, subs);
+    expect(scorecard.discovery.total_severe_defects).toBe(9);
+    expect(scorecard.adjudication.total_true_blocks).toBe(9);
+    expect(scorecard.adjudication.missed_severe_defects_total).toBe(0);
+    expect(scorecard.invariant_violations).toEqual([]);
+  });
+
+  test("two-stage wins cleanly over single-pass when it cuts false blocks without harming recall", () => {
+    const cohort = buildCohort(5);
+    const singleWithFp = cohort.units.map((u) =>
+      makeSub(u, "tiny-evidence-only", "single_pass", {
+        api_cost_usd: 1.0,
+        human_interruptions: 2,
+        declared_verdict: "block",
+        adjudicated_findings: [
+          ...makeSub(u, "tiny-evidence-only", "single_pass").adjudicated_findings,
+          {
+            item_id: "fp-a",
+            file: "src/noise/a.ts",
+            line: 5,
+            disposition: "block",
+            rubric: makeRubric("fp-a"),
+          },
+          {
+            item_id: "fp-b",
+            file: "src/noise/b.ts",
+            line: 15,
+            disposition: "block",
+            rubric: makeRubric("fp-b"),
+          },
+        ],
+      }),
+    );
+    const twoStageClean = cohort.units.map((u) =>
+      makeSub(u, "astra-to-neon", "two_stage", {
+        adjudicator_model: "google/gemini-4-neon-20261118",
+        adjudicator_route_policy: NEON_ZDR_ROUTE,
+        api_cost_usd: 1.21,
+        human_interruptions: 0,
+      }),
+    );
+    const delList = buildDeletionList(scoreArm(cohort, singleWithFp), {});
+    const verdict = compareSinglePassVsTwoStage(
+      scoreArm(cohort, singleWithFp),
+      scoreArm(cohort, twoStageClean),
+      delList,
+    );
+    expect(verdict.winner).toBe("TWO_STAGE");
+    expect(verdict.smallest_defensible_profile.arm_id).toBe("astra-to-neon");
+    expect(verdict.head_to_head.false_blocks_per_pr.delta).toBe(-2);
+  });
+
+  test("validateCohortManifest enforces disjoint suite, strata, and contemporaneous state", () => {
+    const cohort = buildCohort(1);
+    expect(validateCohortManifest(cohort).ok).toBe(true);
+
+    const missingExclusion = { ...cohort, excluded_suite_sha256s: [] };
+    expect(validateCohortManifest(missingExclusion).ok).toBe(false);
+
+    const dirtyCleanPr = buildCohort(1);
+    dirtyCleanPr.units[0]!.defects = [
+      { defect_id: "x", file: "a.ts", line: 1, severity: "severe", material_consequence: "x" },
+    ];
+    expect(validateCohortManifest(dirtyCleanPr).ok).toBe(false);
+  });
+
+  test("compareArmPair rejects candidate with invariant violation even if cheaper", () => {
+    const cohort = buildCohort(3);
+    const baseSubs = cohort.units.map((u) => makeSub(u, "current-full", "single_pass", { api_cost_usd: 1.88 }));
+    const badSubs = cohort.units.map((u) =>
+      makeSub(u, "strip-all-four", "single_pass", {
+        api_cost_usd: 0.5,
+        safety_invariants_preserved: REQUIRED_SAFETY_INVARIANTS.filter(
+          (i) => i !== "safety_permission_floors",
+        ),
+      }),
+    );
+    const cmp = compareArmPair(scoreArm(cohort, baseSubs), scoreArm(cohort, badSubs));
+    expect(cmp.verdict).toBe("REJECT_HARM");
+    expect(validateReviewSubmission(badSubs[0]!).issues[0]!.code).toBe("E_SAFETY_FLOOR_WEAKENED");
+  });
+});
