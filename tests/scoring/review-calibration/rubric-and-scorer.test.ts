@@ -20,6 +20,7 @@ import {
   sha256Hex,
   validateCohortManifest,
   validateReviewSubmission,
+  validateRoutePolicy,
   wilsonCi95,
   type AdjudicatedFinding,
   type ArmId,
@@ -1180,5 +1181,122 @@ describe("pre-Wave-0 rubric hardening (two-direction unit tests)", () => {
     const scDedup = scoreArm(manifest, [cleanSub, dedupFastify, multiAllBlocked]).scorecard;
     expect(scDedup.adjudication.cleared_discovered_severe_defects).toBe(0);
     expect(scDedup.adjudication.missed_severe_defects_total).toBe(0);
+  });
+
+  test("scorer.ts false-clear scoring is invariant to ground-truth defect order under overlapping discovery anchors", () => {
+    const cleanU: CohortUnit = {
+      unit_id: "u-clean-perm",
+      cluster_id: "org/clean",
+      stratum: "clean_pr",
+      diff_lines: 30,
+      base_timestamp_utc: "2026-11-01T00:00:00Z",
+      head_timestamp_utc: "2026-11-01T01:00:00Z",
+      max_commit_timestamp_utc: "2026-11-01T01:00:00Z",
+      diff_digest_sha256: "a".repeat(64),
+      defects: [],
+    };
+    const largeU: CohortUnit = {
+      unit_id: "u-large-perm",
+      cluster_id: "org/large",
+      stratum: "large_diff",
+      diff_lines: 420,
+      base_timestamp_utc: "2026-11-03T00:00:00Z",
+      head_timestamp_utc: "2026-11-03T01:00:00Z",
+      max_commit_timestamp_utc: "2026-11-03T01:00:00Z",
+      diff_digest_sha256: "c".repeat(64),
+      defects: [{ defect_id: "d-large", file: "src/large.ts", line: 50, severity: "severe", material_consequence: "large unit defect" }],
+    };
+    const d80 = { defect_id: "d-80", file: "src/overlap.ts", line: 80, severity: "severe" as const, material_consequence: "first defect at line 80" };
+    const d120 = { defect_id: "d-120", file: "src/overlap.ts", line: 120, severity: "severe" as const, material_consequence: "second defect at line 120" };
+
+    const scoreWithDefectOrder = (defects: [typeof d80, typeof d120]) => {
+      const overlapUnit: CohortUnit = {
+        unit_id: "u-overlap",
+        cluster_id: "org/overlap",
+        stratum: "serious_defect",
+        diff_lines: 180,
+        base_timestamp_utc: "2026-11-02T00:00:00Z",
+        head_timestamp_utc: "2026-11-02T01:00:00Z",
+        max_commit_timestamp_utc: "2026-11-02T01:00:00Z",
+        diff_digest_sha256: "b".repeat(64),
+        defects,
+      };
+      const manifest: CohortManifest = {
+        schema_version: CONTRACT_SCHEMA_VERSION,
+        cohort_id: "overlap-order-test",
+        split: "stage0",
+        suite_sha256: hashCohortUnits([cleanU, largeU, overlapUnit]),
+        excluded_suite_sha256s: [PRIOR_OPENED_HELDOUT_SHA256],
+        excluded_unit_ids: [],
+        units: [cleanU, largeU, overlapUnit],
+      };
+      const subOverlap = makeSub(overlapUnit, "bare", "single_pass", {
+        discovery_findings: [
+          {
+            item_id: "cand-1",
+            file: "src/overlap.ts",
+            line: 100,
+            end_line: 100,
+            observation: "Candidate at line 100 overlaps both line 80 and line 120 within +/-25L",
+            evidence_quote: "process()",
+            hunk_snippet: null,
+          },
+        ],
+        adjudicated_findings: [
+          {
+            item_id: "cand-1",
+            file: "src/overlap.ts",
+            line: 120,
+            disposition: "block",
+            rubric: makeRubric("overlap-120"),
+          },
+        ],
+        declared_verdict: "block",
+      });
+      return scoreArm(manifest, [
+        makeSub(cleanU, "bare", "single_pass"),
+        makeSub(largeU, "bare", "single_pass"),
+        subOverlap,
+      ]).scorecard;
+    };
+
+    const forward = scoreWithDefectOrder([d80, d120]);
+    const reversed = scoreWithDefectOrder([d120, d80]);
+    expect(forward.adjudication.discovered_severe_defects).toBe(2);
+    expect(reversed.adjudication.discovered_severe_defects).toBe(2);
+    expect(forward.adjudication.cleared_discovered_severe_defects).toBe(0);
+    expect(reversed.adjudication.cleared_discovered_severe_defects).toBe(0);
+    expect(forward.adjudication.false_clear_rate_on_discovered).toBe(0);
+    expect(reversed.adjudication.false_clear_rate_on_discovered).toBe(0);
+    expect(forward.adjudication.missed_severe_defects_total).toBe(1);
+    expect(reversed.adjudication.missed_severe_defects_total).toBe(1);
+  });
+
+  test("malformed discovery_findings entry, non-array adjudicated_findings, and blank/non-string route_policy.model_id fail closed", () => {
+    const cohort = buildCohort(1);
+    const valid = makeSub(cohort.units[0]!, "bare", "single_pass");
+
+    const rMalformedDiscAndAdj = validateReviewSubmission({
+      ...valid,
+      discovery_findings: [{ item_id: "d1" } as unknown as ReviewSubmission["discovery_findings"][number]],
+      adjudicated_findings: "not-an-array" as unknown as ReviewSubmission["adjudicated_findings"],
+    });
+    expect(rMalformedDiscAndAdj.ok).toBe(false);
+    expect(rMalformedDiscAndAdj.effective_verdict).toBe("abstain");
+    expect(rMalformedDiscAndAdj.effective_abstention_reason).toBe("malformed");
+    expect(rMalformedDiscAndAdj.issues.filter((i) => i.code === "E_MALFORMED_SUBMISSION").length).toBeGreaterThanOrEqual(2);
+
+    expect(validateRoutePolicy({ ...ASTRA_ROUTE, model_id: 123 as unknown as string })).toContain(
+      "E_ROUTE_POLICY_VIOLATION: missing or non-string model_id",
+    );
+    expect(validateRoutePolicy({ ...ASTRA_ROUTE, model_id: "   " })).toContain(
+      "E_ROUTE_POLICY_VIOLATION: missing or non-string model_id",
+    );
+    const rBlankModel = validateReviewSubmission({
+      ...valid,
+      route_policy: { ...ASTRA_ROUTE, model_id: "   " },
+    });
+    expect(rBlankModel.ok).toBe(false);
+    expect(rBlankModel.issues.some((i) => i.code === "E_ROUTE_POLICY_VIOLATION")).toBe(true);
   });
 });
