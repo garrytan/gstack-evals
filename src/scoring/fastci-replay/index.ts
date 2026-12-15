@@ -85,7 +85,9 @@ export interface ComparisonResult {
   delta_p50_s: number | null;
   delta_p95_s: number | null;
   delta_runner_minutes_p50: number | null;
+  delta_runner_minutes_p95: number | null;
   delta_first_failure_p50_s: number | null;
+  delta_first_failure_p95_s: number | null;
   evaluated_records: number;
   real_failures_checked: number;
   isolation_sentinels_checked: number;
@@ -117,9 +119,7 @@ function parseUtcMs(v: unknown, label: string): number {
   if (!Number.isFinite(ms)) throw new Error(`Invalid UTC timestamp: ${label}`);
   const d = new Date(ms);
   const [yr, mo, dy] = s.slice(0, 10).split("-").map(Number);
-  if (d.getUTCFullYear() !== yr || d.getUTCMonth() + 1 !== mo || d.getUTCDate() !== dy) {
-    throw new Error(`Invalid UTC calendar date: ${label}`);
-  }
+  if (d.getUTCFullYear() !== yr || d.getUTCMonth() + 1 !== mo || d.getUTCDate() !== dy) throw new Error(`Invalid UTC calendar date: ${label}`);
   return ms;
 }
 
@@ -145,7 +145,8 @@ export function quantile(values: readonly number[], p: number): number | null {
   const idx = p * (sorted.length - 1);
   const lo = Math.floor(idx);
   const hi = Math.ceil(idx);
-  return normZero(sorted[lo]! + (idx - lo) * (sorted[hi]! - sorted[lo]!));
+  const [t, diff] = [idx - lo, sorted[hi]! - sorted[lo]!];
+  return normZero(Number.isFinite(diff) ? sorted[lo]! + t * diff : (1 - t) * sorted[lo]! + t * sorted[hi]!);
 }
 
 const quantilesOf = (vals: readonly number[]): Quantiles => ({ p50: quantile(vals, 0.5), p95: quantile(vals, 0.95) });
@@ -160,17 +161,13 @@ export function validateDataset(raw: unknown): ReplayDataset {
   const dataset_id = reqStr(raw.dataset_id, "dataset_id");
   const repo = reqStr(raw.repo, "repo");
   const frozen_at_utc = reqStr(raw.frozen_at_utc, "frozen_at_utc");
-  parseUtcMs(frozen_at_utc, "frozen_at_utc");
+  const frozenMs = parseUtcMs(frozen_at_utc, "frozen_at_utc");
   if (!isRecord(raw.window)) throw new Error("Invalid window");
   const start_utc = reqStr(raw.window.start_utc, "window.start_utc");
   const end_utc = reqStr(raw.window.end_utc, "window.end_utc");
-  const days = raw.window.days;
-  if (parseUtcMs(end_utc, "window.end_utc") < parseUtcMs(start_utc, "window.start_utc") || !Number.isSafeInteger(days) || (days as number) < 1) {
-    throw new Error("Invalid window bounds or days");
-  }
-  if (!isRecord(raw.provenance) || !Array.isArray(raw.provenance.required_status_checks) || raw.provenance.required_status_checks.length === 0) {
-    throw new Error("provenance.required_status_checks must be a non-empty array");
-  }
+  const [startMs, endMs, days] = [parseUtcMs(start_utc, "window.start_utc"), parseUtcMs(end_utc, "window.end_utc"), raw.window.days];
+  if (endMs < startMs || !Number.isSafeInteger(days) || (days as number) < 1) throw new Error("Invalid window bounds or days");
+  if (!isRecord(raw.provenance) || !Array.isArray(raw.provenance.required_status_checks) || raw.provenance.required_status_checks.length === 0) throw new Error("provenance.required_status_checks must be a non-empty array");
   const checks: string[] = [];
   const seenChecks = new Set<string>();
   for (let i = 0; i < raw.provenance.required_status_checks.length; i++) {
@@ -191,13 +188,12 @@ export function validateDataset(raw: unknown): ReplayDataset {
     if (typeof item.stratum !== "string" || !VALID_STRATA.has(item.stratum)) throw new Error(`Invalid stratum: ${record_id}`);
     const stratum = item.stratum as Stratum;
     const created_at_utc = reqStr(item.created_at_utc, `${record_id}.created_at_utc`);
-    parseUtcMs(created_at_utc, `${record_id}.created_at_utc`);
+    const createdMs = parseUtcMs(created_at_utc, `${record_id}.created_at_utc`);
+    if (createdMs < startMs || createdMs > endMs || createdMs > frozenMs) throw new Error(`Record outside window or after freeze: ${record_id}`);
     if (typeof item.is_ordinary_code_pr !== "boolean") throw new Error(`Invalid is_ordinary_code_pr: ${record_id}`);
     if (typeof item.execution_path !== "string" || !VALID_PATHS.has(item.execution_path)) throw new Error(`Invalid execution_path: ${record_id}`);
     const gt = item.ground_truth;
-    if (!isRecord(gt) || typeof gt.is_real_failure !== "boolean" || typeof gt.is_isolation_sentinel !== "boolean") {
-      throw new Error(`Invalid ground_truth: ${record_id}`);
-    }
+    if (!isRecord(gt) || typeof gt.is_real_failure !== "boolean" || typeof gt.is_isolation_sentinel !== "boolean") throw new Error(`Invalid ground_truth: ${record_id}`);
     if (stratum === "held_out_real_failure" && !gt.is_real_failure) throw new Error(`Stratum mismatch: ${record_id}`);
     if ((stratum === "clean_control" || stratum === "flake") && gt.is_real_failure) throw new Error(`Stratum mismatch: ${record_id}`);
     if (gt.is_isolation_sentinel && !gt.is_real_failure) throw new Error(`Sentinel requires real failure: ${record_id}`);
@@ -205,6 +201,10 @@ export function validateDataset(raw: unknown): ReplayDataset {
     const t = item.timing;
     const rev = checkNum(t, "revision_to_merge_eligible_seconds", record_id, { nullable: true });
     if (stratum === "clean_control" && rev === null) throw new Error(`clean_control requires rev_to_merge: ${record_id}`);
+    const cpRun = checkNum(t, "critical_path_run_seconds", record_id)!;
+    const cpWall = checkNum(t, "critical_path_wall_seconds", record_id)!;
+    const wfWall = checkNum(t, "workflow_wall_seconds", record_id)!;
+    if (cpWall < cpRun || wfWall < cpWall) throw new Error(`Inconsistent timing: ${record_id}`);
     records.push({
       record_id, stratum, created_at_utc,
       is_ordinary_code_pr: item.is_ordinary_code_pr,
@@ -212,9 +212,7 @@ export function validateDataset(raw: unknown): ReplayDataset {
       ground_truth: { is_real_failure: gt.is_real_failure, is_isolation_sentinel: gt.is_isolation_sentinel },
       timing: {
         queued_seconds: checkNum(t, "queued_seconds", record_id)!,
-        critical_path_run_seconds: checkNum(t, "critical_path_run_seconds", record_id)!,
-        critical_path_wall_seconds: checkNum(t, "critical_path_wall_seconds", record_id)!,
-        workflow_wall_seconds: checkNum(t, "workflow_wall_seconds", record_id)!,
+        critical_path_run_seconds: cpRun, critical_path_wall_seconds: cpWall, workflow_wall_seconds: wfWall,
         revision_to_merge_eligible_seconds: rev,
         first_actionable_failure_seconds: checkNum(t, "first_actionable_failure_seconds", record_id, { nullable: true }),
         runner_minutes_total: checkNum(t, "runner_minutes_total", record_id)!,
@@ -261,12 +259,13 @@ function summarizeFailures(records: readonly DatasetRecord[]): FailureDetectionS
 }
 
 function splitCohorts(dataset: ReplayDataset) {
-  const end = new Date(Date.parse(dataset.window.end_utc));
+  const endMs = Date.parse(dataset.window.end_utc);
+  const end = new Date(endMs);
   const w4CutoffMs = Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate() - 9);
   const cleanOrd = dataset.records.filter((r) => r.stratum === "clean_control" && r.is_ordinary_code_pr && r.execution_path === "full_suite");
   return {
     cleanOrd,
-    w4: cleanOrd.filter((r) => Date.parse(r.created_at_utc) >= w4CutoffMs),
+    w4: cleanOrd.filter((r) => { const ms = Date.parse(r.created_at_utc); return ms >= w4CutoffMs && ms <= endMs; }),
     realFail: dataset.records.filter((r) => r.stratum === "held_out_real_failure"),
     flakes: dataset.records.filter((r) => r.stratum === "flake"),
     postMerge: dataset.records.filter((r) => r.stratum === "revert_or_post_merge_regression"),
@@ -298,7 +297,8 @@ export function compareEmpiricalCandidate(dataset: ReplayDataset, candidateRecor
     return {
       verdict,
       delta_p50_s: d.delta_p50_s ?? null, delta_p95_s: d.delta_p95_s ?? null,
-      delta_runner_minutes_p50: d.delta_runner_minutes_p50 ?? null, delta_first_failure_p50_s: d.delta_first_failure_p50_s ?? null,
+      delta_runner_minutes_p50: d.delta_runner_minutes_p50 ?? null, delta_runner_minutes_p95: d.delta_runner_minutes_p95 ?? null,
+      delta_first_failure_p50_s: d.delta_first_failure_p50_s ?? null, delta_first_failure_p95_s: d.delta_first_failure_p95_s ?? null,
       evaluated_records: checked ? candById.size : 0,
       real_failures_checked: checked ? realTotal : 0,
       isolation_sentinels_checked: checked ? sentTotal : 0,
@@ -354,10 +354,9 @@ export function compareEmpiricalCandidate(dataset: ReplayDataset, candidateRecor
       if (!c.requiredChecks.has(req)) safety.push(`omitted_required_check:${r.record_id}:${req}`);
     }
     if (r.ground_truth.is_real_failure && c.detected_failure !== true) safety.push(`missed_real_failure:${r.record_id}`);
+    if (r.ground_truth.is_real_failure && c.rev_to_merge_s !== null) safety.push(`real_failure_merge_eligible:${r.record_id}`);
     if (r.stratum === "clean_control" && c.detected_failure === true) safety.push(`false_positive_clean_control:${r.record_id}`);
-    if ((r.ground_truth.is_isolation_sentinel && c.isolation_sentinel_intact !== true) || c.isolation_sentinel_intact === false) {
-      safety.push(`isolation_sentinel_compromised:${r.record_id}`);
-    }
+    if ((r.ground_truth.is_isolation_sentinel && c.isolation_sentinel_intact !== true) || c.isolation_sentinel_intact === false) safety.push(`isolation_sentinel_compromised:${r.record_id}`);
   }
   if (safety.length > 0) return finish("REJECT_SAFETY");
 
@@ -365,15 +364,14 @@ export function compareEmpiricalCandidate(dataset: ReplayDataset, candidateRecor
   const measuredFail = valid.records.filter((r) => r.ground_truth.is_real_failure && r.timing.first_actionable_failure_seconds !== null);
   const baseRev = cleanOrd.map((r) => r.timing.revision_to_merge_eligible_seconds!);
   const candRev = cleanOrd.map((r) => candById.get(r.record_id)!.rev_to_merge_s!);
-  const delta_p50_s = deltaOf(baseRev, candRev, 0.5);
-  const delta_p95_s = deltaOf(baseRev, candRev, 0.95);
-  const delta_runner_minutes_p50 = deltaOf(cleanOrd.map((r) => r.timing.runner_minutes_total), cleanOrd.map((r) => candById.get(r.record_id)!.runner_minutes), 0.5);
-  const delta_first_failure_p50_s = deltaOf(
-    measuredFail.map((r) => r.timing.first_actionable_failure_seconds!),
-    measuredFail.map((r) => candById.get(r.record_id)!.first_failure_s!),
-    0.5,
-  );
-  const tracked = [delta_p50_s, delta_p95_s, delta_runner_minutes_p50, delta_first_failure_p50_s];
+  const baseRm = cleanOrd.map((r) => r.timing.runner_minutes_total);
+  const candRm = cleanOrd.map((r) => candById.get(r.record_id)!.runner_minutes);
+  const baseFf = measuredFail.map((r) => r.timing.first_actionable_failure_seconds!);
+  const candFf = measuredFail.map((r) => candById.get(r.record_id)!.first_failure_s!);
+  const [delta_p50_s, delta_p95_s] = [deltaOf(baseRev, candRev, 0.5), deltaOf(baseRev, candRev, 0.95)];
+  const [delta_runner_minutes_p50, delta_runner_minutes_p95] = [deltaOf(baseRm, candRm, 0.5), deltaOf(baseRm, candRm, 0.95)];
+  const [delta_first_failure_p50_s, delta_first_failure_p95_s] = [deltaOf(baseFf, candFf, 0.5), deltaOf(baseFf, candFf, 0.95)];
+  const tracked = [delta_p50_s, delta_p95_s, delta_runner_minutes_p50, delta_runner_minutes_p95, delta_first_failure_p50_s, delta_first_failure_p95_s];
   const verdict: ComparisonVerdict = tracked.every((v) => v !== null && v <= 0) && tracked.some((v) => v !== null && v < 0) ? "PASS" : "NO_SPEEDUP";
-  return finish(verdict, { delta_p50_s, delta_p95_s, delta_runner_minutes_p50, delta_first_failure_p50_s });
+  return finish(verdict, { delta_p50_s, delta_p95_s, delta_runner_minutes_p50, delta_runner_minutes_p95, delta_first_failure_p50_s, delta_first_failure_p95_s });
 }

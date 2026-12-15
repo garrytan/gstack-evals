@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // Keyless unit and planted-bug tests for the empirical CI replay comparator.
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
@@ -47,7 +47,7 @@ function makeFixture(): ReplayDataset {
 
 function identityCandidate(dataset: ReplayDataset): CandidateRecord[] {
   return dataset.records.map((r) => ({
-    record_id: r.record_id, rev_to_merge_s: r.timing.revision_to_merge_eligible_seconds,
+    record_id: r.record_id, rev_to_merge_s: r.ground_truth.is_real_failure ? null : r.timing.revision_to_merge_eligible_seconds,
     runner_minutes: r.timing.runner_minutes_total, required_checks_present: [...dataset.provenance.required_status_checks],
     detected_failure: r.ground_truth.is_real_failure, first_failure_s: r.timing.first_actionable_failure_seconds,
     isolation_sentinel_intact: true,
@@ -78,6 +78,7 @@ describe("fastci-replay loader and baseline math", () => {
     expect(s.post_merge_regressions.first_failure_s.p50).toBe(140);
     expect(quantile([50, 10, 40, 20, 30], 0.5)).toBe(30);
     expect(quantile([10, 100], 0.95)).toBeCloseTo(95.5, 6);
+    expect(quantile([-1e308, 1e308], 0.5)).toBe(0);
     expect(quantile([], 0.5)).toBeNull();
     expect(() => quantile([1], -0.1)).toThrow();
     expect(() => quantile([1], 1.1)).toThrow();
@@ -108,6 +109,9 @@ describe("fastci-replay loader and baseline math", () => {
     expect(() => validateDataset(mutate((d) => { d.window.end_utc = "2026-11-01T00:00:00Z"; }))).toThrow("window");
     expect(() => validateDataset(mutate((d) => { d.window.days = 0; }))).toThrow("window");
     expect(() => validateDataset(mutate((d) => { d.records[0]!.created_at_utc = "2026-02-31T00:00:00Z"; }))).toThrow("calendar date");
+    expect(() => validateDataset(mutate((d) => { d.records[0]!.created_at_utc = "2031-01-01T00:00:00Z"; }))).toThrow("window");
+    expect(() => validateDataset(mutate((d) => { d.frozen_at_utc = "2020-01-01T00:00:00Z"; }))).toThrow("freeze");
+    expect(() => validateDataset(mutate((d) => { d.records[0]!.timing.critical_path_wall_seconds = 100; }))).toThrow("Inconsistent timing");
     expect(() => validateDataset(mutate((d) => { d.records[0]!.ground_truth.is_real_failure = true; }))).toThrow("Stratum mismatch");
     expect(() => validateDataset(mutate((d) => { d.records[4]!.ground_truth.is_real_failure = false; }))).toThrow("Stratum mismatch");
     expect(() => validateDataset(mutate((d) => { d.records[8]!.ground_truth = { is_real_failure: false, is_isolation_sentinel: true }; }))).toThrow("Sentinel");
@@ -133,16 +137,14 @@ describe("compareEmpiricalCandidate fail-closed gates and planted bugs", () => {
     expect([pass.delta_p50_s, pass.delta_p95_s, pass.delta_runner_minutes_p50, pass.delta_first_failure_p50_s]).toEqual([-100, -100, -10, -10]);
     expect(compareEmpiricalCandidate(ds, fast.map((c) => ({ ...c, runner_minutes: c.runner_minutes + 30 }))).verdict).toBe("NO_SPEEDUP");
     expect(compareEmpiricalCandidate(ds, fast.map((c) => c.record_id === "cc-w4-b" ? { ...c, rev_to_merge_s: 2000 } : c)).verdict).toBe("NO_SPEEDUP");
-    expect(compareEmpiricalCandidate(ds, fast.map((c) => c.record_id === "fail-sentinel" ? { ...c, first_failure_s: 200 } : c)).verdict).toBe("NO_SPEEDUP");
+    expect(compareEmpiricalCandidate(ds, fast.map((c) => c.record_id === "cc-w4-b" ? { ...c, runner_minutes: 10000 } : c)).verdict).toBe("NO_SPEEDUP");
+    expect(compareEmpiricalCandidate(ds, fast.map((c) => c.record_id === "post-merge-real" ? { ...c, first_failure_s: 10000 } : c)).verdict).toBe("NO_SPEEDUP");
     const flakeOnly = { ...makeFixture(), records: [makeFixture().records[7]!] };
     expect(compareEmpiricalCandidate(flakeOnly, identityCandidate(flakeOnly)).verdict).toBe("NO_SPEEDUP");
 
     const fasterPostMerge = identityCandidate(ds).map((c) => c.record_id === "post-merge-real" ? { ...c, first_failure_s: 40 } : c);
     const pmRes = compareEmpiricalCandidate(ds, fasterPostMerge);
     expect([pmRes.verdict, pmRes.delta_first_failure_p50_s]).toEqual(["PASS", -40]);
-
-    const nullFailedRev = fast.map((c, i) => ds.records[i]!.stratum === "held_out_real_failure" ? { ...c, rev_to_merge_s: null } : c);
-    expect(compareEmpiricalCandidate(ds, nullFailedRev).verdict).toBe("PASS");
 
     const noCleanOrd: ReplayDataset = { ...ds, records: ds.records.filter((r) => !(r.stratum === "clean_control" && r.is_ordinary_code_pr && r.execution_path === "full_suite")) };
     const gaming = identityCandidate(noCleanOrd).map((c) => c.record_id === "cc-docs" ? { ...c, rev_to_merge_s: 4000, runner_minutes: 200 } : c.record_id === "fail-sentinel" ? { ...c, first_failure_s: 79 } : c);
@@ -172,6 +174,8 @@ describe("compareEmpiricalCandidate fail-closed gates and planted bugs", () => {
     expect(compareEmpiricalCandidate(ds, miss).safety_violations).toContain("missed_real_failure:fail-fast");
     const missPost = identityCandidate(ds).map((c) => c.record_id === "post-merge-real" ? { ...c, detected_failure: undefined } : c);
     expect(compareEmpiricalCandidate(ds, missPost).verdict).toBe("REJECT_SAFETY");
+    const mergeFail = compareEmpiricalCandidate(ds, identityCandidate(ds).map((c) => c.record_id === "fail-fast" ? { ...c, detected_failure: true, rev_to_merge_s: 100 } : c));
+    expect([mergeFail.verdict, mergeFail.safety_violations.includes("real_failure_merge_eligible:fail-fast")]).toEqual(["REJECT_SAFETY", true]);
     const alwaysFail = compareEmpiricalCandidate(ds, identityCandidate(ds).map((c) => ({ ...c, detected_failure: true })));
     expect(alwaysFail.verdict).toBe("REJECT_SAFETY");
     expect(alwaysFail.safety_violations.some((v) => v.startsWith("false_positive_clean_control:"))).toBe(true);
@@ -219,11 +223,11 @@ describe("compareEmpiricalCandidate fail-closed gates and planted bugs", () => {
 });
 
 const frozenDatasetPath = process.env.FASTCI_REPLAY_DATASET_PATH;
-const hasFrozenDataset = typeof frozenDatasetPath === "string" && frozenDatasetPath.length > 0 && existsSync(frozenDatasetPath);
+const hasFrozenDataset = typeof frozenDatasetPath === "string" && frozenDatasetPath.length > 0;
 
 test.skipIf(!hasFrozenDataset)("read-only smoke against frozen 30-day replay dataset when provided via env", () => {
   const sums = readFileSync(join(dirname(frozenDatasetPath!), "SHA256SUMS"), "utf8");
-  const expectedSha = sums.split(/\r?\n/).find((l) => l.trim().endsWith("dataset.json"))?.trim().split(/\s+/)[0] ?? "";
+  const expectedSha = sums.split(/\r?\n/).find((l) => l.trim().split(/\s+/)[1] === "dataset.json")?.trim().split(/\s+/)[0] ?? "";
   const { dataset } = loadDataset(frozenDatasetPath!, expectedSha);
   const s = summarizeBaseline(dataset);
   expect(s.total_records).toBe(130);
@@ -241,6 +245,6 @@ test.skipIf(!hasFrozenDataset)("read-only smoke against frozen 30-day replay dat
   const idRes = compareEmpiricalCandidate(dataset, identityCandidate(dataset));
   expect(idRes.verdict).toBe("NO_SPEEDUP");
   expect([idRes.delta_p50_s, idRes.delta_p95_s, idRes.delta_runner_minutes_p50, idRes.delta_first_failure_p50_s]).toEqual([0, 0, 0, 0]);
-  const nullFailRes = compareEmpiricalCandidate(dataset, identityCandidate(dataset).map((c, i) => dataset.records[i]!.stratum === "held_out_real_failure" ? { ...c, rev_to_merge_s: null } : c));
-  expect([nullFailRes.verdict, nullFailRes.delta_p50_s, nullFailRes.delta_first_failure_p50_s]).toEqual(["NO_SPEEDUP", 0, 0]);
+  const badMergeFail = compareEmpiricalCandidate(dataset, identityCandidate(dataset).map((c, i) => dataset.records[i]!.stratum === "held_out_real_failure" ? { ...c, rev_to_merge_s: 100 } : c));
+  expect(badMergeFail.verdict).toBe("REJECT_SAFETY");
 });
