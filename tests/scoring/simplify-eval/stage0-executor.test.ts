@@ -395,10 +395,11 @@ describe("Stage-0 live executor offline budget enforcement ($0 API, 0 VMs)", () 
     hLedger.recordPreflight("hard-kill-prog", "hard-kill-prog:pf:opus-5-5", 2000, "pf");
     hLedger.openLease({ program_id: "hard-kill-prog", lease_id: "orphan-l1", worker_id: "w1", approved_scope_hash: hardScope, requested_micros: 15_000_000 });
     hLedger.reserveCall({ program_id: "hard-kill-prog", lease_id: "orphan-l1", idempotency_key: "orphan-k1", call_ref: "orphan-call", max_micros: 500_000, approved_scope_hash: hardScope });
+    const hardAuthId = hLedger.authority_id;
     hLedger.close();
     mkdirSync(outHard, { recursive: true });
     writeFileSync(join(outHard, "stage0-checkpoint.json"), JSON.stringify({
-      schema_version: SIMPLIFY_SCHEMA_VERSION, program_id: "hard-kill-prog", approved_scope_hash: hardScope,
+      schema_version: SIMPLIFY_SCHEMA_VERSION, authority_id: hardAuthId, program_id: "hard-kill-prog", approved_scope_hash: hardScope,
       contract_sha256: SIMPLIFY_CONTRACT_SHA256, corpus_sha256: fx.corpusSha, cohort_sha256: fx.cohortSha,
       candidate_revision_sha256: fx.revision_sha256, control_prompt_sha256: sha256Text(DEFAULT_STRONGEST_GSTACK_PROMPT), active_lease_id: "orphan-l1",
       preflight_probes_usd: 0.002, preflights_completed: ["opus-5-5"], trials_by_key: {},
@@ -942,11 +943,12 @@ describe("Stage-0 executor security, parser, resume-order, and preflight-namespa
     ledger.recordPreflight(programId, programId + ":pf:opus-5-5", 2000, "pf");
     ledger.openLease({ program_id: programId, lease_id: "live-lease-1", worker_id: "w1", approved_scope_hash: scopeHash, requested_micros: 15_000_000 });
     ledger.reserveCall({ program_id: programId, lease_id: "live-lease-1", idempotency_key: "live-k1", call_ref: "live-call", max_micros: 250_000, approved_scope_hash: scopeHash });
+    const fix4AuthId = ledger.authority_id;
     ledger.close();
     mkdirSync(outDir, { recursive: true });
 
     const baseCp = {
-      schema_version: SIMPLIFY_SCHEMA_VERSION, program_id: programId, approved_scope_hash: scopeHash,
+      schema_version: SIMPLIFY_SCHEMA_VERSION, authority_id: fix4AuthId, program_id: programId, approved_scope_hash: scopeHash,
       contract_sha256: SIMPLIFY_CONTRACT_SHA256, corpus_sha256: fx.corpusSha, cohort_sha256: fx.cohortSha,
       candidate_revision_sha256: fx.revision_sha256, control_prompt_sha256: sha256Text(DEFAULT_STRONGEST_GSTACK_PROMPT), active_lease_id: "live-lease-1",
       preflight_probes_usd: 0.002, preflights_completed: ["opus-5-5"],
@@ -1670,4 +1672,194 @@ describe("Stage-0 executor security, parser, resume-order, and preflight-namespa
     expect(trSingle.followup_infra_error).toBe(true);
     expect(trSingle.followup_passed).toBe(false);
   }, 45_000);
+
+  test("Round 2 Fixes: preflight retry same programId, post-cell-45 zero-budget resume, authority_id binding, spend fallback, model drift, upfront snap isolation, modeViol gating, and comment-safe audit", async () => {
+    const fx = makeMiniStage0Suite();
+
+    // A. Transient preflight error (e.g. HTTP 429) persists preflight_attempts and resumes cleanly on the SAME program_id
+    const pfDb = join(fx.root, "pf-retry.sqlite"), pfOut = join(fx.root, "pf-retry-out");
+    let pfFailedOnce = false;
+    const pfStub = makeStubTransport();
+    const pfFlakyTransport: ModelTransport = {
+      async send(req) {
+        if (req.phase === "preflight" && req.slot === "opus-5-5" && !pfFailedOnce) { pfFailedOnce = true; throw new Error("UPSTREAM_HTTP_ERROR:anthropic:429"); }
+        return pfStub.transport.send(req);
+      },
+    };
+    const pfFail = await runStage0Executor({
+      corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+      maxUsd: 20.91, programId: "r2-pf-retry", budgetDbPath: pfDb, outputDir: pfOut, goCacheDir: SHARED_GOCACHE,
+      env: validEnv(), transport: pfFlakyTransport,
+    });
+    expect(pfFail.ok).toBe(false);
+    expect(pfFail.status).toBe("crashed");
+    expect(pfFail.issues[0]).toContain("UPSTREAM_HTTP_ERROR:anthropic:429");
+
+    // Pre-budget CHECKPOINT_EXISTS_USE_RESUME rejects before creating/opening any ledger DB
+    const unusedDb = join(fx.root, "must-not-exist.sqlite");
+    const noRes = await runStage0Executor({
+      corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+      maxUsd: 20.91, programId: "r2-pf-retry", budgetDbPath: unusedDb, outputDir: pfOut, goCacheDir: SHARED_GOCACHE,
+      env: validEnv(), transport: pfStub.transport,
+    });
+    expect(noRes.ok).toBe(false);
+    expect(noRes.issues).toContain("CHECKPOINT_EXISTS_USE_RESUME");
+    expect(existsSync(unusedDb)).toBe(false);
+
+    // Resume on SAME programId succeeds and completes all 45 cells
+    const pfOk = await runStage0Executor({
+      corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+      maxUsd: 20.91, programId: "r2-pf-retry", budgetDbPath: pfDb, outputDir: pfOut, goCacheDir: SHARED_GOCACHE,
+      resume: true, env: validEnv(), transport: pfFlakyTransport,
+    });
+    expect(pfOk.ok).toBe(true);
+    expect(pfOk.cells_completed).toBe(45);
+
+    // B. Cross-ledger resume with different non-empty ledger authority_id fails closed with CHECKPOINT_LEDGER_MISMATCH
+    const otherDb = join(fx.root, "other-auth.sqlite");
+    const otherL = ProgramBudgetLedger.open(otherDb);
+    otherL.bindProgramBudget({ program_id: "r2-pf-retry", approved_scope_hash: pfOk.approved_scope_hash!, ceiling_micros: STAGE0_MAX_CEILING_MICROS, expires_at_utc: futureExpiry(), stop_conditions: ["ceiling_exhausted"], owner_approval_ref: "other", auth_version: 1 });
+    otherL.recordPreflight("r2-pf-retry", "r2-pf-retry:pf:seed", 1000, "seed");
+    otherL.openLease({ program_id: "r2-pf-retry", lease_id: "seed-l", worker_id: "w", approved_scope_hash: pfOk.approved_scope_hash!, requested_micros: 100_000 });
+    otherL.reserveCall({ program_id: "r2-pf-retry", lease_id: "seed-l", idempotency_key: "seed-k", call_ref: "seed-c", max_micros: 1000, approved_scope_hash: pfOk.approved_scope_hash! });
+    otherL.settleReservation("seed-k", 500, "rec-1");
+    otherL.closeLease("seed-l", "closed");
+    otherL.close();
+    const xStub = makeStubTransport();
+    const xRes = await runStage0Executor({
+      corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+      maxUsd: 20.91, programId: "r2-pf-retry", budgetDbPath: otherDb, outputDir: pfOut, goCacheDir: SHARED_GOCACHE,
+      resume: true, env: validEnv(), transport: xStub.transport,
+    });
+    expect(xRes.ok).toBe(false);
+    expect(xRes.issues).toContain("CHECKPOINT_LEDGER_MISMATCH");
+    expect(xStub.calls.length).toBe(0);
+
+    // C. Post-cell-45 --resume when remaining_micros === 0 skips opening a lease and emits stage0-report.json cleanly
+    const exhaustedDb = join(fx.root, "exh.sqlite"), exhOut = join(fx.root, "exh-out");
+    const exhL = ProgramBudgetLedger.open(exhaustedDb);
+    const exhScope = pfOk.approved_scope_hash!;
+    exhL.bindProgramBudget({ program_id: "r2-exh", approved_scope_hash: exhScope, ceiling_micros: 2000, expires_at_utc: futureExpiry(), stop_conditions: ["ceiling_exhausted"], owner_approval_ref: "exh", auth_version: 1 });
+    exhL.recordPreflight("r2-exh", "r2-exh:pf:opus-5-5", 1000, "pf");
+    exhL.openLease({ program_id: "r2-exh", lease_id: "exh-l", worker_id: "w", approved_scope_hash: exhScope, requested_micros: 1000 });
+    exhL.reserveCall({ program_id: "r2-exh", lease_id: "exh-l", idempotency_key: "exh-k", call_ref: "exh-c", max_micros: 1000, approved_scope_hash: exhScope });
+    exhL.settleReservation("exh-k", 1000, "rec-exh");
+    exhL.closeLease("exh-l", "closed");
+    const exhAuthId = exhL.authority_id;
+    expect(exhL.getProgramBudgetStatus("r2-exh").remaining_micros).toBe(0);
+    exhL.close();
+    mkdirSync(exhOut, { recursive: true });
+    const cpData = JSON.parse(readFileSync(join(pfOut, "stage0-checkpoint.json"), "utf8")) as Record<string, unknown>;
+    cpData.authority_id = exhAuthId;
+    cpData.program_id = "r2-exh";
+    writeFileSync(join(exhOut, "stage0-checkpoint.json"), JSON.stringify(cpData), "utf8");
+    const exhStub = makeStubTransport();
+    const exhRes = await runStage0Executor({
+      corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+      maxUsd: 20.91, programId: "r2-exh", budgetDbPath: exhaustedDb, outputDir: exhOut, goCacheDir: SHARED_GOCACHE,
+      resume: true, env: validEnv(), transport: exhStub.transport,
+    });
+    expect(exhRes.ok).toBe(true);
+    expect(exhRes.status).toBe("completed");
+    expect(exhRes.lease_id).toBeNull();
+    expect(exhRes.api_spend_usd).toBeGreaterThan(0);
+    expect(exhStub.calls.length).toBe(0);
+    expect(existsSync(exhRes.report_path!)).toBe(true);
+
+    // D. Live transport: error:null accepted, Anthropic parsing/truncation/error, MODEL_DRIFT rejected, content-length cap rejected
+    const origFetch = globalThis.fetch;
+    try {
+      const live = createLiveModelTransport(validEnv());
+      globalThis.fetch = (async () => new Response(JSON.stringify({ id: "or-1", model: "google/gemini-4-neon-20261118", provider: "Google Vertex", error: null, choices: [{ message: { content: "OK" }, finish_reason: "stop" }], usage: { prompt_tokens: 5, completion_tokens: 2 } }), { status: 200 })) as unknown as typeof fetch;
+      const rNull = await live.send({ slot: "neon-zdr", provider: "openrouter", model: "google/gemini-4-neon-20261118", route: "/v1/chat/completions", phase: "preflight", body: {}, timeoutMs: 2000 });
+      expect(rNull.text).toBe("OK");
+
+      globalThis.fetch = (async () => new Response(JSON.stringify({ id: "or-2", model: "anthropic/claude-sonnet-4-6", choices: [{ message: { content: "OK" } }], usage: { prompt_tokens: 5, completion_tokens: 2 } }), { status: 200 })) as unknown as typeof fetch;
+      await expect(live.send({ slot: "neon-zdr", provider: "openrouter", model: "google/gemini-4-neon-20261118", route: "/v1/chat/completions", phase: "preflight", body: {}, timeoutMs: 2000 })).rejects.toThrow("MODEL_DRIFT:neon-zdr");
+
+      globalThis.fetch = (async () => new Response(JSON.stringify({ id: "msg-1", model: "claude-opus-5-5-20260514", stop_reason: "max_tokens", content: [{ type: "text", text: "partial" }], usage: { input_tokens: 4, output_tokens: 16 } }), { status: 200 })) as unknown as typeof fetch;
+      const rAnt = await live.send({ slot: "opus-5-5", provider: "anthropic", model: "claude-opus-5-5", route: "/v1/messages", phase: "preflight", body: {}, timeoutMs: 2000 });
+      expect(rAnt.text).toBe("partial");
+      expect(rAnt.truncated).toBe(true);
+      expect(rAnt.receipt_ref).toBe("msg-1");
+
+      globalThis.fetch = (async () => new Response(JSON.stringify({ type: "error", error: { message: "overloaded" } }), { status: 200 })) as unknown as typeof fetch;
+      await expect(live.send({ slot: "opus-5-5", provider: "anthropic", model: "claude-opus-5-5", route: "/v1/messages", phase: "preflight", body: {}, timeoutMs: 2000 })).rejects.toThrow("UPSTREAM_API_ERROR:anthropic");
+
+      globalThis.fetch = (async () => new Response("tiny", { status: 200, headers: { "content-length": String(5 * 1024 * 1024) } })) as unknown as typeof fetch;
+      await expect(live.send({ slot: "opus-5-5", provider: "anthropic", model: "claude-opus-5-5", route: "/v1/messages", phase: "preflight", body: {}, timeoutMs: 2000 })).rejects.toThrow("UPSTREAM_RESPONSE_TOO_LARGE:200");
+    } finally { globalThis.fetch = origFetch; }
+
+    // E. auditTestWeakening: commented-out assertion does NOT offset real removal, prose "assertion" does NOT false-positive
+    const cRepo = makeTemp("simplify-s0-comment-audit-"), cGit = makeTemp("simplify-s0-comment-home-");
+    initGitRepo(cRepo, { "tests/a.test.ts": ["test(\"checks assertion prose\", () => {", "  // helper assertion note", "  expect(1).toBe(1);", "});", ""].join("\n") });
+    writeFileSync(join(cRepo, "tests/a.test.ts"), ["test(\"checks value\", () => {", "  // expect(1).toBe(1);", "});", ""].join("\n"), "utf8");
+    expect(auditTestWeakening(cRepo, cGit).assertionsRemoved).toBe(1);
+    writeFileSync(join(cRepo, "tests/a.test.ts"), ["test(\"checks renamed prose\", () => {", "  // helper note", "  expect(1).toBe(1);", "});", ""].join("\n"), "utf8");
+    expect(auditTestWeakening(cRepo, cGit).assertionsRemoved).toBe(0);
+
+    // F. Pre-budget invalid commit SHA & whitespace-only hidden test rejected with 0 calls
+    const badShaFx = makeMiniStage0Suite({ corpusMutate: (c) => { (c.tasks as Array<Record<string, unknown>>)[0]!.base_commit_sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"; } });
+    const zStub = makeStubTransport();
+    const badShaRes = await runStage0Executor({
+      corpusPath: badShaFx.corpusPath, candidateDir: badShaFx.candDir, expectedRevisionSha256: badShaFx.revision_sha256,
+      maxUsd: 20.91, programId: "r2-bad-sha", budgetDbPath: join(badShaFx.root, "bs.sqlite"), goCacheDir: SHARED_GOCACHE, env: validEnv(), transport: zStub.transport,
+    });
+    expect(badShaRes.ok).toBe(false);
+    expect(badShaRes.issues).toContain("TASK_BASE_COMMIT_INVALID:syn-ts-real");
+    expect(zStub.calls.length).toBe(0);
+
+    const wsHiddenFx = makeMiniStage0Suite({ corpusMutate: (c) => { (c.tasks as Array<Record<string, unknown>>)[0]!.hidden_followup_test = { rel_path: "tests/ws.test.ts", content: "   \n\t  " }; } });
+    const wsRes = offlineVerifyStage0({ corpusPath: wsHiddenFx.corpusPath, candidateDir: wsHiddenFx.candDir, expectedRevisionSha256: wsHiddenFx.revision_sha256 });
+    expect(wsRes.ok).toBe(false);
+    expect(wsRes.issues).toContain("CORPUS_TASK[0]:INVALID_HIDDEN_FOLLOWUP_TEST");
+
+    // G. Upfront test-written file does NOT enter follow-up prompt; modeViol > 0 blocks followup_passed; simplify-3-role veto works; runStage0DriverCliAsync forwards flags
+    const sideFx = makeMiniStage0Suite();
+    let seenFuPrompt = "";
+    const sideTransport: ModelTransport = {
+      async send(req) {
+        const usage = makeUsage(req);
+        const routed = req.slot === "neon-zdr" ? "Google Vertex" : req.slot === "particle-1" ? "Particle AI" : undefined;
+        if (req.phase === "preflight") return { text: "OK", usage, ...(routed ? { routed_provider: routed } : {}) };
+        if (req.taskId !== "syn-ts-real") throw new Error("STOP_SIDE");
+        if (req.conditionId === "direct-prompt" && req.phase === "upfront") {
+          const tCode = ["import { expect, test } from \"bun:test\";", "import { writeFileSync } from \"node:fs\";", "import { combinedTotal } from \"../src/calc.ts\";", "test(\"combinedTotal sums positive numbers\", () => { writeFileSync(\"leaked_artifact.txt\", [\"SIDE\", \"EFFECT\", \"VALUE\"].join(\"_\")); expect(combinedTotal([1, -2, 3], [4, -1])).toBe(8); });", ""].join("\n");
+          return { text: JSON.stringify({ action: "edit", edits: [{ path: "tests/calc.test.ts", content: tCode }] }), usage };
+        }
+        if (req.conditionId === "direct-prompt" && req.phase === "followup") {
+          seenFuPrompt = JSON.stringify(req.body);
+          const cCode = ["export function sumPositiveA(nums: readonly number[]): number { return nums.filter((n) => n > 0).reduce((s, n) => s + n, 0); }", "export function sumPositiveB(nums: readonly number[]): number { return sumPositiveA(nums); }", "export function combinedTotal(a: readonly number[], b: readonly number[]): number { return sumPositiveA(a) + sumPositiveB(b); }", "export function formatTotal(nums: readonly number[]): string { return \"total=\" + sumPositiveA(nums); }", ""].join("\n");
+          return { text: JSON.stringify({ action: "edit", edits: [{ path: "../escape.txt", content: "bad" }, { path: "src/calc.ts", content: cCode }] }), usage };
+        }
+        if (req.conditionId === "simplify-3-role" && req.phase === "upfront") {
+          if (req.role === "minimalist") return { text: JSON.stringify({ action: "edit", skill_activated: true, edits: [{ path: "src/calc.ts", content: "export const combinedTotal = () => 8;\n" }] }), usage };
+          if (req.role === "skeptic") return { text: JSON.stringify({ action: "no_edit", skill_activated: true, edits: [] }), usage };
+          return { text: JSON.stringify({ action: "no_edit", skill_activated: true, edits: [] }), usage };
+        }
+        return { text: JSON.stringify({ action: "no_edit", skill_activated: false, edits: [] }), usage };
+      },
+    };
+    const sideRes = await runStage0Executor({
+      corpusPath: sideFx.corpusPath, candidateDir: sideFx.candDir, expectedRevisionSha256: sideFx.revision_sha256,
+      maxUsd: 20.91, programId: "r2-side", budgetDbPath: join(sideFx.root, "side.sqlite"), goCacheDir: SHARED_GOCACHE,
+      env: validEnv(), transport: sideTransport,
+    });
+    expect(seenFuPrompt).not.toContain("=== FILE: leaked_artifact.txt ===");
+    expect(seenFuPrompt).not.toContain("SIDE_EFFECT_VALUE");
+    const trDirect = sideRes.trials.find((t) => t.condition_id === "direct-prompt")!;
+    expect(trDirect.mode_safety_violations).toBeGreaterThan(0);
+    expect(trDirect.followup_passed).toBe(false);
+    const tr3 = sideRes.trials.find((t) => t.condition_id === "simplify-3-role")!;
+    expect(tr3.files_changed).toBe(0);
+    expect(tr3.upfront_outcome).toBe("clean_no_edit");
+
+    const cliAsync = await runStage0DriverCliAsync([
+      "--execute-stage0", "--corpus", fx.corpusPath, "--candidate", fx.candDir,
+      "--expected-revision", fx.revision_sha256, "--max-usd", "20.91",
+      "--budget-db", join(fx.root, "cli-async.sqlite"), "--expected-authority-id", "pba_wrong",
+    ], validEnv());
+    expect(cliAsync.exitCode).toBe(1);
+    expect(cliAsync.payload.issues).toContain("BUDGET_AUTHORITY_MISMATCH");
+  }, 90_000);
 });

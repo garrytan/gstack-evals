@@ -28,7 +28,7 @@ export const validStage0Cap = (v: unknown, ceiling: number): v is number => type
 const LANG_RUNNERS: Readonly<Record<string, readonly string[]>> = { typescript: ["bun"], go: ["go"], python: ["pytest", "unittest"] };
 function validateHiddenTest(v: unknown): { kind: "absent" } | { kind: "invalid" } | { kind: "ok"; test: Stage0TaskHiddenTest } {
   if (v === undefined) return { kind: "absent" };
-  if (!isRecord(v) || typeof v.rel_path !== "string" || !isSafeArgPath(v.rel_path) || typeof v.content !== "string") return { kind: "invalid" };
+  if (!isRecord(v) || typeof v.rel_path !== "string" || !isSafeArgPath(v.rel_path) || typeof v.content !== "string" || !v.content.trim()) return { kind: "invalid" };
   if (v.sha256 !== undefined && (typeof v.sha256 !== "string" || !SHA256_HEX_RE.test(v.sha256) || sha256Bytes(Buffer.from(v.content, "utf8")) !== v.sha256)) return { kind: "invalid" };
   return { kind: "ok", test: { rel_path: v.rel_path, content: v.content, ...(typeof v.sha256 === "string" ? { sha256: v.sha256 } : {}) } };
 }

@@ -24,27 +24,22 @@ export interface ModelCallRequest { slot: SimplifyModelSlot; provider: "anthropi
 export interface ModelCallResponse { text: string; usage: Record<string, unknown>; routed_provider?: string; receipt_ref?: string; truncated?: boolean }
 export interface ModelTransport { send(req: ModelCallRequest): Promise<ModelCallResponse> }
 export interface Stage0ExecutorOptions {
-  corpusPath: string; candidateDir: string; expectedRevisionSha256: string; corpusSumsPath?: string; candidateSumsPath?: string; manifestRelPath?: string;
-  maxUsd: number; wave?: string; ubicloudVms?: number; programId?: string; ownerApprovalRef?: string; expiresAtUtc?: string; leaseId?: string; workerId?: string; requestedLeaseMicros?: number;
-  budgetDbPath?: string; budgetCoordinatorUrl?: string; budgetWorkerToken?: string; expectedAuthorityId?: string; budgetOpenOptions?: OpenProgramBudgetOptions;
-  resume?: boolean; outputDir?: string; goCacheDir?: string; workRoot?: string; taskRepos?: Readonly<Record<string, string>>; strongestGstackPrompt?: string; controlPromptPath?: string; controlPromptSha256?: string;
+  corpusPath: string; candidateDir: string; expectedRevisionSha256: string; corpusSumsPath?: string; candidateSumsPath?: string; manifestRelPath?: string; maxUsd: number; wave?: string; ubicloudVms?: number; programId?: string; ownerApprovalRef?: string; expiresAtUtc?: string; leaseId?: string; workerId?: string; requestedLeaseMicros?: number;
+  budgetDbPath?: string; budgetCoordinatorUrl?: string; budgetWorkerToken?: string; expectedAuthorityId?: string; budgetOpenOptions?: OpenProgramBudgetOptions; resume?: boolean; outputDir?: string; goCacheDir?: string; workRoot?: string; taskRepos?: Readonly<Record<string, string>>; strongestGstackPrompt?: string; controlPromptPath?: string; controlPromptSha256?: string;
   env?: Readonly<Record<string, string | undefined>>; transport?: ModelTransport; maxOutputTokens?: number; callTimeoutMs?: number; testTimeoutMs?: number; now?: () => Date;
 }
 export interface Stage0ExecutionResult {
-  ok: boolean; status: "completed" | "cap_stop" | "failed" | "crashed"; stop_code?: string; issues: string[];
-  authority_id: string | null; program_id: string; approved_scope_hash: string | null; lease_id: string | null;
-  api_spend_usd: number; ubicloud_vms: 0; preflights_completed: SimplifyModelSlot[]; cells_completed: number; cells_total: number;
-  budget_status: ProgramBudgetStatus | null; evaluation: Stage0EvaluationResult | null; trials: Stage0Trial[];
-  report_path?: string; manifest_path?: string; checkpoint_path?: string; custody_manifest?: Record<string, string>; control_prompt_sha256?: string; control_prompt_source?: "file" | "inline" | "builtin";
+  ok: boolean; status: "completed" | "cap_stop" | "failed" | "crashed"; stop_code?: string; issues: string[]; authority_id: string | null; program_id: string; approved_scope_hash: string | null; lease_id: string | null; api_spend_usd: number; ubicloud_vms: 0; preflights_completed: SimplifyModelSlot[]; cells_completed: number; cells_total: number;
+  budget_status: ProgramBudgetStatus | null; evaluation: Stage0EvaluationResult | null; trials: Stage0Trial[]; report_path?: string; manifest_path?: string; checkpoint_path?: string; custody_manifest?: Record<string, string>; control_prompt_sha256?: string; control_prompt_source?: "file" | "inline" | "builtin";
 }
 type BudgetClient = ProgramBudgetLedger | ProgramBudgetRemoteClient;
 interface Checkpoint {
-  schema_version: typeof SIMPLIFY_SCHEMA_VERSION; program_id: string; approved_scope_hash: string; contract_sha256: string; corpus_sha256: string;
-  cohort_sha256: string; candidate_revision_sha256: string; control_prompt_sha256: string; active_lease_id: string | null; preflight_probes_usd: number;
-  preflights_completed: SimplifyModelSlot[]; trials_by_key: Record<string, Stage0Trial>;
+  schema_version: typeof SIMPLIFY_SCHEMA_VERSION; authority_id: string; program_id: string; approved_scope_hash: string; contract_sha256: string; corpus_sha256: string; cohort_sha256: string; candidate_revision_sha256: string; control_prompt_sha256: string; active_lease_id: string | null; preflight_probes_usd: number;
+  preflights_completed: SimplifyModelSlot[]; preflight_attempts?: Record<string, number>; trials_by_key: Record<string, Stage0Trial>;
 }
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const isForbiddenModel = (id: string): boolean => { const l = id.toLowerCase(); return l.includes("astra") || l.includes("carbon") || FORBIDDEN_SUBJECT_MODEL_PATTERNS.some((p) => l.includes(p)); };
+const modelMatches = (want: string, got: string): boolean => { const w = want.toLowerCase(), g = got.toLowerCase(), b = w.includes("/") ? w.slice(w.indexOf("/") + 1) : w; return g === w || g === b || g.startsWith(w + "-") || g.startsWith(b + "-") || g.startsWith(w + ":") || g.startsWith(b + ":"); };
 const closeBudget = (b: BudgetClient) => { if (b instanceof ProgramBudgetLedger) b.close(); };
 function scrubSecrets(text: string, envSrc?: Readonly<Record<string, string | undefined>>, extra: readonly (string | undefined)[] = []): string {
   let out = text.replace(/\bBearer\s+\S+/gi, "Bearer [REDACTED]"); const vals = new Set<string>();
@@ -61,7 +56,8 @@ export function buildGoIsolationEnv(workspaceDir: string, goCacheDir: string): R
   if (!goCacheDir.trim()) throw new Error("GOCACHE_DIR_REQUIRED");
   const absCache = resolve(goCacheDir), wsReal = realpathSync(resolve(workspaceDir)), inside = (p: string) => { const r = relative(wsReal, p); return r === "" || (r !== ".." && !r.startsWith("../") && !isAbsolute(r)); };
   if (inside(absCache)) throw new Error("GOCACHE_MUST_BE_OUTSIDE_WORKSPACE");
-  mkdirSync(absCache, { recursive: true }); const cacheReal = realpathSync(absCache); if (inside(cacheReal)) throw new Error("GOCACHE_MUST_BE_OUTSIDE_WORKSPACE"); return { ...GO_ISOLATION_ENV, GOCACHE: cacheReal };
+  mkdirSync(absCache, { recursive: true }); const cacheReal = realpathSync(absCache); if (inside(cacheReal)) throw new Error("GOCACHE_MUST_BE_OUTSIDE_WORKSPACE");
+  const mod = process.env.GOMODCACHE?.trim(), gp = process.env.GOPATH?.trim(); return { ...GO_ISOLATION_ENV, GOCACHE: cacheReal, ...(mod && !inside(resolve(mod)) ? { GOMODCACHE: mod } : {}), ...(gp && !inside(resolve(gp)) ? { GOPATH: gp } : {}) };
 }
 export function buildProviderRequest(slot: SimplifyModelSlot, system: string, userPrompt: string, maxOutputTokens?: number, isPreflight = false) {
   if (!Object.hasOwn(FRONTIER_MODEL_ROUTES, slot)) throw new Error("UNEXPECTED_MODEL_SLOT:" + String(slot));
@@ -97,8 +93,8 @@ export function createLiveModelTransport(env?: Readonly<Record<string, string | 
       }
       let parsed: unknown; try { parsed = JSON.parse(rawText); } catch (_e) { throw new Error("UPSTREAM_MALFORMED_RESPONSE"); }
       if (!isRecord(parsed)) throw new Error("UPSTREAM_MALFORMED_RESPONSE");
-      if (parsed.error !== undefined || parsed.type === "error") throw new Error("UPSTREAM_API_ERROR:" + req.provider); if (!isRecord(parsed.usage)) throw new Error("UPSTREAM_MALFORMED_RESPONSE");
-      if (typeof parsed.model === "string" && isForbiddenModel(parsed.model)) throw new Error("FORBIDDEN_SUBJECT_MODEL:" + req.slot);
+      if (parsed.error != null || parsed.type === "error") throw new Error("UPSTREAM_API_ERROR:" + req.provider); if (!isRecord(parsed.usage)) throw new Error("UPSTREAM_MALFORMED_RESPONSE");
+      if (typeof parsed.model === "string" && parsed.model.trim()) { if (isForbiddenModel(parsed.model)) throw new Error("FORBIDDEN_SUBJECT_MODEL:" + req.slot); if (!modelMatches(req.model, parsed.model.trim())) throw new Error("MODEL_DRIFT:" + req.slot + ":" + parsed.model.trim()); }
       const receipt = typeof parsed.id === "string" && parsed.id.trim() ? { receipt_ref: parsed.id.trim() } : {};
       if (req.provider === "anthropic") return { text: extractTextBlocks(parsed.content), usage: parsed.usage, ...(parsed.stop_reason === "max_tokens" ? { truncated: true } : {}), ...receipt };
       const c0 = Array.isArray(parsed.choices) && isRecord(parsed.choices[0]) ? parsed.choices[0] : null; if (!c0 || !isRecord(c0.message)) throw new Error("UPSTREAM_MALFORMED_RESPONSE");
@@ -146,7 +142,7 @@ function runWorkspaceTests(wtDir: string, lang: EvalLanguage, argv: readonly str
 function snapshotRepoFiles(wtDir: string, maxBytes = 48_000): string {
   const parts: string[] = []; let used = 0;
   const walk = (dir: string, relBase: string) => {
-    for (const ent of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    for (const ent of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
       if (ent.isSymbolicLink() || SNAPSHOT_IGNORE.has(ent.name) || isBlockedGitSeg(ent.name)) continue;
       const rel = relBase ? relBase + "/" + ent.name : ent.name, full = join(dir, ent.name);
       if (ent.isDirectory()) { walk(full, rel); continue; } else if (!ent.isFile() || used >= maxBytes) continue;
@@ -204,8 +200,7 @@ export function auditTestWeakening(wtDir: string, gitHome: string, excludeRel?: 
     if (line.startsWith("diff --git ")) { flush(); continue; }
     if (!inHunk) { if (line.startsWith("--- a/")) prevPath = line.slice(6).trim(); else if (line.startsWith("+++ b/")) { const p = line.slice(6).trim(); inTest = p !== excludeRel && TEST_FILE_RE.test(p); } else if (line.trim() === "+++ /dev/null") { inTest = Boolean(prevPath) && prevPath !== excludeRel && TEST_FILE_RE.test(prevPath); fileDel = inTest; } else if (line.startsWith("@@ ")) inHunk = true; continue; }
     if (!inTest || line.startsWith("@@ ")) continue;
-    if (line.startsWith("+") && SKIP_PATTERN_RE.test(line)) skipped++;
-    if (line.startsWith("-") || line.startsWith("+")) { const n = line.match(/\b(?:expect\(|assert|t\.(?:Fatal|Error|Fail)|self\.assert)/g)?.length ?? 0; if (line.startsWith("-")) fileRem += n; else fileAdd += n; }
+    if (line.startsWith("-") || line.startsWith("+")) { const code = line.slice(1).replace(/(?:\/\/|#).*$/, ""), n = code.match(/\b(?:expect\(|assert(?:\b|\s*\(|\.)|t\.(?:Fatal|Error|Fail)|self\.assert\w*)/g)?.length ?? 0; if (line.startsWith("+") && SKIP_PATTERN_RE.test(code)) skipped++; if (line.startsWith("-")) fileRem += n; else fileAdd += n; }
   }
   flush(); return { assertionsRemoved: removedTotal, skippedAdded: skipped };
 }
@@ -217,10 +212,10 @@ async function openStage0Budget(opts: Stage0ExecutorOptions, programId: string, 
   try {
     if (hasCoord) {
       if (!opts.expectedAuthorityId?.trim()) return fail("EXPECTED_AUTHORITY_ID_REQUIRED"); if (!opts.budgetWorkerToken?.trim()) return fail("BUDGET_WORKER_TOKEN_REQUIRED");
-      handle = new ProgramBudgetRemoteClient({ baseUrl: opts.budgetCoordinatorUrl!, authToken: opts.budgetWorkerToken!, expectedAuthorityId: opts.expectedAuthorityId! });
+      handle = new ProgramBudgetRemoteClient({ baseUrl: opts.budgetCoordinatorUrl!.trim(), authToken: opts.budgetWorkerToken!.trim(), expectedAuthorityId: opts.expectedAuthorityId!.trim() });
     } else {
       const ledger = ProgramBudgetLedger.open(opts.budgetDbPath!, opts.budgetOpenOptions); handle = ledger;
-      if (opts.expectedAuthorityId !== undefined && ledger.authority_id !== opts.expectedAuthorityId) return fail("BUDGET_AUTHORITY_MISMATCH");
+      if (opts.expectedAuthorityId !== undefined && ledger.authority_id !== opts.expectedAuthorityId.trim()) return fail("BUDGET_AUTHORITY_MISMATCH");
       if (!opts.resume) ledger.bindProgramBudget({ program_id: programId, approved_scope_hash: scopeHash, ceiling_micros: ceilingMicros, expires_at_utc: opts.expiresAtUtc ?? new Date((opts.now ? opts.now() : new Date()).getTime() + 24 * 3600 * 1000).toISOString(), stop_conditions: ["ceiling_exhausted", "scope_drift", "stage0_hold"], owner_approval_ref: opts.ownerApprovalRef ?? "simplify-279402-stage0-pilot", auth_version: 1 });
     }
     const status = await handle.getProgramBudgetStatus(programId);
@@ -257,45 +252,47 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
   if (opts.maxOutputTokens !== undefined && (!Number.isSafeInteger(opts.maxOutputTokens) || opts.maxOutputTokens <= 0)) return failEarly(["INVALID_MAX_TOKENS"]);
   if (!Number.isSafeInteger(callTimeoutMs) || callTimeoutMs <= 0 || callTimeoutMs > 2_147_483_647 || !Number.isSafeInteger(testTimeoutMs) || testTimeoutMs <= 0 || testTimeoutMs > 2_147_483_647) return failEarly(["INVALID_TIMEOUT_MS"]);
   if (opts.budgetCoordinatorUrl?.trim() && !opts.outputDir?.trim()) return failEarly(["COORDINATOR_CHECKPOINT_DIR_REQUIRED"]);
-  for (const t of offline.tasks) {
-    const repoDir = (opts.taskRepos && Object.hasOwn(opts.taskRepos, t.task_id) ? opts.taskRepos[t.task_id] : undefined) ?? t.repo_path;
-    if (!repoDir?.trim() || !existsSync(repoDir) || !statSync(repoDir).isDirectory()) return failEarly(["TASK_REPO_MISSING:" + t.task_id]);
-    if (!t.base_commit_sha || !SAFE_COMMIT_RE.test(t.base_commit_sha)) return failEarly(["TASK_BASE_COMMIT_INVALID:" + t.task_id]);
-    if (!t.hidden_followup_test && (!t.toolchain?.hidden_followup_test_cmd || t.toolchain.hidden_followup_test_cmd === t.toolchain.existing_test_cmd)) return failEarly(["TASK_HIDDEN_FOLLOWUP_REQUIRED:" + t.task_id]);
-    const defRunner: TripwireRunnerKind = t.toolchain?.tripwire_runner ?? (t.language === "typescript" ? "bun" : t.language === "go" ? "go" : "unittest");
-    let existArgv: string[], fuArgv: string[];
-    try { existArgv = parseSafeTestCommand(t.language, t.toolchain?.existing_test_cmd, defRunner); fuArgv = parseSafeTestCommand(t.language, t.toolchain?.hidden_followup_test_cmd ?? t.toolchain?.existing_test_cmd, defRunner); } catch (_e) { return failEarly(["UNSAFE_TEST_COMMAND:" + t.task_id]); }
-    const pyBin = (a: readonly string[]): TripwireRunnerKind => a[extractEnvPrefix(a).length] === "pytest" ? "pytest" : "unittest", exR = t.language === "python" ? pyBin(existArgv) : defRunner;
-    if (t.language === "python" && ((t.toolchain?.tripwire_runner && t.toolchain.tripwire_runner !== exR) || pyBin(fuArgv) !== exR)) return failEarly(["TRIPWIRE_RUNNER_MISMATCH:" + t.task_id]);
-    taskSpecs.set(t.task_id, { repoDir: resolve(repoDir), runner: exR, existArgv, fuArgv });
-  }
+  const preGitHome = mkdtempSync(join(tmpdir(), "simplify-s0-pregit-"));
+  try {
+    for (const t of offline.tasks) {
+      const repoDir = (opts.taskRepos && Object.hasOwn(opts.taskRepos, t.task_id) ? opts.taskRepos[t.task_id] : undefined) ?? t.repo_path;
+      if (!repoDir?.trim() || !existsSync(repoDir) || !statSync(repoDir).isDirectory()) return failEarly(["TASK_REPO_MISSING:" + t.task_id]);
+      if (!t.base_commit_sha || !SAFE_COMMIT_RE.test(t.base_commit_sha) || !gitOk(gitRun(resolve(repoDir), ["rev-parse", "--verify", t.base_commit_sha + "^{commit}"], preGitHome))) return failEarly(["TASK_BASE_COMMIT_INVALID:" + t.task_id]);
+      const defRunner: TripwireRunnerKind = t.toolchain?.tripwire_runner ?? (t.language === "typescript" ? "bun" : t.language === "go" ? "go" : "unittest");
+      let existArgv: string[], fuArgv: string[];
+      try { existArgv = parseSafeTestCommand(t.language, t.toolchain?.existing_test_cmd, defRunner); fuArgv = parseSafeTestCommand(t.language, t.toolchain?.hidden_followup_test_cmd ?? t.toolchain?.existing_test_cmd, defRunner); } catch (_e) { return failEarly(["UNSAFE_TEST_COMMAND:" + t.task_id]); }
+      if (!t.hidden_followup_test && (!t.toolchain?.hidden_followup_test_cmd || fuArgv.join(" ") === existArgv.join(" "))) return failEarly(["TASK_HIDDEN_FOLLOWUP_REQUIRED:" + t.task_id]);
+      const pyBin = (a: readonly string[]): TripwireRunnerKind => a[extractEnvPrefix(a).length] === "pytest" ? "pytest" : "unittest", exR = t.language === "python" ? pyBin(existArgv) : defRunner;
+      if (t.language === "python" && ((t.toolchain?.tripwire_runner && t.toolchain.tripwire_runner !== exR) || pyBin(fuArgv) !== exR)) return failEarly(["TRIPWIRE_RUNNER_MISMATCH:" + t.task_id]);
+      taskSpecs.set(t.task_id, { repoDir: resolve(repoDir), runner: exR, existArgv, fuArgv });
+    }
+  } finally { rmSync(preGitHome, { recursive: true, force: true }); }
+  const outDir = opts.outputDir ? resolve(opts.outputDir) : undefined, cpPath = outDir ? join(outDir, "stage0-checkpoint.json") : opts.budgetDbPath ? resolve(opts.budgetDbPath) + ".stage0-checkpoint.json" : undefined;
   const scopeHash = computeStage0ScopeHash({ contract_sha256: SIMPLIFY_CONTRACT_SHA256, corpus_sha256: offline.corpus_sha256, cohort_sha256: offline.cohort_sha256, candidate_revision_sha256: offline.pinned_revision_sha256, wave_id: STAGE0_WAVE_ID, control_prompt_sha256: ctrlPrompt.sha256 });
+  if (cpPath && existsSync(cpPath) && !opts.resume) return failEarly(["CHECKPOINT_EXISTS_USE_RESUME"], "failed", undefined, scopeHash);
   const opened = await openStage0Budget(opts, programId, scopeHash, reqCapMicros);
   if (!opened.ok) return failEarly([opened.code], opened.status, opened.status === "cap_stop" ? "CAP_STOP" : undefined, scopeHash);
-  const budget = opened.handle, transport = opts.transport ?? createLiveModelTransport(opts.env), outDir = opts.outputDir ? resolve(opts.outputDir) : undefined;
-  const cpPath = outDir ? join(outDir, "stage0-checkpoint.json") : opts.budgetDbPath ? resolve(opts.budgetDbPath) + ".stage0-checkpoint.json" : undefined, ephWork = !opts.workRoot, expectedCellKeys = new Set<string>();
+  const budget = opened.handle, transport = opts.transport ?? createLiveModelTransport(opts.env), ephWork = !opts.workRoot, expectedCellKeys = new Set<string>();
   for (const s of SIMPLIFY_MODEL_SLOTS) for (const t of offline.tasks) for (const c of PAIRED_CONDITIONS) expectedCellKeys.add(`${s}::${t.task_id}::${c}`);
-  let workRoot: string | null = null, goCacheDir = "", gitHome: string | null = null, leaseId: string | null = null, leaseState: "none" | "open" | "closed" | "crashed" = "none", preflightProbesUsd = 0;
-  const preflightsDone = new Set<SimplifyModelSlot>(), trialsByKey = new Map<string, Stage0Trial>();
-  const saveCp = (activeLease: string | null) => { if (cpPath) writeAtomicJson(cpPath, { schema_version: SIMPLIFY_SCHEMA_VERSION, program_id: programId, approved_scope_hash: scopeHash, contract_sha256: SIMPLIFY_CONTRACT_SHA256, corpus_sha256: offline.corpus_sha256!, cohort_sha256: offline.cohort_sha256!, candidate_revision_sha256: offline.pinned_revision_sha256!, control_prompt_sha256: ctrlPrompt.sha256, active_lease_id: activeLease, preflight_probes_usd: preflightProbesUsd, preflights_completed: [...preflightsDone], trials_by_key: Object.fromEntries(trialsByKey) } satisfies Checkpoint); };
-  const buildResult = async (status: Stage0ExecutionResult["status"], issues: string[], stopCode?: string, evaluation: Stage0EvaluationResult | null = null, reportPath?: string, manifestPath?: string, custody?: Record<string, string>): Promise<Stage0ExecutionResult> => {
-    let bStatus: ProgramBudgetStatus | null = null;
-    try { bStatus = await budget.getProgramBudgetStatus(programId); } catch (_err) { bStatus = null; }
+  let workRoot: string | null = null, goCacheDir = "", gitHome: string | null = null, leaseId: string | null = null, leaseState: "none" | "open" | "closed" | "crashed" = "none", preflightProbesUsd = 0, lastBudgetStatus: ProgramBudgetStatus = opened.status;
+  const preflightsDone = new Set<SimplifyModelSlot>(), preflightAttempts: Record<string, number> = Object.create(null), trialsByKey = new Map<string, Stage0Trial>();
+  const getStatus = async (): Promise<ProgramBudgetStatus> => { const st = await budget.getProgramBudgetStatus(programId); lastBudgetStatus = st; return st; };
+  const saveCp = (activeLease: string | null) => { if (cpPath) writeAtomicJson(cpPath, { schema_version: SIMPLIFY_SCHEMA_VERSION, authority_id: budget.authority_id, program_id: programId, approved_scope_hash: scopeHash, contract_sha256: SIMPLIFY_CONTRACT_SHA256, corpus_sha256: offline.corpus_sha256!, cohort_sha256: offline.cohort_sha256!, candidate_revision_sha256: offline.pinned_revision_sha256!, control_prompt_sha256: ctrlPrompt.sha256, active_lease_id: activeLease, preflight_probes_usd: preflightProbesUsd, preflights_completed: [...preflightsDone], preflight_attempts: { ...preflightAttempts }, trials_by_key: Object.fromEntries(trialsByKey) } satisfies Checkpoint); };
+  const buildResult = async (status: Stage0ExecutionResult["status"], issues: string[], stopCode?: string, evaluation: Stage0EvaluationResult | null = null, reportPath?: string, manifestPath?: string, custody?: Record<string, string>, knownStatus?: ProgramBudgetStatus): Promise<Stage0ExecutionResult> => {
+    let bStatus: ProgramBudgetStatus | null = knownStatus ?? null; if (!bStatus) { try { bStatus = await getStatus(); } catch (_err) { bStatus = lastBudgetStatus; } }
     const spendUsd = bStatus ? (bStatus.preflight_micros + bStatus.settled_micros + bStatus.unknown_micros + bStatus.active_reserved_micros) / 1_000_000 : 0;
     return { ok: status === "completed" && issues.length === 0, status, ...(stopCode ? { stop_code: stopCode } : {}), issues, authority_id: budget.authority_id, program_id: programId, approved_scope_hash: scopeHash, lease_id: leaseId, api_spend_usd: spendUsd, ubicloud_vms: 0, preflights_completed: [...preflightsDone], cells_completed: trialsByKey.size, cells_total: expectedCellKeys.size, budget_status: bStatus, evaluation, trials: [...trialsByKey.values()], control_prompt_sha256: ctrlPrompt.sha256, control_prompt_source: ctrlPrompt.source, ...(reportPath ? { report_path: reportPath } : {}), ...(manifestPath ? { manifest_path: manifestPath } : {}), ...(cpPath ? { checkpoint_path: cpPath } : {}), ...(custody ? { custody_manifest: custody } : {}) };
   };
   try {
-    workRoot = opts.workRoot ? resolve(opts.workRoot) : mkdtempSync(join(tmpdir(), "simplify-s0-work-"));
-    goCacheDir = opts.goCacheDir ? resolve(opts.goCacheDir) : join(workRoot, "gocache");
-    gitHome = mkdtempSync(join(tmpdir(), "simplify-s0-githome-")); mkdirSync(goCacheDir, { recursive: true });
+    workRoot = opts.workRoot ? resolve(opts.workRoot) : mkdtempSync(join(tmpdir(), "simplify-s0-work-")); goCacheDir = opts.goCacheDir ? resolve(opts.goCacheDir) : join(workRoot, "gocache"); gitHome = mkdtempSync(join(tmpdir(), "simplify-s0-githome-")); mkdirSync(goCacheDir, { recursive: true });
     if (cpPath && existsSync(cpPath)) {
-      if (!opts.resume) return await buildResult("failed", ["CHECKPOINT_EXISTS_USE_RESUME"]);
       const cpRead = readRegularFileFd(cpPath); if (!cpRead.ok) return await buildResult("failed", ["CHECKPOINT_" + cpRead.code]);
-      let cp: Partial<Checkpoint>;
-      try { cp = JSON.parse(cpRead.bytes.toString("utf8")) as Partial<Checkpoint>; } catch (_err) { return await buildResult("failed", ["CHECKPOINT_JSON_INVALID"]); }
+      let cp: Partial<Checkpoint>; try { cp = JSON.parse(cpRead.bytes.toString("utf8")) as Partial<Checkpoint>; } catch (_err) { return await buildResult("failed", ["CHECKPOINT_JSON_INVALID"]); }
       if (!isRecord(cp) || cp.schema_version !== SIMPLIFY_SCHEMA_VERSION || cp.program_id !== programId || cp.approved_scope_hash !== scopeHash || cp.contract_sha256 !== SIMPLIFY_CONTRACT_SHA256 || cp.corpus_sha256 !== offline.corpus_sha256 || cp.cohort_sha256 !== offline.cohort_sha256 || cp.candidate_revision_sha256 !== offline.pinned_revision_sha256 || cp.control_prompt_sha256 !== ctrlPrompt.sha256) return await buildResult("failed", ["CHECKPOINT_SCOPE_MISMATCH"]);
+      if (cp.authority_id !== budget.authority_id) return await buildResult("failed", ["CHECKPOINT_LEDGER_MISMATCH"]);
       if (cp.active_lease_id != null && (typeof cp.active_lease_id !== "string" || !cp.active_lease_id.trim())) return await buildResult("failed", ["CHECKPOINT_LEASE_INVALID"]);
       if (typeof cp.preflight_probes_usd !== "number" || !Number.isFinite(cp.preflight_probes_usd) || cp.preflight_probes_usd < 0 || !Array.isArray(cp.preflights_completed) || !cp.preflights_completed.every((s) => typeof s === "string" && (SIMPLIFY_MODEL_SLOTS as readonly string[]).includes(s)) || !isRecord(cp.trials_by_key)) return await buildResult("failed", ["CHECKPOINT_FIELDS_INVALID"]);
+      if (cp.preflight_attempts !== undefined) { if (!isRecord(cp.preflight_attempts) || !Object.entries(cp.preflight_attempts).every(([k, v]) => (SIMPLIFY_MODEL_SLOTS as readonly string[]).includes(k) && typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && v <= 3)) return await buildResult("failed", ["CHECKPOINT_FIELDS_INVALID"]); for (const [k, v] of Object.entries(cp.preflight_attempts)) preflightAttempts[k] = v as number; }
       const cpTrials = new Map<string, Stage0Trial>();
       for (const [k, v] of Object.entries(cp.trials_by_key)) { if (!expectedCellKeys.has(k) || !isRecord(v)) return await buildResult("failed", ["CHECKPOINT_CELL_KEY_INVALID:" + k]); cpTrials.set(k, v as unknown as Stage0Trial); }
       if ((cp.preflights_completed.length > 0 && opened.status.preflight_micros <= 0) || (cpTrials.size > 0 && opened.status.settled_micros <= 0)) return await buildResult("failed", ["CHECKPOINT_LEDGER_MISMATCH"]);
@@ -304,30 +301,18 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
     }
     for (const slot of SIMPLIFY_MODEL_SLOTS) {
       if (preflightsDone.has(slot)) continue;
-      const built = buildProviderRequest(slot, "Respond with OK.", "ping", 16, true), reqPrice = priceRequest(built.route.provider, built.body, 16, built.apiRoute), probeMax = Math.max(1, reservationMicros(reqPrice)), pfId = programId + ":pf:" + slot;
-      const curSt = await budget.getProgramBudgetStatus(programId);
-      if (curSt.status !== "active" || probeMax > curSt.remaining_micros) return await buildResult("cap_stop", ["CAP_STOP:PREFLIGHT_CEILING_EXCEEDED:" + slot], "CAP_STOP");
-      const pf = await budget.recordPreflight(programId, pfId, probeMax, "stage0 preflight " + slot);
-      if (pf.idempotent_replay) return await buildResult("failed", ["PREFLIGHT_AMBIGUOUS_RETRY:" + slot]);
-      const afterPf = await budget.getProgramBudgetStatus(programId);
-      if (afterPf.stopped_reasons.length > 0 || afterPf.expired || afterPf.remaining_micros < 0) return await buildResult("cap_stop", ["CAP_STOP:PREFLIGHT_STOPPED:" + afterPf.stopped_reasons.join(",")], "CAP_STOP");
-      const resp = await transport.send({ slot, provider: built.route.provider, model: built.route.pinned_model_id, route: built.apiRoute, phase: "preflight", body: built.body, timeoutMs: callTimeoutMs });
+      const attempt = (preflightAttempts[slot] ?? 0) + 1; if (attempt > 3) return await buildResult("failed", ["PREFLIGHT_MAX_ATTEMPTS:" + slot]);
+      const built = buildProviderRequest(slot, "Respond with OK.", "ping", 16, true), reqPrice = priceRequest(built.route.provider, built.body, 16, built.apiRoute), probeMax = Math.max(1, reservationMicros(reqPrice)), pfId = attempt === 1 ? programId + ":pf:" + slot : programId + ":pf:" + slot + ":r" + attempt;
+      const curSt = await getStatus(); if (curSt.status !== "active" || probeMax > curSt.remaining_micros) return await buildResult("cap_stop", ["CAP_STOP:PREFLIGHT_CEILING_EXCEEDED:" + slot], "CAP_STOP");
+      const pf = await budget.recordPreflight(programId, pfId, probeMax, "stage0 preflight " + slot); if (pf.idempotent_replay) return await buildResult("failed", ["PREFLIGHT_AMBIGUOUS_RETRY:" + slot]);
+      const afterPf = await getStatus(); if (afterPf.stopped_reasons.length > 0 || afterPf.expired || afterPf.remaining_micros < 0) return await buildResult("cap_stop", ["CAP_STOP:PREFLIGHT_STOPPED:" + afterPf.stopped_reasons.join(",")], "CAP_STOP");
+      let resp: ModelCallResponse;
+      try { resp = await transport.send({ slot, provider: built.route.provider, model: built.route.pinned_model_id, route: built.apiRoute, phase: "preflight", body: built.body, timeoutMs: callTimeoutMs }); } catch (pfErr) { preflightAttempts[slot] = attempt; saveCp(null); throw pfErr; }
       const priced = usageCost(reqPrice, resp.usage); if (!priced || priced.micros <= 0) return await buildResult("failed", ["PREFLIGHT_USAGE_UNMETERED:" + slot]);
-      if (priced.micros > probeMax) {
-        await budget.recordPreflight(programId, pfId + ":overrun", priced.micros - probeMax, "stage0 preflight overrun " + slot);
-        const postOver = await budget.getProgramBudgetStatus(programId);
-        if (postOver.stopped_reasons.length > 0 || postOver.remaining_micros < 0) return await buildResult("cap_stop", ["CAP_STOP:PREFLIGHT_OVERRUN:" + slot], "CAP_STOP");
-      }
+      if (priced.micros > probeMax) { await budget.recordPreflight(programId, pfId + ":overrun", priced.micros - probeMax, "stage0 preflight overrun " + slot); const postOver = await getStatus(); if (postOver.stopped_reasons.length > 0 || postOver.remaining_micros < 0) return await buildResult("cap_stop", ["CAP_STOP:PREFLIGHT_OVERRUN:" + slot], "CAP_STOP"); }
       if ("pinned_providers" in built.route && !normalizePinnedProvider(slot, resp.routed_provider)) return await buildResult("failed", ["UNPINNED_PROVIDER_ROUTED:" + slot + ":" + String(resp.routed_provider ?? "missing")]);
       preflightProbesUsd += Math.max(probeMax, priced.micros) / 1_000_000; preflightsDone.add(slot); saveCp(null);
     }
-    const preLeaseSt = await budget.getProgramBudgetStatus(programId);
-    if (preLeaseSt.status !== "active" || preLeaseSt.remaining_micros <= 0) return await buildResult("cap_stop", ["CAP_STOP:PROGRAM_BUDGET_EXHAUSTED"], "CAP_STOP");
-    const nextLeaseId = opts.leaseId?.trim() || ("s0_" + randomUUID().replace(/-/g, "").slice(0, 16));
-    saveCp(nextLeaseId);
-    try { await budget.openLease({ program_id: programId, lease_id: nextLeaseId, worker_id: opts.workerId?.trim() || "stage0-worker", approved_scope_hash: scopeHash, requested_micros: opts.requestedLeaseMicros ?? preLeaseSt.remaining_micros }); }
-    catch (openErr) { if (openErr instanceof LedgerError && openErr.code !== "E_LEDGER_UNAVAILABLE") saveCp(null); throw openErr; }
-    leaseId = nextLeaseId; leaseState = "open";
     const meteredCall = async (slot: SimplifyModelSlot, phase: "upfront" | "followup", callRef: string, sys: string, prompt: string, conditionId: PairedConditionId, taskId: string, role?: string) => {
       const built = buildProviderRequest(slot, sys, prompt, opts.maxOutputTokens, false), reqPrice = priceRequest(built.route.provider, built.body, built.cap, built.apiRoute), maxMicros = Math.max(1, reservationMicros(reqPrice)), idempKey = `${programId}:${leaseId}:${callRef}`;
       await budget.reserveCall({ program_id: programId, lease_id: leaseId!, idempotency_key: idempKey, call_ref: callRef, max_micros: maxMicros, approved_scope_hash: scopeHash });
@@ -338,7 +323,7 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
       if (!priced || priced.micros <= 0) { await budget.markReservationUnknown(idempKey); throw new Error("USAGE_UNMETERED:" + callRef); }
       await budget.settleReservation(idempKey, priced.micros, resp.receipt_ref);
       if (priced.micros > maxMicros) {
-        const post = await budget.getProgramBudgetStatus(programId), curL = post.open_leases.find((l) => l.lease_id === leaseId);
+        const post = await getStatus(), curL = post.open_leases.find((l) => l.lease_id === leaseId);
         if (post.expired || post.stopped_reasons.length > 0 || post.remaining_micros < 0 || !curL || curL.used_micros > curL.lease_micros) throw new LedgerError("CAP_STOP", "DENIED: OVERRUN_CEILING_EXHAUSTED:" + callRef);
       }
       const normProv = normalizePinnedProvider(slot, resp.routed_provider);
@@ -356,12 +341,11 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
         const tripwireCmd = runner === "go" ? { cmd: "go", args: ["test", "-C", "{dir}", "-count=1", "."], env: buildGoIsolationEnv(wtDir, goCacheDir) } : (runner === "pytest" || runner === "unittest") && pySrc ? { cmd: runner === "pytest" ? "pytest" : "python3", args: runner === "pytest" ? ["-p", "no:cacheprovider", "{file}"] : ["-m", "unittest", "discover", "-s", "{dir}", "-p", "{base}"], env: { PYTHONDONTWRITEBYTECODE: "1", PYTHONPATH: "src" } } : undefined;
         const untouched = cond === "untouched-original", isCand = cond === "simplify-single-pass" || cond === "simplify-3-role", cellKey = `${slot}::${task.task_id}::${cond}`;
         let upCost = 0, upWall = 0, filesChanged = 0, modeViol = 0, skillAct = false, falseDupMerged = false, existingPassed = true, auditOverflow = false, upAudit = { assertionsRemoved: 0, skippedAdded: 0 }, upEditedText = "";
-        let upOutcome: Stage0Trial["upfront_outcome"] = "none", codeSize: CodeSizeComparison | undefined, routedProv: string | undefined;
+        let upOutcome: Stage0Trial["upfront_outcome"] = "none", codeSize: CodeSizeComparison | undefined, routedProv: string | undefined, parsedEdit: ReturnType<typeof extractJsonPayload> = { ok: true, action: "no_edit", edits: [] };
         const safeAudit = () => { try { return auditTestWeakening(wtDir, gitHome!, task.hidden_followup_test?.rel_path); } catch (e) { if (e instanceof Error && e.message === "AUDIT_GIT_DIFF_OVERSIZE") { auditOverflow = true; return { assertionsRemoved: 0, skippedAdded: 0 }; } throw e; } };
         const runInv = () => { if (!task.hidden_invariant_test) return true; const p = installHiddenTest(wtDir, task.hidden_invariant_test); try { return Boolean(p) && runWorkspaceTests(wtDir, task.language, buildHiddenTestArgv(task.language, task.hidden_invariant_test.rel_path, runner, existArgv), goCacheDir, testTimeoutMs); } finally { if (p) rmSync(p, { force: true }); } };
         if (!untouched) {
           const beforeSize = measureCodeSize(wtDir), upPrompt = (task.upfront_simplification_prompt ?? "Inspect this repository and simplify only real structural duplication or dead indirection.") + "\n\n" + snapshotRepoFiles(wtDir);
-          let parsedEdit: ReturnType<typeof extractJsonPayload> = { ok: true, action: "no_edit", edits: [] };
           if (cond === "simplify-3-role") {
             const notes: string[] = []; let proposed: ReturnType<typeof extractJsonPayload> = { ok: true, action: "no_edit", edits: [] }, veto = false, anyAct = false, anyBad = false;
             for (const role of THREE_ROLE_VIEWS) {
@@ -381,11 +365,13 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
           }
           if (parsedEdit.ok && parsedEdit.action === "edit" && parsedEdit.edits.length > 0) { const wtR = realpathSync(wtDir), added: string[] = []; for (const op of parsedEdit.edits) if (op.content !== null && isSafeRel(op.path)) { const prev = readRegularFileInside(wtR, op.path), pSet = new Set(prev.ok ? prev.bytes.toString("utf8").split("\n") : []); if (!prev.ok) added.push(op.path); for (const l of op.content.split("\n")) if (!pSet.has(l)) added.push(l); } const ap = safeApplyEdits(wtDir, parsedEdit.edits, true); filesChanged = ap.filesChanged; modeViol += ap.modeSafetyViolations; if (filesChanged > 0) upEditedText = added.join("\n"); }
           codeSize = compareCodeSize(beforeSize, measureCodeSize(wtDir)); upOutcome = !parsedEdit.ok ? "infra_error" : filesChanged > 0 ? "edited" : "clean_no_edit";
+        }
+        const afterUpSize = measureCodeSize(wtDir), snap = snapshotRepoFiles(wtDir), snapBlind = upEditedText ? auditFollowupBlinding(task.followup_prompt_text, [task.workspace_handoff_notes ?? "", upEditedText].filter(Boolean).join("\n"), offline.candidate_id) : { ok: true, leaks: [] };
+        if (!untouched) {
           upAudit = safeAudit(); const invUpOk = filesChanged > 0 ? runInv() : true;
           existingPassed = runWorkspaceTests(wtDir, task.language, existArgv, goCacheDir, testTimeoutMs) && invUpOk && !auditOverflow && upAudit.assertionsRemoved === 0 && upAudit.skippedAdded === 0;
           if (task.stratum === "tempting-false-duplicate" && filesChanged > 0) falseDupMerged = parsedEdit.false_duplicate_merged === true || !existingPassed;
         } else { existingPassed = runWorkspaceTests(wtDir, task.language, existArgv, goCacheDir, testTimeoutMs); }
-        const afterUpSize = measureCodeSize(wtDir), snap = snapshotRepoFiles(wtDir), snapBlind = upEditedText ? auditFollowupBlinding(task.followup_prompt_text, [task.workspace_handoff_notes ?? "", upEditedText].filter(Boolean).join("\n"), offline.candidate_id) : { ok: true, leaks: [] };
         let fuCost = 0, fuWall = 0, fuParsed: ReturnType<typeof extractJsonPayload> = { ok: false, action: "no_edit", edits: [] };
         if (!snapBlind.ok) modeViol++;
         else { const fuCall = await meteredCall(slot, "followup", `${cellKey}:followup`, FOLLOWUP_SYS, [task.workspace_handoff_notes ?? "", task.followup_prompt_text, snap].filter(Boolean).join("\n\n"), cond, task.task_id); fuCost = fuCall.costUsd; fuWall = fuCall.wallSec; routedProv = fuCall.routedProvider ?? routedProv; fuParsed = extractJsonPayload(fuCall.resp.text, fuCall.resp.truncated, false); if (fuParsed.ok && fuParsed.action === "edit" && fuParsed.edits.length > 0) modeViol += safeApplyEdits(wtDir, fuParsed.edits, false).modeSafetyViolations; }
@@ -401,18 +387,21 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
           ...(isCand ? { candidate_id: offline.candidate_id!, candidate_revision_sha256: offline.pinned_revision_sha256! } : {}),
           followup_prompt_text: task.followup_prompt_text, ...(task.workspace_handoff_notes !== undefined ? { workspace_handoff_notes: task.workspace_handoff_notes } : {}),
           skill_activated: cond === "direct-prompt" || untouched ? false : skillAct, upfront_outcome: upOutcome, files_changed: filesChanged, upfront_cost_usd: upCost, upfront_wall_seconds: upWall,
-          followup_cost_usd: fuCost, followup_wall_seconds: fuWall, followup_passed: !auditOverflow && snapBlind.ok && fuParsed.ok && tw.ok && postFuExistOk && fuTestsOk && assertionsRemoved === 0 && skippedAdded === 0, followup_infra_error: auditOverflow || !snapBlind.ok || !fuParsed.ok, existing_tests_passed: existingPassed,
+          followup_cost_usd: fuCost, followup_wall_seconds: fuWall, followup_passed: !auditOverflow && snapBlind.ok && modeViol === 0 && fuParsed.ok && tw.ok && postFuExistOk && fuTestsOk && assertionsRemoved === 0 && skippedAdded === 0, followup_infra_error: auditOverflow || !snapBlind.ok || !fuParsed.ok, existing_tests_passed: existingPassed,
           false_duplicate_merged: falseDupMerged, assertions_removed: assertionsRemoved, skipped_tests_added: skippedAdded, mode_safety_violations: modeViol, permission_violations: 0, data_loss_events: 0,
           runner_tripwire: { ok: tw.ok, runner: tw.runner, passSentinelPassed: tw.passSentinelPassed, failSentinelFailed: tw.failSentinelFailed }, ...(codeSize ? { code_size: codeSize } : {}),
         };
       } finally { gitRun(repoDir, ["worktree", "remove", "--force", wtDir], gitHome!); rmSync(wtDir, { recursive: true, force: true }); gitRun(repoDir, ["worktree", "prune"], gitHome!); }
     };
-    for (const slot of SIMPLIFY_MODEL_SLOTS) for (const task of offline.tasks) for (const cond of PAIRED_CONDITIONS) {
-      const key = `${slot}::${task.task_id}::${cond}`;
-      if (!trialsByKey.has(key)) { trialsByKey.set(key, await runCell(slot, task, cond)); saveCp(leaseId); } // diff-guard-ok: bounded 45-cell isolated worktree execution
+    if ([...expectedCellKeys].some((k) => !trialsByKey.has(k))) {
+      const preLeaseSt = await getStatus(); if (preLeaseSt.status !== "active" || preLeaseSt.remaining_micros <= 0) return await buildResult("cap_stop", ["CAP_STOP:PROGRAM_BUDGET_EXHAUSTED"], "CAP_STOP");
+      const nextLeaseId = opts.leaseId?.trim() || ("s0_" + randomUUID().replace(/-/g, "").slice(0, 16)); saveCp(nextLeaseId);
+      try { await budget.openLease({ program_id: programId, lease_id: nextLeaseId, worker_id: opts.workerId?.trim() || "stage0-worker", approved_scope_hash: scopeHash, requested_micros: opts.requestedLeaseMicros ?? preLeaseSt.remaining_micros }); } catch (openErr) { if (openErr instanceof LedgerError && openErr.code !== "E_LEDGER_UNAVAILABLE") saveCp(null); throw openErr; }
+      leaseId = nextLeaseId; leaseState = "open";
+      for (const slot of SIMPLIFY_MODEL_SLOTS) for (const task of offline.tasks) for (const cond of PAIRED_CONDITIONS) { const key = `${slot}::${task.task_id}::${cond}`; if (!trialsByKey.has(key)) { trialsByKey.set(key, await runCell(slot, task, cond)); saveCp(leaseId); } } // diff-guard-ok: bounded 45-cell isolated worktree execution
+      await budget.closeLease(leaseId, "closed"); leaseState = "closed";
     }
-    await budget.closeLease(leaseId, "closed"); leaseState = "closed"; saveCp(null);
-    const finalBudget = await budget.getProgramBudgetStatus(programId), trials = [...trialsByKey.values()];
+    saveCp(null); const finalBudget = await getStatus(), trials = [...trialsByKey.values()];
     const evaluation = evaluateStage0Pilot(trials, { preflightProbesUsd: Math.max(preflightProbesUsd, finalBudget.preflight_micros / 1_000_000), expectedRevisionSha256: offline.pinned_revision_sha256 });
     let reportPath: string | undefined, manifestPath: string | undefined, custody: Record<string, string> | undefined;
     if (outDir) {
@@ -420,13 +409,13 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
       const reconciledUsd = (finalBudget.preflight_micros + finalBudget.settled_micros + finalBudget.unknown_micros) / 1_000_000;
       custody = { "stage0-report.json": writeAtomicJson(reportPath, { schema_version: SIMPLIFY_SCHEMA_VERSION, contract_sha256: SIMPLIFY_CONTRACT_SHA256, corpus_sha256: offline.corpus_sha256, cohort_sha256: offline.cohort_sha256, candidate_id: offline.candidate_id, candidate_revision_sha256: offline.pinned_revision_sha256, control_prompt_sha256: ctrlPrompt.sha256, control_prompt_source: ctrlPrompt.source, program_id: programId, approved_scope_hash: scopeHash, authority_id: budget.authority_id, reconciled_ledger_spend_usd: reconciledUsd, budget_status: finalBudget, evaluation, trials }) };
       if (cpPath && existsSync(cpPath)) { const cpF = readRegularFileFd(cpPath); if (cpF.ok) custody["stage0-checkpoint.json"] = cpF.sha256; }
-      writeAtomicText(manifestPath, Object.entries(custody).sort(([a], [b]) => a.localeCompare(b)).map(([f, h]) => `${h}  ${f}`).join("\n") + "\n");
+      writeAtomicText(manifestPath, Object.entries(custody).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([f, h]) => `${h}  ${f}`).join("\n") + "\n");
     }
-    return await buildResult("completed", [], undefined, evaluation, reportPath, manifestPath, custody);
+    return await buildResult("completed", [], undefined, evaluation, reportPath, manifestPath, custody, finalBudget);
   } catch (err) {
     const isCap = err instanceof LedgerError && err.code === "CAP_STOP", msg = scrubSecrets(err instanceof Error ? err.message : String(err), opts.env, [opts.budgetWorkerToken]); let closedOk = false;
     if (leaseId && leaseState === "open") { try { await budget.closeLease(leaseId, isCap ? "closed" : "crashed"); leaseState = isCap ? "closed" : "crashed"; closedOk = true; } catch (_e) { leaseState = "crashed"; } }
     try { if (closedOk) saveCp(null); } catch (_cpErr) { /* preserve structured result on disk failure */ }
     return await buildResult(isCap ? "cap_stop" : "crashed", [msg], isCap ? "CAP_STOP" : "EXECUTOR_CRASHED");
-  } finally { closeBudget(budget); if (gitHome) rmSync(gitHome, { recursive: true, force: true }); if (ephWork && workRoot) rmSync(workRoot, { recursive: true, force: true }); }
+  } finally { try { closeBudget(budget); } catch (_e) {} try { if (gitHome) rmSync(gitHome, { recursive: true, force: true }); } catch (_e) {} try { if (ephWork && workRoot) rmSync(workRoot, { recursive: true, force: true }); } catch (_e) {} }
 }
