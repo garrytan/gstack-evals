@@ -8,6 +8,7 @@ import {
   canonicalJson,
   sha256Hex,
 } from "../review-calibration/contract.ts";
+import { normalizeRepoPath } from "../review-calibration/blinding.ts";
 import { validateRoutePolicy } from "../review-calibration/rubric.ts";
 import {
   ABSTENTION_REASONS,
@@ -51,6 +52,26 @@ function hasSubstantiveText(value: unknown): boolean {
   if (cleaned.length < MIN_COUNTEREVIDENCE_CHARS) return false;
   return !/^(?:none|n\/a|na|todo|tbd|unknown|unspecified|-+)$/i.test(cleaned);
 }
+
+const isPosInt = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 1;
+const isPlainObj = (v: unknown): v is Record<string, unknown> => {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+};
+const isSafePathLinesKey = (k: string): boolean => {
+  if (!k || k.trim() !== k || k === "__proto__" || k === "prototype" || k === "constructor") return false;
+  if (/[\x00-\x1f\x7f\\]/.test(k) || k.startsWith("/") || /^[a-zA-Z]:/.test(k)) return false;
+  const norm = k.replace(/^(?:\.\/)+/, "");
+  return norm.length > 0 && !norm.split("/").some((s) => s === "" || s === "." || s === "..");
+};
+const isValidPathLineAnchor = (v: unknown): boolean =>
+  isPosInt(v) || (isPlainObj(v) && Object.getOwnPropertyNames(v).length === 2 && Object.hasOwn(v, "start") && Object.hasOwn(v, "end") && isPosInt(v.start) && isPosInt(v.end) && v.start <= v.end);
+const isValidPathLines = (v: unknown, allowedPaths: ReadonlySet<string>): boolean => {
+  if (!isPlainObj(v)) return false;
+  const keys = Object.getOwnPropertyNames(v);
+  return keys.length > 0 && keys.every((k) => { const a = v[k]; return isSafePathLinesKey(k) && allowedPaths.has(normalizeRepoPath(k)) && (Array.isArray(a) ? a.length > 0 && Array.from(a).every(isValidPathLineAnchor) : isValidPathLineAnchor(a)); });
+};
 
 /** Deterministic SHA-256 over the functional fields of a tool access and budget policy. */
 export function computeToolPolicySha256(
@@ -817,19 +838,8 @@ export function validateCompilerCohort(manifest: CompilerCohortManifest): Matrix
         ) {
           push("E_COHORT_SCHEMA", "unit " + unit.unit_id + " defect " + d.defect_id + " has invalid paths");
         }
-        if (
-          d.path_lines !== undefined &&
-          (!Array.isArray(d.path_lines) ||
-            d.path_lines.some(
-              (pl) =>
-                !pl ||
-                typeof pl !== "object" ||
-                typeof pl.file !== "string" ||
-                !pl.file.trim() ||
-                typeof pl.line !== "number" ||
-                !Number.isFinite(pl.line),
-            ))
-        ) {
+        const allowedPaths = new Set<string>([normalizeRepoPath(d.file), ...(Array.isArray(d.paths) ? d.paths.filter((p): p is string => typeof p === "string" && p.trim().length > 0).map(normalizeRepoPath) : [])]);
+        if (d.path_lines !== undefined && !isValidPathLines(d.path_lines, allowedPaths)) {
           push("E_COHORT_SCHEMA", "unit " + unit.unit_id + " defect " + d.defect_id + " has invalid path_lines");
         }
       }
