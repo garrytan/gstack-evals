@@ -22,10 +22,10 @@ export const STAGE0_V2_WAVE_ID = "stage0_v2" as const, FULL_3X5_WAVE_ID = "full_
 export const LIVE_MODEL_SLOTS = ["opus-5.5", "neon-4", "particle-1"] as const;
 export type CompilerWaveId = typeof STAGE0_V2_WAVE_ID | typeof FULL_3X5_WAVE_ID; export type LiveModelSlot = (typeof LIVE_MODEL_SLOTS)[number]; export type RequiredApiEnvKey = "ANTHROPIC_API_KEY" | "OPENROUTER_API_KEY"; export type VerificationToolName = "run_lint_static_check" | "run_targeted_tests" | "run_typecheck";
 export type VerificationToolExecutor = (workspaceDir: string, toolName: VerificationToolName, args: Record<string, unknown>, signal?: AbortSignal) => Promise<Record<string, unknown>> | Record<string, unknown>; export interface ArmPromptProfile { text: string; sha256: string; skills: readonly string[]; }
-export interface LiveModelRoute { slot: LiveModelSlot; provider: "anthropic" | "openrouter"; pinned_model_id: string; api_model_id: string; required_env_key: RequiredApiEnvKey; zdr: boolean; provider_order?: readonly string[]; max_tokens: number; timeout_ms: number; }
+export interface LiveModelRoute { slot: LiveModelSlot; provider: "anthropic" | "openrouter"; pinned_model_id: string; api_model_id: string; accepted_served_model_ids?: readonly string[]; required_env_key: RequiredApiEnvKey; zdr: boolean; provider_order?: readonly string[]; max_tokens: number; timeout_ms: number; }
 export const LIVE_MODEL_ROUTES: Readonly<Record<LiveModelSlot, LiveModelRoute>> = {
   "opus-5.5": { slot: "opus-5.5", provider: "anthropic", pinned_model_id: "anthropic/claude-opus-5-5", api_model_id: "claude-opus-5-5", required_env_key: "ANTHROPIC_API_KEY", zdr: false, max_tokens: 16_384, timeout_ms: 300_000 },
-  "neon-4": { slot: "neon-4", provider: "openrouter", pinned_model_id: PINNED_NEON_ZDR_MODEL_ID, api_model_id: PINNED_NEON_ZDR_MODEL_ID, required_env_key: "OPENROUTER_API_KEY", zdr: true, provider_order: ["google-vertex/global"], max_tokens: GEMINI_REASONING_MAX_OUTPUT_TOKENS, timeout_ms: NEON_MIN_TIMEOUT_MS },
+  "neon-4": { slot: "neon-4", provider: "openrouter", pinned_model_id: PINNED_NEON_ZDR_MODEL_ID, api_model_id: PINNED_NEON_ZDR_MODEL_ID, accepted_served_model_ids: [PINNED_NEON_ZDR_MODEL_ID, "google/gemini-4-neon"], required_env_key: "OPENROUTER_API_KEY", zdr: true, provider_order: ["google-vertex/global"], max_tokens: GEMINI_REASONING_MAX_OUTPUT_TOKENS, timeout_ms: NEON_MIN_TIMEOUT_MS },
   "particle-1": { slot: "particle-1", provider: "openrouter", pinned_model_id: "particle-ai/particle-1", api_model_id: "particle-ai/particle-1", required_env_key: "OPENROUTER_API_KEY", zdr: false, provider_order: ["particle-ai"], max_tokens: 16_384, timeout_ms: 300_000 },
 };
 export interface BudgetAuthority {
@@ -71,6 +71,14 @@ const TOOL_SCHEMAS: Readonly<Record<string, Record<string, unknown>>> = {
   run_targeted_tests: { type: "object", additionalProperties: false, properties: { target: { type: "string" } } }, run_typecheck: { type: "object", additionalProperties: false, properties: {} }, run_lint_static_check: { type: "object", additionalProperties: false, properties: { target: { type: "string" } } },
 };
 const isPlainObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v), cellFilePath = (outDir: string, cellKey: string): string => join(outDir, "cells", cellKey.replace(/[^a-zA-Z0-9._-]/g, "_") + "-" + sha256Hex(cellKey).slice(0, 8) + ".json"), totalBudgetOf = (s: ProgramBudgetStatus): number => s.settled_micros + s.preflight_micros + s.unknown_micros + s.active_reserved_micros;
+const FINAL_TURN_NUDGE = "Final turn reached: do not call tools; return your final review JSON now.";
+const acceptedServedModels = (route: LiveModelRoute): readonly string[] => route.accepted_served_model_ids ?? [route.pinned_model_id];
+const isAcceptedServedModel = (route: LiveModelRoute, served: unknown): boolean => typeof served === "string" && served.length > 0 && acceptedServedModels(route).includes(served);
+function appendFinalTurnNudge(messages: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+  const last = messages[messages.length - 1];
+  if (last?.role === "user") return [...messages.slice(0, -1), { ...last, content: Array.isArray(last.content) ? [...last.content, { type: "text", text: FINAL_TURN_NUDGE }] : String(last.content ?? "") + "\n\n" + FINAL_TURN_NUDGE }];
+  return [...messages, { role: "user", content: FINAL_TURN_NUDGE }];
+}
 const isSafeRelTarget = (p: string): boolean => { if (p.length > 256) return false; try { assertSafeRelPath(p, false); return true; } catch (_e) { return false; } }, scrubText = (s: string, env: Readonly<Record<string, string | undefined>>, extra?: string): string => { const out = scrubSecrets(s, env); return extra && extra.length > 0 ? out.split(extra).join("[scrubbed]") : out; };
 function failPolicy(code: string, msg: string): never { throw new RunnerPolicyError(code, msg); }
 function writeJsonAtomic(filePath: string, data: unknown): void {
@@ -160,6 +168,8 @@ function validateLiveRunConfigInternal(opts: RunCompilerLiveOptions, deferWorksp
     if (String(got.required_env_key) === "GEMINI_API_KEY") failPolicy("E_FORBIDDEN_ENV_KEY", "GEMINI_API_KEY route forbidden");
     if (got.provider !== want.provider || got.pinned_model_id !== want.pinned_model_id || got.api_model_id !== want.api_model_id || got.required_env_key !== want.required_env_key || (want.zdr && got.zdr !== true)) failPolicy("E_ROUTE_POLICY_VIOLATION", "route mismatch on slot " + slot);
     if (want.provider_order && (!Array.isArray(got.provider_order) || got.provider_order.length !== want.provider_order.length || !want.provider_order.every((p, i) => got.provider_order![i] === p))) failPolicy("E_ROUTE_POLICY_VIOLATION", "slot " + slot + " provider.order mismatch");
+    const wantAccepted = acceptedServedModels(want);
+    if (got.accepted_served_model_ids !== undefined && (!Array.isArray(got.accepted_served_model_ids) || got.accepted_served_model_ids.length !== wantAccepted.length || !wantAccepted.every((m, i) => got.accepted_served_model_ids![i] === m))) failPolicy("E_ROUTE_POLICY_VIOLATION", "slot " + slot + " accepted_served_model_ids mismatch");
     if (slot === "neon-4" && (got.timeout_ms < NEON_MIN_TIMEOUT_MS || got.max_tokens !== GEMINI_REASONING_MAX_OUTPUT_TOKENS)) failPolicy("E_ROUTE_POLICY_VIOLATION", "neon-4 requires timeout_ms >= 600000 and max_tokens === 24576");
     resolveReasoningBounds(got.api_model_id, { timeoutMs: got.timeout_ms, maxOutputTokens: got.max_tokens });
     if (!opts.transport && !opts.skipEnvCheck && (typeof getEnv(want.required_env_key) !== "string" || !getEnv(want.required_env_key)!.trim())) failPolicy("E_MISSING_ENV_KEY", "missing required env key: " + want.required_env_key);
@@ -186,9 +196,9 @@ function validateLiveRunConfigInternal(opts: RunCompilerLiveOptions, deferWorksp
   return { wave_id: wave, ceiling_micros: ceiling, approved_scope_hash, arm_prompts_sha256: sha256Hex(canonicalJson(armFp)), head_timestamp_utc: maxHeadIso, routes: rawRoutes as Record<LiveModelSlot, LiveModelRoute>, units, scheduled_unit_ids, deferred_unit_errors: deferredUnitErrors };
 }
 function buildRequestBody(route: LiveModelRoute, systemPrompt: string, messages: Array<Record<string, unknown>>, maxTokens: number, isPreflight: boolean, exposedTools: readonly string[]): Record<string, unknown> {
-  if (route.provider === "anthropic") return { model: route.api_model_id, max_tokens: maxTokens, ...(systemPrompt ? { system: systemPrompt } : {}), messages, ...(isPreflight ? {} : { tools: exposedTools.map((name) => ({ name, description: "Tool " + name, input_schema: TOOL_SCHEMAS[name] ?? { type: "object", additionalProperties: false } })) }) };
+  if (route.provider === "anthropic") return { model: route.api_model_id, max_tokens: maxTokens, ...(systemPrompt ? { system: systemPrompt } : {}), messages, ...(isPreflight || exposedTools.length === 0 ? {} : { tools: exposedTools.map((name) => ({ name, description: "Tool " + name, input_schema: TOOL_SCHEMAS[name] ?? { type: "object", additionalProperties: false } })) }) };
   const row = chatPrice("openrouter:" + route.api_model_id), provider = { ...(row ? openRouterRouting(row) : {}), ...(route.provider_order ? { order: [...route.provider_order], only: [...route.provider_order], allow_fallbacks: false } : {}), ...(route.zdr ? { zdr: true } : {}), data_collection: "deny" };
-  return { model: route.api_model_id, max_tokens: maxTokens, store: false, usage: { include: true }, provider, messages: systemPrompt ? [{ role: "system", content: systemPrompt }, ...messages] : messages, ...(isPreflight && route.api_model_id.startsWith("google/gemini-") ? { reasoning: { effort: "low" } } : {}), ...(isPreflight ? {} : { tools: exposedTools.map((name) => ({ type: "function", function: { name, description: "Tool " + name, parameters: TOOL_SCHEMAS[name] ?? { type: "object", additionalProperties: false } } })) }) };
+  return { model: route.api_model_id, max_tokens: maxTokens, store: false, usage: { include: true }, provider, messages: systemPrompt ? [{ role: "system", content: systemPrompt }, ...messages] : messages, ...(isPreflight && route.api_model_id.startsWith("google/gemini-") ? { reasoning: { effort: "low" } } : {}), ...(isPreflight || exposedTools.length === 0 ? {} : { tools: exposedTools.map((name) => ({ type: "function", function: { name, description: "Tool " + name, parameters: TOOL_SCHEMAS[name] ?? { type: "object", additionalProperties: false } } })) }) };
 }
 function resolveArmTemplate(arm: MatrixArmId, overrides?: Readonly<Partial<Record<MatrixArmId, ArmPromptProfile>>>): { text: string; skills: readonly string[] } {
   const pinned = overrides?.[arm]; if (pinned) return { text: pinned.text, skills: pinned.skills };
@@ -401,7 +411,7 @@ export async function runCompilerMatrixLive(opts: RunCompilerLiveOptions): Promi
         if (resp.timed_out) { await authority.markReservationUnknown(pfKey); state!.timeouts_observed++; persist(); failPolicy("E_PREFLIGHT_TIMEOUT", "preflight timed out for " + slot); }
         const settled = usageCost(pfPrice, resp.usage); if (!settled) { await authority.markReservationUnknown(pfKey); persist(); failPolicy("E_PREFLIGHT_USAGE_MISSING", "preflight missing usage for " + slot); }
         await authority.settleReservation(pfKey, settled!.micros, resp.receipt_ref ?? pfKey);
-        if (resp.served_model_id !== route.pinned_model_id) { state!.drift_events_observed++; persist(); failPolicy("E_SERVED_MODEL_DRIFT", "preflight " + slot + ": got " + resp.served_model_id); }
+        if (!isAcceptedServedModel(route, resp.served_model_id)) { state!.drift_events_observed++; persist(); failPolicy("E_SERVED_MODEL_DRIFT", "preflight " + slot + ": got " + resp.served_model_id); }
         donePf.add(slot); state!.completed_preflights = [...donePf]; persist();
       }
     }
@@ -418,17 +428,18 @@ export async function runCompilerMatrixLive(opts: RunCompilerLiveOptions): Promi
         try {
           for (let t = 1; t <= toolPolicy.max_turns; t++) {
             const remainingWallMs = cellWallBudgetMs - (nowFn().getTime() - cellStartMs); if (remainingWallMs < minTurnMs) { timedOut = true; break; }
-            const body = buildRequestBody(route, armPromptText, messages, route.max_tokens, false, exposedTools), reqPrice = priceRequest(route.provider, body, route.max_tokens), idemKey = opts.programId + ":" + activeLease.lease_id + ":" + cellKey + ":t" + t;
+            const isFinalTurn = t === toolPolicy.max_turns, turnMessages = isFinalTurn ? appendFinalTurnNudge(messages) : messages;
+            const body = buildRequestBody(route, armPromptText, turnMessages, route.max_tokens, false, isFinalTurn ? [] : exposedTools), reqPrice = priceRequest(route.provider, body, route.max_tokens), idemKey = opts.programId + ":" + activeLease.lease_id + ":" + cellKey + ":t" + t;
             try { await authority.reserveCall({ program_id: opts.programId, lease_id: activeLease.lease_id, idempotency_key: idemKey, call_ref: cellKey + ":t" + t, max_micros: reservationMicros(reqPrice), approved_scope_hash: cfg.approved_scope_hash }); }
             catch (err) { if (err instanceof LedgerError && err.code === "CAP_STOP") { capStopped = true; state!.cap_stops++; capStopDetail = scrubMsg(err.message); break; } throw err; }
             turns++; let resp: ModelTurnResponse; try { resp = await transport({ route, body, timeout_ms: Math.min(route.timeout_ms, remainingWallMs), cell_key: cellKey, turn: t, is_preflight: false }); } catch (err) { await crashOut(idemKey); throw err; }
             if (resp.timed_out) { await authority.markReservationUnknown(idemKey); timedOut = true; break; }
             servedModelId = resp.served_model_id; const settled = usageCost(reqPrice, resp.usage); if (!settled) { await authority.markReservationUnknown(idemKey); usageMissing = true; break; }
-            await authority.settleReservation(idemKey, settled.micros, resp.receipt_ref ?? idemKey); cellCostMicros += settled.micros; (state!.cell_cost_micros ??= {})[cellKey] = cellCostMicros; persist(); if (resp.served_model_id !== route.pinned_model_id) { drift = true; break; }
+            await authority.settleReservation(idemKey, settled.micros, resp.receipt_ref ?? idemKey); cellCostMicros += settled.micros; (state!.cell_cost_micros ??= {})[cellKey] = cellCostMicros; persist(); if (!isAcceptedServedModel(route, resp.served_model_id)) { drift = true; break; }
             if (resp.tool_calls && resp.tool_calls.length > 0) {
               const results: Array<{ id: string; result?: Record<string, unknown>; error?: string }> = [];
               for (const tc of resp.tool_calls) {
-                if (toolCallsExecuted >= toolPolicy.max_tool_calls || tc.parse_error) { policyViolations++; const msg = tc.parse_error ? "E_TOOL_POLICY: " + tc.parse_error : "E_TOOL_POLICY: max_tool_calls exceeded (" + toolPolicy.max_tool_calls + ")"; toolAudit.push({ turn: t, call_index: toolAudit.length + 1, tool: tc.name, allowed: false, policy_code: "E_TOOL_POLICY", detail: msg }); results.push({ id: tc.id, error: msg }); continue; }
+                if (isFinalTurn || toolCallsExecuted >= toolPolicy.max_tool_calls || tc.parse_error) { policyViolations++; const msg = isFinalTurn ? "E_TOOL_POLICY: tools disabled on final turn" : tc.parse_error ? "E_TOOL_POLICY: " + tc.parse_error : "E_TOOL_POLICY: max_tool_calls exceeded (" + toolPolicy.max_tool_calls + ")"; toolAudit.push({ turn: t, call_index: toolAudit.length + 1, tool: tc.name, allowed: false, policy_code: "E_TOOL_POLICY", detail: msg }); results.push({ id: tc.id, error: msg }); continue; }
                 try {
                   const out = useVerif && VERIFICATION_TOOL_SET.has(tc.name) ? await runVerificationTool(opts.verificationToolExecutor!, item.workspace_dir, tc.name as VerificationToolName, tc.arguments, cellWallBudgetMs - (nowFn().getTime() - cellStartMs), opts.abortGraceMs) : executeReadonlyTool(item.workspace_dir, tc.name, tc.arguments, { allowedTools: allowSet, sandboxTmpDir });
                   toolCallsExecuted++; toolAudit.push({ turn: t, call_index: toolAudit.length + 1, tool: tc.name, allowed: true, policy_code: "OK", detail: "ok" }); results.push({ id: tc.id, result: out });
