@@ -1195,6 +1195,36 @@ describe("9. money-safety invariants (failing-first against prior revision) and 
       targetSrv.stop(true);
     }
 
+    // Oversized responses (both Content-Length header and streamed chunks) fail closed before full buffering
+    let streamedChunks = 0;
+    const bigSrv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname.startsWith("/cl/")) {
+          return new Response(new Uint8Array(1_100_000).fill(65), { status: 200 });
+        }
+        const chunk = new Uint8Array(262_144).fill(65);
+        return new Response(new ReadableStream({
+          pull(ctrl) {
+            streamedChunks += 1;
+            if (streamedChunks > 200) { ctrl.close(); return; }
+            ctrl.enqueue(chunk);
+          },
+        }));
+      },
+    });
+    try {
+      const clClient = new ProgramBudgetRemoteClient({ baseUrl: bigSrv.url.origin + "/cl", authToken: workerPass, expectedAuthorityId: ledger.authority_id });
+      await expectDeniedAsync(() => clClient.getProgramBudgetStatus(auth.program_id), /oversized response/, "E_LEDGER_UNAVAILABLE");
+      const streamClient = new ProgramBudgetRemoteClient({ baseUrl: bigSrv.url.origin, authToken: workerPass, expectedAuthorityId: ledger.authority_id });
+      await expectDeniedAsync(() => streamClient.getProgramBudgetStatus(auth.program_id), /oversized response/, "E_LEDGER_UNAVAILABLE");
+      expect(streamedChunks).toBeLessThan(100);
+    } finally {
+      bigSrv.stop(true);
+    }
+
     let srv6: ReturnType<typeof startProgramBudgetServer> | null = null;
     try { srv6 = startProgramBudgetServer({ ledger, authToken: workerPass, hostname: "::1" }); } catch { srv6 = null; }
     if (srv6) {

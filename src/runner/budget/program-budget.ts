@@ -128,7 +128,7 @@ export class ProgramBudgetLedger {
         initDb.run("INSERT INTO meta (key, value) VALUES ('format', ?), ('authority_id', ?)", [FORMAT, "pba_" + randomUUID()]);
         initDb.close(); initDb = null;
         try { linkSync(tmp, path); } catch (e) { if ((e as NodeJS.ErrnoException)?.code !== "EEXIST") throw new LedgerError("E_LEDGER_PATH", `cannot link ledger file: ${(e as Error).message}`); }
-      } catch (e) { throw mapSqliteErr(e); } finally { try { initDb?.close(); } catch {} rmSync(tmp, { force: true }); rmSync(tmp + "-journal", { force: true }); }
+      } catch (e) { throw mapSqliteErr(e); } finally { initDb?.close(false); rmSync(tmp, { force: true }); rmSync(tmp + "-journal", { force: true }); }
       checkExistingStat(path, true);
     }
     let db: Database;
@@ -149,7 +149,7 @@ export class ProgramBudgetLedger {
       checkCorrupt(typeof jm === "string" && jm.toLowerCase() === "wal", `expected WAL journal_mode, got ${JSON.stringify(jm)}`);
       db.exec("PRAGMA synchronous = FULL;");
       return new ProgramBudgetLedger(path, authorityId, db, opts.now ?? (() => new Date()));
-    } catch (err) { db.close(); throw mapSqliteErr(err); }
+    } catch (err) { db.close(false); throw mapSqliteErr(err); }
   }
 
   close(): void { this.db.close(); }
@@ -434,10 +434,13 @@ function parseCoordinatorUrl(baseUrl: string, timeoutMs = 25_000): { url: string
 }
 
 async function postCoordinator<T>(baseUrl: string, bearerHeader: string, timeoutMs: number, route: string, body: object, expectedAuthorityId: string | null): Promise<{ authority_id: string; result: T }> {
-  let res: Response, text: string, raw: unknown;
-  try { res = await fetch(baseUrl + route, { method: "POST", headers: { "content-type": "application/json", authorization: bearerHeader }, body: JSON.stringify(body), redirect: "error", signal: AbortSignal.timeout(timeoutMs) }); text = await res.text(); }
-  catch (err) { throw new LedgerError("E_LEDGER_UNAVAILABLE", `DENIED: COORDINATOR_UNREACHABLE: ${(err as Error).message}`); }
-  if (text.length > 1_048_576) throw new LedgerError("E_LEDGER_UNAVAILABLE", `DENIED: COORDINATOR_UNREACHABLE: oversized response (HTTP ${res.status})`);
+  let res: Response, text = "", raw: unknown;
+  try {
+    res = await fetch(baseUrl + route, { method: "POST", headers: { "content-type": "application/json", authorization: bearerHeader }, body: JSON.stringify(body), redirect: "error", signal: AbortSignal.timeout(timeoutMs) });
+    const cl = Number(res.headers.get("content-length"));
+    if (Number.isFinite(cl) && cl > 1_048_576) { await res.body?.cancel(); throw new Error(`oversized response (HTTP ${res.status})`); }
+    if (res.body) { const rd = res.body.getReader(), dec = new TextDecoder(); let n = 0; try { for (;;) { const { done, value } = await rd.read(); if (done) break; if ((n += value.byteLength) > 1_048_576) { await rd.cancel(); throw new Error(`oversized response (HTTP ${res.status})`); } text += dec.decode(value, { stream: true }); } text += dec.decode(); } finally { rd.releaseLock(); } }
+  } catch (err) { throw new LedgerError("E_LEDGER_UNAVAILABLE", `DENIED: COORDINATOR_UNREACHABLE: ${(err as Error).message}`); }
   try { raw = JSON.parse(text); } catch { throw new LedgerError("E_LEDGER_UNAVAILABLE", `DENIED: COORDINATOR_UNREACHABLE: invalid JSON (HTTP ${res.status})`); }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new LedgerError("E_LEDGER_UNAVAILABLE", `DENIED: COORDINATOR_UNREACHABLE: non-object JSON (HTTP ${res.status})`);
   const payload = raw as { ok?: unknown; authority_id?: unknown; result?: T; code?: unknown; message?: unknown };
