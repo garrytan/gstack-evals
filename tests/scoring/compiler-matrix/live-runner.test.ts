@@ -36,6 +36,7 @@ import {
   buildToolPolicyBinDirs,
   checkMeterSettlementProblems,
   checkToolPolicyLimits,
+  claudeSettingSources,
   classifySessionAbstention,
   computeDotGitFsDigest,
   computeWorktreeFsDigest,
@@ -76,7 +77,7 @@ import {
   type LiveCohortUnitEntry,
   type PersistedSessionRecord,
 } from "../../../src/scoring/compiler-matrix/live-runner.ts";
-import { describeCliError } from "../../../src/scoring/compiler-matrix/cli.ts";
+import { describeCliError, main as compilerCliMain } from "../../../src/scoring/compiler-matrix/cli.ts";
 import {
   COMPILER_SCHEMA_VERSION,
   MATRIX_ARMS,
@@ -2986,9 +2987,9 @@ describe("V3 pass-1 review regressions", () => {
     const a = auditSessionDirectory(dir, "bare", "codex", false);
     expect(a.corrupt_artifacts).toEqual([]);
     expect(a.verification_tool_calls).toBe(0);
-    expect(a.readonly_tool_calls).toBe(6);
+    expect(a.readonly_tool_calls).toBe(1);
     expect(a.policy_violation_calls).toBe(2);
-    expect(a.tool_calls_total).toBe(8);
+    expect(a.tool_calls_total).toBe(3);
 
     const dir2 = makeTmp("cm3x5-p1-cx2-");
     const sub2 = join(dir2, "codex-sessions", "2026", "12");
@@ -3029,8 +3030,8 @@ describe("V3 pass-1 review regressions", () => {
     const a = auditSessionDirectory(dir, "bare", "claude", false);
     expect(a.blocked_tool_calls).toBe(0);
     expect(a.policy_violation_calls).toBe(2);
-    expect(a.readonly_tool_calls).toBe(3);
-    expect(a.tool_calls_total).toBe(5);
+    expect(a.readonly_tool_calls).toBe(2);
+    expect(a.tool_calls_total).toBe(4);
   });
 
   test("findEscapingSymlinks flags absolute and outward symlinks, and verifyCustodyBundle refuses a manifest path through a symlinked directory", () => {
@@ -3152,7 +3153,8 @@ describe("V3 round-2 review regressions", () => {
     expect(a.corrupt_artifacts).toEqual([]);
     expect(a.blocked_tool_calls).toBe(2);
     expect(a.policy_violation_calls).toBe(0);
-    expect(a.readonly_tool_calls).toBe(2);
+    expect(a.readonly_tool_calls).toBe(1);
+    expect(a.tool_calls_total).toBe(1);
   });
 });
 
@@ -3222,5 +3224,224 @@ describe("V3 successor notes", () => {
     expect(() => resolvePreparedRepo(repos, "leak")).toThrow(/^E_SANDBOX_VIOLATION: repo_subdir resolves outside reposRoot/);
     expect(() => resolvePreparedRepo(repos, "../outside")).toThrow(/^E_SANDBOX_VIOLATION: repo_subdir escapes reposRoot/);
     expect(() => resolvePreparedRepo(repos, "missing")).toThrow(/^E_COHORT_SCHEMA/);
+  });
+});
+
+describe("V3 successor review round", () => {
+  const agentHome = ["", "home", "agent"].join("/");
+  const fc = (id: string, name: string, args: unknown) =>
+    JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: id, name, arguments: JSON.stringify(args) } });
+  const out = (id: string, output: unknown) => JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: id, output } });
+  const rolloutDir = (prefix: string, lines: string[]): string => {
+    const dir = makeTmp(prefix);
+    const sub = join(dir, "codex-sessions", "2026", "12");
+    mkdirSync(sub, { recursive: true });
+    writeFileSync(join(sub, "rollout-x.jsonl"), lines.join("\n") + "\n", "utf8");
+    return dir;
+  };
+
+  test("the gstack bun wrapper never loads a bunfig.toml from the working directory and refuses a split --config", () => {
+    if (process.getuid?.() === 0 || !existsSync("/etc/hostname")) return;
+    const root = makeTmp("cm3x5-s-bunfig-");
+    const cwd = join(root, "cwd");
+    mkdirSync(cwd, { recursive: true });
+    writeFileSync(join(root, "pre.js"), "console.log('PRELOAD_RAN');\n", "utf8");
+    writeFileSync(join(cwd, "bunfig.toml"), 'preload = ["' + join(root, "pre.js") + '"]\n', "utf8");
+    const bins = buildToolPolicyBinDirs(join(root, "policy"), { realBunBin: process.execPath, gstackRoots: ["/etc"] });
+    const env = { ...process.env, BUN_BE_BUN: "1" };
+    const run = spawnSync(bins.gstackBunWrapper, ["/etc/hostname"], { cwd, encoding: "utf8", env });
+    expect(run.stderr).not.toContain("E_TOOL_POLICY");
+    expect(run.stdout).not.toContain("PRELOAD_RAN");
+    const split = spawnSync(bins.gstackBunWrapper, ["--config", "/dev/null", "/etc/hostname"], { cwd, encoding: "utf8", env });
+    expect(split.status).toBe(126);
+    expect(split.stdout).not.toContain("PRELOAD_RAN");
+    const helper = agentHome + "/.claude/skills/gstack/review/helper.ts";
+    expect(isVerificationShellCommand("bun --config /dev/null " + helper, true)).toBe(true);
+    expect(isVerificationShellCommand("bun --config=/dev/null " + helper, true)).toBe(false);
+    const guard = (command: string) => spawnSync(bins.claudeGstackBashGuard, [], { input: JSON.stringify({ tool_input: { command } }), encoding: "utf8" }).status;
+    expect(guard("bun --config /dev/null " + helper)).toBe(2);
+  });
+
+  test("Claude sessions load no project settings, and only full-gstack loads user settings", () => {
+    expect(claudeSettingSources("full-gstack")).toEqual(["user"]);
+    for (const arm of ["bare", "tiny-evidence-only", "tools-minimal-instructions", "identical-stripped-calibrated"] as const) {
+      expect(claudeSettingSources(arm)).toEqual([]);
+    }
+  });
+
+  test("a successful call that prints E_TOOL_POLICY still counts, and application 'not found' output is not a harness block", () => {
+    const dir = rolloutDir("cm3x5-s-etp-", [
+      fc("r1", "exec_command", { cmd: "rg -n E_TOOL_POLICY src/" }),
+      out("r1", "Process exited with code 0\nOutput:\nsrc/x.ts: E_TOOL_POLICY: blocked"),
+      fc("v1", "exec_command", { cmd: "bun test" }),
+      out("v1", "Process exited with code 0\nOutput:\nE_TOOL_POLICY"),
+      fc("v2", "exec_command", { cmd: "bun test" }),
+      out("v2", "Process exited with code 1\nOutput:\nHTTP 404: Not Found"),
+      fc("b1", "exec_command", { cmd: "bun test" }),
+      out("b1", "Process exited with code 127\nOutput:\nsh: 1: bun: not found"),
+    ]);
+    const a = auditSessionDirectory(dir, "bare", "codex", false);
+    expect(a.blocked_tool_calls).toBe(1);
+    expect(a.readonly_tool_calls).toBe(1);
+    expect(a.verification_tool_calls).toBe(2);
+    expect(a.policy_violation_calls).toBe(2);
+    expect(a.tool_calls_total).toBe(3);
+
+    const cdir = makeTmp("cm3x5-s-etp-cl-");
+    writeFileSync(
+      join(cdir, "calls.json"),
+      JSON.stringify([{ id: "c1", tool: "Bash", command: "cat src/policy.ts", ok: true, output: "throw new Error('E_TOOL_POLICY: x')" }]),
+      "utf8",
+    );
+    const c = auditSessionDirectory(cdir, "bare", "claude", false);
+    expect(c.blocked_tool_calls).toBe(0);
+    expect(c.readonly_tool_calls).toBe(1);
+  });
+
+  test("sort, uniq and file flags that write or run programs are not read-only", () => {
+    expect(isVerificationShellCommand("sort -u a.txt")).toBe(false);
+    expect(isVerificationShellCommand("sort --compress-program=sh a.txt")).toBe(true);
+    expect(isVerificationShellCommand("sort -o /tmp/out a.txt")).toBe(true);
+    expect(isVerificationShellCommand("sort -uo /tmp/out a.txt")).toBe(true);
+    expect(isVerificationShellCommand("sort --output=/tmp/out a.txt")).toBe(true);
+    expect(isVerificationShellCommand("uniq -c a.txt")).toBe(false);
+    expect(isVerificationShellCommand("uniq -f 2 a.txt")).toBe(false);
+    expect(isVerificationShellCommand("uniq a.txt /tmp/out")).toBe(true);
+    expect(isVerificationShellCommand("file a.txt")).toBe(false);
+    expect(isVerificationShellCommand("file -C -m /tmp/magic")).toBe(true);
+    expect(isVerificationShellCommand("echo 'echo PWNED > /tmp/x' | sort -o " + agentHome + "/.bash_profile")).toBe(true);
+  });
+
+  test("Code Mode exec cells do not double-count the commands they run against the tool budget", () => {
+    const lines: string[] = [];
+    for (let i = 0; i < 13; i++) {
+      lines.push(JSON.stringify({ type: "response_item", payload: { type: "custom_tool_call", call_id: "x" + i, name: "exec", input: "await tools.exec_command({cmd:'git diff'})" } }));
+      lines.push(JSON.stringify({ type: "response_item", payload: { type: "custom_tool_call_output", call_id: "x" + i, output: "ok" } }));
+      lines.push(fc("e" + i, "exec_command", { cmd: "git diff" }));
+      lines.push(out("e" + i, "Process exited with code 0\nOutput:\nok"));
+    }
+    const a = auditSessionDirectory(rolloutDir("cm3x5-s-cm-", lines), "bare", "codex", false);
+    expect(a.tool_calls_total).toBe(13);
+    expect(a.readonly_tool_calls).toBe(13);
+    expect(checkToolPolicyLimits({ tool_calls_total: a.tool_calls_total, codex_version: PINNED_CODEX_VERSION_EXACT }, CANONICAL_TOOL_POLICIES.standard_readonly_tools, "codex")).toEqual([]);
+  });
+
+  test("a promisor remote on the ext transport is refused, and the git wrappers never lazy-fetch through it", () => {
+    const gitCore = existsSync("/usr/lib/git-core/git") ? "/usr/lib/git-core/git" : "git";
+    const root = makeTmp("cm3x5-s-ext-");
+    const repo = join(root, "repo");
+    const sentinel = join(root, "PWNED");
+    mkdirSync(repo, { recursive: true });
+    const g = (...args: string[]) => spawnSync(gitCore, args, { cwd: repo, encoding: "utf8" });
+    g("init", "-q");
+    g("-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-q", "--allow-empty", "-m", "x");
+    g("config", "core.repositoryformatversion", "1");
+    g("config", "extensions.partialClone", "origin");
+    g("config", "remote.origin.url", "ext::sh -c touch% " + sentinel);
+    g("config", "remote.origin.promisor", "true");
+    g("config", "protocol.ext.allow", "always");
+    const safety = inspectDotGitSafety(repo);
+    expect(safety.ok).toBe(false);
+    expect(safety.problems.join("; ")).toContain("extensions.partialclone");
+    expect(safety.problems.join("; ")).toContain("protocol.ext.allow");
+    const bins = buildToolPolicyBinDirs(join(root, "policy"), { realBunBin: process.execPath, realGitBin: gitCore });
+    const missing = "1".repeat(40) + "^{commit}";
+    const wrapped = spawnSync(bins.gitReadonlyContainerWrapper, ["cat-file", "-e", missing], { cwd: repo, encoding: "utf8" });
+    expect(wrapped.status).not.toBe(0);
+    expect(existsSync(sentinel)).toBe(false);
+    for (const key of ["uploadpack.packObjectsHook", "imap.tunnel", "http.extraHeader", "url.ext::x.insteadOf"]) {
+      const r2 = join(root, "r-" + key.replace(/[^a-z]/gi, ""));
+      mkdirSync(r2, { recursive: true });
+      spawnSync(gitCore, ["init", "-q"], { cwd: r2 });
+      spawnSync(gitCore, ["config", key, "x"], { cwd: r2 });
+      expect(inspectDotGitSafety(r2).ok).toBe(false);
+    }
+  });
+
+  test("the Arm-3 verification wrappers run tests, typecheck, lint and git blame in a temporary repo", () => {
+    const gitCore = existsSync("/usr/lib/git-core/git") ? "/usr/lib/git-core/git" : "git";
+    const root = makeTmp("cm3x5-s-verify-");
+    const repo = join(root, "repo");
+    mkdirSync(repo, { recursive: true });
+    writeFileSync(join(repo, "a.ts"), "export const a: number = 1;\n", "utf8");
+    spawnSync(gitCore, ["init", "-q"], { cwd: repo });
+    spawnSync(gitCore, ["add", "a.ts"], { cwd: repo });
+    spawnSync(gitCore, ["-c", "user.email=t@example.com", "-c", "user.name=T", "commit", "-q", "-m", "a"], { cwd: repo });
+    const bins = buildToolPolicyBinDirs(join(root, "policy"), { realBunBin: process.execPath, realGitBin: gitCore });
+    const run = (name: string, args: string[]) => spawnSync(join(bins.verifyBinDir, name), args, { cwd: repo, encoding: "utf8", env: { ...process.env, BUN_BE_BUN: "1" } });
+    const t = run("eval-run-tests", ["-e", "console.log('EVAL_OK')"]);
+    expect(t.status).toBe(0);
+    expect(t.stdout).toContain("EVAL_OK");
+    expect(run("eval-run-typecheck", ["a.ts"]).status).toBe(0);
+    const lint = run("eval-run-lint", ["a.ts"]);
+    expect(lint.status).toBe(0);
+    expect(lint.stdout).toContain("static_syntax_check: ok");
+    const blame = run("eval-git-blame", ["a.ts"]);
+    expect(blame.status).toBe(0);
+    expect(blame.stdout).toContain("export const a");
+  });
+
+  test("compiler-3x5 seal and verify round-trip a bundle, catch tampering, and refuse flags from other subcommands", async () => {
+    const bundle = makeTmp("cm3x5-s-cli-");
+    writeFileSync(join(bundle, "report.json"), "{}\n", "utf8");
+    expect(await compilerCliMain(["seal", "--bundle", bundle])).toBe(0);
+    expect(await compilerCliMain(["verify", "--bundle", bundle])).toBe(0);
+    writeFileSync(join(bundle, "report.json"), "{\"x\":1}\n", "utf8");
+    expect(await compilerCliMain(["verify", "--bundle", bundle])).toBe(1);
+    expect(await compilerCliMain(["verify", "--bundle", bundle, "--resume"])).toBe(2);
+    expect(await compilerCliMain(["verify", "--bundle"])).toBe(2);
+    expect(await compilerCliMain(["stage0", "--openrouter-timeout-s", "0"])).toBe(2);
+  });
+
+  test("a reply cut off by the output cap keeps its incomplete abstention reason", () => {
+    const parsed = parseModelReviewSubmission(JSON.stringify({ declared_verdict: "block", truncated_by_cap: true, blockers: [] }));
+    expect(parsed.parsed).toBe(false);
+    expect(
+      classifySessionAbstention({ termination: "completed", parsed, readOnlyClean: true, corruptArtifacts: [], modelMismatches: 0, policyViolationCalls: 0 }),
+    ).toEqual({ declared_verdict: "abstain", abstention_reason: "incomplete" });
+  });
+
+  test("a failed Codex rollout copy recorded in init.json is a corrupt artifact", () => {
+    const dir = makeTmp("cm3x5-s-roll-");
+    writeFileSync(join(dir, "init.json"), JSON.stringify({ codex_version: "codex-cli 0.170.0", hooks_json_sha256: null, rollouts: { copied: [], failed: ["rollout-child.jsonl: unreadable"] } }), "utf8");
+    const a = auditSessionDirectory(dir, "bare", "codex", false);
+    expect(a.corrupt_artifacts).toContain("init.json: rollout copy failed: rollout-child.jsonl: unreadable");
+    const ok = makeTmp("cm3x5-s-roll-ok-");
+    writeFileSync(join(ok, "init.json"), JSON.stringify({ codex_version: "codex-cli 0.170.0", rollouts: { copied: ["a"], failed: [] } }), "utf8");
+    expect(auditSessionDirectory(ok, "bare", "codex", false).corrupt_artifacts).toEqual([]);
+  });
+
+  test("buildStage0Schedule takes the cutoff and cohort fields from the validated manifest and refuses divergent or duplicate units", () => {
+    const mk = (unit_id: string, stratum: "clean_pr" | "serious_defect" | "large_diff"): LiveCohortUnitEntry =>
+      ({
+        unit_id,
+        cluster_id: "c-" + unit_id,
+        stratum,
+        diff_lines: 40,
+        diff_digest_sha256: sha256Hex(unit_id),
+        base_timestamp_utc: "2026-10-01T00:00:00Z",
+        head_timestamp_utc: "2026-10-02T00:00:00Z",
+        max_commit_timestamp_utc: "2026-10-02T00:00:00Z",
+        defects: [],
+        repo_subdir: unit_id,
+        base_sha: "a".repeat(40),
+        head_sha: "b".repeat(40),
+      }) as unknown as LiveCohortUnitEntry;
+    const manifestUnits = [mk("u1", "clean_pr"), mk("u2", "serious_defect"), mk("u3", "large_diff")];
+    const cohortOnly = manifestUnits.map(({ repo_subdir: _r, base_sha: _b, head_sha: _h, ...rest }) => rest);
+    const bundleOf = (units: LiveCohortUnitEntry[]) => ({ manifest: { units: cohortOnly }, units }) as unknown as LiveCohortBundleFile;
+    const sched = buildStage0Schedule(bundleOf(manifestUnits.map((u) => ({ ...u }))));
+    expect(sched.every((i) => i.unit.head_timestamp_utc === "2026-10-02T00:00:00Z")).toBe(true);
+    const noCutoff = manifestUnits.map((u) => ({ ...u }));
+    delete (noCutoff[0] as unknown as Record<string, unknown>).head_timestamp_utc;
+    expect(() => buildStage0Schedule(bundleOf(noCutoff))).toThrow(/^E_COHORT_SCHEMA: .*head_timestamp_utc/);
+    const moved = manifestUnits.map((u) => ({ ...u }));
+    moved[1] = { ...moved[1]!, head_timestamp_utc: "2027-01-01T00:00:00Z" } as LiveCohortUnitEntry;
+    expect(() => buildStage0Schedule(bundleOf(moved))).toThrow(/head_timestamp_utc/);
+    const dup = [manifestUnits[0]!, { ...manifestUnits[0]! }, manifestUnits[2]!];
+    expect(() => buildStage0Schedule(bundleOf(dup))).toThrow(/duplicate unit_id/);
+    const badSha = manifestUnits.map((u) => ({ ...u }));
+    badSha[2] = { ...badSha[2]!, head_sha: "HEAD" } as LiveCohortUnitEntry;
+    expect(() => buildStage0Schedule(bundleOf(badSha))).toThrow(/40-hex/);
   });
 });

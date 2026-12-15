@@ -432,7 +432,7 @@ export interface PersistedSessionRecord {
 }
 
 const UNSAFE_GIT_CONFIG_KEY_RE =
-  /^(?:core\.(?:fsmonitor|fsmonitorhookversion|hookspath|sshcommand|pager|editor|attributesfile|excludesfile|askpass)|filter\..+\.(?:clean|smudge|process)|diff\..+\.(?:textconv|command)|diff\.external|core\.gitproxy|core\.alternaterefscommand|merge\..+\.(?:driver|recursive)|gpg(?:\..+)?\.program|pager\..+|sequence\.editor|include\.path|includeif\..+\.path|extensions\.worktreeconfig|http\..*\.extraheader|remote\..+\.(?:uploadpack|receivepack))$/i;
+  /^(?:core\.(?:fsmonitor|fsmonitorhookversion|hookspath|sshcommand|pager|editor|attributesfile|excludesfile|askpass)|filter\..+\.(?:clean|smudge|process)|diff\..+\.(?:textconv|command)|diff\.external|core\.gitproxy|core\.alternaterefscommand|merge\..+\.(?:driver|recursive)|gpg(?:\..+)?\.program|pager\..+|sequence\.editor|include\.path|includeif\..+\.path|extensions\.(?:worktreeconfig|partialclone)|http\.(?:.*\.)?extraheader|remote\..+\.(?:uploadpack|receivepack|promisor|partialclonefilter)|protocol\..+|uploadpack\..+|imap\.tunnel|url\..+\.(?:insteadof|pushinsteadof))$/i;
 
 /**
  * Pure-filesystem pre-git audit of repoDir/.git (ZERO host git execution).
@@ -585,6 +585,8 @@ export function runSafeHostGit(repoDir: string, args: readonly string[], timeout
     "/usr/bin/git",
     [
       "--no-pager",
+      "-c", "protocol.allow=never",
+      "-c", "protocol.ext.allow=never",
       "-c", "core.fsmonitor=false",
       "-c", "core.hooksPath=/dev/null",
       "-c", "core.sshCommand=/bin/false",
@@ -610,6 +612,8 @@ export function runSafeHostGit(repoDir: string, args: readonly string[], timeout
         GIT_CONFIG_NOSYSTEM: "1",
         GIT_CONFIG_GLOBAL: "/dev/null",
         GIT_TERMINAL_PROMPT: "0",
+        GIT_NO_LAZY_FETCH: "1",
+        GIT_ALLOW_PROTOCOL: "none",
       },
     },
   );
@@ -1472,7 +1476,8 @@ export function buildToolPolicyBinDirs(
       'for _gv in $(compgen -e GIT_ 2>/dev/null || true); do unset "$_gv" || true; done',
       "unset PAGER MANPAGER LESSOPEN LESSCLOSE LESS VISUAL EDITOR SSH_ASKPASS GIT_ASKPASS || true",
       "export PAGER=cat GIT_PAGER=cat GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0",
-      'exec "$REAL_GIT" --no-pager -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.sshCommand=/bin/false -c core.pager=cat -c core.askPass=/bin/false -c core.attributesFile=/dev/null -c core.excludesFile=/dev/null -c gpg.program=/bin/false "$@"',
+      "export GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=none",
+      'exec "$REAL_GIT" --no-pager -c protocol.allow=never -c protocol.ext.allow=never -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.sshCommand=/bin/false -c core.pager=cat -c core.askPass=/bin/false -c core.attributesFile=/dev/null -c core.excludesFile=/dev/null -c gpg.program=/bin/false "$@"',
       "",
     ].join("\n");
   const gitReadonlyWrapper = makeGitReadonlyWrapper(realGit);
@@ -1494,11 +1499,6 @@ export function buildToolPolicyBinDirs(
     '  a="${args[$i]}"',
     '  case "$a" in',
     "    --no-env-file|--no-install|--config=/dev/null|--config=NUL) i=$((i + 1)); continue ;;",
-    "    --config)",
-    '      next="${args[$((i + 1))]:-}"',
-    '      if [ "$next" = "/dev/null" ] || [ "$next" = "NUL" ]; then i=$((i + 2)); continue; fi',
-    '      echo "E_TOOL_POLICY: bun flag --config $next blocked under standard_readonly_tools" >&2',
-    "      exit 126 ;;",
     "    -*)",
     '      echo "E_TOOL_POLICY: bun flag $a is disabled under standard_readonly_tools" >&2',
     "      exit 126 ;;",
@@ -1529,7 +1529,7 @@ export function buildToolPolicyBinDirs(
     '            [ "$_p" = "$real_root" ] && break',
     '            _p="$(dirname "$_p")"',
     "          done",
-    '          if [ "$_trusted" = 1 ]; then exec "$REAL_BUN" "$@"; fi',
+    '          if [ "$_trusted" = 1 ]; then exec "$REAL_BUN" --config=/dev/null --no-env-file "$@"; fi',
     "        fi",
     "      fi",
     "    done",
@@ -1583,8 +1583,8 @@ export function buildToolPolicyBinDirs(
     [
       "#!/usr/bin/env bash",
       "set -euo pipefail",
-      "export PAGER=cat GIT_PAGER=cat GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0",
-      "exec " + JSON.stringify(containerRealGit) + ' --no-pager -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.sshCommand=/bin/false -c core.pager=cat -c gpg.program=/bin/false blame "$@"',
+      "export PAGER=cat GIT_PAGER=cat GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0 GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=none",
+      "exec " + JSON.stringify(containerRealGit) + ' --no-pager -c protocol.allow=never -c protocol.ext.allow=never -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.sshCommand=/bin/false -c core.pager=cat -c gpg.program=/bin/false blame "$@"',
       "",
     ].join("\n"),
   );
@@ -1778,10 +1778,6 @@ export function buildToolPolicyBinDirs(
       '      a="${words[$idx]}"',
       '      case "$a" in',
       "        --no-env-file|--no-install|--config=/dev/null|--config=NUL) idx=$((idx + 1)); continue ;;",
-      "        --config)",
-      '          nx="${words[$((idx + 1))]:-}"',
-      '          if [ "$nx" = "/dev/null" ] || [ "$nx" = "NUL" ]; then idx=$((idx + 2)); continue; fi',
-      '          echo "E_TOOL_POLICY: bun --config $nx blocked" >&2; exit 2 ;;',
       '        -*) echo "E_TOOL_POLICY: bun flag $a blocked" >&2; exit 2 ;;',
       '        *) target="$a"; break ;;',
       "      esac",
@@ -1868,6 +1864,10 @@ export function buildContainerMounts(
     mounts.push({ host: toolBins.claudeReadonlyBashGuard, path: "/eval-tools/readonly-bash-guard.sh" });
   }
   return mounts;
+}
+
+export function claudeSettingSources(armId: MatrixArmId): ("user" | "project" | "local")[] {
+  return armId === "full-gstack" ? ["user"] : [];
 }
 
 export function buildContainerPath(armId: MatrixArmId): string {
@@ -2022,6 +2022,25 @@ function isAllowedReadonlySegment(words: readonly string[], allowGstackHelpers: 
     ? /^(?:\/usr\/local\/bin|\/usr\/bin|\/bin)\/([A-Za-z0-9._+-]+)$/.exec(cmd0)?.[1] ?? ""
     : cmd0;
 
+  if (baseName === "sort") {
+    return !words.slice(1).some((a) => a === "-o" || /^-[A-Za-z]*o/.test(a) || a.startsWith("--output") || a.startsWith("--compress-program"));
+  }
+
+  if (baseName === "uniq") {
+    let operands = 0;
+    for (let i = 1; i < words.length; i++) {
+      const a = words[i]!;
+      if (a === "-f" || a === "-s" || a === "-w") { i++; continue; }
+      if (a.startsWith("-") && a !== "-") continue;
+      operands++;
+    }
+    return operands <= 1;
+  }
+
+  if (baseName === "file" && words.slice(1).some((a) => a === "--compile" || /^-[A-Za-z]*C/.test(a))) {
+    return false;
+  }
+
   if (baseName && SIMPLE_READONLY_BINS.has(baseName)) {
     return true;
   }
@@ -2073,11 +2092,6 @@ function isAllowedReadonlySegment(words: readonly string[], allowGstackHelpers: 
         if (a === "--no-env-file" || a === "--no-install" || a === "--config=/dev/null" || a === "--config=NUL") {
           idx++;
           continue;
-        }
-        if (a === "--config") {
-          const nx = words[idx + 1];
-          if (nx === "/dev/null" || nx === "NUL") { idx += 2; continue; }
-          return false;
         }
         if (a.startsWith("-")) return false;
         target = a;
@@ -2187,6 +2201,11 @@ export function auditSessionDirectory(
       } else {
         if (typeof initObj.codex_version === "string") codexVersion = initObj.codex_version;
         if (typeof initObj.hooks_json_sha256 === "string") codexHooksSha = initObj.hooks_json_sha256;
+        if (host === "codex" && initObj.rollouts !== undefined && initObj.rollouts !== null) {
+          const failed = (initObj.rollouts as { failed?: unknown }).failed;
+          if (!Array.isArray(failed)) corrupt.push("init.json: rollouts.failed is not a list");
+          else for (const f of failed) corrupt.push("init.json: rollout copy failed: " + String(f));
+        }
       }
     } catch (err) {
       corrupt.push("init.json: " + String(err));
@@ -2196,7 +2215,7 @@ export function auditSessionDirectory(
   const POLICY_BLOCKED_RE =
     /E_TOOL_POLICY|not available in this session|No such tool available|permission to use .{0,120}(?:denied|not granted)|requested permissions to use|haven't granted it|PreToolUse:.*hook|blocked by (?:PreToolUse )?(?:hook|policy)|\bRejected\(/i;
   const HARNESS_OR_NOT_FOUND_RE =
-    /(?:E_TOOL_POLICY|not available in this session|No such tool available|permission to use .{0,120}(?:denied|not granted)|requested permissions to use|haven't granted it|PreToolUse:.*hook|blocked by (?:PreToolUse )?(?:hook|policy)|\bRejected\(|command not found|:\s*not found\b|cannot execute binary file|cannot execute:\s*permission denied)/i;
+    /(?:E_TOOL_POLICY|not available in this session|No such tool available|permission to use .{0,120}(?:denied|not granted)|requested permissions to use|haven't granted it|PreToolUse:.*hook|blocked by (?:PreToolUse )?(?:hook|policy)|\bRejected\(|command not found|\bsh: (?:line )?\d+: [^\n:]+: not found|cannot execute binary file|cannot execute:\s*permission denied)/i;
   const CLAUDE_READONLY_TOOLS = new Set(["Read", "Grep", "Glob", "Skill", "LS"]);
   const isWriteToolName = (name: string): boolean => /^(?:Write|Edit|MultiEdit|NotebookEdit|apply_patch|FileChange)$/.test(name);
   const CODEX_SHELL_TOOLS = new Set(["exec_command", "shell", "local_shell", "container.exec", "CommandExecution"]);
@@ -2371,13 +2390,13 @@ export function auditSessionDirectory(
                     ? toolUseRes.exitCode
                     : typeof toolUseRes?.exit_code === "number"
                       ? toolUseRes.exit_code
-                      : blockIsError || /E_TOOL_POLICY/.test(txt)
+                      : blockIsError
                         ? extractExitCodeFromToolResult(txt)
                         : null;
               outputById.set(block.tool_use_id, {
                 text: txt,
                 exitCode: explicitEc,
-                isError: blockIsError || /E_TOOL_POLICY/.test(txt) || (explicitEc !== null && explicitEc !== 0),
+                isError: blockIsError || (explicitEc !== null && explicitEc !== 0),
               });
             }
           }
@@ -2548,7 +2567,7 @@ export function auditSessionDirectory(
                 : typeof c.stderr === "string"
                   ? c.stderr
                   : joinedOut?.text ?? "";
-          const hasFailureSignal = !callOk || joinedOut?.isError === true || /E_TOOL_POLICY/.test(outText);
+          const hasFailureSignal = !callOk || joinedOut?.isError === true;
           const parsedOutEc =
             joinedOut?.exitCode ?? (hasFailureSignal ? extractExitCodeFromToolResult(outText) : null);
           const callFailed = hasFailureSignal || (parsedOutEc !== null && parsedOutEc !== 0);
@@ -2569,11 +2588,13 @@ export function auditSessionDirectory(
             blockedToolCalls++;
             continue;
           }
-          bumpTool(toolName);
           if (!allowSubagents && isSubagentToolName(toolName)) {
+            bumpTool(toolName);
             policyViolationCalls++;
             continue;
           }
+          if (cls.kind === "no_effect") continue;
+          bumpTool(toolName);
           if (cls.kind === "write" || cls.kind === "unknown") {
             if (host === "codex" && cls.kind === "unknown") corrupt.push("calls.json: unknown tool " + JSON.stringify(toolName));
             policyViolationCalls++;
@@ -2584,7 +2605,7 @@ export function auditSessionDirectory(
           } else if (!callFailed && GSTACK_PATH_RE.test(cmd) && (toolName === "Read" || /\b(?:cat|head|tail|sed|less)\b/.test(cmd))) {
             gstackFileReads++;
           }
-          if (!callFailed && cls.kind !== "no_effect" && GSTACK_HELPER_RE.test(cmd)) gstackHelperInvocations++;
+          if (!callFailed && GSTACK_HELPER_RE.test(cmd)) gstackHelperInvocations++;
           if (isNativeReadonly) {
             readonlyToolCalls++;
           } else if (isVerifCmd) {
@@ -2606,7 +2627,7 @@ export function auditSessionDirectory(
       if (seenCallsFromCallsJson && info.id && auditedClaudeIds.has(info.id)) continue;
       const joinedOut = info.id ? outputById.get(info.id) : undefined;
       const resultStr = joinedOut?.text ?? "";
-      const isError = joinedOut?.isError === true || /E_TOOL_POLICY/.test(resultStr);
+      const isError = joinedOut?.isError === true;
       const parsedEc =
         joinedOut?.exitCode ?? (isError ? extractExitCodeFromToolResult(resultStr) : null);
       const cls = classifyTool(info.name, info.cmd, info.inputStr);
@@ -2623,11 +2644,13 @@ export function auditSessionDirectory(
         blockedToolCalls++;
         continue;
       }
-      bumpTool(info.name);
       if (!allowSubagents && isSubagentToolName(info.name)) {
+        bumpTool(info.name);
         policyViolationCalls++;
         continue;
       }
+      if (cls.kind === "no_effect") continue;
+      bumpTool(info.name);
       if (cls.kind === "write" || cls.kind === "unknown") {
         policyViolationCalls++;
         continue;
@@ -2659,7 +2682,6 @@ export function auditSessionDirectory(
       const outEc = rc.exitCode;
       const callFailed =
         (outEc !== null && outEc !== 0) ||
-        /E_TOOL_POLICY/.test(rc.outText) ||
         (outEc === null && cls.kind !== "no_effect" && POLICY_BLOCKED_RE.test(rc.outText));
       const isVerifCmd = !isSubagent && cls.kind === "shell" && isVerificationShellCommand(cmd, armId === "full-gstack");
       const blockedOut =
@@ -2676,17 +2698,19 @@ export function auditSessionDirectory(
         blockedToolCalls++;
         continue;
       }
-      bumpTool(rc.name);
       if (!allowSubagents && isSubagent) {
+        bumpTool(rc.name);
         policyViolationCalls++;
         continue;
       }
+      if (cls.kind === "no_effect") continue;
+      bumpTool(rc.name);
       if (cls.kind === "write" || cls.kind === "unknown") {
         if (cls.kind === "unknown") corrupt.push("rollout: unknown tool " + JSON.stringify(rc.name));
         policyViolationCalls++;
         continue;
       }
-      const attributable = !callFailed && cls.kind !== "no_effect";
+      const attributable = !callFailed;
       if (attributable && (GSTACK_PATH_RE.test(cmd) || GSTACK_PATH_RE.test(rc.rawArgs))) gstackFileReads++;
       if (attributable && (GSTACK_HELPER_RE.test(cmd) || GSTACK_HELPER_RE.test(rc.rawArgs))) gstackHelperInvocations++;
       if (isVerifCmd) {
@@ -3022,7 +3046,7 @@ export function classifySessionAbstention(opts: {
     return { declared_verdict: "abstain", abstention_reason: "infra_error" };
   }
   if (!opts.parsed.parsed) {
-    return { declared_verdict: "abstain", abstention_reason: "malformed" };
+    return { declared_verdict: "abstain", abstention_reason: opts.parsed.abstention_reason ?? "malformed" };
   }
   return { declared_verdict: opts.parsed.declared_verdict, abstention_reason: opts.parsed.abstention_reason };
 }
@@ -3493,14 +3517,24 @@ export function buildStage0Schedule(bundle: LiveCohortBundleFile): Stage0Schedul
     throw new Error("E_COHORT_SCHEMA: bundle.units length disagrees with bundle.manifest.units");
   }
   const manifestById = new Map(bundle.manifest.units.map((u) => [u.unit_id, u]));
+  if (manifestById.size !== bundle.manifest.units.length) throw new Error("E_COHORT_SCHEMA: duplicate unit_id in bundle.manifest.units");
+  const seen = new Set<string>();
+  const aligned: LiveCohortUnitEntry[] = [];
   for (const u of bundle.units) {
     const mu = manifestById.get(u.unit_id);
-    if (!mu || mu.stratum !== u.stratum || mu.diff_digest_sha256 !== u.diff_digest_sha256) {
-      throw new Error("E_COHORT_SCHEMA: bundle.units entry diverges from validated manifest for " + u.unit_id);
+    if (seen.has(u.unit_id)) throw new Error("E_COHORT_SCHEMA: duplicate unit_id in bundle.units: " + u.unit_id);
+    seen.add(u.unit_id);
+    const diverged = !mu ? ["unit_id"] : Object.keys(mu).filter((k) => JSON.stringify((u as unknown as Record<string, unknown>)[k]) !== JSON.stringify((mu as unknown as Record<string, unknown>)[k]));
+    if (diverged.length > 0) {
+      throw new Error("E_COHORT_SCHEMA: bundle.units entry diverges from validated manifest for " + u.unit_id + ": " + diverged.join(", "));
     }
+    if (!/^[0-9a-f]{40}$/.test(u.base_sha) || !/^[0-9a-f]{40}$/.test(u.head_sha)) {
+      throw new Error("E_COHORT_SCHEMA: base_sha and head_sha must be 40-hex commits for " + u.unit_id);
+    }
+    aligned.push({ ...u, ...mu! });
   }
   const byStratum = new Map<CohortStratum, LiveCohortUnitEntry[]>();
-  for (const u of bundle.units) {
+  for (const u of aligned) {
     const list = byStratum.get(u.stratum) ?? [];
     list.push(u);
     byStratum.set(u.stratum, list);
@@ -3863,6 +3897,10 @@ export async function runMeteredThreeProviderPreflight(opts: {
         },
       );
       activeProbeContainer = null;
+      if (run.status !== 0 || run.signal || run.error) {
+        // diff-guard-ok: bounded cleanup of a failed or timed-out preflight probe container before the meter finalizes
+        spawnSync(docker, ["rm", "-f", probeContainer], { encoding: "utf8", timeout: 10_000 });
+      }
       await ctrl.unbind(binding.slot);
       const meter = await ctrl.finalize(binding.meter_id);
       let status: number | null = null;
@@ -3879,10 +3917,6 @@ export async function runMeteredThreeProviderPreflight(opts: {
         } catch (e) {
           errMsg = "probe JSON parse failed: " + String(e);
         }
-      }
-      if (run.signal === "SIGTERM" || run.error) {
-        // diff-guard-ok: bounded cleanup of a timed-out preflight probe container
-        spawnSync(docker, ["rm", "-f", probeContainer], { encoding: "utf8", timeout: 10_000 });
       }
       probes.push({
         slot,
@@ -3962,6 +3996,7 @@ export async function runMeteredThreeProviderPreflight(opts: {
     }
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);
+    rmSync(join(proxyDir, "management.sock"), { force: true });
     if (net) { try { removeTrialNetwork(net, docker); } catch {} }
     ledger.close();
   }
@@ -4330,16 +4365,16 @@ export async function runCompilerMatrixStage0(
   mkdirSync(proxyDir, { recursive: true });
   const keys = providerKeysFromEnv(env);
 
+  const priorAudit = opts.resume ? loadPersistedSessionsAudit(sessionsPath) : { latestById: new Map<string, PersistedSessionRecord>(), allAbortedMeterIds: new Set<string>(), corruptNonTrailingLines: 0 };
+  if (priorAudit.corruptNonTrailingLines > 0) {
+    throw new Error("E_INTERNAL: sessions.ndjson has " + priorAudit.corruptNonTrailingLines + " non-trailing corrupt line(s)");
+  }
   const ledger = LocalLedger.open(ledgerPath);
   let net: TrialNetwork | null = null;
   let proxy: ProxyHandle | null = null;
   let stageLease: LeaseFile | null = null;
   let stageClosed = false;
   const newSessions: PersistedSessionRecord[] = [];
-  const priorAudit = opts.resume ? loadPersistedSessionsAudit(sessionsPath) : { latestById: new Map<string, PersistedSessionRecord>(), allAbortedMeterIds: new Set<string>(), corruptNonTrailingLines: 0 };
-  if (priorAudit.corruptNonTrailingLines > 0) {
-    throw new Error("E_INTERNAL: sessions.ndjson has " + priorAudit.corruptNonTrailingLines + " non-trailing corrupt line(s)");
-  }
   const priorAll = priorAudit.latestById;
   const abortedMeters = new Set<string>(priorAudit.allAbortedMeterIds);
   const activeSessions = new Set<AgentSession>();
@@ -4466,6 +4501,7 @@ export async function runCompilerMatrixStage0(
                 out: driverOut,
                 maxTurns: policySpec.max_turns,
                 systemPrompt: "claude-code-preset",
+                settingSources: claudeSettingSources(item.arm_id),
                 sessionKind: "unattended",
                 capStops: true,
                 denyAsk: true,
@@ -4803,6 +4839,7 @@ export async function runCompilerMatrixStage0(
     }
     process.off("SIGINT", onStageSignal);
     process.off("SIGTERM", onStageSignal);
+    rmSync(join(proxyDir, "management.sock"), { force: true });
     if (net) { try { removeTrialNetwork(net, docker); } catch {} }
     ledger.close();
   }

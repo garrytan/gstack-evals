@@ -190,6 +190,8 @@ export interface ClaudeCodeOptions {
   stopHook?: (transcript: string) => string | null;
   /** Plugin roots in the agent's HOME, loaded for the session as plugin directories. */
   plugins?: string[];
+  /** The setting sources the CLI loads (default user, project and local). An empty list loads no CLAUDE.md, project settings or project hooks. */
+  settingSources?: readonly ("user" | "project" | "local")[];
   /** The cell's cross-family voice through the Codex CLI: the provider of the slot's route and the model Codex runs, and, when set, the voice's own proxy slot and bearer in place of the session's, and the directory whose codex goes first on PATH. */
   codex?: { provider: CodexProvider; model: string; proxy?: { slot: string; token: string }; binDir?: string };
   /** MCP servers the session gets, by name: HTTP servers only, such as a browser container's Playwright server. */
@@ -568,7 +570,7 @@ export function claudeCodeDriver(o: ClaudeCodeOptions): ClaudeCodeDriver {
             model: o.model,
             maxTurns: o.maxTurns ?? MAX_TURNS,
             permissionMode: "default",
-            settingSources: ["user", "project", "local"],
+            settingSources: o.settingSources ? [...o.settingSources] : ["user", "project", "local"],
             ...(settings ? { settings } : {}),
             disallowedTools: [...DISALLOWED_TOOLS, ...(o.denyAsk ? ["AskUserQuestion"] : []), ...(o.onlyTools && !o.onlyTools.includes("ToolSearch") ? ["ToolSearch"] : [])],
             ...(o.systemPrompt === "claude-code-preset" ? { systemPrompt: { type: "preset", preset: "claude_code" } } : {}),
