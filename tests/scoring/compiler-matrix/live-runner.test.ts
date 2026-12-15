@@ -2952,8 +2952,9 @@ describe("7. failing-first pre-Stage-0 hardening regressions (..out boundary, di
 
     // 6) Coordinator mode resume on dirty baselined unit returns stop_code G4_VIOLATION with zero dispatches and no new lease
     {
+      const fixedNow = () => new Date("2026-12-15T04:00:00.000Z");
       const { cohort, schedule } = buildSyntheticFixture(join(base, "coord"));
-      const outDir = join(base, "out-coord"), srvLedger = ProgramBudgetLedger.open(join(base, "coord-srv.sqlite"));
+      const outDir = join(base, "out-coord"), srvLedger = ProgramBudgetLedger.open(join(base, "coord-srv.sqlite"), { now: fixedNow });
       const server = startProgramBudgetServer({ ledger: srvLedger, authToken: "w-tok", adminToken: "a-tok" });
       try {
         const validated = validateLiveRunConfig({ programId: "h5-coord", cohort, schedule, outDir, ledgerPath: join(base, "unused.sqlite"), env: {}, transport: okTransport });
@@ -2963,13 +2964,13 @@ describe("7. failing-first pre-Stage-0 hardening regressions (..out boundary, di
         });
         const coord = { baseUrl: server.url, authToken: "w-tok", expectedAuthorityId: server.authority_id };
         const r1 = await runCompilerMatrixLive({
-          programId: "h5-coord", cohort, schedule, outDir, coordinator: coord, cellFilter: ["opus-5.5::bare::u-clean-1"], env: {}, transport: okTransport,
+          programId: "h5-coord", cohort, schedule, outDir, coordinator: coord, cellFilter: ["opus-5.5::bare::u-clean-1"], now: fixedNow, env: {}, transport: okTransport,
         });
         expect(r1.cells.length).toBe(1);
         writeFileSync(join(schedule[0]!.workspace_dir, "coord-tamper.txt"), "mutated\n", "utf8");
         let dispatches = 0;
         const res = await runCompilerMatrixLive({
-          programId: "h5-coord", cohort, schedule, outDir, coordinator: coord, resume: true, cellFilter: ["neon-4::bare::u-large-1"], env: {},
+          programId: "h5-coord", cohort, schedule, outDir, coordinator: coord, resume: true, cellFilter: ["neon-4::bare::u-large-1"], now: fixedNow, env: {},
           transport: async () => { dispatches++; throw new Error("must not dispatch"); },
         });
         expect(dispatches).toBe(0);
