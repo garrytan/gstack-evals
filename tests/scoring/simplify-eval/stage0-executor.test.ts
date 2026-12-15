@@ -3299,7 +3299,7 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     expect(stubbornTurns).toBe(2);
   }, 60_000);
 
-  test("Round-2 fixes 4-9: hunk-aware captureWorktreeDiff, Bearer JSONL scrub, malformed Anthropic tool_use, Neon 300s timeout, atomic batchOverNarrow, and empty tool-stop truncation", async () => {
+  test("Round-2 fixes 4-9: hunk-aware captureWorktreeDiff, Bearer JSONL scrub, malformed Anthropic tool_use, Neon 600s timeout, atomic batchOverNarrow, and empty tool-stop truncation", async () => {
     // Fix 4 (specialist-batched#3): captureWorktreeDiff audits added lines starting with '++ ' inside diff hunks
     const hunkRepo = makeTemp("simplify-s0-r2-hunk-");
     initGitRepo(hunkRepo, { "src/app.ts": "export const a = 1;\n" });
@@ -3368,7 +3368,7 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
         },
       },
     });
-    expect(seenTimeouts.get("neon-zdr")).toBe(300_000);
+    expect(seenTimeouts.get("neon-zdr")).toBe(600_000);
     expect(seenTimeouts.get("opus-5-5")).toBe(120_000);
     expect(seenTimeouts.get("particle-1")).toBe(120_000);
 
@@ -3387,4 +3387,441 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
       if (parsed.text) expect(parsed.text).toContain("Bearer [REDACTED]");
     }
   }, 60_000);
+  test("Stage-0 preflight hotfix (P0): neon-zdr accepts pinned and canonical un-dated OpenRouter ZDR alias while keeping drift/forbidden/other slots strict", async () => {
+    const origFetch = globalThis.fetch;
+    try {
+      const live = createLiveModelTransport(validEnv());
+      const mockOrResp = (model: unknown) => {
+        globalThis.fetch = (async () => new Response(JSON.stringify({
+          id: "or-pf-alias",
+          model,
+          provider: "Google Vertex",
+          choices: [{ message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 10, completion_tokens: 2 },
+        }), { status: 200, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+      };
+      const mockAntResp = (model: unknown) => {
+        globalThis.fetch = (async () => new Response(JSON.stringify({
+          id: "ant-pf-alias",
+          model,
+          stop_reason: "end_turn",
+          content: [{ type: "text", text: "OK" }],
+          usage: { input_tokens: 10, output_tokens: 2 },
+        }), { status: 200, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+      };
+      const neonReq = { slot: "neon-zdr" as const, provider: "openrouter" as const, model: "google/gemini-4-neon-20261118", route: "/v1/chat/completions" as const, phase: "preflight" as const, body: {}, timeoutMs: 2000 };
+      const opusReq = { slot: "opus-5-5" as const, provider: "anthropic" as const, model: "claude-opus-5-5", route: "/v1/messages" as const, phase: "preflight" as const, body: {}, timeoutMs: 2000 };
+      const particleReq = { slot: "particle-1" as const, provider: "openrouter" as const, model: "particle-ai/particle-1", route: "/v1/chat/completions" as const, phase: "preflight" as const, body: {}, timeoutMs: 2000 };
+
+      for (const okModel of ["google/gemini-4-neon-20261118", "google/gemini-4-neon"]) {
+        mockOrResp(okModel);
+        const resp = await live.send(neonReq);
+        expect(resp.text).toBe("OK");
+        expect(resp.routed_provider).toBe("Google Vertex");
+      }
+
+      for (const driftModel of [
+        "google/gemini-4-neon-20261201",
+        "google/gemini-4-neon-20260901",
+        "google/gemini-4-neon-20261118-preview",
+        "google/gemini-4-neon:free",
+        "gemini-4-neon",
+        "gemini-4-neon-20261118",
+        "google/gemini-4-hydrogen",
+        "google/gemini-3.8-flash",
+        "claude-opus-5-5",
+        "particle-ai/particle-1",
+      ]) {
+        mockOrResp(driftModel);
+        await expect(live.send(neonReq)).rejects.toThrow("MODEL_DRIFT:neon-zdr:" + driftModel);
+      }
+
+      for (const forbidden of ["google/gemini-4-carbon", "openai/gpt-6.3-astra"]) {
+        mockOrResp(forbidden);
+        await expect(live.send(neonReq)).rejects.toThrow("FORBIDDEN_SUBJECT_MODEL:neon-zdr");
+      }
+
+      for (const emptyModel of ["", "   ", null]) {
+        mockOrResp(emptyModel);
+        await expect(live.send(neonReq)).rejects.toThrow("MODEL_DRIFT:neon-zdr:empty");
+      }
+
+      // Non-pinned neon-zdr request must not match un-dated alias
+      mockOrResp("google/gemini-4-neon");
+      await expect(live.send({ ...neonReq, model: "google/gemini-4-neon-20261201" })).rejects.toThrow("MODEL_DRIFT:neon-zdr:google/gemini-4-neon");
+
+      // opus-5-5 stays strict (never loosened)
+      for (const okOpus of ["claude-opus-5-5", "claude-opus-5-5-20260514"]) {
+        mockAntResp(okOpus);
+        expect((await live.send(opusReq)).text).toBe("OK");
+      }
+      mockAntResp("google/gemini-4-neon");
+      await expect(live.send(opusReq)).rejects.toThrow("MODEL_DRIFT:opus-5-5:google/gemini-4-neon");
+      mockAntResp("claude-opus-5-5");
+      await expect(live.send({ ...opusReq, model: "claude-opus-5-5-20261101" })).rejects.toThrow("MODEL_DRIFT:opus-5-5:claude-opus-5-5");
+      mockAntResp("");
+      await expect(live.send(opusReq)).rejects.toThrow("MODEL_DRIFT:opus-5-5:empty");
+
+      // particle-1 stays strict (never loosened)
+      mockOrResp("particle-ai/particle-1");
+      expect((await live.send(particleReq)).text).toBe("OK");
+      mockOrResp("google/gemini-4-neon");
+      await expect(live.send(particleReq)).rejects.toThrow("MODEL_DRIFT:particle-1:google/gemini-4-neon");
+      mockOrResp("deepseek/deepseek-v4-flash");
+      await expect(live.send(particleReq)).rejects.toThrow("MODEL_DRIFT:particle-1:deepseek/deepseek-v4-flash");
+      mockOrResp("particle-ai/particle-1");
+      await expect(live.send({ ...particleReq, model: "particle-ai/particle-1-20261118" })).rejects.toThrow("MODEL_DRIFT:particle-1:particle-ai/particle-1");
+      mockOrResp("");
+      await expect(live.send(particleReq)).rejects.toThrow("MODEL_DRIFT:particle-1:empty");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("Stage-0 preflight hotfix (P1 timeout): neon-zdr default per-call timeout is 600_000 while opus-5-5/particle-1 remain 120_000 and callTimeoutMs overrides", async () => {
+    const fx = makeMiniStage0Suite();
+    const seenDefault = new Map<string, number>();
+    await runStage0Executor({
+      corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+      maxUsd: 20.91, programId: "hotfix-timeout-def", budgetDbPath: join(fx.root, "to-def.sqlite"), outputDir: join(fx.root, "to-def-out"),
+      budgetOpenOptions: { now: fixedNow }, now: fixedNow, goCacheDir: SHARED_GOCACHE, env: validEnv(),
+      transport: {
+        async send(req) {
+          seenDefault.set(req.slot, req.timeoutMs);
+          if (req.phase === "preflight") {
+            const routed = req.slot === "neon-zdr" ? "Google Vertex" : req.slot === "particle-1" ? "Particle AI" : undefined;
+            return { text: "OK", usage: makeUsage(req), ...(routed ? { routed_provider: routed } : {}) };
+          }
+          throw new Error("STOP_AFTER_PREFLIGHT_TIMEOUT_CHECK");
+        },
+      },
+    });
+    expect(seenDefault.get("neon-zdr")).toBe(600_000);
+    expect(seenDefault.get("opus-5-5")).toBe(120_000);
+    expect(seenDefault.get("particle-1")).toBe(120_000);
+
+    const seenOverride = new Map<string, number>();
+    await runStage0Executor({
+      corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+      maxUsd: 20.91, programId: "hotfix-timeout-ovr", budgetDbPath: join(fx.root, "to-ovr.sqlite"), outputDir: join(fx.root, "to-ovr-out"),
+      callTimeoutMs: 45_000, budgetOpenOptions: { now: fixedNow }, now: fixedNow, goCacheDir: SHARED_GOCACHE, env: validEnv(),
+      transport: {
+        async send(req) {
+          seenOverride.set(req.slot, req.timeoutMs);
+          if (req.phase === "preflight") {
+            const routed = req.slot === "neon-zdr" ? "Google Vertex" : req.slot === "particle-1" ? "Particle AI" : undefined;
+            return { text: "OK", usage: makeUsage(req), ...(routed ? { routed_provider: routed } : {}) };
+          }
+          throw new Error("STOP_AFTER_OVERRIDE_CHECK");
+        },
+      },
+    });
+    expect(seenOverride.get("neon-zdr")).toBe(45_000);
+    expect(seenOverride.get("opus-5-5")).toBe(45_000);
+    expect(seenOverride.get("particle-1")).toBe(45_000);
+
+    // Regression (p1/red-team#1): createLiveModelTransport disables Bun's default 300s idle timeout via timeout: false so AbortSignal.timeout(600_000) governs the full 600s deadline
+    const origFetch = globalThis.fetch;
+    let capturedInit: (RequestInit & { timeout?: unknown }) | undefined;
+    try {
+      globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+        capturedInit = init as RequestInit & { timeout?: unknown };
+        return new Response(JSON.stringify({
+          id: "or-timeout-init",
+          model: "google/gemini-4-neon",
+          provider: "Google Vertex",
+          choices: [{ message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 10, completion_tokens: 2 },
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }) as unknown as typeof fetch;
+      const live = createLiveModelTransport(validEnv());
+      await live.send({
+        slot: "neon-zdr", provider: "openrouter", model: "google/gemini-4-neon-20261118",
+        route: "/v1/chat/completions", phase: "upfront", body: {}, timeoutMs: 600_000,
+      });
+      expect(capturedInit?.timeout).toBe(false);
+      expect(capturedInit?.signal).toBeInstanceOf(AbortSignal);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  test("Stage-0 preflight hotfix (P1 final-turn nudge): appends valid final-turn finish nudge on Anthropic and OpenRouter without breaking tool history or hitMaxCalls grace", async () => {
+    const fx = makeMiniStage0Suite();
+    const outDir = join(fx.root, "nudge-out");
+    const dbPath = join(fx.root, "nudge.sqlite");
+    const programId = "hotfix-final-turn-nudge";
+    const ctrlSha = sha256Text(DEFAULT_STRONGEST_GSTACK_PROMPT);
+    const scopeHash = computeStage0ScopeHash({
+      contract_sha256: SIMPLIFY_CONTRACT_SHA256, corpus_sha256: fx.corpusSha, cohort_sha256: fx.cohortSha,
+      candidate_revision_sha256: fx.revision_sha256, wave_id: STAGE0_WAVE_ID, control_prompt_sha256: ctrlSha,
+    });
+    const ledger = ProgramBudgetLedger.open(dbPath, { now: fixedNow });
+    const authId = ledger.authority_id;
+    ledger.bindProgramBudget({
+      program_id: programId, approved_scope_hash: scopeHash, ceiling_micros: STAGE0_MAX_CEILING_MICROS,
+      expires_at_utc: FIXED_EXPIRY_UTC, stop_conditions: ["ceiling_exhausted"], owner_approval_ref: "test", auth_version: 1,
+    });
+    ledger.recordPreflight(programId, programId + ":pf:seed", 100, "seed");
+    ledger.openLease({ program_id: programId, lease_id: "seed-lease-1", worker_id: "seed", requested_micros: 1000, approved_scope_hash: scopeHash });
+    ledger.reserveCall({ program_id: programId, lease_id: "seed-lease-1", idempotency_key: programId + ":seed:c1", call_ref: "seed", max_micros: 100, approved_scope_hash: scopeHash });
+    ledger.settleReservation(programId + ":seed:c1", 50, "rcpt-seed");
+    ledger.closeLease("seed-lease-1", "closed");
+    ledger.close();
+
+    const targetCells = new Set([
+      "opus-5-5::syn-ts-real::direct-prompt",
+      "opus-5-5::syn-ts-real::simplify-3-role",
+      "neon-zdr::syn-ts-real::direct-prompt",
+      "neon-zdr::syn-ts-real::strongest-existing-gstack",
+    ]);
+    const seededTrials: Record<string, Record<string, unknown>> = {};
+    const conds = ["untouched-original", "direct-prompt", "strongest-existing-gstack", "simplify-single-pass", "simplify-3-role"] as const;
+    const taskMeta = [
+      { id: "syn-ts-real", stratum: "real-simplification-with-followup", language: "typescript", runner: "bun" },
+      { id: "syn-go-false-dup", stratum: "tempting-false-duplicate", language: "go", runner: "go" },
+      { id: "syn-py-noedit", stratum: "no-edit-is-right", language: "python", runner: "unittest" },
+    ] as const;
+    for (const slot of SIMPLIFY_MODEL_SLOTS) {
+      const route = FRONTIER_MODEL_ROUTES[slot];
+      const prov = "pinned_providers" in route ? route.pinned_providers[0] : undefined;
+      for (const tm of taskMeta) {
+        for (const cond of conds) {
+          const k = slot + "::" + tm.id + "::" + cond;
+          if (targetCells.has(k)) continue;
+          seededTrials[k] = {
+            schema_version: SIMPLIFY_SCHEMA_VERSION, bound_contract_sha256: SIMPLIFY_CONTRACT_SHA256, task_id: tm.id,
+            model_slot: slot, executed_model_id: route.pinned_model_id, used_env_key: route.required_env_key, zdr_enabled: route.zdr,
+            ...(prov ? { routed_provider: prov } : {}), condition_id: cond, stratum: tm.stratum, language: tm.language,
+            followup_prompt_text: "seeded", skill_activated: false, upfront_outcome: cond === "untouched-original" ? "none" : "clean_no_edit",
+            files_changed: 0, upfront_cost_usd: 0, upfront_wall_seconds: 0, followup_cost_usd: 0, followup_wall_seconds: 0,
+            followup_passed: true, followup_infra_error: false, existing_tests_passed: true, false_duplicate_merged: false,
+            assertions_removed: 0, skipped_tests_added: 0, mode_safety_violations: 0, permission_violations: 0, data_loss_events: 0,
+            runner_tripwire: { ok: true, runner: tm.runner, passSentinelPassed: true, failSentinelFailed: true },
+          };
+        }
+      }
+    }
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(join(outDir, "stage0-checkpoint.json"), JSON.stringify({
+      schema_version: SIMPLIFY_SCHEMA_VERSION, authority_id: authId, program_id: programId, approved_scope_hash: scopeHash,
+      contract_sha256: SIMPLIFY_CONTRACT_SHA256, corpus_sha256: fx.corpusSha, cohort_sha256: fx.cohortSha,
+      candidate_revision_sha256: fx.revision_sha256, control_prompt_sha256: ctrlSha, active_lease_id: null,
+      preflight_probes_usd: 0.0001, preflights_completed: [...SIMPLIFY_MODEL_SLOTS],
+      preflight_attempts: { "opus-5-5": 1, "neon-zdr": 1, "particle-1": 1 }, trials_by_key: seededTrials,
+    }, null, 2) + "\n", "utf8");
+
+    let antEarlySawNudge = false, orEarlySawNudge = false;
+    let antFinalBody: Record<string, unknown> | undefined;
+    let antSkepticFinalBody: Record<string, unknown> | undefined;
+    let orFinalBody: Record<string, unknown> | undefined;
+
+    const res = await runStage0Executor({
+      corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+      maxUsd: 20.91, programId, budgetDbPath: dbPath, outputDir: outDir, resume: true,
+      budgetOpenOptions: { now: fixedNow }, now: fixedNow, goCacheDir: SHARED_GOCACHE, env: validEnv(),
+      transport: {
+        async send(req) {
+          const routed = req.slot === "neon-zdr" ? "Google Vertex" : req.slot === "particle-1" ? "Particle AI" : undefined;
+          const usage = makeUsage(req);
+          const bodyStr = JSON.stringify(req.body);
+          if (req.phase === "followup") {
+            return { text: "fu done", tool_calls: [tc("fu-" + req.slot, "finish", { action: "no_edit", summary: "ok" })], usage, ...(routed ? { routed_provider: routed } : {}) };
+          }
+          if (req.slot === "opus-5-5" && req.conditionId === "direct-prompt") {
+            if ((req.turn ?? 0) < MAX_TURNS_UPFRONT_EDIT) {
+              if (bodyStr.includes("Final turn reached")) antEarlySawNudge = true;
+              return { text: "exploring", tool_calls: [tc("ant-t" + req.turn, "list_files", {})], usage };
+            }
+            antFinalBody = structuredClone(req.body);
+            return { text: "closing cleanly", tool_calls: [tc("ant-fin", "finish", { action: "no_edit", summary: "closed on final turn" })], usage };
+          }
+          if (req.slot === "opus-5-5" && req.conditionId === "simplify-3-role") {
+            if (req.role === "skeptic") {
+              if ((req.turn ?? 0) < MAX_TURNS_READONLY) return { text: "checking", tool_calls: [tc("sk-t" + req.turn, "list_files", {})], usage };
+              antSkepticFinalBody = structuredClone(req.body);
+              return { text: "approving", tool_calls: [tc("sk-fin", "finish", { action: "approve", summary: "approved on final turn" })], usage };
+            }
+            if ((req.turn ?? 0) === 1) return { text: "scan", tool_calls: [tc("r3-" + req.role + "-1", "list_files", {})], usage };
+            return { text: "done", tool_calls: [tc("r3-" + req.role + "-fin", "finish", { action: "no_edit", summary: "clean" })], usage };
+          }
+          if (req.slot === "neon-zdr" && req.conditionId === "direct-prompt") {
+            if ((req.turn ?? 0) < MAX_TURNS_UPFRONT_EDIT) {
+              if (bodyStr.includes("Final turn reached")) orEarlySawNudge = true;
+              return { text: "exploring", tool_calls: [tc("or-t" + req.turn, "list_files", {})], usage, routed_provider: routed };
+            }
+            orFinalBody = structuredClone(req.body);
+            return { text: "closing cleanly", tool_calls: [tc("or-fin", "finish", { action: "no_edit", summary: "closed on neon final turn" })], usage, routed_provider: routed };
+          }
+          if (req.slot === "neon-zdr" && req.conditionId === "strongest-existing-gstack") {
+            // Stubborn model ignores final-turn nudge and keeps calling list_files -> must still hitMaxTurns ("timeout")
+            return { text: "still looping", tool_calls: [tc("stub-" + req.turn, "list_files", {})], usage, routed_provider: routed };
+          }
+          return { text: "ok", tool_calls: [tc("def", "finish", { action: "no_edit", summary: "ok" })], usage, ...(routed ? { routed_provider: routed } : {}) };
+        },
+      },
+    });
+
+    expect(antEarlySawNudge).toBe(false);
+    expect(orEarlySawNudge).toBe(false);
+
+    // Verify Anthropic final-turn message shape: strict role alternation, tool_result before text nudge, tools retained with finish
+    expect(antFinalBody).toBeDefined();
+    expect(antFinalBody!.tool_choice).toBeUndefined();
+    const antTools = antFinalBody!.tools as Array<{ name: string }>;
+    expect(antTools.some((t) => t.name === "finish")).toBe(true);
+    const antMsgs = antFinalBody!.messages as Array<{ role: string; content: unknown }>;
+    for (let i = 1; i < antMsgs.length; i++) expect(antMsgs[i]!.role).not.toBe(antMsgs[i - 1]!.role);
+    const antLast = antMsgs[antMsgs.length - 1]!;
+    expect(antLast.role).toBe("user");
+    expect(Array.isArray(antLast.content)).toBe(true);
+    const antBlocks = antLast.content as Array<{ type: string; tool_use_id?: string; text?: string; cache_control?: unknown }>;
+    expect(antBlocks[0]!.type).toBe("tool_result");
+    expect(antBlocks[0]!.tool_use_id).toBe("ant-t15");
+    const antNudgeBlk = antBlocks[antBlocks.length - 1]!;
+    expect(antNudgeBlk.type).toBe("text");
+    expect(antNudgeBlk.text).toContain("Final turn reached");
+    expect(antNudgeBlk.text).toContain("finish");
+    expect(antNudgeBlk.cache_control).toEqual({ type: "ephemeral" });
+
+    // Verify skeptic final-turn nudge mentions approve / reject
+    expect(antSkepticFinalBody).toBeDefined();
+    expect(JSON.stringify(antSkepticFinalBody)).toContain("Final turn reached");
+    expect(JSON.stringify(antSkepticFinalBody)).toContain("approve");
+    expect(JSON.stringify(antSkepticFinalBody)).toContain("reject");
+
+    // Verify OpenRouter final-turn message shape: assistant -> tool -> trailing user nudge, tools retained with finish
+    expect(orFinalBody).toBeDefined();
+    expect(orFinalBody!.tool_choice).toBeUndefined();
+    const orTools = orFinalBody!.tools as Array<{ function: { name: string } }>;
+    expect(orTools.some((t) => t.function.name === "finish")).toBe(true);
+    const orMsgs = orFinalBody!.messages as Array<{ role: string; content?: unknown; tool_call_id?: string; tool_calls?: Array<{ id: string }> }>;
+    expect(orMsgs[orMsgs.length - 3]!.role).toBe("assistant");
+    expect(orMsgs[orMsgs.length - 3]!.tool_calls?.[0]?.id).toBe("or-t15");
+    expect(orMsgs[orMsgs.length - 2]!.role).toBe("tool");
+    expect(orMsgs[orMsgs.length - 2]!.tool_call_id).toBe("or-t15");
+    expect(orMsgs[orMsgs.length - 1]!.role).toBe("user");
+    expect(String(orMsgs[orMsgs.length - 1]!.content)).toContain("Final turn reached");
+    expect(String(orMsgs[orMsgs.length - 1]!.content)).toContain("finish");
+
+    // Verify outcomes: cooperative models close cleanly on final turn; stubborn model still times out fail-closed
+    const tAntDirect = res.trials.find((t) => t.model_slot === "opus-5-5" && t.task_id === "syn-ts-real" && t.condition_id === "direct-prompt")!;
+    expect(tAntDirect.upfront_outcome).toBe("clean_no_edit");
+    const tAnt3Role = res.trials.find((t) => t.model_slot === "opus-5-5" && t.task_id === "syn-ts-real" && t.condition_id === "simplify-3-role")!;
+    expect(tAnt3Role.upfront_outcome).toBe("clean_no_edit");
+    expect(tAnt3Role.skill_activated).toBe(true);
+    const tOrDirect = res.trials.find((t) => t.model_slot === "neon-zdr" && t.task_id === "syn-ts-real" && t.condition_id === "direct-prompt")!;
+    expect(tOrDirect.upfront_outcome).toBe("clean_no_edit");
+    const tOrStubborn = res.trials.find((t) => t.model_slot === "neon-zdr" && t.task_id === "syn-ts-real" && t.condition_id === "strongest-existing-gstack")!;
+    expect(tOrStubborn.upfront_outcome).toBe("timeout");
+  }, 60_000);
+
+  test("Stage-0 preflight hotfix (resume invariant): SIMPLIFY_CONTRACT_SHA256 & computeStage0ScopeHash match origin/main@a3f2fa8b and --resume completes neon-zdr un-dated alias from opus-5-5 preflight checkpoint", async () => {
+    expect(SIMPLIFY_CONTRACT_SHA256).toBe("528420006431966fe61fb092c84ac43f8fcd1e7c0a8389786268d889ba460724");
+    expect(sha256Text(DEFAULT_STRONGEST_GSTACK_PROMPT)).toBe("b69d75f06c48f8219a73af9b452a6b45091b2b4c641e44605f63342fc85c3f82");
+    expect(computeStage0ScopeHash({
+      contract_sha256: SIMPLIFY_CONTRACT_SHA256,
+      corpus_sha256: "1".repeat(64),
+      cohort_sha256: "2".repeat(64),
+      candidate_revision_sha256: "3".repeat(64),
+      wave_id: STAGE0_WAVE_ID,
+    })).toBe("3260f5a3ee6132432d0acbe7d07689bb5c8a3e7949f36d3ba2ba2432d0551bd2");
+
+    const fx = makeMiniStage0Suite();
+    const outDir = join(fx.root, "resume-pf-out");
+    const dbPath = join(fx.root, "resume-pf.sqlite");
+    const programId = "hotfix-resume-opus-checkpoint";
+    const origFetch = globalThis.fetch;
+    try {
+      // Phase 1: simulate opus-5-5 preflight succeeding and neon-zdr preflight #1 failing closed on drift
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.includes("api.anthropic.com")) {
+          return new Response(JSON.stringify({
+            id: "ant-pf-1", model: "claude-opus-5-5-20260514", stop_reason: "end_turn",
+            content: [{ type: "text", text: "OK" }], usage: { input_tokens: 12, output_tokens: 2 },
+          }), { status: 200, headers: { "content-type": "application/json" } });
+        }
+        return new Response(JSON.stringify({
+          id: "or-pf-drift-1", model: "google/gemini-4-neon-20261201", provider: "Google Vertex",
+          choices: [{ message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 12, completion_tokens: 2 },
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }) as unknown as typeof fetch;
+
+      const r1 = await runStage0Executor({
+        corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+        maxUsd: 20.91, programId, budgetDbPath: dbPath, outputDir: outDir,
+        budgetOpenOptions: { now: fixedNow }, now: fixedNow, goCacheDir: SHARED_GOCACHE, env: validEnv(),
+      });
+      expect(r1.ok).toBe(false);
+      expect(r1.issues.some((i) => i.includes("MODEL_DRIFT:neon-zdr:google/gemini-4-neon-20261201"))).toBe(true);
+      expect(r1.preflights_completed).toEqual(["opus-5-5"]);
+      expect(r1.budget_status?.status).toBe("active");
+      expect(r1.budget_status?.unknown_micros).toBe(0);
+      expect((r1.budget_status?.preflight_micros ?? 0)).toBeGreaterThan(0);
+
+      const cpAfterR1 = JSON.parse(readFileSync(join(outDir, "stage0-checkpoint.json"), "utf8")) as {
+        preflights_completed: string[]; preflight_attempts: Record<string, number>; trials_by_key: Record<string, unknown>;
+      };
+      expect(cpAfterR1.preflights_completed).toEqual(["opus-5-5"]);
+      expect(cpAfterR1.preflight_attempts).toEqual({ "opus-5-5": 1, "neon-zdr": 1 });
+      expect(Object.keys(cpAfterR1.trials_by_key)).toHaveLength(0);
+
+      // Phase 2: --resume on the exact same programId, budget.sqlite & checkpoint; opus-5-5 must NOT re-run preflight,
+      // neon-zdr preflight #2 receives canonical un-dated "google/gemini-4-neon", particle-1 completes preflight #3
+      const pfFetched: string[] = [];
+      let observedLedgerBeforeCell: { stopped_reasons: readonly string[]; unknown_micros: number; preflight_micros: number; open_leases: number } | undefined;
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = String(input);
+        const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string; max_tokens?: number };
+        if (body.max_tokens === 16) {
+          pfFetched.push(String(body.model));
+          if (url.includes("openrouter.ai") && body.model === "google/gemini-4-neon-20261118") {
+            return new Response(JSON.stringify({
+              id: "or-pf-neon-2", model: "google/gemini-4-neon", provider: "Google Vertex",
+              choices: [{ message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+              usage: { prompt_tokens: 12, completion_tokens: 2 },
+            }), { status: 200, headers: { "content-type": "application/json" } });
+          }
+          if (url.includes("openrouter.ai") && body.model === "particle-ai/particle-1") {
+            return new Response(JSON.stringify({
+              id: "or-pf-part-1", model: "particle-ai/particle-1", provider: "Particle AI",
+              choices: [{ message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+              usage: { prompt_tokens: 12, completion_tokens: 2 },
+            }), { status: 200, headers: { "content-type": "application/json" } });
+          }
+          throw new Error("UNEXPECTED_PREFLIGHT:" + String(body.model));
+        }
+        // All 3 preflights have passed and cell execution just started; snapshot active ledger & stop cleanly
+        const snapLedger = ProgramBudgetLedger.open(dbPath, { now: fixedNow });
+        try {
+          const st = snapLedger.getProgramBudgetStatus(programId);
+          observedLedgerBeforeCell = { stopped_reasons: st.stopped_reasons, unknown_micros: st.unknown_micros, preflight_micros: st.preflight_micros, open_leases: st.open_leases.length };
+        } finally { snapLedger.close(); }
+        throw new Error("STOP_AFTER_RESUME_PREFLIGHTS_OK");
+      }) as unknown as typeof fetch;
+
+      const r2 = await runStage0Executor({
+        corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+        maxUsd: 20.91, programId, budgetDbPath: dbPath, outputDir: outDir, resume: true,
+        budgetOpenOptions: { now: fixedNow }, now: fixedNow, goCacheDir: SHARED_GOCACHE, env: validEnv(),
+      });
+      expect(pfFetched).toEqual(["google/gemini-4-neon-20261118", "particle-ai/particle-1"]);
+      expect(r2.preflights_completed).toEqual(["opus-5-5", "neon-zdr", "particle-1"]);
+      expect(observedLedgerBeforeCell).toBeDefined();
+      expect(observedLedgerBeforeCell!.stopped_reasons).toEqual([]);
+      expect(observedLedgerBeforeCell!.unknown_micros).toBe(0);
+      expect(observedLedgerBeforeCell!.preflight_micros).toBeGreaterThan(r1.budget_status!.preflight_micros);
+      expect(observedLedgerBeforeCell!.open_leases).toBe(1);
+      const cpAfterR2 = JSON.parse(readFileSync(join(outDir, "stage0-checkpoint.json"), "utf8")) as {
+        preflights_completed: string[]; preflight_attempts: Record<string, number>;
+      };
+      expect(cpAfterR2.preflights_completed).toEqual(["opus-5-5", "neon-zdr", "particle-1"]);
+      expect(cpAfterR2.preflight_attempts).toEqual({ "opus-5-5": 1, "neon-zdr": 2, "particle-1": 1 });
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
+
