@@ -5600,6 +5600,42 @@ export const CODES = {
     resumable: false,
     owner: "U20",
   },
+  E_SANDBOX_VIOLATION: {
+    exit: 2,
+    meaning: "A compiler-3x5 pre-run or custody safety check detected an unsafe repository, archive path, symlink, or containment violation before running host git or sealing artifacts.",
+    fix: "Inspect the reported .git config/hook, tar archive entry, path traversal, or symlink problem, repair the input checkout or bundle, and rerun.",
+    side_effects: NO_SPEND,
+    retry_safe: true,
+    resumable: false,
+    owner: "U20",
+  },
+  E_COHORT_SCHEMA: {
+    exit: 2,
+    meaning: "A compiler-3x5 cohort bundle, candidate manifest, or frozen prompt tarball failed schema, digest, or commit-alignment validation.",
+    fix: "Verify the cohort JSON, candidate manifest, prompt tarball SHA-256 digests, and prepared repository HEAD commits, then rerun.",
+    side_effects: NO_SPEND,
+    retry_safe: true,
+    resumable: false,
+    owner: "U20",
+  },
+  E_PREFLIGHT_FAILED: {
+    exit: 2,
+    meaning: "The compiler-3x5 three-provider metered preflight failed readiness checks, or --skip-preflight was passed without a valid READY preflight.json in the run directory.",
+    fix: "Inspect preflight.json errors (API keys, model response_model match, OpenRouter ZDR routing, or unsettled ledger reservations) and run compiler-3x5 preflight cleanly before stage0.",
+    side_effects: "At most one token-capped probe per subject provider (zero spend when --skip-preflight fails validation).",
+    retry_safe: true,
+    resumable: true,
+    owner: "U20",
+  },
+  E_SECRET_LEAK: {
+    exit: 2,
+    meaning: "The compiler-3x5 custody bundler detected a credential or secret pattern while scanning files to seal into SHA256SUMS.",
+    fix: "Remove or scrub the flagged file before sealing; never commit or archive raw provider keys or tokens.",
+    side_effects: NO_SPEND,
+    retry_safe: true,
+    resumable: false,
+    owner: "U20",
+  },
 } as const satisfies Record<string, CodeInfo>;
 
 export type ReasonCode = keyof typeof CODES;
