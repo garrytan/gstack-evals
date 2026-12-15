@@ -479,9 +479,8 @@ export function evaluateStage0Pilot(trials: readonly Stage0Trial[], opts: { pref
       typeof tw.runner !== "string" || !LANGUAGE_RUNNERS[t.language as EvalLanguage].includes(tw.runner)) integrity.push(tag + ":RUNNER_TRIPWIRE_FAILED");
     const upInfra = t.upfront_outcome === "infra_error" || t.upfront_outcome === "timeout";
     if (upInfra || t.followup_infra_error) integrity.push(tag + ":INFRA_CRASH_PRESENT");
-    const paidSlot = t.model_slot !== "particle-1";
-    const badUpTel = t.condition_id !== "untouched-original" && !upInfra && ((t.upfront_wall_seconds as number) <= 0 || (paidSlot && (t.upfront_cost_usd as number) <= 0));
-    const badFuTel = !upInfra && !t.followup_infra_error && ((t.followup_wall_seconds as number) <= 0 || (paidSlot && (t.followup_cost_usd as number) <= 0));
+    const badUpTel = t.condition_id !== "untouched-original" && !upInfra && ((t.upfront_wall_seconds as number) <= 0 || (t.upfront_cost_usd as number) <= 0);
+    const badFuTel = !upInfra && !t.followup_infra_error && ((t.followup_wall_seconds as number) <= 0 || (t.followup_cost_usd as number) <= 0);
     if (badUpTel || badFuTel) integrity.push(tag + ":INVALID_ZERO_TELEMETRY");
 
     const isZeroDiff = (cs: CodeSizeComparison) => cs.code_tokens === 0 && cs.code_lines === 0 && cs.code_bytes === 0 && cs.comment_bytes === 0 && cs.docstring_bytes === 0 && cs.test_code_tokens === 0 && cs.structural_constructs === 0;

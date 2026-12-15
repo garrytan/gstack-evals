@@ -242,13 +242,18 @@ describe("payback precision & Stage-0 fail-closed gate", () => {
     expect(res.integrity_failures.some((e) => e.endsWith(":DIRECT_PROMPT_SKILL_CONTAMINATION"))).toBe(true);
   });
 
-  test("pre-spend Gate 2: requires positive wall/paid-USD telemetry while allowing particle-1 $0 free tier", () => {
-    // particle-1 $0 upfront and follow-up cost stays valid when wall times are strictly positive
-    const freeTier = makeStage0Trials();
-    for (const t of freeTier) {
-      if (t.model_slot === "particle-1") { t.upfront_cost_usd = 0; t.followup_cost_usd = 0; }
-    }
-    expect(evaluateStage0Pilot(freeTier, { expectedRevisionSha256: PINNED_CAND_REV }).verdict).toBe("PROCEED_TO_CALIBRATION");
+  test("pre-spend Gate 2: requires strictly positive wall and USD cost telemetry across all 3 paid slots including particle-1", () => {
+    // Positive sub-cent particle-1 USD cost passes when wall times are strictly positive
+    expect(evaluateStage0Pilot(makeStage0Trials(), { expectedRevisionSha256: PINNED_CAND_REV }).verdict).toBe("PROCEED_TO_CALIBRATION");
+
+    // Zero upfront_cost_usd or followup_cost_usd on particle-1 fails closed (paid model in prices.ts)
+    const zeroParticleUp = makeStage0Trials();
+    zeroParticleUp.find((t) => t.model_slot === "particle-1" && t.condition_id === "direct-prompt")!.upfront_cost_usd = 0;
+    expect(evaluateStage0Pilot(zeroParticleUp).integrity_failures.some((e) => e.endsWith(":INVALID_ZERO_TELEMETRY"))).toBe(true);
+
+    const zeroParticleFu = makeStage0Trials();
+    zeroParticleFu.find((t) => t.model_slot === "particle-1" && t.condition_id === "untouched-original")!.followup_cost_usd = 0;
+    expect(evaluateStage0Pilot(zeroParticleFu).integrity_failures.some((e) => e.endsWith(":INVALID_ZERO_TELEMETRY"))).toBe(true);
 
     // Zero upfront_wall_seconds on non-untouched completed trial fails
     const zeroUpWall = makeStage0Trials();

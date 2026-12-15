@@ -4,7 +4,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -136,6 +136,14 @@ describe("verifySha256SumsFile security and integrity", () => {
 
     writeFileSync(join(dir, "SHA256SUMS"), "not-a-valid-line\n", "utf8");
     expect(verifySha256SumsFile(join(dir, "SHA256SUMS")).issues).toContain("CHECKSUM_LINE_MALFORMED:line_1");
+
+    if (typeof process.getuid === "function" && process.getuid() !== 0) {
+      const sumsPath = join(dir, "SHA256SUMS");
+      chmodSync(sumsPath, 0o000);
+      try {
+        expect(verifySha256SumsFile(sumsPath).issues).toContain("CHECKSUM_FILE_UNREADABLE");
+      } finally { chmodSync(sumsPath, 0o644); }
+    }
   });
 });
 
@@ -213,17 +221,27 @@ describe("stage0-driver --offline-verify and --dry-run ($0 API)", () => {
     const missingCutoff = makeSyntheticFixtures({ corpusMutate: (c) => { delete (c.tasks as Array<Record<string, unknown>>)[0]!.contemporaneous_cutoff_ok; } });
     expect(offlineVerifyStage0({ corpusPath: missingCutoff.corpusPath, candidateDir: missingCutoff.candDir }).issues).toContain("CORPUS_TASK[0]:CUTOFF_VIOLATION");
 
-    // Incomplete prompt_files mapping or missing prompt files in SHA256SUMS fails closed; omitted prompt_files passes only when all 4 prompt digests exist in SHA256SUMS
+    // Incomplete, omitted, manifest-aliased, or extra-key unmapped prompt_files fail closed
     const partialPromptMap = makeSyntheticFixtures({ manifestMutate: (m) => { delete (m.prompt_files as Record<string, string>).skeptic; } });
     expect(offlineVerifyStage0({ corpusPath: partialPromptMap.corpusPath, candidateDir: partialPromptMap.candDir }).issues).toContain("PROMPT_FILE_MAPPING_MISSING:skeptic");
 
-    const noPromptMapOk = makeSyntheticFixtures({ manifestMutate: (m) => { delete m.prompt_files; } });
-    expect(offlineVerifyStage0({ corpusPath: noPromptMapOk.corpusPath, candidateDir: noPromptMapOk.candDir }).ok).toBe(true);
+    const noPromptMap = makeSyntheticFixtures({ manifestMutate: (m) => { delete m.prompt_files; } });
+    expect(offlineVerifyStage0({ corpusPath: noPromptMap.corpusPath, candidateDir: noPromptMap.candDir }).issues).toContain("PROMPT_FILES_MISSING");
 
-    const noPromptFilesOnDisk = makeSyntheticFixtures({ manifestMutate: (m) => { delete m.prompt_files; } });
-    const mOnlyHash = sha256Text(readFileSync(join(noPromptFilesOnDisk.candDir, "candidate-manifest.json"), "utf8"));
-    writeFileSync(join(noPromptFilesOnDisk.candDir, "SHA256SUMS"), mOnlyHash + "  candidate-manifest.json\n", "utf8");
-    expect(offlineVerifyStage0({ corpusPath: noPromptFilesOnDisk.corpusPath, candidateDir: noPromptFilesOnDisk.candDir }).issues).toContain("PROMPT_FILE_MISSING_IN_CHECKSUMS:inventor");
+    const manifestAlias = makeSyntheticFixtures({ manifestMutate: (m) => { (m.prompt_files as Record<string, string>).skeptic = "candidate-manifest.json"; } });
+    expect(offlineVerifyStage0({ corpusPath: manifestAlias.corpusPath, candidateDir: manifestAlias.candDir }).issues).toContain("PROMPT_FILE_CANNOT_BE_MANIFEST:skeptic");
+
+    const extraPromptKey = makeSyntheticFixtures({
+      manifestMutate: (m) => {
+        const ps = { ...(m.prompt_sha256s as Record<string, string>), extra_helper: "e".repeat(64) };
+        m.prompt_sha256s = ps;
+        m.revision_sha256 = computeCandidateRevisionSha256({
+          candidate_id: m.candidate_id as string, bound_contract_sha256: SIMPLIFY_CONTRACT_SHA256,
+          prompt_sha256s: ps, roles: m.roles as string[], supported_languages: m.supported_languages as string[],
+        });
+      },
+    });
+    expect(offlineVerifyStage0({ corpusPath: extraPromptKey.corpusPath, candidateDir: extraPromptKey.candDir }).issues).toContain("PROMPT_FILE_MAPPING_MISSING:extra_helper");
   });
 });
 
@@ -245,6 +263,16 @@ describe("live-execution guards, spend reservation cap, and CLI parsing", () => 
 
     const noZdr = { ...FRONTIER_MODEL_ROUTES, "neon-zdr": { ...FRONTIER_MODEL_ROUTES["neon-zdr"], zdr: false } };
     expect(validateLiveExecutionGuards({ executeStage0: true, maxUsd: 20.91, wave: STAGE0_WAVE_ID, ubicloudVms: 0, env: validEnv(), modelRoutes: noZdr }).issues).toContain("OPENROUTER_ZDR_REQUIRED:neon-zdr");
+
+    expect(validateLiveExecutionGuards({ executeStage0: true, maxUsd: 0.0000005, wave: STAGE0_WAVE_ID, ubicloudVms: 0, env: validEnv() }).issues).toContain("MAX_USD_INVALID_OR_EXCEEDS_CEILING");
+    const extraSlot = { ...FRONTIER_MODEL_ROUTES, "extra-slot": FRONTIER_MODEL_ROUTES["opus-5-5"] };
+    expect(validateLiveExecutionGuards({ executeStage0: true, maxUsd: 20.91, wave: STAGE0_WAVE_ID, ubicloudVms: 0, env: validEnv(), modelRoutes: extraSlot }).issues).toContain("UNEXPECTED_MODEL_SLOT:extra-slot");
+    const missingSlot = { "opus-5-5": FRONTIER_MODEL_ROUTES["opus-5-5"], "neon-zdr": FRONTIER_MODEL_ROUTES["neon-zdr"] };
+    expect(validateLiveExecutionGuards({ executeStage0: true, maxUsd: 20.91, wave: STAGE0_WAVE_ID, ubicloudVms: 0, env: validEnv(), modelRoutes: missingSlot }).issues).toContain("MISSING_MODEL_SLOT:particle-1");
+    const wrongProv = { ...FRONTIER_MODEL_ROUTES, "neon-zdr": { ...FRONTIER_MODEL_ROUTES["neon-zdr"], pinned_providers: ["google-ai-studio"] } };
+    expect(validateLiveExecutionGuards({ executeStage0: true, maxUsd: 20.91, wave: STAGE0_WAVE_ID, ubicloudVms: 0, env: validEnv(), modelRoutes: wrongProv }).issues).toContain("PINNED_PROVIDER_MISMATCH:neon-zdr");
+    const badMaxTok = { ...FRONTIER_MODEL_ROUTES, "neon-zdr": { ...FRONTIER_MODEL_ROUTES["neon-zdr"], max_output_tokens: 65536 } };
+    expect(validateLiveExecutionGuards({ executeStage0: true, maxUsd: 20.91, wave: STAGE0_WAVE_ID, ubicloudVms: 0, env: validEnv(), modelRoutes: badMaxTok }).issues).toContain("MAX_OUTPUT_TOKENS_INVALID:neon-zdr");
   });
 
   test("fail-closed Stage-0 spend reservation cap accounts for active, settled, and aborted-unknown exposure", () => {
@@ -274,6 +302,22 @@ describe("live-execution guards, spend reservation cap, and CLI parsing", () => 
     expect(guard.settle("r4", 6.0).code).toBe("SPEND_CAP_EXCEEDED_ON_SETTLE");
     expect(guard.snapshot().tripped).toBe(true);
     expect(guard.reserve("r5", 0.01).code).toBe("SPEND_CAP_TRIPPED");
+
+    // Exact-cent IEEE-754 boundary precision (e.g. 4.03, 8.05) and tripped remaining_usd === 0
+    for (const cents of [403, 805, 1999, 2091]) {
+      const amt = cents / 100;
+      const gExact = createStage0SpendCapGuard(amt);
+      expect(gExact.reserve("e1", amt).ok).toBe(true);
+      expect(gExact.settle("e1", amt).ok).toBe(true);
+      expect(gExact.snapshot().tripped).toBe(false);
+    }
+    const gTrip = createStage0SpendCapGuard(10);
+    expect(gTrip.reserve("a", 5).ok).toBe(true);
+    expect(gTrip.reserve("b", 5).ok).toBe(true);
+    expect(gTrip.settle("a", 6).code).toBe("SPEND_CAP_EXCEEDED_ON_SETTLE");
+    expect(gTrip.settle("b", 1).ok).toBe(true);
+    expect(gTrip.snapshot().tripped).toBe(true);
+    expect(gTrip.snapshot().remaining_usd).toBe(0);
   });
 
   test("CLI parser and --execute-stage0 fail closed with $0 API spend", () => {
@@ -286,6 +330,16 @@ describe("live-execution guards, spend reservation cap, and CLI parsing", () => 
     const noCap = runStage0DriverCli(["--execute-stage0", "--corpus", fx.corpusPath, "--candidate", fx.candDir], validEnv());
     expect(noCap.exitCode).toBe(1);
     expect(noCap.payload.issues).toContain("MAX_USD_INVALID_OR_EXCEEDS_CEILING");
+
+    const subMicro = runStage0DriverCli(["--execute-stage0", "--corpus", fx.corpusPath, "--candidate", fx.candDir, "--max-usd", "0.0000005"], validEnv());
+    expect(subMicro.exitCode).toBe(1);
+    expect(subMicro.payload.issues).toContain("MAX_USD_INVALID_OR_EXCEEDS_CEILING");
+
+    const badDry = runStage0DriverCli(["--dry-run", "--corpus", fx.corpusPath, "--candidate", fx.candDir, "--wave", "sealed_confirmation_paired", "--vms", "4", "--max-usd", "500"]);
+    expect(badDry.exitCode).toBe(1);
+    expect(badDry.payload.issues).toContain("NON_STAGE0_WAVE_FORBIDDEN:sealed_confirmation_paired");
+    expect(badDry.payload.issues).toContain("UBICLOUD_VM_FORBIDDEN");
+    expect(badDry.payload.issues).toContain("MAX_USD_INVALID_OR_EXCEEDS_CEILING");
 
     const guarded = runStage0DriverCli(["--execute-stage0", "--corpus", fx.corpusPath, "--candidate", fx.candDir, "--max-usd", "20.91"], validEnv());
     expect(guarded.exitCode).toBe(1);

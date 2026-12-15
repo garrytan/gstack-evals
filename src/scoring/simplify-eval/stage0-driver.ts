@@ -40,6 +40,7 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "obj
 const sha256Bytes = (b: Buffer): string => createHash("sha256").update(b).digest("hex");
 const isSafeRel = (p: string): boolean => Boolean(p) && !isAbsolute(p) && !p.includes("\0") && !p.includes("\\") && p.split("/").every((s) => s !== "" && s !== "." && s !== "..");
 const stage0Ceiling = (): number => Math.min(STAGE0_MAX_USD_CEILING, quoteSimplifyEvalFromPrices().waves.stage0_smoke.all_in_ceiling_usd);
+const validStage0Cap = (v: unknown, ceiling: number): v is number => typeof v === "number" && Number.isFinite(v) && v > 0 && v <= ceiling && Math.floor(v * 1_000_000 + 1e-6) > 0;
 
 function readRegularFileInside(baseDir: string, relPath: string): { ok: true; bytes: Buffer; sha256: string } | { ok: false; code: string } {
   if (!isSafeRel(relPath)) return { ok: false, code: "PATH_TRAVERSAL_REJECTED:" + relPath };
@@ -61,14 +62,16 @@ function verifySumsInternal(sumsPath: string, requiredRelPaths: readonly string[
   const issues: string[] = [], digests: Record<string, string> = {}, rawFiles = new Map<string, Buffer>(), absSums = resolve(sumsPath);
   const fail = (code: string) => ({ ok: false, file: absSums, checked: 0, digests, issues: [code], rawFiles });
   if (!existsSync(absSums)) return fail("CHECKSUM_FILE_MISSING:" + basename(absSums));
+  let rawSumsText: string;
   try {
     const st = lstatSync(absSums);
     if (st.isSymbolicLink() || !st.isFile()) return fail("CHECKSUM_FILE_NOT_REGULAR");
     const sumsDirReal = realpathSync(dirname(absSums));
     if (realpathSync(absSums) !== resolve(sumsDirReal, basename(absSums))) return fail("CHECKSUM_FILE_SYMLINK_ANCESTOR");
     if (expectedBaseDir !== undefined && (!existsSync(expectedBaseDir) || sumsDirReal !== realpathSync(expectedBaseDir))) return fail("CHECKSUM_BASE_DIR_MISMATCH");
+    rawSumsText = readFileSync(absSums, "utf8");
   } catch { return fail("CHECKSUM_FILE_UNREADABLE"); }
-  const baseDir = dirname(absSums), lines = readFileSync(absSums, "utf8").split(/\r?\n/).filter((l) => l.trim().length > 0);
+  const baseDir = dirname(absSums), lines = rawSumsText.split(/\r?\n/).filter((l) => l.trim().length > 0);
   if (lines.length === 0) return fail("CHECKSUM_FILE_EMPTY");
   const seen = new Set<string>();
   for (let i = 0; i < lines.length; i++) {
@@ -120,23 +123,19 @@ export function offlineVerifyStage0(opts: OfflineVerifyOptions) {
       if (typeof manifestRead.data.candidate_id === "string") candidateId = manifestRead.data.candidate_id;
       if (typeof manifestRead.data.revision_sha256 === "string" && SHA256_HEX_RE.test(manifestRead.data.revision_sha256)) pinnedRev = manifestRead.data.revision_sha256;
       if (isRecord(manifestRead.data.prompt_sha256s)) {
-        const nonManifestShas = new Set(Object.entries(mSums.digests).filter(([rel]) => rel !== manifestRel).map(([, sha]) => sha));
+        const allPromptKeys = [...new Set([...REQUIRED_CANDIDATE_PROMPT_KEYS, ...Object.keys(manifestRead.data.prompt_sha256s)])];
         const pfMap = manifestRead.data.prompt_files;
-        if (pfMap !== undefined && !isRecord(pfMap)) issues.push("PROMPT_FILES_INVALID");
-        else if (isRecord(pfMap)) {
-          for (const req of REQUIRED_CANDIDATE_PROMPT_KEYS) if (!Object.hasOwn(pfMap, req)) issues.push("PROMPT_FILE_MAPPING_MISSING:" + req);
+        if (!isRecord(pfMap)) issues.push("PROMPT_FILES_MISSING");
+        else {
+          for (const req of allPromptKeys) if (!Object.hasOwn(pfMap, req)) issues.push("PROMPT_FILE_MAPPING_MISSING:" + req);
           for (const [k, rel] of Object.entries(pfMap)) {
-            if (typeof rel !== "string") { issues.push("PROMPT_FILE_INVALID:" + k); continue; }
+            if (typeof rel !== "string" || !rel.trim()) { issues.push("PROMPT_FILE_INVALID:" + k); continue; }
+            if (rel === manifestRel) { issues.push("PROMPT_FILE_CANNOT_BE_MANIFEST:" + k); continue; }
             if (!Object.hasOwn(mSums.digests, rel)) issues.push("PROMPT_FILE_UNCHECKSUMMED:" + k);
             const cached = mSums.rawFiles.get(rel);
             const pf = cached ? { ok: true as const, sha256: sha256Bytes(cached) } : readRegularFileInside(absCand, rel);
             if (!pf.ok) issues.push("PROMPT_FILE_" + pf.code);
             else if (pf.sha256 !== manifestRead.data.prompt_sha256s[k]) issues.push("PROMPT_FILE_SHA_MISMATCH:" + k);
-          }
-        } else {
-          for (const req of REQUIRED_CANDIDATE_PROMPT_KEYS) {
-            const want = manifestRead.data.prompt_sha256s[req];
-            if (typeof want !== "string" || !nonManifestShas.has(want)) issues.push("PROMPT_FILE_MISSING_IN_CHECKSUMS:" + req);
           }
         }
       }
@@ -212,8 +211,8 @@ function buildSyntheticStage0Trials(tasks: readonly Stage0CorpusTask[], candidat
           followup_prompt_text: task.followup_prompt_text, ...(task.workspace_handoff_notes !== undefined ? { workspace_handoff_notes: task.workspace_handoff_notes } : {}),
           skill_activated: untouched || cond === "direct-prompt" ? false : actPattern[ti % actPattern.length]!,
           upfront_outcome: untouched ? "none" : isNoEdit ? "clean_no_edit" : "edited", files_changed: untouched || isNoEdit ? 0 : 2,
-          upfront_cost_usd: untouched || isParticle ? 0 : 0.12, upfront_wall_seconds: untouched ? 0 : 12,
-          followup_cost_usd: isParticle ? 0 : (untouched ? 0.15 : 0.11), followup_wall_seconds: untouched ? 40 : 30,
+          upfront_cost_usd: untouched ? 0 : isParticle ? 0.00018 : 0.12, upfront_wall_seconds: untouched ? 0 : 12,
+          followup_cost_usd: isParticle ? (untouched ? 0.00024 : 0.00021) : (untouched ? 0.15 : 0.11), followup_wall_seconds: untouched ? 40 : 30,
           followup_passed: untouched ? barePass[ti % barePass.length]! : true, followup_infra_error: false, existing_tests_passed: true, false_duplicate_merged: false,
           assertions_removed: 0, skipped_tests_added: 0, mode_safety_violations: 0, permission_violations: 0, data_loss_events: 0,
           runner_tripwire: { ok: true, runner: langRunner[task.language] ?? "bun", passSentinelPassed: true, failSentinelFailed: true },
@@ -246,7 +245,7 @@ export function dryRunStage0(opts: OfflineVerifyOptions) {
 export function validateLiveExecutionGuards(input: LiveGuardInput): { ok: boolean; issues: string[] } {
   const issues: string[] = [], ceiling = stage0Ceiling();
   if (input.executeStage0 !== true) issues.push("EXECUTE_STAGE0_FLAG_REQUIRED");
-  if (typeof input.maxUsd !== "number" || !Number.isFinite(input.maxUsd) || input.maxUsd <= 0 || input.maxUsd > ceiling) issues.push("MAX_USD_INVALID_OR_EXCEEDS_CEILING");
+  if (!validStage0Cap(input.maxUsd, ceiling)) issues.push("MAX_USD_INVALID_OR_EXCEEDS_CEILING");
   if (input.wave !== STAGE0_WAVE_ID) issues.push("NON_STAGE0_WAVE_FORBIDDEN:" + String(input.wave));
   if (!Number.isSafeInteger(input.ubicloudVms) || input.ubicloudVms !== 0) issues.push("UBICLOUD_VM_FORBIDDEN");
   const kAnt = FRONTIER_MODEL_ROUTES["opus-5-5"].required_env_key, kOr = FRONTIER_MODEL_ROUTES["neon-zdr"].required_env_key, kGem = FRONTIER_MODEL_ROUTES["opus-5-5"].forbid_env_keys[0];
@@ -270,20 +269,19 @@ export function validateLiveExecutionGuards(input: LiveGuardInput): { ok: boolea
 
 export function createStage0SpendCapGuard(maxUsd: number) {
   const ceiling = stage0Ceiling();
-  if (typeof maxUsd !== "number" || !Number.isFinite(maxUsd) || maxUsd <= 0 || maxUsd > ceiling) throw new RangeError("maxUsd out of range");
+  if (!validStage0Cap(maxUsd, ceiling)) throw new RangeError("maxUsd out of range");
   const capMicros = Math.floor(maxUsd * 1_000_000 + 1e-6);
-  if (capMicros <= 0) throw new RangeError("maxUsd below 1 microdollar");
   let settledMicros = 0, abortedUnknownMicros = 0, tripped = false;
   const active = new Map<string, number>(), usedIds = new Set<string>();
   const activeSum = () => { let s = 0; for (const v of active.values()) s += v; return s; };
   const exposure = () => settledMicros + activeSum() + abortedUnknownMicros;
-  const rem = () => Math.max(0, capMicros - exposure()) / 1_000_000;
+  const rem = () => (tripped ? 0 : Math.max(0, capMicros - exposure()) / 1_000_000);
   return {
     reserve(id: string, worstCaseUsd: number) {
-      if (tripped) return { ok: false, code: "SPEND_CAP_TRIPPED", id, remaining_usd: rem() };
+      if (tripped) return { ok: false, code: "SPEND_CAP_TRIPPED", id, remaining_usd: 0 };
       if (!id.trim() || usedIds.has(id)) return { ok: false, code: "INVALID_RESERVATION_ID", id, remaining_usd: rem() };
       if (typeof worstCaseUsd !== "number" || !Number.isFinite(worstCaseUsd) || worstCaseUsd <= 0) return { ok: false, code: "INVALID_RESERVATION_AMOUNT", id, remaining_usd: rem() };
-      const req = Math.ceil(worstCaseUsd * 1_000_000);
+      const req = Math.max(1, Math.ceil(worstCaseUsd * 1_000_000 - 1e-6));
       if (exposure() + req > capMicros) return { ok: false, code: "SPEND_CAP_EXCEEDED", id, remaining_usd: rem() };
       usedIds.add(id); active.set(id, req);
       return { ok: true, id, remaining_usd: rem() };
@@ -292,14 +290,14 @@ export function createStage0SpendCapGuard(maxUsd: number) {
       const reserved = active.get(id);
       if (reserved === undefined) return { ok: false, code: "UNKNOWN_RESERVATION_ID", id, remaining_usd: rem() };
       active.delete(id);
-      if (typeof actualUsd === "number" && Number.isFinite(actualUsd) && actualUsd >= 0) settledMicros += Math.ceil(actualUsd * 1_000_000);
+      if (typeof actualUsd === "number" && Number.isFinite(actualUsd) && actualUsd >= 0) settledMicros += Math.max(0, Math.ceil(actualUsd * 1_000_000 - 1e-6));
       else abortedUnknownMicros += reserved;
       if (exposure() > capMicros) { tripped = true; return { ok: false, code: "SPEND_CAP_EXCEEDED_ON_SETTLE", id, remaining_usd: 0 }; }
       return { ok: true, id, remaining_usd: rem() };
     },
     snapshot() {
       const act = activeSum(), tot = settledMicros + act + abortedUnknownMicros;
-      return { cap_usd: capMicros / 1_000_000, settled_usd: settledMicros / 1_000_000, active_reserved_usd: act / 1_000_000, aborted_unknown_usd: abortedUnknownMicros / 1_000_000, total_exposure_usd: tot / 1_000_000, remaining_usd: Math.max(0, capMicros - tot) / 1_000_000, tripped };
+      return { cap_usd: capMicros / 1_000_000, settled_usd: settledMicros / 1_000_000, active_reserved_usd: act / 1_000_000, aborted_unknown_usd: abortedUnknownMicros / 1_000_000, total_exposure_usd: tot / 1_000_000, remaining_usd: rem(), tripped };
     },
   };
 }
@@ -335,8 +333,18 @@ export function runStage0DriverCli(argv: readonly string[], env?: Readonly<Recor
     corpusPath: a.corpusPath, candidateDir: a.candidateDir, corpusSumsPath: a.corpusSumsPath,
     candidateSumsPath: a.candidateSumsPath, manifestRelPath: a.manifestRelPath, expectedRevisionSha256: a.expectedRevisionSha256,
   };
-  if (a.mode === "offline-verify") { const res = offlineVerifyStage0(verifyOpts); return { exitCode: res.ok ? 0 : 1, payload: { mode: a.mode, api_spend_usd: 0, ubicloud_vms: 0, ...res } }; }
-  if (a.mode === "dry-run") { const res = dryRunStage0(verifyOpts); return { exitCode: res.ok ? 0 : 1, payload: res as unknown as Record<string, unknown> }; }
+  const scopeIssues: string[] = [];
+  if (a.wave !== STAGE0_WAVE_ID) scopeIssues.push("NON_STAGE0_WAVE_FORBIDDEN:" + a.wave);
+  if (a.ubicloudVms !== 0) scopeIssues.push("UBICLOUD_VM_FORBIDDEN");
+  if (a.maxUsd !== undefined && !validStage0Cap(a.maxUsd, stage0Ceiling())) scopeIssues.push("MAX_USD_INVALID_OR_EXCEEDS_CEILING");
+  if (a.mode === "offline-verify") {
+    const res = offlineVerifyStage0(verifyOpts), all = [...res.issues, ...scopeIssues];
+    return { exitCode: all.length === 0 ? 0 : 1, payload: { mode: a.mode, api_spend_usd: 0, ubicloud_vms: 0, ...res, ok: all.length === 0, issues: all } };
+  }
+  if (a.mode === "dry-run") {
+    const res = dryRunStage0(verifyOpts), all = [...res.issues, ...scopeIssues];
+    return { exitCode: all.length === 0 ? 0 : 1, payload: { ...res, ok: all.length === 0, issues: all } as unknown as Record<string, unknown> };
+  }
   const offline = offlineVerifyStage0(verifyOpts), guards = validateLiveExecutionGuards({ executeStage0: true, maxUsd: a.maxUsd, wave: a.wave, ubicloudVms: a.ubicloudVms, env });
   const issues = [...offline.issues, ...guards.issues];
   if (issues.length > 0) return { exitCode: 1, payload: { ok: false, mode: a.mode, api_spend_usd: 0, ubicloud_vms: 0, issues } };

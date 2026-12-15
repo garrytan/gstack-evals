@@ -441,5 +441,9 @@ describe("runRunnerTripwire", () => {
     expect(vSkip.passRun.executed).toBe(false);
     expect(vSkip.failRun.executed).toBe(false);
     expect(remainingTripwires(ws)).toEqual([]);
+
+    const badRunner = runRunnerTripwire({ workspaceDir: ws, runner: "cargo" as never });
+    expect(badRunner.ok).toBe(false);
+    expect(badRunner.reason).toContain("unsupported runner");
   }, 90_000);
 });
