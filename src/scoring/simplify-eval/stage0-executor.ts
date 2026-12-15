@@ -55,7 +55,23 @@ export interface WorkspaceToolContext { wtDir: string; wtReal: string; lang: Eva
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const isForbiddenModel = (id: string): boolean => { const l = id.toLowerCase(); return l.includes("astra") || l.includes("carbon") || FORBIDDEN_SUBJECT_MODEL_PATTERNS.some((p) => l.includes(p)); };
-const modelMatches = (want: string, got: string): boolean => { const w = want.toLowerCase(), g = got.toLowerCase(), b = w.includes("/") ? w.slice(w.indexOf("/") + 1) : w; return g === w || g === b || g.startsWith(w + "-") || g.startsWith(b + "-") || g.startsWith(w + ":") || g.startsWith(b + ":"); };
+const ACCEPTED_SERVED_MODELS: Readonly<Partial<Record<SimplifyModelSlot, readonly string[]>>> = {
+  "neon-zdr": [FRONTIER_MODEL_ROUTES["neon-zdr"].pinned_model_id, "google/gemini-4-neon"],
+};
+const modelMatches = (slot: SimplifyModelSlot, want: string, got: string): boolean => {
+  const allow = Object.hasOwn(ACCEPTED_SERVED_MODELS, slot) ? ACCEPTED_SERVED_MODELS[slot] : undefined;
+  if (allow) return want === FRONTIER_MODEL_ROUTES[slot].pinned_model_id && allow.includes(got);
+  const w = want.toLowerCase(), g = got.toLowerCase(), b = w.includes("/") ? w.slice(w.indexOf("/") + 1) : w;
+  return g === w || g === b || g.startsWith(w + "-") || g.startsWith(b + "-") || g.startsWith(w + ":") || g.startsWith(b + ":");
+};
+const finalTurnNudge = (role?: string): string => (role === "skeptic"
+  ? 'Final turn reached: do not start further exploration; call finish({ action: "approve" | "reject", summary }) now.'
+  : 'Final turn reached: do not start further exploration; call finish({ action: "edit" | "no_edit", summary }) now.');
+function appendFinalTurnNudge(messages: readonly Record<string, unknown>[], role?: string): Record<string, unknown>[] {
+  const nudge = finalTurnNudge(role), last = messages[messages.length - 1];
+  if (last?.role === "user") return [...messages.slice(0, -1), { ...last, content: Array.isArray(last.content) ? [...last.content, { type: "text", text: nudge }] : String(last.content ?? "") + "\n\n" + nudge }];
+  return [...messages, { role: "user", content: nudge }];
+}
 const closeBudget = (b: BudgetClient) => { if (b instanceof ProgramBudgetLedger) b.close(); };
 const safeCellDirName = (k: string): string => k.replace(/[^A-Za-z0-9._:-]/g, "_").replace(/\.{2,}/g, "_");
 const tryLstat = (p: string) => { try { return lstatSync(p); } catch (e) { if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return null; throw e; } };
@@ -134,7 +150,7 @@ export function createLiveModelTransport(env?: Readonly<Record<string, string | 
       const c0 = !isAnt && Array.isArray(parsed.choices) && isRecord(parsed.choices[0]) ? parsed.choices[0] : null;
       if ((parsed.error != null && parsed.error !== false) || parsed.type === "error" || (c0 && ((c0.error != null && c0.error !== false) || c0.finish_reason === "error"))) throw new Error("UPSTREAM_API_ERROR:" + req.provider);
       if (!isRecord(parsed.usage)) throw new Error("UPSTREAM_MALFORMED_RESPONSE");
-      if (typeof parsed.model === "string" && parsed.model.trim()) { if (isForbiddenModel(parsed.model)) throw new Error("FORBIDDEN_SUBJECT_MODEL:" + req.slot); if (!modelMatches(req.model, parsed.model.trim())) throw new Error("MODEL_DRIFT:" + req.slot + ":" + parsed.model.trim()); }
+      if (parsed.model !== undefined) { const served = typeof parsed.model === "string" ? parsed.model.trim() : ""; if (!served) throw new Error("MODEL_DRIFT:" + req.slot + ":empty"); if (isForbiddenModel(served)) throw new Error("FORBIDDEN_SUBJECT_MODEL:" + req.slot); if (!modelMatches(req.slot, req.model, served)) throw new Error("MODEL_DRIFT:" + req.slot + ":" + served); }
       const receipt = typeof parsed.id === "string" && parsed.id.trim() ? { receipt_ref: parsed.id.trim() } : {}, toolCalls: ModelToolCall[] = [], textParts: string[] = [];
       if (isAnt) {
         const rawAnt: Record<string, unknown>[] = [];
@@ -337,7 +353,7 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
   const candPrompts: Record<string, string> = Object.create(null), taskSpecs = new Map<string, { repoDir: string; runner: TripwireRunnerKind; existArgv: string[]; fuArgv: string[] }>();
   for (const key of ["simplify-single-pass", ...THREE_ROLE_VIEWS] as const) { const rel = Object.hasOwn(offline.prompt_files, key) ? offline.prompt_files[key] : undefined, expSha = Object.hasOwn(offline.prompt_sha256s, key) ? offline.prompt_sha256s[key] : undefined, r = rel ? readRegularFileInside(resolve(opts.candidateDir), rel) : { ok: false as const, code: "MISSING" }; if (!r.ok || r.sha256 !== expSha) return failEarly(["CANDIDATE_PROMPT_VERIFY_FAILED:" + key]); candPrompts[key] = r.bytes.toString("utf8"); }
   const ctrlPrompt = loadVerifiedControlPrompt({ controlPromptPath: opts.controlPromptPath, controlPromptSha256: opts.controlPromptSha256, inlinePrompt: opts.strongestGstackPrompt, defaultPrompt: DEFAULT_STRONGEST_GSTACK_PROMPT }); if (!ctrlPrompt.ok) return failEarly([ctrlPrompt.code]);
-  const taskCallTimeout = (slot: SimplifyModelSlot) => opts.callTimeoutMs ?? (slot === "neon-zdr" ? 300_000 : 120_000), taskTestTimeout = (lang: EvalLanguage) => opts.testTimeoutMs ?? defaultTestTimeoutMs(lang);
+  const taskCallTimeout = (slot: SimplifyModelSlot) => opts.callTimeoutMs ?? (slot === "neon-zdr" ? 600_000 : 120_000), taskTestTimeout = (lang: EvalLanguage) => opts.testTimeoutMs ?? defaultTestTimeoutMs(lang);
   if (opts.maxOutputTokens !== undefined && (!Number.isSafeInteger(opts.maxOutputTokens) || opts.maxOutputTokens <= 0)) return failEarly(["INVALID_MAX_TOKENS"]);
   if ((opts.callTimeoutMs !== undefined && (!Number.isSafeInteger(opts.callTimeoutMs) || opts.callTimeoutMs <= 0 || opts.callTimeoutMs > 2_147_483_647)) || (opts.testTimeoutMs !== undefined && (!Number.isSafeInteger(opts.testTimeoutMs) || opts.testTimeoutMs <= 0 || opts.testTimeoutMs > 2_147_483_647))) return failEarly(["INVALID_TIMEOUT_MS"]);
   if (opts.budgetCoordinatorUrl?.trim() && !opts.outputDir?.trim()) return failEarly(["COORDINATOR_CHECKPOINT_DIR_REQUIRED"]);
@@ -435,7 +451,8 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
           let costUsd = 0, wallSec = 0, viol = 0, calls = 0, workCalls = 0, routed: string | undefined, lastText = "", callsExhausted = false;
           for (let turn = 1; turn <= maxTurns; turn++) {
             compactToolHistory(messages);
-            const c = await meteredTurn(slot, phase, `${cellKey}:${phaseTag}:t${turn}`, sys, messages, exposed, cond, task.task_id, turn, role);
+            const turnMessages = turn === maxTurns ? appendFinalTurnNudge(messages, role) : messages;
+            const c = await meteredTurn(slot, phase, `${cellKey}:${phaseTag}:t${turn}`, sys, turnMessages, exposed, cond, task.task_id, turn, role);
             costUsd += c.costUsd; wallSec += c.wallSec; routed = c.routedProvider ?? routed; lastText = c.resp.text;
             const tcs = c.resp.truncated ? [] : (c.resp.tool_calls ?? []), results: Array<{ id: string; name: string; result?: Record<string, unknown>; error?: string }> = [], batchPaths = new Set(editedFiles);
             if (enforceNarrow) for (const tc of tcs) if ((tc.name === "edit_file" || tc.name === "create_file") && typeof tc.arguments.path === "string") { try { batchPaths.add(checkContainedToolPath(tc.arguments.path, hiddenPaths, false, true)); } catch (_e) { /* rejected during execution */ } }
