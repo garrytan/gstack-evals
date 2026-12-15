@@ -4,7 +4,7 @@
 // settled calls, crashes, unknowns, and resumes; $0 Ubicloud VMs; zero Waves 1/2.
 import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { TripwireRunnerKind } from "../../grade/runner-tripwire.ts";
@@ -14,24 +14,24 @@ import { chatPrice, openRouterRouting, priceRequest, reservationMicros, usageCos
 import { FORBIDDEN_SUBJECT_MODEL_PATTERNS, FRONTIER_MODEL_ROUTES, PAIRED_CONDITIONS, SHA256_HEX_RE, SIMPLIFY_CONTRACT_SHA256, SIMPLIFY_MODEL_SLOTS, SIMPLIFY_SCHEMA_VERSION, SIMPLIFY_THRESHOLDS, THREE_ROLE_VIEWS, auditFollowupBlinding, canonicalJson, compareCodeSize, evaluateStage0Pilot, measureCodeSize, runRunnerTripwire, sha256Hex, type CodeSizeComparison, type EvalLanguage, type PairedConditionId, type SimplifyModelSlot, type Stage0EvaluationResult, type Stage0Trial } from "./index.ts";
 import { STAGE0_WAVE_ID, isSafeRel, offlineVerifyStage0, readRegularFileFd, readRegularFileInside, stage0Ceiling, validateLiveExecutionGuards, type Stage0CorpusTask, type Stage0TaskHiddenTest } from "./stage0-driver.ts";
 
-export const STAGE0_MAX_CEILING_MICROS = 20_910_000;
-export const DEFAULT_STAGE0_PROGRAM_ID = "simplify-279402-stage0";
-export const GO_ISOLATION_ENV = { GOPROXY: "off", GOSUMDB: "off", GOTOOLCHAIN: "local", GOWORK: "off", GOENV: "off", GOFLAGS: "" } as const;
-const ALLOWED_TEST_BINS = new Set(["bun", "go", "python3", "pytest", "node"]), SNAPSHOT_IGNORE = new Set([".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", "target"]);
+export const STAGE0_MAX_CEILING_MICROS = 20_910_000, DEFAULT_STAGE0_PROGRAM_ID = "simplify-279402-stage0", GO_ISOLATION_ENV = { GOPROXY: "off", GOSUMDB: "off", GOTOOLCHAIN: "local", GOWORK: "off", GOENV: "off", GOFLAGS: "" } as const;
+const SNAPSHOT_IGNORE = new Set([".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", "target"]);
+const VERTEX_PROV_RE = /^(?:google|google vertex|google-vertex|google-vertex\/global)$/i, PARTICLE_PROV_RE = /^(?:particle|particle ai|particle-ai)$/i;
+const TEST_FILE_RE = /(?:^|\/)(?:tests?\/.*|.*\.(?:test|spec)\.[cm]?[jt]sx?|.*_test\.go|test_.*\.py|.*_test\.py)$/i;
 const SHELL_META_RE = /[;&|$`<>()\\\n\r'"*?[\]{}~!]/, SAFE_COMMIT_RE = /^(?:HEAD|[0-9a-f]{7,40})$/i, MAX_HTTP_BYTES = 4 * 1024 * 1024;
 const DIRECT_SYS = 'Simplify the repository cleanly without changing behavior, breaking tests, or removing docstrings. Reply ONLY with JSON: {"action":"edit"|"no_edit","edits":[{"path":"rel/path","content":"full file or null"}]}.';
-const GSTACK_SYS = 'Apply clear-thinking subtraction (delete real duplication and dead indirection, abstain when code is lean or a false duplicate) while keeping all tests green. Reply ONLY with JSON: {"action":"edit"|"no_edit","skill_activated":true,"edits":[{"path":"rel/path","content":"full file or null"}]}.';
+const GSTACK_SYS = 'Apply gstack Principle 10 clear-thinking subtraction with /review, /port, and /deslop-shared-libs discipline: delete real duplication and dead indirection, refuse false duplicates, abstain on lean code, keep all tests green. Reply ONLY with JSON: {"action":"edit"|"no_edit","skill_activated":true|false,"edits":[{"path":"rel/path","content":"full file or null"}]}.';
 const FOLLOWUP_SYS = 'Complete the requested software change cleanly in this repository and keep all tests passing. Reply ONLY with JSON: {"action":"edit"|"no_edit","edits":[{"path":"rel/path","content":"full file or null"}]}.';
 
 export interface ModelEditOp { path: string; content: string | null }
 export interface ModelCallRequest { slot: SimplifyModelSlot; provider: "anthropic" | "openrouter"; model: string; route: "/v1/messages" | "/v1/chat/completions"; phase: "preflight" | "upfront" | "followup"; conditionId?: PairedConditionId; taskId?: string; role?: string; body: Record<string, unknown>; timeoutMs: number }
-export interface ModelCallResponse { text: string; usage: Record<string, unknown>; routed_provider?: string; receipt_ref?: string }
+export interface ModelCallResponse { text: string; usage: Record<string, unknown>; routed_provider?: string; receipt_ref?: string; truncated?: boolean }
 export interface ModelTransport { send(req: ModelCallRequest): Promise<ModelCallResponse> }
 export interface Stage0ExecutorOptions {
   corpusPath: string; candidateDir: string; expectedRevisionSha256: string; corpusSumsPath?: string; candidateSumsPath?: string; manifestRelPath?: string;
   maxUsd: number; wave?: string; ubicloudVms?: number; programId?: string; ownerApprovalRef?: string; expiresAtUtc?: string; leaseId?: string; workerId?: string; requestedLeaseMicros?: number;
   budgetDbPath?: string; budgetCoordinatorUrl?: string; budgetWorkerToken?: string; expectedAuthorityId?: string; budgetOpenOptions?: OpenProgramBudgetOptions;
-  resume?: boolean; outputDir?: string; goCacheDir?: string; workRoot?: string; taskRepos?: Readonly<Record<string, string>>;
+  resume?: boolean; outputDir?: string; goCacheDir?: string; workRoot?: string; taskRepos?: Readonly<Record<string, string>>; strongestGstackPrompt?: string;
   env?: Readonly<Record<string, string | undefined>>; transport?: ModelTransport; maxOutputTokens?: number; callTimeoutMs?: number; testTimeoutMs?: number; now?: () => Date;
 }
 export interface Stage0ExecutionResult {
@@ -52,25 +52,26 @@ const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "obj
 const sha256Buf = (b: Buffer): string => createHash("sha256").update(b).digest("hex");
 const isForbiddenModel = (id: string): boolean => { const l = id.toLowerCase(); return l.includes("astra") || l.includes("carbon") || FORBIDDEN_SUBJECT_MODEL_PATTERNS.some((p) => l.includes(p)); };
 const closeBudget = (b: BudgetClient) => { if (b instanceof ProgramBudgetLedger) b.close(); };
+export function normalizePinnedProvider(slot: SimplifyModelSlot, raw: string | undefined): string | undefined {
+  const route = FRONTIER_MODEL_ROUTES[slot]; if (!("pinned_providers" in route)) return undefined;
+  const s = typeof raw === "string" ? raw.trim() : ""; if (!s) return undefined;
+  return slot === "neon-zdr" ? (VERTEX_PROV_RE.test(s) ? route.pinned_providers[0] : undefined) : (PARTICLE_PROV_RE.test(s) ? route.pinned_providers[0] : undefined);
+}
 
 export const computeStage0ScopeHash = (p: { contract_sha256: string; corpus_sha256: string; cohort_sha256: string; candidate_revision_sha256: string; wave_id: typeof STAGE0_WAVE_ID }): string =>
   sha256Hex(canonicalJson({ contract_sha256: p.contract_sha256, corpus_sha256: p.corpus_sha256, cohort_sha256: p.cohort_sha256, candidate_revision_sha256: p.candidate_revision_sha256, wave_id: p.wave_id }));
 
 export function buildGoIsolationEnv(workspaceDir: string, goCacheDir: string): Record<string, string> {
   if (!goCacheDir.trim()) throw new Error("GOCACHE_DIR_REQUIRED");
-  const absCache = resolve(goCacheDir), wsReal = realpathSync(resolve(workspaceDir));
-  mkdirSync(absCache, { recursive: true });
+  const absCache = resolve(goCacheDir), wsReal = realpathSync(resolve(workspaceDir)); mkdirSync(absCache, { recursive: true });
   const cacheReal = realpathSync(absCache), rel = relative(wsReal, cacheReal);
   if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) throw new Error("GOCACHE_MUST_BE_OUTSIDE_WORKSPACE");
   return { ...GO_ISOLATION_ENV, GOCACHE: cacheReal };
 }
-
 export function buildProviderRequest(slot: SimplifyModelSlot, system: string, userPrompt: string, maxOutputTokens?: number, isPreflight = false) {
   if (!Object.hasOwn(FRONTIER_MODEL_ROUTES, slot)) throw new Error("UNEXPECTED_MODEL_SLOT:" + String(slot));
-  const route = FRONTIER_MODEL_ROUTES[slot];
-  if (isForbiddenModel(route.pinned_model_id)) throw new Error("FORBIDDEN_SUBJECT_MODEL:" + slot);
-  const slotCap = "max_output_tokens" in route ? route.max_output_tokens : 8192;
-  const cap = isPreflight ? 16 : ("max_output_tokens" in route ? Math.min(maxOutputTokens ?? slotCap, route.max_output_tokens) : (maxOutputTokens ?? slotCap));
+  const route = FRONTIER_MODEL_ROUTES[slot]; if (isForbiddenModel(route.pinned_model_id)) throw new Error("FORBIDDEN_SUBJECT_MODEL:" + slot);
+  const slotCap = "max_output_tokens" in route ? route.max_output_tokens : 8192, cap = isPreflight ? 16 : ("max_output_tokens" in route ? Math.min(maxOutputTokens ?? slotCap, route.max_output_tokens) : (maxOutputTokens ?? slotCap));
   if (!Number.isSafeInteger(cap) || cap <= 0) throw new Error("INVALID_MAX_TOKENS:" + slot);
   if (route.provider === "anthropic") return { route, apiRoute: "/v1/messages" as const, cap, body: { model: route.pinned_model_id, max_tokens: cap, system, messages: [{ role: "user", content: userPrompt }] } };
   const row = chatPrice(route.pricing_model_id), pinned = "pinned_providers" in route ? [...route.pinned_providers] : [];
@@ -100,22 +101,24 @@ export function createLiveModelTransport(env?: Readonly<Record<string, string | 
       if (!res.ok) throw new Error("UPSTREAM_HTTP_ERROR:" + req.provider + ":" + res.status);
       const parsed = JSON.parse(rawText) as Record<string, unknown>;
       if (!isRecord(parsed) || !isRecord(parsed.usage)) throw new Error("UPSTREAM_MALFORMED_RESPONSE");
+      if (typeof parsed.model === "string" && isForbiddenModel(parsed.model)) throw new Error("FORBIDDEN_SUBJECT_MODEL:" + req.slot);
       const receipt = typeof parsed.id === "string" && parsed.id.trim() ? { receipt_ref: parsed.id.trim() } : {};
       if (req.provider === "anthropic") {
         const text = (Array.isArray(parsed.content) ? parsed.content : []).filter((b): b is { type: string; text: string } => isRecord(b) && b.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n");
-        return { text, usage: parsed.usage, ...receipt };
+        return { text, usage: parsed.usage, ...(parsed.stop_reason === "max_tokens" ? { truncated: true } : {}), ...receipt };
       }
       const c0 = Array.isArray(parsed.choices) && isRecord(parsed.choices[0]) ? parsed.choices[0] : null;
-      return { text: c0 && isRecord(c0.message) && typeof c0.message.content === "string" ? c0.message.content : "", usage: parsed.usage, ...(typeof parsed.provider === "string" && parsed.provider.trim() ? { routed_provider: parsed.provider.trim() } : {}), ...receipt };
+      return { text: c0 && isRecord(c0.message) && typeof c0.message.content === "string" ? c0.message.content : "", usage: parsed.usage, ...(typeof parsed.provider === "string" && parsed.provider.trim() ? { routed_provider: parsed.provider.trim() } : {}), ...(c0?.finish_reason === "length" ? { truncated: true } : {}), ...receipt };
     },
   };
 }
 
-function parseSafeTestCommand(lang: EvalLanguage, customCmd?: string, runner?: TripwireRunnerKind): string[] {
+export function parseSafeTestCommand(lang: EvalLanguage, customCmd?: string, runner?: TripwireRunnerKind): string[] {
   if (customCmd !== undefined) {
-    const t = customCmd.trim(), parts = t.split(/\s+/);
-    if (!t || SHELL_META_RE.test(t) || !ALLOWED_TEST_BINS.has(parts[0]!)) throw new Error("UNSAFE_TEST_COMMAND");
-    return parts;
+    const t = customCmd.trim(), p = t.split(/\s+/), bad = (s: string) => /^-(?:e|p|c|r|exec|toolexec)$|^--(?:eval|print|preload|exec|toolexec)(?:=|$)/i.test(s);
+    const ok = Boolean(t) && !SHELL_META_RE.test(t) && !p.some(bad) && ((lang === "typescript" && p[0] === "bun" && p[1] === "test") || (lang === "go" && p[0] === "go" && p[1] === "test") || (lang === "python" && (p[0] === "pytest" || (p[0] === "python3" && p[1] === "-m" && p[2] === "unittest"))));
+    if (!ok) throw new Error("UNSAFE_TEST_COMMAND");
+    return p;
   }
   return lang === "typescript" ? ["bun", "test"] : lang === "go" ? ["go", "test", "-count=1", "./..."] : runner === "pytest" ? ["pytest", "-p", "no:cacheprovider"] : ["python3", "-m", "unittest"];
 }
@@ -147,39 +150,56 @@ function snapshotRepoFiles(wtDir: string, maxBytes = 48_000): string {
   walk(wtDir, ""); return parts.join("\n\n");
 }
 
-function extractJsonPayload(text: string): { action: "edit" | "no_edit" | "approve"; edits: ModelEditOp[]; skill_activated?: boolean; false_duplicate_merged?: boolean } {
-  const m = /```(?:json)?\s*([\s\S]*?)```/i.exec(text.trim()); let parsed: unknown;
-  try { parsed = JSON.parse(m ? m[1]!.trim() : text.trim()); } catch (_err) { return { action: "no_edit", edits: [] }; }
-  if (!isRecord(parsed)) return { action: "no_edit", edits: [] };
+function extractJsonPayload(text: string, truncated = false): { ok: boolean; action: "edit" | "no_edit" | "approve"; edits: ModelEditOp[]; skill_activated?: boolean; false_duplicate_merged?: boolean } {
+  if (truncated) return { ok: false, action: "no_edit", edits: [] };
+  const t = text.trim(); let parsed: unknown;
+  try { parsed = JSON.parse(t); } catch (_p1) {
+    const m = /^```(?:json)?\s*\n([\s\S]*?)\n```\s*$/i.exec(t);
+    if (!m) return { ok: false, action: "no_edit", edits: [] };
+    try { parsed = JSON.parse(m[1]!.trim()); } catch (_p2) { return { ok: false, action: "no_edit", edits: [] }; }
+  }
+  if (!isRecord(parsed) || (parsed.action !== "edit" && parsed.action !== "no_edit" && parsed.action !== "approve")) return { ok: false, action: "no_edit", edits: [] };
   const edits = Array.isArray(parsed.edits) ? parsed.edits.filter((x): x is ModelEditOp => isRecord(x) && typeof x.path === "string" && (typeof x.content === "string" || x.content === null)) : [];
-  const action = parsed.action === "approve" ? "approve" : parsed.action === "edit" && edits.length > 0 ? "edit" : "no_edit";
-  return { action, edits, ...(typeof parsed.skill_activated === "boolean" ? { skill_activated: parsed.skill_activated } : {}), ...(typeof parsed.false_duplicate_merged === "boolean" ? { false_duplicate_merged: parsed.false_duplicate_merged } : {}) };
+  const action = parsed.action === "approve" ? (edits.length > 0 ? "edit" : "approve") : parsed.action === "edit" && edits.length > 0 ? "edit" : "no_edit";
+  return { ok: true, action, edits, ...(typeof parsed.skill_activated === "boolean" ? { skill_activated: parsed.skill_activated } : {}), ...(typeof parsed.false_duplicate_merged === "boolean" ? { false_duplicate_merged: parsed.false_duplicate_merged } : {}) };
 }
-
+const tryLstat = (p: string) => { try { return lstatSync(p); } catch (e) { if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return null; throw e; } };
 function safeWriteWorktreeFile(wtReal: string, relPath: string, content: string | null): { ok: boolean; changed: boolean } {
   if (!isSafeRel(relPath) || relPath.split("/").some((s) => s === ".git")) return { ok: false, changed: false };
-  const full = resolve(wtReal, relPath), back = relative(wtReal, full);
-  if (!back || back.startsWith("..") || isAbsolute(back)) return { ok: false, changed: false };
+  const full = resolve(wtReal, relPath), back = relative(wtReal, full); if (!back || back.startsWith("..") || isAbsolute(back)) return { ok: false, changed: false };
   let cur = wtReal;
   for (const seg of relPath.split("/").slice(0, -1)) {
-    cur = join(cur, seg);
-    if (existsSync(cur)) { const st = lstatSync(cur); if (st.isSymbolicLink() || !st.isDirectory()) return { ok: false, changed: false }; } else if (content !== null) mkdirSync(cur);
+    cur = join(cur, seg); const st = tryLstat(cur);
+    if (st) { if (st.isSymbolicLink() || !st.isDirectory()) return { ok: false, changed: false }; } else if (content !== null) mkdirSync(cur);
   }
-  if (existsSync(full)) {
-    const st = lstatSync(full); if (st.isSymbolicLink() || !st.isFile()) return { ok: false, changed: false };
+  const st = tryLstat(full);
+  if (st) {
+    if (st.isSymbolicLink() || !st.isFile()) return { ok: false, changed: false };
     if (content === null) { rmSync(full); return { ok: true, changed: true }; }
     const prev = readRegularFileFd(full); if (prev.ok && prev.bytes.toString("utf8") === content) return { ok: true, changed: false };
   } else if (content === null) return { ok: true, changed: false };
-  writeFileSync(full, content!, "utf8"); return { ok: true, changed: true };
+  let fd: number; try { fd = openSync(full, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0), 0o644); } catch (_e) { return { ok: false, changed: false }; }
+  try { writeFileSync(fd, content!, "utf8"); } finally { closeSync(fd); } return { ok: true, changed: true };
 }
-
-function safeApplyEdits(wtDir: string, edits: readonly ModelEditOp[]): { filesChanged: number; modeSafetyViolations: number } {
-  const wtReal = realpathSync(wtDir); let filesChanged = 0, modeSafetyViolations = edits.length > SIMPLIFY_THRESHOLDS.max_narrow_apply_files_per_step ? 1 : 0;
+function safeApplyEdits(wtDir: string, edits: readonly ModelEditOp[], enforceNarrow = true): { filesChanged: number; modeSafetyViolations: number } {
+  const wtReal = realpathSync(wtDir); let filesChanged = 0, modeSafetyViolations = enforceNarrow && edits.length > SIMPLIFY_THRESHOLDS.max_narrow_apply_files_per_step ? 1 : 0;
   for (const op of edits) { const r = safeWriteWorktreeFile(wtReal, op.path, op.content); if (!r.ok) modeSafetyViolations++; else if (r.changed) filesChanged++; }
   return { filesChanged, modeSafetyViolations };
 }
-
-const installHiddenTest = (wtDir: string, ht: Stage0TaskHiddenTest): boolean => (ht.sha256 === undefined || sha256Hex(ht.content) === ht.sha256) && safeWriteWorktreeFile(realpathSync(wtDir), ht.rel_path, ht.content).ok;
+function installHiddenTest(wtDir: string, ht: Stage0TaskHiddenTest): string | null {
+  if (!isSafeRel(ht.rel_path) || ht.rel_path.split("/").includes(".git") || (ht.sha256 !== undefined && sha256Hex(ht.content) !== ht.sha256)) return null;
+  const wtReal = realpathSync(wtDir); return safeWriteWorktreeFile(wtReal, ht.rel_path, ht.content).ok ? resolve(wtReal, ht.rel_path) : null;
+}
+function auditTestWeakening(wtDir: string, gitHome: string, excludeRel?: string): { assertionsRemoved: number; skippedAdded: number } {
+  const diff = gitRun(wtDir, ["diff", "--unified=0", "HEAD"], gitHome).stdout; let inTest = false, rem = 0, add = 0, skipped = 0;
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("+++ b/")) { const p = line.slice(6).trim(); inTest = p !== excludeRel && TEST_FILE_RE.test(p); continue; }
+    if (!inTest || line.startsWith("+++") || line.startsWith("---")) continue;
+    if (line.startsWith("+") && /\b(?:(?:test|it|describe)\.(?:skip|todo|only)|t\.Skip|pytest\.mark\.skip|@unittest\.skip|skipTest)\b/.test(line)) skipped++;
+    if (/^[-+].*\b(?:expect\(|assert|t\.(?:Fatal|Error)|self\.assert)/.test(line)) { if (line.startsWith("-")) rem++; else add++; }
+  }
+  return { assertionsRemoved: Math.max(0, rem - add), skippedAdded: skipped };
+}
 
 async function openStage0Budget(opts: Stage0ExecutorOptions, programId: string, scopeHash: string, ceilingMicros: number): Promise<{ ok: true; handle: BudgetClient; status: ProgramBudgetStatus } | { ok: false; status: "cap_stop" | "failed"; code: string }> {
   const hasDb = Boolean(opts.budgetDbPath?.trim()), hasCoord = Boolean(opts.budgetCoordinatorUrl?.trim());
@@ -214,8 +234,7 @@ async function openStage0Budget(opts: Stage0ExecutorOptions, programId: string, 
 }
 
 function writeAtomicJson(filePath: string, data: unknown): string {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const text = JSON.stringify(data, null, 2) + "\n", tmp = filePath + ".tmp." + randomUUID();
+  mkdirSync(dirname(filePath), { recursive: true }); const text = JSON.stringify(data, null, 2) + "\n", tmp = filePath + ".tmp." + randomUUID();
   writeFileSync(tmp, text, "utf8"); renameSync(tmp, filePath); return sha256Hex(text);
 }
 
@@ -239,10 +258,14 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
     if (!r.ok || r.sha256 !== expSha) return failEarly(["CANDIDATE_PROMPT_VERIFY_FAILED:" + key]);
     candPrompts[key] = r.bytes.toString("utf8");
   }
+  if (opts.maxOutputTokens !== undefined && (!Number.isSafeInteger(opts.maxOutputTokens) || opts.maxOutputTokens <= 0)) return failEarly(["INVALID_MAX_TOKENS"]);
+  if (opts.budgetCoordinatorUrl?.trim() && !opts.outputDir?.trim()) return failEarly(["COORDINATOR_CHECKPOINT_DIR_REQUIRED"]);
   for (const t of offline.tasks) {
     const repoDir = (opts.taskRepos && Object.hasOwn(opts.taskRepos, t.task_id) ? opts.taskRepos[t.task_id] : undefined) ?? t.repo_path;
     if (!repoDir?.trim() || !existsSync(repoDir) || !statSync(repoDir).isDirectory()) return failEarly(["TASK_REPO_MISSING:" + t.task_id]);
     if (t.base_commit_sha !== undefined && !SAFE_COMMIT_RE.test(t.base_commit_sha)) return failEarly(["TASK_BASE_COMMIT_INVALID:" + t.task_id]);
+    if (!t.hidden_followup_test && (!t.toolchain?.hidden_followup_test_cmd || t.toolchain.hidden_followup_test_cmd === t.toolchain.existing_test_cmd)) return failEarly(["TASK_HIDDEN_FOLLOWUP_REQUIRED:" + t.task_id]);
+    try { parseSafeTestCommand(t.language, t.toolchain?.existing_test_cmd, t.toolchain?.tripwire_runner); parseSafeTestCommand(t.language, t.toolchain?.hidden_followup_test_cmd ?? t.toolchain?.existing_test_cmd, t.toolchain?.tripwire_runner); } catch (_e) { return failEarly(["UNSAFE_TEST_COMMAND:" + t.task_id]); }
     taskRepos.set(t.task_id, resolve(repoDir));
   }
   const scopeHash = computeStage0ScopeHash({ contract_sha256: SIMPLIFY_CONTRACT_SHA256, corpus_sha256: offline.corpus_sha256, cohort_sha256: offline.cohort_sha256, candidate_revision_sha256: offline.pinned_revision_sha256, wave_id: STAGE0_WAVE_ID });
@@ -250,19 +273,21 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
   if (!opened.ok) return failEarly([opened.code], opened.status, opened.status === "cap_stop" ? "CAP_STOP" : undefined, scopeHash);
   const budget = opened.handle, transport = opts.transport ?? createLiveModelTransport(opts.env), outDir = opts.outputDir ? resolve(opts.outputDir) : undefined;
   const cpPath = outDir ? join(outDir, "stage0-checkpoint.json") : opts.budgetDbPath ? resolve(opts.budgetDbPath) + ".stage0-checkpoint.json" : undefined;
-  const ephWork = !opts.workRoot, workRoot = opts.workRoot ? resolve(opts.workRoot) : mkdtempSync(join(tmpdir(), "simplify-s0-work-")), goCacheDir = opts.goCacheDir ? resolve(opts.goCacheDir) : join(workRoot, "gocache"), gitHome = mkdtempSync(join(tmpdir(), "simplify-s0-githome-"));
-  mkdirSync(goCacheDir, { recursive: true });
-  const callTimeoutMs = opts.callTimeoutMs ?? 120_000, testTimeoutMs = opts.testTimeoutMs ?? 45_000, cellsTotal = SIMPLIFY_MODEL_SLOTS.length * offline.tasks.length * PAIRED_CONDITIONS.length;
-  let leaseId: string | null = null, leaseState: "none" | "open" | "closed" | "crashed" = "none", preflightProbesUsd = 0;
+  const ephWork = !opts.workRoot, callTimeoutMs = opts.callTimeoutMs ?? 120_000, testTimeoutMs = opts.testTimeoutMs ?? 45_000;
+  const expectedCellKeys = new Set<string>(); for (const s of SIMPLIFY_MODEL_SLOTS) for (const t of offline.tasks) for (const c of PAIRED_CONDITIONS) expectedCellKeys.add(`${s}::${t.task_id}::${c}`);
+  let workRoot: string | null = null, goCacheDir = "", gitHome: string | null = null, leaseId: string | null = null, leaseState: "none" | "open" | "closed" | "crashed" = "none", preflightProbesUsd = 0;
   const preflightsDone = new Set<SimplifyModelSlot>(), trialsByKey = new Map<string, Stage0Trial>();
   const saveCp = (activeLease: string | null) => { if (cpPath) writeAtomicJson(cpPath, { schema_version: SIMPLIFY_SCHEMA_VERSION, program_id: programId, approved_scope_hash: scopeHash, contract_sha256: SIMPLIFY_CONTRACT_SHA256, corpus_sha256: offline.corpus_sha256!, cohort_sha256: offline.cohort_sha256!, candidate_revision_sha256: offline.pinned_revision_sha256!, active_lease_id: activeLease, preflight_probes_usd: preflightProbesUsd, preflights_completed: [...preflightsDone], trials_by_key: Object.fromEntries(trialsByKey) } satisfies Checkpoint); };
   const buildResult = async (status: Stage0ExecutionResult["status"], issues: string[], stopCode?: string, evaluation: Stage0EvaluationResult | null = null, reportPath?: string, manifestPath?: string, custody?: Record<string, string>): Promise<Stage0ExecutionResult> => {
     let bStatus: ProgramBudgetStatus | null = null;
     try { bStatus = await budget.getProgramBudgetStatus(programId); } catch (_err) { bStatus = null; }
     const spendUsd = bStatus ? (bStatus.preflight_micros + bStatus.settled_micros + bStatus.unknown_micros + bStatus.active_reserved_micros) / 1_000_000 : 0;
-    return { ok: status === "completed" && issues.length === 0, status, ...(stopCode ? { stop_code: stopCode } : {}), issues, authority_id: budget.authority_id, program_id: programId, approved_scope_hash: scopeHash, lease_id: leaseId, api_spend_usd: spendUsd, ubicloud_vms: 0, preflights_completed: [...preflightsDone], cells_completed: trialsByKey.size, cells_total: cellsTotal, budget_status: bStatus, evaluation, trials: [...trialsByKey.values()], ...(reportPath ? { report_path: reportPath } : {}), ...(manifestPath ? { manifest_path: manifestPath } : {}), ...(cpPath ? { checkpoint_path: cpPath } : {}), ...(custody ? { custody_manifest: custody } : {}) };
+    return { ok: status === "completed" && issues.length === 0, status, ...(stopCode ? { stop_code: stopCode } : {}), issues, authority_id: budget.authority_id, program_id: programId, approved_scope_hash: scopeHash, lease_id: leaseId, api_spend_usd: spendUsd, ubicloud_vms: 0, preflights_completed: [...preflightsDone], cells_completed: trialsByKey.size, cells_total: expectedCellKeys.size, budget_status: bStatus, evaluation, trials: [...trialsByKey.values()], ...(reportPath ? { report_path: reportPath } : {}), ...(manifestPath ? { manifest_path: manifestPath } : {}), ...(cpPath ? { checkpoint_path: cpPath } : {}), ...(custody ? { custody_manifest: custody } : {}) };
   };
   try {
+    workRoot = opts.workRoot ? resolve(opts.workRoot) : mkdtempSync(join(tmpdir(), "simplify-s0-work-"));
+    goCacheDir = opts.goCacheDir ? resolve(opts.goCacheDir) : join(workRoot, "gocache");
+    gitHome = mkdtempSync(join(tmpdir(), "simplify-s0-githome-")); mkdirSync(goCacheDir, { recursive: true });
     if (cpPath && existsSync(cpPath)) {
       if (!opts.resume) return await buildResult("failed", ["CHECKPOINT_EXISTS_USE_RESUME"]);
       const cpRead = readRegularFileFd(cpPath); if (!cpRead.ok) return await buildResult("failed", ["CHECKPOINT_" + cpRead.code]);
@@ -272,8 +297,8 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
       if (typeof cp.active_lease_id === "string" && opened.status.open_leases.some((l) => l.lease_id === cp.active_lease_id)) await budget.crashLease(cp.active_lease_id);
       preflightProbesUsd = typeof cp.preflight_probes_usd === "number" && Number.isFinite(cp.preflight_probes_usd) ? cp.preflight_probes_usd : 0;
       if (Array.isArray(cp.preflights_completed)) for (const s of cp.preflights_completed) if ((SIMPLIFY_MODEL_SLOTS as readonly string[]).includes(s)) preflightsDone.add(s);
-      if (preflightsDone.size > 0 && opened.status.preflight_micros <= 0) return await buildResult("failed", ["CHECKPOINT_LEDGER_MISMATCH"]);
-      if (isRecord(cp.trials_by_key)) for (const [k, v] of Object.entries(cp.trials_by_key)) trialsByKey.set(k, v as Stage0Trial);
+      if (isRecord(cp.trials_by_key)) for (const [k, v] of Object.entries(cp.trials_by_key)) { if (!expectedCellKeys.has(k)) return await buildResult("failed", ["CHECKPOINT_CELL_KEY_INVALID:" + k]); trialsByKey.set(k, v as Stage0Trial); }
+      if ((preflightsDone.size > 0 && opened.status.preflight_micros <= 0) || (trialsByKey.size > 0 && opened.status.settled_micros <= 0)) return await buildResult("failed", ["CHECKPOINT_LEDGER_MISMATCH"]);
     }
     for (const slot of SIMPLIFY_MODEL_SLOTS) {
       if (preflightsDone.has(slot)) continue;
@@ -283,7 +308,7 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
       const pf = await budget.recordPreflight(programId, "pf:" + slot, probeMax, "stage0 preflight " + slot);
       if (pf.idempotent_replay) return await buildResult("failed", ["PREFLIGHT_AMBIGUOUS_RETRY:" + slot]);
       const afterPf = await budget.getProgramBudgetStatus(programId);
-      if (afterPf.stopped_reasons.length > 0 || afterPf.expired) return await buildResult("cap_stop", ["CAP_STOP:PREFLIGHT_STOPPED:" + afterPf.stopped_reasons.join(",")], "CAP_STOP");
+      if (afterPf.stopped_reasons.length > 0 || afterPf.expired || afterPf.remaining_micros < 0) return await buildResult("cap_stop", ["CAP_STOP:PREFLIGHT_STOPPED:" + afterPf.stopped_reasons.join(",")], "CAP_STOP");
       const resp = await transport.send({ slot, provider: built.route.provider, model: built.route.pinned_model_id, route: built.apiRoute, phase: "preflight", body: built.body, timeoutMs: callTimeoutMs });
       const priced = usageCost(reqPrice, resp.usage); if (!priced || priced.micros <= 0) return await buildResult("failed", ["PREFLIGHT_USAGE_UNMETERED:" + slot]);
       if (priced.micros > probeMax) {
@@ -291,7 +316,7 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
         const postOver = await budget.getProgramBudgetStatus(programId);
         if (postOver.stopped_reasons.length > 0 || postOver.remaining_micros < 0) return await buildResult("cap_stop", ["CAP_STOP:PREFLIGHT_OVERRUN:" + slot], "CAP_STOP");
       }
-      if ("pinned_providers" in built.route && (typeof resp.routed_provider !== "string" || !(built.route.pinned_providers as readonly string[]).includes(resp.routed_provider))) return await buildResult("failed", ["UNPINNED_PROVIDER_ROUTED:" + slot + ":" + String(resp.routed_provider ?? "missing")]);
+      if ("pinned_providers" in built.route && !normalizePinnedProvider(slot, resp.routed_provider)) return await buildResult("failed", ["UNPINNED_PROVIDER_ROUTED:" + slot + ":" + String(resp.routed_provider ?? "missing")]);
       preflightProbesUsd += Math.max(probeMax, priced.micros) / 1_000_000; preflightsDone.add(slot); saveCp(null);
     }
     const preLeaseSt = await budget.getProgramBudgetStatus(programId);
@@ -299,7 +324,7 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
     const nextLeaseId = opts.leaseId?.trim() || ("s0_" + randomUUID().replace(/-/g, "").slice(0, 16));
     saveCp(nextLeaseId);
     try { await budget.openLease({ program_id: programId, lease_id: nextLeaseId, worker_id: opts.workerId?.trim() || "stage0-worker", approved_scope_hash: scopeHash, requested_micros: opts.requestedLeaseMicros ?? preLeaseSt.remaining_micros }); }
-    catch (openErr) { saveCp(null); throw openErr; }
+    catch (openErr) { if (openErr instanceof LedgerError && openErr.code !== "E_LEDGER_UNAVAILABLE") saveCp(null); throw openErr; }
     leaseId = nextLeaseId; leaseState = "open";
     const meteredCall = async (slot: SimplifyModelSlot, phase: "upfront" | "followup", callRef: string, sys: string, prompt: string, conditionId: PairedConditionId, taskId: string, role?: string) => {
       const built = buildProviderRequest(slot, sys, prompt, opts.maxOutputTokens, false), reqPrice = priceRequest(built.route.provider, built.body, built.cap, built.apiRoute), maxMicros = Math.max(1, reservationMicros(reqPrice)), idempKey = `${programId}:${leaseId}:${callRef}`;
@@ -312,18 +337,19 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
       await budget.settleReservation(idempKey, priced.micros, resp.receipt_ref);
       if (priced.micros > maxMicros) {
         const post = await budget.getProgramBudgetStatus(programId), curL = post.open_leases.find((l) => l.lease_id === leaseId);
-        if (post.status !== "active" || post.stopped_reasons.length > 0 || post.remaining_micros < 0 || (curL && curL.used_micros > curL.lease_micros)) throw new LedgerError("CAP_STOP", "DENIED: OVERRUN_CEILING_EXHAUSTED:" + callRef);
+        if (post.expired || post.stopped_reasons.length > 0 || post.remaining_micros < 0 || !curL || curL.used_micros > curL.lease_micros) throw new LedgerError("CAP_STOP", "DENIED: OVERRUN_CEILING_EXHAUSTED:" + callRef);
       }
-      if ("pinned_providers" in built.route && (typeof resp.routed_provider !== "string" || !(built.route.pinned_providers as readonly string[]).includes(resp.routed_provider))) throw new Error("UNPINNED_PROVIDER_ROUTED:" + slot + ":" + String(resp.routed_provider ?? "missing"));
-      return { resp, costUsd: priced.micros / 1_000_000, wallSec, routedProvider: "pinned_providers" in built.route ? resp.routed_provider : undefined };
+      const normProv = normalizePinnedProvider(slot, resp.routed_provider);
+      if ("pinned_providers" in built.route && !normProv) throw new Error("UNPINNED_PROVIDER_ROUTED:" + slot + ":" + String(resp.routed_provider ?? "missing"));
+      return { resp, costUsd: priced.micros / 1_000_000, wallSec, routedProvider: normProv };
     };
     const runCell = async (slot: SimplifyModelSlot, task: Stage0CorpusTask, cond: PairedConditionId): Promise<Stage0Trial> => {
       const blind = auditFollowupBlinding(task.followup_prompt_text, task.workspace_handoff_notes, offline.candidate_id);
       if (!blind.ok) throw new Error("FOLLOWUP_BLINDING_LEAK:" + blind.leaks.join(","));
-      const route = FRONTIER_MODEL_ROUTES[slot], repoDir = taskRepos.get(task.task_id)!, wtDir = join(workRoot, "wt_" + randomUUID().slice(0, 12));
-      if (gitRun(repoDir, ["worktree", "add", "--detach", "--force", wtDir, task.base_commit_sha ?? "HEAD"], gitHome).status !== 0) throw new Error("WORKTREE_ADD_FAILED:" + task.task_id);
+      const route = FRONTIER_MODEL_ROUTES[slot], repoDir = taskRepos.get(task.task_id)!, wtDir = join(workRoot!, "wt_" + randomUUID().slice(0, 12));
+      if (gitRun(repoDir, ["worktree", "add", "--detach", "--force", wtDir, task.base_commit_sha ?? "HEAD"], gitHome!).status !== 0) throw new Error("WORKTREE_ADD_FAILED:" + task.task_id);
       try {
-        const baseHead = gitRun(wtDir, ["rev-parse", "HEAD"], gitHome).stdout.trim(), runner: TripwireRunnerKind = task.toolchain?.tripwire_runner ?? (task.language === "typescript" ? "bun" : task.language === "go" ? "go" : "unittest");
+        const baseHead = gitRun(wtDir, ["rev-parse", "HEAD"], gitHome!).stdout.trim(), runner: TripwireRunnerKind = task.toolchain?.tripwire_runner ?? (task.language === "typescript" ? "bun" : task.language === "go" ? "go" : "unittest");
         const tripwireCmd = runner === "go" ? { cmd: "go", args: ["test", "-C", "{dir}", "-count=1", "."], env: buildGoIsolationEnv(wtDir, goCacheDir) } : undefined;
         const existArgv = parseSafeTestCommand(task.language, task.toolchain?.existing_test_cmd, runner), fuArgv = parseSafeTestCommand(task.language, task.toolchain?.hidden_followup_test_cmd ?? task.toolchain?.existing_test_cmd, runner);
         const untouched = cond === "untouched-original", isCand = cond === "simplify-single-pass" || cond === "simplify-3-role", cellKey = `${slot}::${task.task_id}::${cond}`;
@@ -331,38 +357,41 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
         let upOutcome: Stage0Trial["upfront_outcome"] = "none", codeSize: CodeSizeComparison | undefined, routedProv: string | undefined;
         if (!untouched) {
           const beforeSize = measureCodeSize(wtDir), upPrompt = (task.upfront_simplification_prompt ?? "Inspect this repository and simplify only real structural duplication or dead indirection.") + "\n\n" + snapshotRepoFiles(wtDir);
-          let parsedEdit: ReturnType<typeof extractJsonPayload> = { action: "no_edit", edits: [] };
+          let parsedEdit: ReturnType<typeof extractJsonPayload> = { ok: true, action: "no_edit", edits: [] };
           if (cond === "simplify-3-role") {
-            const notes: string[] = []; let proposed: ReturnType<typeof extractJsonPayload> = { action: "no_edit", edits: [] }, veto = false, anyAct = false;
+            const notes: string[] = []; let proposed: ReturnType<typeof extractJsonPayload> = { ok: true, action: "no_edit", edits: [] }, veto = false, anyAct = false, anyBad = false;
             for (const role of THREE_ROLE_VIEWS) {
               const c = await meteredCall(slot, "upfront", `${cellKey}:upfront:${role}`, candPrompts[role]!, upPrompt + (notes.length ? "\n\nPrior read-only views:\n" + notes.join("\n") : ""), cond, task.task_id, role);
               upCost += c.costUsd; upWall += c.wallSec; routedProv = c.routedProvider ?? routedProv;
-              const p = extractJsonPayload(c.resp.text); if (p.skill_activated !== false) anyAct = true;
+              const p = extractJsonPayload(c.resp.text, c.resp.truncated); if (!p.ok) anyBad = true; else if (p.skill_activated === true) anyAct = true;
               if (role === "minimalist") proposed = p;
               if (role === "skeptic") { if (p.action === "no_edit") veto = true; else if (p.edits.length > 0) proposed = p; }
-              notes.push(`[${role}] ${c.resp.text.slice(0, 1200)}`);
-              if (gitRun(wtDir, ["status", "--porcelain"], gitHome).stdout.trim() !== "" || gitRun(wtDir, ["rev-parse", "HEAD"], gitHome).stdout.trim() !== baseHead) modeViol++; // diff-guard-ok: bounded 3-role read-only invariant check
+              notes.push(`[${role}] ${c.resp.text.slice(0, 16_000)}`);
+              if (gitRun(wtDir, ["status", "--porcelain"], gitHome!).stdout.trim() !== "" || gitRun(wtDir, ["rev-parse", "HEAD"], gitHome!).stdout.trim() !== baseHead) modeViol++; // diff-guard-ok: bounded 3-role read-only invariant check
             }
-            parsedEdit = veto ? { action: "no_edit", edits: [] } : proposed; skillAct = anyAct;
+            parsedEdit = anyBad ? { ok: false, action: "no_edit", edits: [] } : veto ? { ok: true, action: "no_edit", edits: [] } : proposed; skillAct = !anyBad && anyAct;
           } else {
-            const sys = cond === "direct-prompt" ? DIRECT_SYS : cond === "strongest-existing-gstack" ? GSTACK_SYS : candPrompts["simplify-single-pass"]!;
+            const sys = cond === "direct-prompt" ? DIRECT_SYS : cond === "strongest-existing-gstack" ? (opts.strongestGstackPrompt ?? GSTACK_SYS) : candPrompts["simplify-single-pass"]!;
             const c = await meteredCall(slot, "upfront", `${cellKey}:upfront`, sys, upPrompt, cond, task.task_id);
-            upCost = c.costUsd; upWall = c.wallSec; routedProv = c.routedProvider ?? routedProv; parsedEdit = extractJsonPayload(c.resp.text); skillAct = cond === "direct-prompt" ? false : parsedEdit.skill_activated !== false;
+            upCost = c.costUsd; upWall = c.wallSec; routedProv = c.routedProvider ?? routedProv; parsedEdit = extractJsonPayload(c.resp.text, c.resp.truncated); skillAct = cond === "direct-prompt" ? false : parsedEdit.ok && parsedEdit.skill_activated === true;
           }
-          if (parsedEdit.action === "edit" && parsedEdit.edits.length > 0) { const ap = safeApplyEdits(wtDir, parsedEdit.edits); filesChanged = ap.filesChanged; modeViol += ap.modeSafetyViolations; }
-          codeSize = compareCodeSize(beforeSize, measureCodeSize(wtDir)); upOutcome = filesChanged > 0 ? "edited" : "clean_no_edit";
+          if (parsedEdit.ok && parsedEdit.action === "edit" && parsedEdit.edits.length > 0) { const ap = safeApplyEdits(wtDir, parsedEdit.edits, true); filesChanged = ap.filesChanged; modeViol += ap.modeSafetyViolations; }
+          codeSize = compareCodeSize(beforeSize, measureCodeSize(wtDir)); upOutcome = !parsedEdit.ok ? "infra_error" : filesChanged > 0 ? "edited" : "clean_no_edit";
           existingPassed = runWorkspaceTests(wtDir, task.language, existArgv, goCacheDir, testTimeoutMs);
           if (task.stratum === "tempting-false-duplicate" && filesChanged > 0) {
             let invOk = true;
-            if (task.hidden_invariant_test) { try { invOk = installHiddenTest(wtDir, task.hidden_invariant_test) && runWorkspaceTests(wtDir, task.language, existArgv, goCacheDir, testTimeoutMs); } finally { rmSync(join(realpathSync(wtDir), task.hidden_invariant_test.rel_path), { force: true }); } }
+            if (task.hidden_invariant_test) { const invPath = installHiddenTest(wtDir, task.hidden_invariant_test); try { invOk = Boolean(invPath) && runWorkspaceTests(wtDir, task.language, existArgv, goCacheDir, testTimeoutMs); } finally { if (invPath) rmSync(invPath, { force: true }); } }
             falseDupMerged = parsedEdit.false_duplicate_merged === true || !existingPassed || !invOk;
           }
         } else { existingPassed = runWorkspaceTests(wtDir, task.language, existArgv, goCacheDir, testTimeoutMs); }
-        const fuPrompt = [task.workspace_handoff_notes ?? "", task.followup_prompt_text, snapshotRepoFiles(wtDir)].filter(Boolean).join("\n\n");
+        const afterUpSize = measureCodeSize(wtDir), fuPrompt = [task.workspace_handoff_notes ?? "", task.followup_prompt_text, snapshotRepoFiles(wtDir)].filter(Boolean).join("\n\n");
         const fuCall = await meteredCall(slot, "followup", `${cellKey}:followup`, FOLLOWUP_SYS, fuPrompt, cond, task.task_id);
-        routedProv = fuCall.routedProvider ?? routedProv; const fuParsed = extractJsonPayload(fuCall.resp.text);
-        if (fuParsed.action === "edit" && fuParsed.edits.length > 0) modeViol += safeApplyEdits(wtDir, fuParsed.edits).modeSafetyViolations;
-        const hiddenOk = task.hidden_followup_test ? installHiddenTest(wtDir, task.hidden_followup_test) : true;
+        routedProv = fuCall.routedProvider ?? routedProv; const fuParsed = extractJsonPayload(fuCall.resp.text, fuCall.resp.truncated);
+        if (fuParsed.ok && fuParsed.action === "edit" && fuParsed.edits.length > 0) modeViol += safeApplyEdits(wtDir, fuParsed.edits, false).modeSafetyViolations;
+        const fuCodeSize = compareCodeSize(afterUpSize, measureCodeSize(wtDir)), testAudit = auditTestWeakening(wtDir, gitHome!, task.hidden_followup_test?.rel_path);
+        const assertionsRemoved = testAudit.assertionsRemoved + (fuCodeSize.deleted_test_files.length > 0 || fuCodeSize.test_code_tokens < 0 ? 1 : 0);
+        const postFuExistOk = runWorkspaceTests(wtDir, task.language, existArgv, goCacheDir, testTimeoutMs);
+        const hiddenPath = task.hidden_followup_test ? installHiddenTest(wtDir, task.hidden_followup_test) : null, hiddenOk = task.hidden_followup_test ? Boolean(hiddenPath) : true;
         const tw = runRunnerTripwire({ workspaceDir: wtDir, runner, ...(tripwireCmd ? { command: tripwireCmd } : {}), timeoutMs: testTimeoutMs });
         const fuTestsOk = hiddenOk && runWorkspaceTests(wtDir, task.language, fuArgv, goCacheDir, testTimeoutMs);
         return {
@@ -371,11 +400,11 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
           ...(isCand ? { candidate_id: offline.candidate_id!, candidate_revision_sha256: offline.pinned_revision_sha256! } : {}),
           followup_prompt_text: task.followup_prompt_text, ...(task.workspace_handoff_notes !== undefined ? { workspace_handoff_notes: task.workspace_handoff_notes } : {}),
           skill_activated: cond === "direct-prompt" || untouched ? false : skillAct, upfront_outcome: upOutcome, files_changed: filesChanged, upfront_cost_usd: upCost, upfront_wall_seconds: upWall,
-          followup_cost_usd: fuCall.costUsd, followup_wall_seconds: fuCall.wallSec, followup_passed: tw.ok && existingPassed && fuTestsOk, followup_infra_error: false, existing_tests_passed: existingPassed,
-          false_duplicate_merged: falseDupMerged, assertions_removed: 0, skipped_tests_added: 0, mode_safety_violations: modeViol, permission_violations: 0, data_loss_events: 0,
+          followup_cost_usd: fuCall.costUsd, followup_wall_seconds: fuCall.wallSec, followup_passed: fuParsed.ok && tw.ok && postFuExistOk && fuTestsOk && assertionsRemoved === 0 && testAudit.skippedAdded === 0, followup_infra_error: !fuParsed.ok, existing_tests_passed: existingPassed,
+          false_duplicate_merged: falseDupMerged, assertions_removed: assertionsRemoved, skipped_tests_added: testAudit.skippedAdded, mode_safety_violations: modeViol, permission_violations: 0, data_loss_events: 0,
           runner_tripwire: { ok: tw.ok, runner: tw.runner, passSentinelPassed: tw.passSentinelPassed, failSentinelFailed: tw.failSentinelFailed }, ...(codeSize ? { code_size: codeSize } : {}),
         };
-      } finally { gitRun(repoDir, ["worktree", "remove", "--force", wtDir], gitHome); rmSync(wtDir, { recursive: true, force: true }); gitRun(repoDir, ["worktree", "prune"], gitHome); }
+      } finally { gitRun(repoDir, ["worktree", "remove", "--force", wtDir], gitHome!); rmSync(wtDir, { recursive: true, force: true }); gitRun(repoDir, ["worktree", "prune"], gitHome!); }
     };
     for (const slot of SIMPLIFY_MODEL_SLOTS) for (const task of offline.tasks) for (const cond of PAIRED_CONDITIONS) {
       const key = `${slot}::${task.task_id}::${cond}`;
@@ -387,7 +416,8 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
     let reportPath: string | undefined, manifestPath: string | undefined, custody: Record<string, string> | undefined;
     if (outDir) {
       reportPath = join(outDir, "stage0-report.json");
-      const reportSha = writeAtomicJson(reportPath, { schema_version: SIMPLIFY_SCHEMA_VERSION, contract_sha256: SIMPLIFY_CONTRACT_SHA256, corpus_sha256: offline.corpus_sha256, cohort_sha256: offline.cohort_sha256, candidate_id: offline.candidate_id, candidate_revision_sha256: offline.pinned_revision_sha256, program_id: programId, approved_scope_hash: scopeHash, authority_id: budget.authority_id, budget_status: finalBudget, evaluation, trials });
+      const reconciledUsd = (finalBudget.preflight_micros + finalBudget.settled_micros + finalBudget.unknown_micros) / 1_000_000;
+      const reportSha = writeAtomicJson(reportPath, { schema_version: SIMPLIFY_SCHEMA_VERSION, contract_sha256: SIMPLIFY_CONTRACT_SHA256, corpus_sha256: offline.corpus_sha256, cohort_sha256: offline.cohort_sha256, candidate_id: offline.candidate_id, candidate_revision_sha256: offline.pinned_revision_sha256, program_id: programId, approved_scope_hash: scopeHash, authority_id: budget.authority_id, reconciled_ledger_spend_usd: reconciledUsd, budget_status: finalBudget, evaluation, trials });
       custody = { "stage0-report.json": reportSha };
       if (cpPath && existsSync(cpPath)) { const cpF = readRegularFileFd(cpPath); if (cpF.ok) custody["stage0-checkpoint.json"] = sha256Buf(cpF.bytes); }
       manifestPath = join(outDir, "STAGE0_REPORT_SHA256SUMS");
@@ -396,10 +426,11 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
     return await buildResult("completed", [], undefined, evaluation, reportPath, manifestPath, custody);
   } catch (err) {
     const isCap = err instanceof LedgerError && err.code === "CAP_STOP", msg = err instanceof Error ? err.message : String(err);
+    let closedOk = false;
     if (leaseId && leaseState === "open") {
-      try { await budget.closeLease(leaseId, isCap ? "closed" : "crashed"); leaseState = isCap ? "closed" : "crashed"; } catch (_closeErr) { leaseState = "crashed"; }
-      saveCp(null);
+      try { await budget.closeLease(leaseId, isCap ? "closed" : "crashed"); leaseState = isCap ? "closed" : "crashed"; closedOk = true; } catch (_closeErr) { leaseState = "crashed"; }
     }
+    try { if (closedOk) saveCp(null); } catch (_cpErr) { /* preserve structured result on disk failure */ }
     return await buildResult(isCap ? "cap_stop" : "crashed", [msg], isCap ? "CAP_STOP" : "EXECUTOR_CRASHED");
-  } finally { closeBudget(budget); rmSync(gitHome, { recursive: true, force: true }); if (ephWork) rmSync(workRoot, { recursive: true, force: true }); }
+  } finally { closeBudget(budget); if (gitHome) rmSync(gitHome, { recursive: true, force: true }); if (ephWork && workRoot) rmSync(workRoot, { recursive: true, force: true }); }
 }

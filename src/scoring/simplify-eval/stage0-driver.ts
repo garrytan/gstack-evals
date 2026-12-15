@@ -7,41 +7,15 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { TripwireRunnerKind } from "../../grade/runner-tripwire.ts";
-import {
-  EXCLUDED_PRIOR_SUITE_SHA256S, FORBIDDEN_SUBJECT_MODEL_PATTERNS, FRONTIER_MODEL_ROUTES,
-  PAIRED_CONDITIONS, REQUIRED_CANDIDATE_PROMPT_KEYS, SHA256_HEX_RE, SIMPLIFY_CONTRACT_SHA256,
-  SIMPLIFY_EVAL_CONTRACT, SIMPLIFY_MODEL_SLOTS, SIMPLIFY_SCHEMA_VERSION, STAGE0_REQUIRED_LANGUAGES, TASK_STRATA,
-  auditFollowupBlinding, evaluateStage0Pilot, quoteSimplifyEvalFromPrices,
-  validateCandidateManifest, verifyContractDigest,
-  type CodeSizeComparison, type EvalLanguage, type Stage0Trial, type TaskStratum,
-} from "./index.ts";
-
-export const STAGE0_EXPECTED_USD = 17.42;
-export const STAGE0_MAX_USD_CEILING = 20.91;
-export const STAGE0_WAVE_ID = "stage0_smoke" as const;
-export const MAX_STAGE0_FILE_BYTES = 16 * 1024 * 1024;
-export const DEFAULT_BUDGET_WORKER_TOKEN_ENV = "STAGE0_BUDGET_WORKER_TOKEN" as const;
+import { EXCLUDED_PRIOR_SUITE_SHA256S, FORBIDDEN_SUBJECT_MODEL_PATTERNS, FRONTIER_MODEL_ROUTES, PAIRED_CONDITIONS, REQUIRED_CANDIDATE_PROMPT_KEYS, SHA256_HEX_RE, SIMPLIFY_CONTRACT_SHA256, SIMPLIFY_EVAL_CONTRACT, SIMPLIFY_MODEL_SLOTS, SIMPLIFY_SCHEMA_VERSION, STAGE0_REQUIRED_LANGUAGES, TASK_STRATA, auditFollowupBlinding, evaluateStage0Pilot, quoteSimplifyEvalFromPrices, validateCandidateManifest, verifyContractDigest, type CodeSizeComparison, type EvalLanguage, type Stage0Trial, type TaskStratum } from "./index.ts";
+export const STAGE0_EXPECTED_USD = 17.42, STAGE0_MAX_USD_CEILING = 20.91, STAGE0_WAVE_ID = "stage0_smoke" as const, MAX_STAGE0_FILE_BYTES = 16 * 1024 * 1024, DEFAULT_BUDGET_WORKER_TOKEN_ENV = "STAGE0_BUDGET_WORKER_TOKEN" as const;
 export type DriverMode = "offline-verify" | "dry-run" | "execute-stage0";
 export interface Stage0TaskHiddenTest { rel_path: string; content: string; sha256?: string }
 export interface Stage0TaskToolchain { existing_test_cmd?: string; hidden_followup_test_cmd?: string; tripwire_runner?: TripwireRunnerKind }
-export interface Stage0CorpusTask {
-  task_id: string; stratum: TaskStratum; language: EvalLanguage; followup_prompt_text: string;
-  workspace_handoff_notes?: string; repo_cluster_id: string; repo_path?: string; base_commit_sha?: string;
-  upfront_simplification_prompt?: string; toolchain?: Stage0TaskToolchain;
-  hidden_followup_test?: Stage0TaskHiddenTest; hidden_invariant_test?: Stage0TaskHiddenTest;
-}
-export interface OfflineVerifyOptions {
-  corpusPath: string; candidateDir: string; corpusSumsPath?: string; candidateSumsPath?: string;
-  manifestRelPath?: string; expectedRevisionSha256?: string; maxFileBytes?: number; extraExcludedSuiteSha256s?: readonly string[];
-}
-export interface LiveRouteConfig {
-  provider: string; pinned_model_id: string; required_env_key: string;
-  zdr: boolean; pinned_providers?: readonly string[]; max_output_tokens?: number;
-}
-export interface LiveGuardInput {
-  executeStage0: boolean; maxUsd?: number; wave: string; ubicloudVms: number; expectedRevisionSha256?: string;
-  env?: Readonly<Record<string, string | undefined>>; modelRoutes?: Readonly<Record<string, LiveRouteConfig>>;
-}
+export interface Stage0CorpusTask { task_id: string; stratum: TaskStratum; language: EvalLanguage; followup_prompt_text: string; workspace_handoff_notes?: string; repo_cluster_id: string; repo_path?: string; base_commit_sha?: string; upfront_simplification_prompt?: string; toolchain?: Stage0TaskToolchain; hidden_followup_test?: Stage0TaskHiddenTest; hidden_invariant_test?: Stage0TaskHiddenTest }
+export interface OfflineVerifyOptions { corpusPath: string; candidateDir: string; corpusSumsPath?: string; candidateSumsPath?: string; manifestRelPath?: string; expectedRevisionSha256?: string; maxFileBytes?: number; extraExcludedSuiteSha256s?: readonly string[] }
+export interface LiveRouteConfig { provider: string; pinned_model_id: string; required_env_key: string; zdr: boolean; pinned_providers?: readonly string[]; max_output_tokens?: number }
+export interface LiveGuardInput { executeStage0: boolean; maxUsd?: number; wave: string; ubicloudVms: number; expectedRevisionSha256?: string; env?: Readonly<Record<string, string | undefined>>; modelRoutes?: Readonly<Record<string, LiveRouteConfig>> }
 
 const OPEN_REG_FLAGS = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -49,8 +23,13 @@ const sha256Bytes = (b: Buffer): string => createHash("sha256").update(b).digest
 export const isSafeRel = (p: string): boolean => Boolean(p) && !isAbsolute(p) && !p.includes("\0") && !p.includes("\\") && p.split("/").every((s) => s !== "" && s !== "." && s !== "..");
 export const stage0Ceiling = (): number => Math.min(STAGE0_MAX_USD_CEILING, quoteSimplifyEvalFromPrices().waves.stage0_smoke.all_in_ceiling_usd);
 export const validStage0Cap = (v: unknown, ceiling: number): v is number => typeof v === "number" && Number.isFinite(v) && v > 0 && v <= ceiling && Math.floor(v * 1_000_000 + 1e-6) > 0;
-const parseHiddenTest = (v: unknown): Stage0TaskHiddenTest | undefined => isRecord(v) && typeof v.rel_path === "string" && typeof v.content === "string"
-  ? { rel_path: v.rel_path, content: v.content, ...(typeof v.sha256 === "string" ? { sha256: v.sha256 } : {}) } : undefined;
+const LANG_RUNNERS: Readonly<Record<string, readonly string[]>> = { typescript: ["bun"], go: ["go"], python: ["pytest", "unittest"] };
+function validateHiddenTest(v: unknown): { kind: "absent" } | { kind: "invalid" } | { kind: "ok"; test: Stage0TaskHiddenTest } {
+  if (v === undefined) return { kind: "absent" };
+  if (!isRecord(v) || typeof v.rel_path !== "string" || !isSafeRel(v.rel_path) || v.rel_path.split("/").includes(".git") || typeof v.content !== "string") return { kind: "invalid" };
+  if (v.sha256 !== undefined && (typeof v.sha256 !== "string" || !SHA256_HEX_RE.test(v.sha256) || sha256Bytes(Buffer.from(v.content, "utf8")) !== v.sha256)) return { kind: "invalid" };
+  return { kind: "ok", test: { rel_path: v.rel_path, content: v.content, ...(typeof v.sha256 === "string" ? { sha256: v.sha256 } : {}) } };
+}
 
 export function readRegularFileFd(fullPath: string, maxBytes: number = MAX_STAGE0_FILE_BYTES): { ok: true; bytes: Buffer; sha256: string } | { ok: false; code: string } {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) return { ok: false, code: "FILE_TOO_LARGE" };
@@ -204,8 +183,12 @@ export function offlineVerifyStage0(opts: OfflineVerifyOptions) {
           else if (seenClusters.has(clusterId)) issues.push(tag + "DUPLICATE_REPO_CLUSTER"); else seenClusters.add(clusterId);
           const blind = auditFollowupBlinding(t.followup_prompt_text, t.workspace_handoff_notes, candidateId);
           if (!blind.ok) issues.push(tag + "BLINDING_LEAK:" + blind.leaks.join(","));
+          const hf = validateHiddenTest(t.hidden_followup_test), hi = validateHiddenTest(t.hidden_invariant_test);
+          if (hf.kind === "invalid") issues.push(tag + "INVALID_HIDDEN_FOLLOWUP_TEST");
+          if (hi.kind === "invalid") issues.push(tag + "INVALID_HIDDEN_INVARIANT_TEST");
+          const tc = isRecord(t.toolchain) ? t.toolchain : undefined;
+          if (tc && tc.tripwire_runner !== undefined && (typeof tc.tripwire_runner !== "string" || !(Object.hasOwn(LANG_RUNNERS, String(t.language)) && LANG_RUNNERS[String(t.language)]!.includes(tc.tripwire_runner)))) issues.push(tag + "INVALID_TRIPWIRE_RUNNER");
           if (tid && clusterId && typeof t.stratum === "string" && typeof t.language === "string" && typeof t.followup_prompt_text === "string") {
-            const tc = isRecord(t.toolchain) ? t.toolchain : undefined, hf = parseHiddenTest(t.hidden_followup_test), hi = parseHiddenTest(t.hidden_invariant_test);
             tasks.push({
               task_id: tid, stratum: t.stratum as TaskStratum, language: t.language as EvalLanguage, followup_prompt_text: t.followup_prompt_text, repo_cluster_id: clusterId,
               ...(typeof t.workspace_handoff_notes === "string" ? { workspace_handoff_notes: t.workspace_handoff_notes } : {}),
@@ -213,7 +196,7 @@ export function offlineVerifyStage0(opts: OfflineVerifyOptions) {
               ...(typeof t.base_commit_sha === "string" && t.base_commit_sha.trim() ? { base_commit_sha: t.base_commit_sha.trim() } : {}),
               ...(typeof t.upfront_simplification_prompt === "string" ? { upfront_simplification_prompt: t.upfront_simplification_prompt } : {}),
               ...(tc ? { toolchain: { ...(typeof tc.existing_test_cmd === "string" ? { existing_test_cmd: tc.existing_test_cmd } : {}), ...(typeof tc.hidden_followup_test_cmd === "string" ? { hidden_followup_test_cmd: tc.hidden_followup_test_cmd } : {}), ...(tc.tripwire_runner === "bun" || tc.tripwire_runner === "go" || tc.tripwire_runner === "pytest" || tc.tripwire_runner === "unittest" ? { tripwire_runner: tc.tripwire_runner } : {}) } } : {}),
-              ...(hf ? { hidden_followup_test: hf } : {}), ...(hi ? { hidden_invariant_test: hi } : {}),
+              ...(hf.kind === "ok" ? { hidden_followup_test: hf.test } : {}), ...(hi.kind === "ok" ? { hidden_invariant_test: hi.test } : {}),
             });
           }
         }
@@ -383,6 +366,7 @@ export function runStage0DriverCli(argv: readonly string[], env?: Readonly<Recor
   if (hasDb && hasCoord) issues.push("BUDGET_AUTHORITY_AMBIGUOUS");
   if (hasCoord) {
     if (!a.expectedAuthorityId?.trim()) issues.push("EXPECTED_AUTHORITY_ID_REQUIRED");
+    if (!a.outputDir?.trim()) issues.push("COORDINATOR_CHECKPOINT_DIR_REQUIRED");
     const tok = Object.hasOwn(envSrc, a.budgetWorkerTokenEnv) ? envSrc[a.budgetWorkerTokenEnv] : undefined;
     if (typeof tok !== "string" || !tok.trim()) issues.push("BUDGET_WORKER_TOKEN_REQUIRED:" + a.budgetWorkerTokenEnv);
   }

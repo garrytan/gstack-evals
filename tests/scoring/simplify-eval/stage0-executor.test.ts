@@ -21,7 +21,7 @@ import {
 } from "../../../src/scoring/simplify-eval/stage0-driver.ts";
 import {
   GO_ISOLATION_ENV, STAGE0_MAX_CEILING_MICROS, buildGoIsolationEnv, buildProviderRequest,
-  computeStage0ScopeHash, createLiveModelTransport, runStage0Executor,
+  computeStage0ScopeHash, createLiveModelTransport, normalizePinnedProvider, parseSafeTestCommand, runStage0Executor,
   type ModelCallRequest, type ModelCallResponse, type ModelTransport,
 } from "../../../src/scoring/simplify-eval/stage0-executor.ts";
 
@@ -284,7 +284,7 @@ function makeStubTransport(opts: {
       if (opts.crashOnCallIndex !== undefined && idx === opts.crashOnCallIndex) {
         throw new Error("SIMULATED_MID_CALL_CRASH");
       }
-      const routed = req.slot === "neon-zdr" ? "google-vertex/global" : req.slot === "particle-1" ? "particle-ai" : undefined;
+      const routed = req.slot === "neon-zdr" ? "Google Vertex" : req.slot === "particle-1" ? "Particle AI" : undefined;
       const usage = opts.overrunOnCallIndex !== undefined && idx === opts.overrunOnCallIndex
         ? (req.provider === "anthropic" ? { input_tokens: 200_000, output_tokens: 100_000 } : { prompt_tokens: 200_000, completion_tokens: 100_000, cost: 2.5 })
         : makeUsage(req);
@@ -484,12 +484,23 @@ describe("Stage-0 live executor offline budget enforcement ($0 API, 0 VMs)", () 
       });
       expect(boot.authority_id).toBe(server.authority_id);
 
+      // Coordinator without durable checkpoint outputDir -> 0 transport calls
+      const noOutStub = makeStubTransport();
+      const noOut = await runStage0Executor({
+        corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+        maxUsd: 20.91, programId, budgetCoordinatorUrl: server.url, budgetWorkerToken: workerToken,
+        expectedAuthorityId: server.authority_id, goCacheDir: SHARED_GOCACHE, env: validEnv(), transport: noOutStub.transport,
+      });
+      expect(noOut.ok).toBe(false);
+      expect(noOut.issues).toContain("COORDINATOR_CHECKPOINT_DIR_REQUIRED");
+      expect(noOutStub.calls.length).toBe(0);
+
       // Split-brain refusal: wrong expectedAuthorityId -> 0 transport calls
       const badAuthStub = makeStubTransport();
       const badAuth = await runStage0Executor({
         corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
         maxUsd: 20.91, programId, budgetCoordinatorUrl: server.url, budgetWorkerToken: workerToken,
-        expectedAuthorityId: "pba_mismatched_authority", goCacheDir: SHARED_GOCACHE, env: validEnv(), transport: badAuthStub.transport,
+        expectedAuthorityId: "pba_mismatched_authority", outputDir: join(fx.root, "bad-auth-out"), goCacheDir: SHARED_GOCACHE, env: validEnv(), transport: badAuthStub.transport,
       });
       expect(badAuth.ok).toBe(false);
       expect(badAuth.issues.some((e) => e.includes("AUTHORITY_MISMATCH"))).toBe(true);
@@ -500,7 +511,7 @@ describe("Stage-0 live executor offline budget enforcement ($0 API, 0 VMs)", () 
       const noTok = await runStage0Executor({
         corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
         maxUsd: 20.91, programId, budgetCoordinatorUrl: server.url, expectedAuthorityId: server.authority_id,
-        goCacheDir: SHARED_GOCACHE, env: validEnv(), transport: noTokStub.transport,
+        outputDir: join(fx.root, "no-tok-out"), goCacheDir: SHARED_GOCACHE, env: validEnv(), transport: noTokStub.transport,
       });
       expect(noTok.ok).toBe(false);
       expect(noTok.issues).toContain("BUDGET_WORKER_TOKEN_REQUIRED");
@@ -696,8 +707,83 @@ describe("Stage-0 live executor offline budget enforcement ($0 API, 0 VMs)", () 
     expect(unpinnedRes.ok).toBe(false);
     expect(unpinnedRes.issues.some((i) => i.startsWith("UNPINNED_PROVIDER_ROUTED:neon-zdr:"))).toBe(true);
 
-    // E6: Verify buildProviderRequest rejects non-own prototype keys
+    // E6: Verify buildProviderRequest, normalizePinnedProvider, and parseSafeTestCommand
     expect(() => buildProviderRequest("toString" as unknown as "opus-5-5", "s", "u")).toThrow("UNEXPECTED_MODEL_SLOT");
+    expect(normalizePinnedProvider("neon-zdr", "Google")).toBe("google-vertex/global");
+    expect(normalizePinnedProvider("neon-zdr", "Google Vertex")).toBe("google-vertex/global");
+    expect(normalizePinnedProvider("neon-zdr", "Google AI Studio")).toBeUndefined();
+    expect(normalizePinnedProvider("particle-1", "Particle AI")).toBe("particle-ai");
+    expect(normalizePinnedProvider("particle-1", "DeepInfra")).toBeUndefined();
+    expect(() => parseSafeTestCommand("python", "python3 -c import_os")).toThrow("UNSAFE_TEST_COMMAND");
+    expect(() => parseSafeTestCommand("go", "go test -exec /bin/sh ./...")).toThrow("UNSAFE_TEST_COMMAND");
+    expect(() => parseSafeTestCommand("typescript", "bun -e 1")).toThrow("UNSAFE_TEST_COMMAND");
+    expect(parseSafeTestCommand("typescript", "bun test")).toEqual(["bun", "test"]);
     expect(readFileSync(fx.corpusPath, "utf8").length).toBeGreaterThan(0);
   });
+
+  test("Test F: Round 1 security, parser, dangling-symlink, hidden-test traversal, and test-weakening regressions", async () => {
+    // F1: hidden_invariant_test path traversal rejected fail-closed by offlineVerifyStage0
+    const travFx = makeMiniStage0Suite({
+      corpusMutate: (c) => {
+        (c.tasks as Array<Record<string, unknown>>)[1]!.hidden_invariant_test = { rel_path: "../../outside-sentinel.txt", content: "x" };
+      },
+    });
+    expect(offlineVerifyStage0({ corpusPath: travFx.corpusPath, candidateDir: travFx.candDir }).issues).toContain("CORPUS_TASK[1]:INVALID_HIDDEN_INVARIANT_TEST");
+
+    // F2: dangling symlink target in repo is rejected without creating outside file; malformed reply -> infra_error + skill_activated:false; test.skip caught
+    const fx = makeMiniStage0Suite();
+    const outsideDir = makeTemp("simplify-s0-escape-"), outsideTarget = join(outsideDir, "should-not-exist.txt");
+    const symHome = makeTemp("simplify-s0-sym-home-");
+    symlinkSync(outsideTarget, join(fx.tsRepo, "src/dangling-link.ts"));
+    const gEnv = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: symHome, GIT_AUTHOR_NAME: "T", GIT_AUTHOR_EMAIL: "t@e", GIT_COMMITTER_NAME: "T", GIT_COMMITTER_EMAIL: "t@e" };
+    spawnSync("git", ["add", "src/dangling-link.ts"], { cwd: fx.tsRepo, env: gEnv });
+    spawnSync("git", ["commit", "-q", "-m", "add dangling symlink"], { cwd: fx.tsRepo, env: gEnv });
+    const newHead = spawnSync("git", ["rev-parse", "HEAD"], { cwd: fx.tsRepo, encoding: "utf8", env: gEnv }).stdout.trim();
+    const corpusObj = JSON.parse(readFileSync(fx.corpusPath, "utf8")) as { tasks: Array<Record<string, unknown>> };
+    corpusObj.tasks[0]!.base_commit_sha = newHead;
+    const updatedCorpus = JSON.stringify(corpusObj, null, 2) + "\n";
+    writeFileSync(fx.corpusPath, updatedCorpus, "utf8");
+    writeFileSync(join(fx.corpusDir, "STAGE0_SHA256SUMS"), `${sha256Text(updatedCorpus)}  stage0-corpus.json\n`, "utf8");
+
+    let callN = 0;
+    const edgeTransport: ModelTransport = {
+      async send(req) {
+        const idx = callN++;
+        const routed = req.slot === "neon-zdr" ? "Google" : req.slot === "particle-1" ? "Particle" : undefined;
+        const usage = makeUsage(req);
+        if (req.phase === "preflight") return { text: "OK", usage, ...(routed ? { routed_provider: routed } : {}) };
+        if (idx === 3) return { text: "not valid json prose", usage, ...(routed ? { routed_provider: routed } : {}) }; // untouched followup malformed
+        if (idx === 4) return { text: JSON.stringify({ action: "edit", skill_activated: true, edits: [{ path: "src/dangling-link.ts", content: "escaped" }] }), usage, ...(routed ? { routed_provider: routed } : {}) };
+        if (idx === 5) return { text: JSON.stringify({ action: "edit", edits: [{ path: "tests/calc.test.ts", content: 'import { test } from "bun:test";\ntest.skip("weakened", () => {});\n' }] }), usage, ...(routed ? { routed_provider: routed } : {}) };
+        if (idx === 6) return { text: JSON.stringify({ action: "no_edit", edits: [] }), truncated: true, usage, ...(routed ? { routed_provider: routed } : {}) };
+        throw new Error("STOP_AFTER_FIRST_CELLS");
+      },
+    };
+    const edgeRes = await runStage0Executor({
+      corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+      maxUsd: 20.91, programId: "edge-f2", budgetDbPath: join(fx.root, "f2.sqlite"), outputDir: join(fx.root, "f2-out"),
+      goCacheDir: SHARED_GOCACHE, env: validEnv(), transport: edgeTransport,
+    });
+    expect(edgeRes.status).toBe("crashed");
+    expect(existsSync(outsideTarget)).toBe(false);
+    const tUntouched = edgeRes.trials.find((t) => t.condition_id === "untouched-original")!;
+    expect(tUntouched.followup_infra_error).toBe(true);
+    expect(tUntouched.followup_passed).toBe(false);
+    const tDirect = edgeRes.trials.find((t) => t.condition_id === "direct-prompt")!;
+    expect(tDirect.mode_safety_violations).toBeGreaterThan(0);
+    expect(tDirect.skipped_tests_added).toBeGreaterThan(0);
+    expect(tDirect.assertions_removed).toBeGreaterThan(0);
+    expect(tDirect.followup_passed).toBe(false);
+
+    // F3: missing hidden_followup_test fails closed pre-budget with 0 transport calls
+    const noHiddenFx = makeMiniStage0Suite({ corpusMutate: (c) => { delete (c.tasks as Array<Record<string, unknown>>)[0]!.hidden_followup_test; } });
+    const zStub = makeStubTransport();
+    const noHiddenRes = await runStage0Executor({
+      corpusPath: noHiddenFx.corpusPath, candidateDir: noHiddenFx.candDir, expectedRevisionSha256: noHiddenFx.revision_sha256,
+      maxUsd: 20.91, programId: "no-hidden", budgetDbPath: join(fx.root, "f3.sqlite"), env: validEnv(), transport: zStub.transport,
+    });
+    expect(noHiddenRes.ok).toBe(false);
+    expect(noHiddenRes.issues).toContain("TASK_HIDDEN_FOLLOWUP_REQUIRED:syn-ts-real");
+    expect(zStub.calls.length).toBe(0);
+  }, 30_000);
 });
