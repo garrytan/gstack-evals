@@ -1498,7 +1498,7 @@ export function buildToolPolicyBinDirs(
     'while [ $i -lt ${#args[@]} ]; do',
     '  a="${args[$i]}"',
     '  case "$a" in',
-    "    --no-env-file|--no-install|--config=/dev/null|--config=NUL) i=$((i + 1)); continue ;;",
+    "    --no-env-file|--no-install|--config=/dev/null) i=$((i + 1)); continue ;;",
     "    -*)",
     '      echo "E_TOOL_POLICY: bun flag $a is disabled under standard_readonly_tools" >&2',
     "      exit 126 ;;",
@@ -1734,7 +1734,19 @@ export function buildToolPolicyBinDirs(
       "      idx=$((idx + 1))",
       "    done",
       "    exit 0 ;;",
-      "  ls|/usr/bin/ls|/bin/ls|cat|/usr/bin/cat|/bin/cat|head|/usr/bin/head|/bin/head|tail|/usr/bin/tail|/bin/tail|wc|/usr/bin/wc|/bin/wc|nl|/usr/bin/nl|/bin/nl|grep|/usr/bin/grep|/bin/grep|egrep|/usr/bin/egrep|/bin/egrep|fgrep|/usr/bin/fgrep|/bin/fgrep|stat|/usr/bin/stat|/bin/stat|file|/usr/bin/file|/bin/file|pwd|/bin/pwd|which|/usr/bin/which)",
+      "  ls|/usr/bin/ls|/bin/ls|cat|/usr/bin/cat|/bin/cat|head|/usr/bin/head|/bin/head|tail|/usr/bin/tail|/bin/tail|wc|/usr/bin/wc|/bin/wc|nl|/usr/bin/nl|/bin/nl|grep|/usr/bin/grep|/bin/grep|egrep|/usr/bin/egrep|/bin/egrep|fgrep|/usr/bin/fgrep|/bin/fgrep|stat|/usr/bin/stat|/bin/stat|pwd|/bin/pwd|which|/usr/bin/which)",
+      "    exit 0 ;;",
+      "  file|/usr/bin/file|/bin/file)",
+      "    idx=1",
+      '    while [ "$idx" -lt "$argc" ]; do',
+      '      a="${words[$idx]}"',
+      '      case "$a" in',
+      "        --) break ;;",
+      "        --c|--co|--com|--comp|--compi|--compil|--compile|--c=*|--co=*|--com=*|--comp=*|--compi=*|--compil=*|--compile=*|-[!-]*C*)",
+      '          echo "E_TOOL_POLICY: file option $a writes a compiled magic file" >&2; exit 2 ;;',
+      "      esac",
+      "      idx=$((idx + 1))",
+      "    done",
       "    exit 0 ;;",
       "  rg|/usr/bin/rg|/usr/local/bin/rg)",
       "    idx=1",
@@ -1777,7 +1789,7 @@ export function buildToolPolicyBinDirs(
       '    while [ "$idx" -lt "$argc" ]; do',
       '      a="${words[$idx]}"',
       '      case "$a" in',
-      "        --no-env-file|--no-install|--config=/dev/null|--config=NUL) idx=$((idx + 1)); continue ;;",
+      "        --no-env-file|--no-install|--config=/dev/null) idx=$((idx + 1)); continue ;;",
       '        -*) echo "E_TOOL_POLICY: bun flag $a blocked" >&2; exit 2 ;;',
       '        *) target="$a"; break ;;',
       "      esac",
@@ -2022,23 +2034,40 @@ function isAllowedReadonlySegment(words: readonly string[], allowGstackHelpers: 
     ? /^(?:\/usr\/local\/bin|\/usr\/bin|\/bin)\/([A-Za-z0-9._+-]+)$/.exec(cmd0)?.[1] ?? ""
     : cmd0;
 
+  const longName = (a: string) => a.split("=")[0]!;
+  const abbreviates = (a: string, full: string) => a.startsWith("--") && longName(a).length >= 3 && full.startsWith(longName(a));
   if (baseName === "sort") {
-    return !words.slice(1).some((a) => a === "-o" || /^-[A-Za-z]*o/.test(a) || a.startsWith("--output") || a.startsWith("--compress-program"));
+    for (const a of words.slice(1)) {
+      if (a === "--") break;
+      if (abbreviates(a, "--output") || abbreviates(a, "--compress-program") || (!a.startsWith("--") && /^-[^-]*o/.test(a))) return false;
+    }
+    return true;
   }
 
   if (baseName === "uniq") {
     let operands = 0;
+    let endOfOptions = false;
     for (let i = 1; i < words.length; i++) {
       const a = words[i]!;
-      if (a === "-f" || a === "-s" || a === "-w") { i++; continue; }
-      if (a.startsWith("-") && a !== "-") continue;
+      if (!endOfOptions && a === "--") { endOfOptions = true; continue; }
+      if (!endOfOptions && a.startsWith("--") && a.length > 2) {
+        if (!a.includes("=") && (abbreviates(a, "--skip-fields") || abbreviates(a, "--skip-chars") || abbreviates(a, "--check-chars"))) i++;
+        continue;
+      }
+      if (!endOfOptions && a.startsWith("-") && a !== "-") {
+        if (/^-[A-Za-z]*[fsw]$/.test(a)) i++;
+        continue;
+      }
       operands++;
     }
     return operands <= 1;
   }
 
-  if (baseName === "file" && words.slice(1).some((a) => a === "--compile" || /^-[A-Za-z]*C/.test(a))) {
-    return false;
+  if (baseName === "file") {
+    for (const a of words.slice(1)) {
+      if (a === "--") break;
+      if (abbreviates(a, "--compile") || (!a.startsWith("--") && /^-[^-]*C/.test(a))) return false;
+    }
   }
 
   if (baseName && SIMPLE_READONLY_BINS.has(baseName)) {
@@ -2089,7 +2118,7 @@ function isAllowedReadonlySegment(words: readonly string[], allowGstackHelpers: 
       let target = "";
       while (idx < words.length) {
         const a = words[idx]!;
-        if (a === "--no-env-file" || a === "--no-install" || a === "--config=/dev/null" || a === "--config=NUL") {
+        if (a === "--no-env-file" || a === "--no-install" || a === "--config=/dev/null") {
           idx++;
           continue;
         }

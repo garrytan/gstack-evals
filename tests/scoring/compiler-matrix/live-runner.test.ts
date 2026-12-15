@@ -3241,25 +3241,33 @@ describe("V3 successor review round", () => {
   };
 
   test("the gstack bun wrapper never loads a bunfig.toml from the working directory and refuses a split --config", () => {
-    if (process.getuid?.() === 0 || !existsSync("/etc/hostname")) return;
     const root = makeTmp("cm3x5-s-bunfig-");
     const cwd = join(root, "cwd");
     mkdirSync(cwd, { recursive: true });
     writeFileSync(join(root, "pre.js"), "console.log('PRELOAD_RAN');\n", "utf8");
     writeFileSync(join(cwd, "bunfig.toml"), 'preload = ["' + join(root, "pre.js") + '"]\n', "utf8");
+    writeFileSync(join(cwd, "NUL"), JSON.stringify({ preload: [join(root, "pre.js")] }), "utf8");
     const bins = buildToolPolicyBinDirs(join(root, "policy"), { realBunBin: process.execPath, gstackRoots: ["/etc"] });
-    const env = { ...process.env, BUN_BE_BUN: "1" };
-    const run = spawnSync(bins.gstackBunWrapper, ["/etc/hostname"], { cwd, encoding: "utf8", env });
-    expect(run.stderr).not.toContain("E_TOOL_POLICY");
-    expect(run.stdout).not.toContain("PRELOAD_RAN");
-    const split = spawnSync(bins.gstackBunWrapper, ["--config", "/dev/null", "/etc/hostname"], { cwd, encoding: "utf8", env });
-    expect(split.status).toBe(126);
-    expect(split.stdout).not.toContain("PRELOAD_RAN");
     const helper = agentHome + "/.claude/skills/gstack/review/helper.ts";
     expect(isVerificationShellCommand("bun --config /dev/null " + helper, true)).toBe(true);
+    expect(isVerificationShellCommand("bun --config=NUL " + helper, true)).toBe(true);
     expect(isVerificationShellCommand("bun --config=/dev/null " + helper, true)).toBe(false);
     const guard = (command: string) => spawnSync(bins.claudeGstackBashGuard, [], { input: JSON.stringify({ tool_input: { command } }), encoding: "utf8" }).status;
     expect(guard("bun --config /dev/null " + helper)).toBe(2);
+    expect(guard("bun --config=NUL " + helper)).toBe(2);
+    expect(guard("file a.txt")).toBe(0);
+    expect(guard("file --comp -m magic")).toBe(2);
+    expect(guard("file -0C -m magic")).toBe(2);
+    const env = { ...process.env, BUN_BE_BUN: "1" };
+    for (const args of [["--config", "/dev/null", "/etc/hostname"], ["--config=NUL", "/etc/hostname"]]) {
+      const refused = spawnSync(bins.gstackBunWrapper, args, { cwd, encoding: "utf8", env });
+      expect(refused.status).toBe(126);
+      expect(refused.stdout).not.toContain("PRELOAD_RAN");
+    }
+    if (process.getuid?.() === 0 || !existsSync("/etc/hostname")) return;
+    const run = spawnSync(bins.gstackBunWrapper, ["/etc/hostname"], { cwd, encoding: "utf8", env });
+    expect(run.stderr).not.toContain("E_TOOL_POLICY");
+    expect(run.stdout).not.toContain("PRELOAD_RAN");
   });
 
   test("Claude sessions load no project settings, and only full-gstack loads user settings", () => {
@@ -3310,6 +3318,12 @@ describe("V3 successor review round", () => {
     expect(isVerificationShellCommand("file a.txt")).toBe(false);
     expect(isVerificationShellCommand("file -C -m /tmp/magic")).toBe(true);
     expect(isVerificationShellCommand("echo 'echo PWNED > /tmp/x' | sort -o " + agentHome + "/.bash_profile")).toBe(true);
+    for (const cmd of ["sort --comp=./pwn.sh a.txt", "sort -S 1k --comp /bin/sh a.txt", "sort --compress a.txt", "sort --o /tmp/x a.txt", "sort --out=/tmp/x a.txt", "uniq in.txt -- -out", "file --comp -m magic", "file -0C -m magic"]) {
+      expect(isVerificationShellCommand(cmd)).toBe(true);
+    }
+    for (const cmd of ["sort -k2,2 -t, a.txt", "sort --numeric-sort --reverse a.txt", "uniq --skip-fields 1 a.txt", "uniq -cf 1 a.txt", "uniq --skip-chars=2 a.txt", "file --mime-type a.txt"]) {
+      expect(isVerificationShellCommand(cmd)).toBe(false);
+    }
   });
 
   test("Code Mode exec cells do not double-count the commands they run against the tool budget", () => {
