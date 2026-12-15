@@ -176,6 +176,23 @@ describe("stage0-driver --offline-verify and --dry-run ($0 API)", () => {
     expect(out.ok).toBe(true);
     expect(out.api_spend_usd).toBe(0);
     expect(out.quote.ceiling_usd).toBe(20.91);
+
+    // Explicit null hidden_invariant_test is valid (only tasks with extra invariant tests populate it)
+    const nullInvFx = makeSyntheticFixtures({
+      corpusMutate: (c) => {
+        const tasks = c.tasks as Array<Record<string, unknown>>;
+        tasks[0]!.hidden_invariant_test = null;
+        tasks[2]!.hidden_invariant_test = null;
+      },
+    });
+    const nullInvOff = offlineVerifyStage0({ corpusPath: nullInvFx.corpusPath, candidateDir: nullInvFx.candDir, expectedRevisionSha256: nullInvFx.revision_sha256 });
+    expect(nullInvOff.ok).toBe(true);
+    expect(nullInvOff.issues).toEqual([]);
+    const nullInvDry = dryRunStage0({ corpusPath: nullInvFx.corpusPath, candidateDir: nullInvFx.candDir, expectedRevisionSha256: nullInvFx.revision_sha256 });
+    expect(nullInvDry.ok).toBe(true);
+    // Non-null malformed hidden_invariant_test still fails closed
+    const badInvFx = makeSyntheticFixtures({ corpusMutate: (c) => { (c.tasks as Array<Record<string, unknown>>)[0]!.hidden_invariant_test = "bad"; } });
+    expect(offlineVerifyStage0({ corpusPath: badInvFx.corpusPath, candidateDir: badInvFx.candDir }).issues).toContain("CORPUS_TASK[0]:INVALID_HIDDEN_INVARIANT_TEST");
   });
 
   test("fails closed on tampered checksums, wrong revision pin, blinding leaks, contract drift, excluded suite, and missing Stage-0 language", () => {
