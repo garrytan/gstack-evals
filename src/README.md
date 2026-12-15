@@ -21,6 +21,7 @@ The layout from plan v3.2, "Repository layout and reuse". Each folder names the 
 | scoring/simplify-eval/ | Offline /gstack-simplify evaluation contract, candidate manifest validator, standalone USD quote calculator, and fail-closed Stage-0 pilot gate (index.ts; reuses code-size.ts, runner-tripwire.ts, and prices.ts; run keyless tests via `bun test tests/scoring/simplify-eval/`) | /gstack-simplify evaluation prereg |
 | runner/proxy/ | The metering proxy, vendored from harness-evals | U3 |
 | runner/ledger/ | The budget ledger, written new: write-once approvals and leases, local SQLite reservations, settle and reconcile | U4 |
+| runner/budget/ | Bounded research program budgets: immutable program authorization, single cumulative pre-dispatch SQLite ceiling across restarts and crashes, and optional authenticated HTTP coordinator for cross-machine workers (program-budget.ts; keyless replay tests in tests/runner/budget/program-budget.test.ts) | program-budget |
 | runner/prereg/ | The preregistration checker, vendored, and the prereg.json format and its checks | U2 |
 | runner/stats/ | The statistics kit, vendored, with two fixes, and the outcome-per-skill scorer for the G family (build step O4) | U2 |
 | runner/pricing/ | The price table the proxy and preflight read, vendored with the proxy | U3 |
