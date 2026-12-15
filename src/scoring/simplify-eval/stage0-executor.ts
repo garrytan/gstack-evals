@@ -17,7 +17,7 @@ export const STAGE0_MAX_CEILING_MICROS = 20_910_000, DEFAULT_STAGE0_PROGRAM_ID =
 export const MAX_TURNS_READONLY = 10, MAX_TURNS_UPFRONT_EDIT = 16, MAX_TURNS_FOLLOWUP = 20;
 export const READONLY_STAGE0_TOOLS = ["list_files", "read_file", "search_text", "finish"] as const, EDIT_STAGE0_TOOLS = ["list_files", "read_file", "search_text", "edit_file", "create_file", "run_tests", "finish"] as const;
 const EXCLUDED_NAMES = new Set([".git", ".gitattributes", "node_modules", "__pycache__", ".pytest_cache", ".venv", "venv", "dist", "build", "target", "bun.lock", "bun.lockb", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "go.sum", "uv.lock", "Cargo.lock", "poetry.lock", "Gemfile.lock"]);
-const INSTRUCTION_NAMES = new Set(["claude.md", "claude.local.md", "agents.md"]), TS_TEST_FLAGS = new Set(["--bail", "--only-failures", "--dots"]);
+const INSTRUCTION_NAMES = new Set(["claude.md", "claude.local.md", "agents.md"]), TS_TEST_FLAGS = new Set(["--bail", "--only-failures", "--dots"]), SYS_ROOTS = new Set(["etc", "proc", "sys", "dev", "var", "usr", "tmp", "root", "home", "bin", "sbin", "opt", "lib", "users", "private", "volumes"]);
 const VERTEX_PROV_RE = /^(?:google|google vertex|google-vertex|google-vertex\/global)$/i, PARTICLE_PROV_RE = /^(?:particle|particle ai|particle-ai)$/i, SECRET_ENV_RE = /(?:KEY|TOKEN|SECRET|PASS|AUTH|CRED|COOKIE|PRIVATE)/i;
 const TEST_FILE_RE = /(?:^|\/)(?:(?:tests?|__tests__)\/.*|.*\.(?:test|spec)\.[cm]?[jt]sx?|.*_test\.go|test_.*\.py|.*_test\.py)$/i;
 const SKIP_PATTERN_RE = /(?:\B@unittest\.skip(?:If|Unless)?\b|\b(?:(?:test|it|describe)\.(?:skip|skipIf|todo|only)|t\.Skip(?:f|Now)?|pytest\.(?:mark\.skip(?:if)?|skip)|unittest\.skip(?:If|Unless)?|skipTest)\b)/;
@@ -34,8 +34,8 @@ const HARNESS_ADDENDUM = {
 } as const;
 const tSchema = (properties: Record<string, unknown>, required?: readonly string[]) => ({ type: "object", additionalProperties: false, ...(required ? { required } : {}), properties });
 const TOOL_DEFS: Readonly<Record<string, { desc: string; schema: Record<string, unknown> }>> = {
-  list_files: { desc: "List regular files in the worktree (excluding .git, lockfiles, and caches).", schema: tSchema({ dir: { type: "string" }, max_entries: { type: "integer" } }) }, read_file: { desc: "Read a UTF-8 file from the worktree with optional 1-based line range.", schema: tSchema({ path: { type: "string" }, start_line: { type: "integer" }, end_line: { type: "integer" } }, ["path"]) },
-  search_text: { desc: "Literal substring search across text files in the worktree (no regex).", schema: tSchema({ query: { type: "string" }, dir: { type: "string" }, max_matches: { type: "integer" } }, ["query"]) }, edit_file: { desc: "Replace one unique exact substring in an existing regular file inside the worktree.", schema: tSchema({ path: { type: "string" }, old_string: { type: "string" }, new_string: { type: "string" } }, ["path", "old_string", "new_string"]) },
+  list_files: { desc: "List regular files in the worktree (excluding .git, lockfiles, and caches). Pass a workspace-relative dir without leading / or omit dir for root.", schema: tSchema({ dir: { type: "string" }, max_entries: { type: "integer" } }) }, read_file: { desc: "Read a UTF-8 file from the worktree with optional 1-based line range. Pass a workspace-relative path without leading / or :line suffix.", schema: tSchema({ path: { type: "string" }, start_line: { type: "integer" }, end_line: { type: "integer" } }, ["path"]) },
+  search_text: { desc: "Literal substring search across text files in the worktree (no regex). Pass a workspace-relative dir without leading / or omit dir for root.", schema: tSchema({ query: { type: "string" }, dir: { type: "string" }, max_matches: { type: "integer" } }, ["query"]) }, edit_file: { desc: "Replace one unique exact substring in an existing regular file inside the worktree.", schema: tSchema({ path: { type: "string" }, old_string: { type: "string" }, new_string: { type: "string" } }, ["path", "old_string", "new_string"]) },
   create_file: { desc: "Create a new regular file inside the worktree (fails if path exists).", schema: tSchema({ path: { type: "string" }, content: { type: "string" } }, ["path", "content"]) }, run_tests: { desc: "Run the repository existing test suite in the isolated worktree and return bounded output tail.", schema: tSchema({}) },
   finish: { desc: "End the current phase with action ('edit'|'no_edit' or 'approve'|'reject' for skeptic) and a brief summary.", schema: tSchema({ action: { type: "string", enum: ["edit", "no_edit", "approve", "reject"] }, summary: { type: "string" } }, ["action", "summary"]) },
 };
@@ -238,10 +238,21 @@ export function auditTestWeakening(wtDir: string, gitHome: string, excludeRel?: 
   }
   flush(); return { assertionsRemoved: removedTotal, skippedAdded: skipped };
 }
-function checkContainedToolPath(raw: unknown, hiddenTestPaths: ReadonlySet<string>, allowEmpty: boolean, isWrite: boolean): string {
+const hasSymlinkSeg = (wtReal: string | undefined, rel: string): boolean => { if (!wtReal || !rel) return false; let cur = wtReal; for (const seg of rel.split("/")) { cur = join(cur, seg); const st = tryLstat(cur); if (!st) break; if (st.isSymbolicLink()) return true; } return false; };
+function checkContainedToolPath(raw: unknown, hiddenTestPaths: ReadonlySet<string>, allowEmpty: boolean, isWrite: boolean, wtReal?: string): string {
   if (raw === undefined && allowEmpty) return ""; if (typeof raw !== "string") throw new ToolPolicyError("path must be a string");
-  let s = raw.trim(); if (s.length > 512) throw new ToolPolicyError("path exceeds max length"); if (s.startsWith("/") || isAbsolute(s)) throw new ToolPolicyError("absolute path rejected: " + s);
+  let s = raw.trim(); if (s.length > 512) throw new ToolPolicyError("path exceeds max length");
+  const isBenignRel = (rel: string, checkSysRoot: boolean): boolean => {
+    if (!rel) return true; const segs = rel.split("/");
+    if ((checkSysRoot && SYS_ROOTS.has(segs[0]!.toLowerCase())) || CTRL_RE.test(rel) || rel.includes("\\") || segs.some((seg) => !seg || seg === "." || seg === ".." || seg.length > 255 || isBlockedGitSeg(seg))) return false;
+    try { const c = assertSafeRelPath(rel, allowEmpty); return !isInstructionPath(c) && !hiddenTestPaths.has(c) && !hasSymlinkSeg(wtReal, c); } catch (_e) { return false; }
+  };
+  if (s.startsWith("/") || isAbsolute(s)) {
+    if (!isWrite && s.startsWith("/")) { const stripped = s.replace(/^\/+/, ""), norm = allowEmpty ? stripped.replace(/\/+$/, "") : stripped, lm = !allowEmpty ? /^(.+):(\d+(?:-\d+)?)$/.exec(norm) : null; if (isBenignRel(lm ? lm[1]! : norm, true)) throw new Error("use a workspace-relative path without leading /" + (lm ? " or :line suffix" : "") + (allowEmpty ? " (omit dir for root)" : "") + ": " + s); }
+    throw new ToolPolicyError("absolute path rejected: " + s);
+  }
   while (s.startsWith("./")) s = s.slice(2); if (s.startsWith("/") || isAbsolute(s)) throw new ToolPolicyError("disallowed path segment in: " + raw.trim()); if (allowEmpty) { while (s.length > 0 && s.endsWith("/")) s = s.slice(0, -1); if (s === "" || s === ".") return ""; }
+  if (!isWrite && !allowEmpty) { const lm = /^(.+):(\d+(?:-\d+)?)$/.exec(s); if (lm && isBenignRel(lm[1]!, false)) throw new Error("use a workspace-relative path without :line suffix (pass start_line/end_line instead): " + s); }
   if (s.split("/").some((seg) => seg.length > 255)) throw new ToolPolicyError("path segment exceeds 255 bytes"); const clean = assertSafeRelPath(s, allowEmpty); if (!clean) return clean;
   if (clean.split("/").some(isBlockedGitSeg)) throw new ToolPolicyError("disallowed protected path: " + clean);
   if (isInstructionPath(clean) || hiddenTestPaths.has(clean)) throw new ToolPolicyError((isWrite ? "disallowed protected path: " : "path not found: ") + clean); return clean; }
@@ -263,7 +274,7 @@ export function executeWorkspaceTool(ctx: WorkspaceToolContext, name: string, ar
       return act === "edit" || act === "no_edit" ? { result: { ok: true, action: act }, finish: { action: act, summary: sum } } : { error: "finish action must be edit or no_edit" };
     }
     if (name === "list_files" || name === "search_text") {
-      const dir = checkContainedToolPath(args.dir, ctx.hiddenTestPaths, true, false); if (dir && isExcludedPath(dir)) return { error: "excluded directory: " + dir };
+      const dir = checkContainedToolPath(args.dir, ctx.hiddenTestPaths, true, false, ctx.wtReal); if (dir && isExcludedPath(dir)) return { error: "excluded directory: " + dir };
       if (name === "list_files") { const reqMax = args.max_entries === undefined ? 200 : Number(args.max_entries); if (!Number.isSafeInteger(reqMax) || reqMax < 1 || reqMax > 500) return { error: "invalid max_entries (1..500)" }; return { result: boundToolResult(walkSafeFiles(ctx.wtReal, dir, ctx.hiddenTestPaths, reqMax)) }; }
       const reqMax = args.max_matches === undefined ? 50 : Number(args.max_matches), q = args.query; if (!Number.isSafeInteger(reqMax) || reqMax < 1 || reqMax > 200) return { error: "invalid max_matches (1..200)" };
       if (typeof q !== "string" || q.length === 0 || q.length > 256 || CTRL_RE.test(q)) return { error: "invalid search query" };
@@ -271,7 +282,7 @@ export function executeWorkspaceTool(ctx: WorkspaceToolContext, name: string, ar
       for (const rel of walked.files) { if (scanned >= MAX_SEARCH_BYTES || matches.length >= reqMax) { trunc = true; break; } const rd = readRegularFdCapped(walkContainedPath(ctx.wtReal, rel, "file", true), Math.min(MAX_FILE_READ_BYTES, MAX_SEARCH_BYTES - scanned)); if (rd.truncated) trunc = true; scanned += rd.bytes.byteLength; if (rd.bytes.includes(0)) continue; const lines = rd.bytes.toString("utf8").split(/\r?\n/); for (let i = 0; i < lines.length; i++) if (lines[i]!.includes(q)) { matches.push({ file: rel, line: i + 1, text: capUtf8(lines[i]!, 300) }); if (matches.length >= reqMax) { trunc = true; break; } } }
       return { result: boundToolResult({ matches, truncated: trunc }) };
     }
-    if (name === "read_file") { const p = checkContainedToolPath(args.path, ctx.hiddenTestPaths, false, false); if (isExcludedPath(p)) return { error: "excluded file: " + p }; const out = executeReadonlyTool(ctx.wtReal, "read_file", { relPath: p, ...(args.start_line !== undefined ? { startLine: args.start_line } : {}), ...(args.end_line !== undefined ? { endLine: args.end_line } : {}) }); return { result: boundToolResult({ path: p, start_line: out.startLine, end_line: out.endLine, total_lines: out.total_lines, truncated: out.truncated, content: out.content }) }; }
+    if (name === "read_file") { const p = checkContainedToolPath(args.path, ctx.hiddenTestPaths, false, false, ctx.wtReal); if (isExcludedPath(p)) return { error: "excluded file: " + p }; const out = executeReadonlyTool(ctx.wtReal, "read_file", { relPath: p, ...(args.start_line !== undefined ? { startLine: args.start_line } : {}), ...(args.end_line !== undefined ? { endLine: args.end_line } : {}) }); return { result: boundToolResult({ path: p, start_line: out.startLine, end_line: out.endLine, total_lines: out.total_lines, truncated: out.truncated, content: out.content }) }; }
     if (name === "run_tests") { const pre = ctx.gitHome && ctx.strippedPaths ? untrackedSet(ctx.wtDir, ctx.gitHome, ctx.strippedPaths, ctx.baseIgnored) : null; try { const r = execWorkspaceTests(ctx.wtDir, ctx.lang, ctx.existArgv, ctx.goCacheDir, ctx.testTimeoutMs, true, ctx.envSrc, ctx.extraSecrets); return { result: boundToolResult({ ok: r.ok, exit_code: r.exitCode, timed_out: r.timedOut, output_tail: r.outputTail, truncated: r.truncated }) }; } finally { if (pre && ctx.gitHome && ctx.strippedPaths) cleanAddedUntracked(ctx.wtDir, ctx.wtReal, ctx.gitHome, ctx.strippedPaths, pre, ctx.baseIgnored); } }
     const p = checkContainedToolPath(args.path, ctx.hiddenTestPaths, false, true); if (isExcludedPath(p)) return { error: "E_TOOL_POLICY: disallowed excluded path: " + p, violation: true };
     const overNarrow = ctx.enforceNarrow && !ctx.editedFiles.has(p) && ctx.editedFiles.size >= SIMPLIFY_THRESHOLDS.max_narrow_apply_files_per_step;

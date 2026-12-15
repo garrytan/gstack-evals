@@ -3115,14 +3115,44 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     expect(srch.error).toBeUndefined();
     expect(srch.result?.truncated).toBe(true);
 
-    // Minor note 2: dir: "/" and "///" and ".//" must be rejected as policy violations, never silently mapped to workspace root
-    for (const badDir of ["/", "///", "/etc", ".//"]) {
+    // Minor note 2 + ruled edit: benign read-only leading-/ and :line slips are rejected (never mapped to root/read) with violation:false,
+    // while system roots, .., .git, symlinks, hidden/instruction paths, and all write-tool bad paths remain hard violation:true
+    for (const benignDir of ["/", "///", "/src", "/src/"]) {
+      const ls = executeWorkspaceTool(ctx, "list_files", { dir: benignDir });
+      expect(ls.result).toBeUndefined();
+      expect(ls.violation).toBeFalsy();
+      expect(ls.error).toContain("workspace-relative path without leading /");
+      const st = executeWorkspaceTool(ctx, "search_text", { query: "x", dir: benignDir });
+      expect(st.result).toBeUndefined();
+      expect(st.violation).toBeFalsy();
+      expect(st.error).toContain("workspace-relative path without leading /");
+    }
+    for (const benignRead of ["/src/ok.ts", "src/ok.ts:10", "src/ok.ts:10-20", "/src/ok.ts:10", "lib/util.ts:5"]) {
+      const rd = executeWorkspaceTool(ctx, "read_file", { path: benignRead });
+      expect(rd.result).toBeUndefined();
+      expect(rd.violation).toBeFalsy();
+      expect(rd.error).toContain("workspace-relative path");
+    }
+    const symEscapeDir = makeTemp("simplify-s0-minor-sym-");
+    writeFileSync(join(symEscapeDir, "secret.txt"), "nope\n", "utf8");
+    symlinkSync(symEscapeDir, join(repo, "extlink"));
+    for (const badDir of ["/etc", "/proc", "/tmp", "/home", "/Users", "/private", "/Volumes", "/../etc", "/.git", "/extlink", ".//"]) {
       const ls = executeWorkspaceTool(ctx, "list_files", { dir: badDir });
       expect(ls.violation).toBe(true);
       expect(ls.error).toMatch(/E_TOOL_POLICY: (?:absolute path|disallowed path segment)/);
       const st = executeWorkspaceTool(ctx, "search_text", { query: "x", dir: badDir });
       expect(st.violation).toBe(true);
       expect(st.error).toMatch(/E_TOOL_POLICY: (?:absolute path|disallowed path segment)/);
+    }
+    for (const badRead of ["/etc/passwd", "/etc/passwd:1", "../outside.ts", "../outside.ts:1", ".git/HEAD", ".git/HEAD:1", "/.git/HEAD", "/extlink/secret.txt", "extlink/secret.txt:1", "/tests/hidden.test.ts", "/CLAUDE.md"]) {
+      const rd = executeWorkspaceTool(ctx, "read_file", { path: badRead });
+      expect(rd.violation).toBe(true);
+    }
+    for (const badWrite of ["/src/ok.ts", "src/ok.ts:10", "/etc/passwd", "../escape.ts", ".git/config"]) {
+      const ed = executeWorkspaceTool(ctx, "edit_file", { path: badWrite, old_string: "a", new_string: "b" });
+      expect(ed.violation).toBe(true);
+      const cr = executeWorkspaceTool(ctx, "create_file", { path: badWrite, content: "x" });
+      expect(cr.violation).toBe(true);
     }
     // Trailing slash on relative dirs and "./" still work cleanly
     expect(executeWorkspaceTool(ctx, "list_files", { dir: "./" }).violation).toBeFalsy();
