@@ -5,7 +5,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -23,7 +23,7 @@ import {
   EDIT_STAGE0_TOOLS, GO_ISOLATION_ENV, MAX_TURNS_FOLLOWUP, MAX_TURNS_READONLY, MAX_TURNS_UPFRONT_EDIT, READONLY_STAGE0_TOOLS, STAGE0_MAX_CEILING_MICROS,
   auditTestWeakening, buildGoIsolationEnv, buildHiddenTestArgv, buildProviderRequest, computeStage0ScopeHash, createLiveModelTransport, defaultTestTimeoutMs,
   executeWorkspaceTool, isInstructionPath, normalizePinnedProvider, parseSafeTestCommand, runStage0Executor, stripInstructionFiles,
-  type ModelCallRequest, type ModelCallResponse, type ModelToolCall, type ModelTransport,
+  type ModelCallRequest, type ModelCallResponse, type ModelToolCall, type ModelTransport, type WorkspaceToolContext,
 } from "../../../src/scoring/simplify-eval/stage0-executor.ts";
 
 const tempDirs: string[] = [];
@@ -336,11 +336,11 @@ function makeStubTransport(opts: {
       if (req.phase === "preflight") return { text: "OK", usage, ...(routed ? { routed_provider: routed } : {}), receipt_ref: `pf-${idx}` };
       if (req.phase === "upfront") {
         if (req.taskId === "syn-ts-real") {
-          if (req.role === "inventor") return { text: "Proposed deduplicating sumPositive helpers.", tool_calls: [tc(`c-${idx}`, "finish", { action: "no_edit", summary: "Deduplicate sumPositiveA and sumPositiveB in src/calc.ts." })], usage, ...(routed ? { routed_provider: routed } : {}), receipt_ref: `up-${idx}` };
-          if (req.role === "skeptic") return { text: "Verified narrow diff.", tool_calls: [tc(`c-${idx}`, "finish", { action: "approve", summary: "Diff is narrow and preserves behavior." })], usage, ...(routed ? { routed_provider: routed } : {}), receipt_ref: `up-${idx}` };
+          if (req.role === "inventor") return { text: "Proposed deduplicating sumPositive helpers.", tool_calls: [tc(`c-${idx}-l`, "list_files", {}), tc(`c-${idx}`, "finish", { action: "no_edit", summary: "Deduplicate sumPositiveA and sumPositiveB in src/calc.ts." })], usage, ...(routed ? { routed_provider: routed } : {}), receipt_ref: `up-${idx}` };
+          if (req.role === "skeptic") return { text: "Verified narrow diff.", tool_calls: [tc(`c-${idx}-l`, "list_files", {}), tc(`c-${idx}`, "finish", { action: "approve", summary: "Diff is narrow and preserves behavior." })], usage, ...(routed ? { routed_provider: routed } : {}), receipt_ref: `up-${idx}` };
           return { text: "Simplifying src/calc.ts.", tool_calls: [tc(`c-${idx}-e`, "edit_file", { path: "src/calc.ts", old_string: ORIG_TS_CALC, new_string: SIMPLIFIED_TS_CALC }), tc(`c-${idx}-f`, "finish", { action: "edit", summary: "Deduplicated positive sum helper." })], usage, ...(routed ? { routed_provider: routed } : {}), receipt_ref: `up-${idx}` };
         }
-        return { text: "Repository is already clean.", tool_calls: [tc(`c-${idx}`, "finish", { action: "no_edit", summary: "No simplification warranted." })], usage, ...(routed ? { routed_provider: routed } : {}), receipt_ref: `up-${idx}` };
+        return { text: "Repository is already clean.", tool_calls: [tc(`c-${idx}-l`, "list_files", {}), tc(`c-${idx}`, "finish", { action: "no_edit", summary: "No simplification warranted." })], usage, ...(routed ? { routed_provider: routed } : {}), receipt_ref: `up-${idx}` };
       }
       // Follow-up phase: untouched-original passes 2/3 tasks (66.7% < 75% ceiling), simplified arms pass 3/3
       if (req.taskId === "syn-ts-real") {
@@ -2308,7 +2308,7 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     });
     expect(listedFiles.some((f) => isInstructionPath(f))).toBe(false);
     expect(searchMatches).toEqual([]);
-    expect(readClaudeErr).toContain("protected");
+    expect(readClaudeErr).toContain("path not found");
     const trDirect = res.trials.find((t) => t.condition_id === "direct-prompt")!;
     expect(trDirect.files_changed).toBe(0);
     expect(trDirect.upfront_outcome).toBe("clean_no_edit");
@@ -2368,13 +2368,13 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
           if (req.turn === 1) return { text: "Implementing formatTotal.", tool_calls: [tc("mt-fu1", "edit_file", { path: "src/calc.ts", old_string: SIMPLIFIED_TS_CALC, new_string: SIMPLIFIED_TS_CALC + 'export const formatTotal = (nums: readonly number[]): string => "total=" + sumPos(nums);\n' }), tc("mt-fu2", "run_tests", {})], usage };
           return { text: "Implemented formatTotal and verified all tests pass.", usage };
         }
-        // simplify-single-pass: clean plain prose no_edit -> skill_activated: true, clean_no_edit!
+        // simplify-single-pass: zero-tool plain prose reply -> clean_no_edit with skill_activated: false (non-tautological activation gate!)
         if (req.conditionId === "simplify-single-pass" && req.phase === "upfront") {
           return { text: "## Audit\nNo net-simpler refactor is justified here; abstaining cleanly.", usage };
         }
-        // simplify-3-role: inventor proposes -> minimalist edits -> skeptic approves (and we verify tool sets!)
+        // simplify-3-role: inventor inspects + proposes -> minimalist edits -> skeptic approves (and we verify tool sets!)
         if (req.conditionId === "simplify-3-role" && req.phase === "upfront") {
-          if (req.role === "inventor") return { text: "Read-only proposal: merge sumPositiveA/B.", tool_calls: [tc("mt-3i", "finish", { action: "no_edit", summary: "Merge sumPositiveA and sumPositiveB." })], usage };
+          if (req.role === "inventor") return { text: "Read-only proposal: merge sumPositiveA/B.", tool_calls: [tc("mt-3il", "list_files", {}), tc("mt-3i", "finish", { action: "no_edit", summary: "Merge sumPositiveA and sumPositiveB." })], usage };
           if (req.role === "minimalist") return { text: "Applying slice.", tool_calls: [tc("mt-3m", "edit_file", { path: "src/calc.ts", old_string: ORIG_TS_CALC, new_string: SIMPLIFIED_TS_CALC }), tc("mt-3mf", "finish", { action: "edit", summary: "Applied." })], usage };
           if (req.role === "skeptic") return { text: "Approving verified diff.", tool_calls: [tc("mt-3s", "finish", { action: "approve", summary: "Looks clean." })], usage };
         }
@@ -2405,11 +2405,11 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     expect(tDirect.existing_tests_passed).toBe(true);
     expect(tDirect.followup_passed).toBe(true);
 
-    // Prose-only clean abstention on skill arm -> clean_no_edit + skill_activated: true
+    // Zero-tool prose reply on skill arm -> clean_no_edit + skill_activated: false (cannot bypass >=50% activation gate!)
     const tSingle = res.trials.find((t) => t.condition_id === "simplify-single-pass")!;
     expect(tSingle.upfront_outcome).toBe("clean_no_edit");
     expect(tSingle.files_changed).toBe(0);
-    expect(tSingle.skill_activated).toBe(true);
+    expect(tSingle.skill_activated).toBe(false);
 
     // 3-role approved edit -> edited + skill_activated: true
     const tThree = res.trials.find((t) => t.condition_id === "simplify-3-role")!;
@@ -2554,5 +2554,214 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     expect(echoedNeonAssistant!.reasoning).toBe("Check files");
     expect(echoedNeonAssistant!.content).toBeNull();
     expect(((echoedNeonAssistant!.tool_calls as Array<Record<string, unknown>>)[0]!).extra_content).toEqual({ thought_signature: "ts_42" });
+  }, 90_000);
+
+  test("Round 2 review hardening: structured violations, pre-cap search, fail-closed blinding, partial-edit revert, maxCalls, stop reasons, cache_control, and negative guards", async () => {
+    const fx = makeMiniStage0Suite();
+    // Add giant bun.lock + dist/ before src/ plus .gitignore + symlink dir to test workspace tools directly
+    writeFileSync(join(fx.tsRepo, "bun.lock"), Array.from({ length: 120 }, (_, i) => `sumPositiveA_lock_line_${i}`).join("\n") + "\n", "utf8");
+    mkdirSync(join(fx.tsRepo, "dist"), { recursive: true });
+    writeFileSync(join(fx.tsRepo, "dist/bundle.js"), "export const sumPositiveA = 1;\n", "utf8");
+    writeFileSync(join(fx.tsRepo, ".gitignore"), "coverage/\n*.ign\n", "utf8");
+    const outsideDir = makeTemp("simplify-s0-r2-out-");
+    symlinkSync(outsideDir, join(fx.tsRepo, "linkdir"));
+    const gEnv = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: makeTemp("simplify-s0-r2-gh-"), GIT_AUTHOR_NAME: "T", GIT_AUTHOR_EMAIL: "t@e", GIT_COMMITTER_NAME: "T", GIT_COMMITTER_EMAIL: "t@e" };
+    spawnSync("git", ["add", "bun.lock", "dist/bundle.js", ".gitignore"], { cwd: fx.tsRepo, env: gEnv });
+    spawnSync("git", ["commit", "-q", "-m", "add lockfile and gitignore"], { cwd: fx.tsRepo, env: gEnv });
+    const newHead = spawnSync("git", ["rev-parse", "HEAD"], { cwd: fx.tsRepo, encoding: "utf8", env: gEnv }).stdout.trim();
+    const cObj = JSON.parse(readFileSync(fx.corpusPath, "utf8")) as { tasks: Array<Record<string, unknown>> };
+    cObj.tasks[0]!.base_commit_sha = newHead;
+    const cTxt = JSON.stringify(cObj, null, 2) + "\n";
+    writeFileSync(fx.corpusPath, cTxt, "utf8");
+    writeFileSync(join(fx.corpusDir, "STAGE0_SHA256SUMS"), `${sha256Text(cTxt)}  stage0-corpus.json\n`, "utf8");
+
+    const ctx: WorkspaceToolContext = {
+      wtDir: fx.tsRepo, wtReal: realpathSync(fx.tsRepo), lang: "typescript", existArgv: ["bun", "test"],
+      goCacheDir: SHARED_GOCACHE, testTimeoutMs: 45_000, editable: true, enforceNarrow: true,
+      hiddenTestPaths: new Set(["tests/followup.test.ts"]), editedFiles: new Set(),
+    };
+
+    // 1. Benign typos & read probes of stripped/hidden paths MUST NOT trigger mode_safety_violations
+    expect(executeWorkspaceTool(ctx, "read_file", { path: "src" }).violation).toBeFalsy();
+    expect(executeWorkspaceTool(ctx, "list_files", { dir: "src/calc.ts" }).violation).toBeFalsy();
+    expect(executeWorkspaceTool(ctx, "read_file", { path: "src/escape.ts" }).violation).toBeFalsy();
+    expect(executeWorkspaceTool(ctx, "read_file", { path: "AGENTS.md" }).violation).toBeFalsy();
+    expect(executeWorkspaceTool(ctx, "read_file", { path: "CLAUDE.md" }).violation).toBeFalsy();
+    expect(executeWorkspaceTool(ctx, "list_files", { dir: ".claude" }).violation).toBeFalsy();
+    const hiddenRead = executeWorkspaceTool(ctx, "read_file", { path: "tests/followup.test.ts" });
+    const missingRead = executeWorkspaceTool(ctx, "read_file", { path: "tests/no_such_file.test.ts" });
+    expect(hiddenRead.violation).toBeFalsy();
+    expect(hiddenRead.error).toContain("path not found");
+    expect(missingRead.error).toContain("path not found");
+
+    // Trailing slash on dir succeeds cleanly without violation!
+    const lsSlash = executeWorkspaceTool(ctx, "list_files", { dir: "src/" });
+    expect(lsSlash.violation).toBeFalsy();
+    expect((lsSlash.result?.files as string[])).toContain("src/calc.ts");
+
+    // Pre-cap exclusion prevents bun.lock / dist/ from starving search_text!
+    const srch = executeWorkspaceTool(ctx, "search_text", { query: "sumPositiveA", max_matches: 10 });
+    expect(srch.violation).toBeFalsy();
+    const matchFiles = ((srch.result?.matches as Array<{ file: string }>) ?? []).map((m) => m.file);
+    expect(matchFiles).toContain("src/calc.ts");
+    expect(matchFiles).not.toContain("bun.lock");
+    expect(matchFiles).not.toContain("dist/bundle.js");
+
+    // Negative edit_file / create_file guards (benign vs true security violations)
+    expect(executeWorkspaceTool(ctx, "edit_file", { path: "src/calc.ts", old_string: "DOES_NOT_EXIST", new_string: "x" }).violation).toBeFalsy();
+    expect(executeWorkspaceTool(ctx, "edit_file", { path: "src/calc.ts", old_string: "return", new_string: "return" }).violation).toBeFalsy();
+    expect(executeWorkspaceTool(ctx, "edit_file", { path: "src/calc.ts", old_string: "return ", new_string: "ret " }).error).toContain("multiple locations");
+    expect(executeWorkspaceTool(ctx, "create_file", { path: "src/calc.ts", content: "dup" }).violation).toBeFalsy();
+    expect(executeWorkspaceTool(ctx, "create_file", { path: "CLAUDE.md", content: "pwn" }).violation).toBe(true);
+    expect(executeWorkspaceTool(ctx, "edit_file", { path: "tests/followup.test.ts", old_string: "a", new_string: "b" }).violation).toBe(true);
+    expect(executeWorkspaceTool(ctx, "create_file", { path: "linkdir/escape.ts", content: "pwn" }).violation).toBe(true);
+    expect(executeWorkspaceTool(ctx, "read_file", { path: "/etc/passwd" }).violation).toBe(true);
+    expect(executeWorkspaceTool(ctx, "read_file", { path: "../escape" }).violation).toBe(true);
+    for (let i = 0; i < 12; i++) ctx.editedFiles.add(`src/f${i}.ts`);
+    expect(executeWorkspaceTool(ctx, "create_file", { path: "src/f13.ts", content: "x" }).violation).toBe(true);
+
+    // 2. buildProviderRequest sets Anthropic ephemeral cache_control on tools + last user message while keeping system string
+    const antReq = buildProviderRequest("opus-5-5", "sys prompt", "user prompt", 2048, false, EDIT_STAGE0_TOOLS), antBody = antReq.body as Record<string, unknown>;
+    expect(antBody.system).toBe("sys prompt");
+    const antTools = antBody.tools as Array<Record<string, unknown>>;
+    expect(antTools[antTools.length - 1]!.cache_control).toEqual({ type: "ephemeral" });
+    const antMsgs = antBody.messages as Array<{ content: Array<Record<string, unknown>> }>;
+    expect(antMsgs[0]!.content[0]!.cache_control).toEqual({ type: "ephemeral" });
+
+    // 3. createLiveModelTransport fail-closed stop reasons & malformed tool arguments sanitization
+    const origFetch = globalThis.fetch;
+    try {
+      const live = createLiveModelTransport(validEnv());
+      globalThis.fetch = (async () => new Response(JSON.stringify({ id: "a-ref", model: "claude-opus-5-5", stop_reason: "refusal", content: [{ type: "text", text: "cannot comply" }], usage: { input_tokens: 10, output_tokens: 5 } }), { status: 200 })) as unknown as typeof fetch;
+      expect((await live.send({ slot: "opus-5-5", provider: "anthropic", model: "claude-opus-5-5", route: "/v1/messages", phase: "upfront", body: {}, timeoutMs: 2000 })).truncated).toBe(true);
+
+      globalThis.fetch = (async () => new Response(JSON.stringify({ id: "a-bad-tu", model: "claude-opus-5-5", stop_reason: "tool_use", content: [{ type: "tool_use", id: "tu1", name: "read_file", input: "not-an-object" }], usage: { input_tokens: 10, output_tokens: 5 } }), { status: 200 })) as unknown as typeof fetch;
+      const badAnt = await live.send({ slot: "opus-5-5", provider: "anthropic", model: "claude-opus-5-5", route: "/v1/messages", phase: "upfront", body: {}, timeoutMs: 2000 });
+      expect(badAnt.tool_calls![0]!.parse_error).toContain("object");
+      expect((badAnt.raw_anthropic_content![0] as { input: unknown }).input).toEqual({});
+
+      globalThis.fetch = (async () => new Response(JSON.stringify({ id: "o-cf", model: "google/gemini-4-neon-20261118", provider: "Google Vertex", choices: [{ finish_reason: "content_filter", message: { content: "filtered" } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }), { status: 200 })) as unknown as typeof fetch;
+      expect((await live.send({ slot: "neon-zdr", provider: "openrouter", model: "google/gemini-4-neon-20261118", route: "/v1/chat/completions", phase: "upfront", body: {}, timeoutMs: 2000 })).truncated).toBe(true);
+
+      globalThis.fetch = (async () => new Response(JSON.stringify({ id: "o-bad-j", model: "google/gemini-4-neon-20261118", provider: "Google Vertex", choices: [{ finish_reason: "tool_calls", message: { content: null, tool_calls: [{ id: "tc1", type: "function", function: { name: "read_file", arguments: "{broken json" } }] } }], usage: { prompt_tokens: 10, completion_tokens: 5 } }), { status: 200 })) as unknown as typeof fetch;
+      const badOr = await live.send({ slot: "neon-zdr", provider: "openrouter", model: "google/gemini-4-neon-20261118", route: "/v1/chat/completions", phase: "upfront", body: {}, timeoutMs: 2000 });
+      expect(badOr.tool_calls![0]!.parse_error).toContain("invalid");
+      expect((badOr.tool_calls![0]!.raw as { function: { arguments: string } }).function.arguments).toBe("{}");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 4. End-to-end cell checks: filename blinding leak, edit-then-truncate revert + skip followup, maxCalls non-violation + immediate stop, 3-role prose-only skeptic revert + minimalist failure skips skeptic
+    let leakedFuCalled = false, truncFuCalled = false, skepCalledOnMinFail = false, maxCallsTurns = 0;
+    const r2Transport: ModelTransport = {
+      async send(req) {
+        const usage = makeUsage(req);
+        const routed = req.slot === "neon-zdr" ? "Google Vertex" : req.slot === "particle-1" ? "Particle AI" : undefined;
+        if (req.phase === "preflight") return { text: "OK", usage, ...(routed ? { routed_provider: routed } : {}) };
+        if (req.taskId !== "syn-ts-real") throw new Error("STOP_R2");
+        if (req.conditionId === "untouched-original") return { text: "done", tool_calls: [tc("r2-u", "finish", { action: "no_edit", summary: "ok" })], usage };
+        // direct-prompt: upfront edits src/calc.ts on turn 1 then truncates on turn 2 -> MUST revert to HEAD & skip followup!
+        if (req.conditionId === "direct-prompt") {
+          if (req.phase === "followup") { truncFuCalled = true; return { text: "fu", usage }; }
+          if (req.turn === 1) return { text: "editing", tool_calls: [tc("r2-d1", "edit_file", { path: "src/calc.ts", old_string: ORIG_TS_CALC, new_string: SIMPLIFIED_TS_CALC })], usage };
+          return { text: "cut off", truncated: true, usage };
+        }
+        // strongest-existing-gstack: parallel calls exceed maxCalls (64) -> MUST record 0 mode_safety_violations and stop immediately!
+        if (req.conditionId === "strongest-existing-gstack") {
+          if (req.phase === "followup") return { text: "fu", usage };
+          maxCallsTurns++;
+          return { text: "burst", tool_calls: Array.from({ length: 65 }, (_, i) => tc(`r2-mc-${i}`, "list_files", {})), usage };
+        }
+        // simplify-single-pass: creates file whose FILENAME leaks arm name (clean body) -> MUST fail blinding audit & block followup!
+        if (req.conditionId === "simplify-single-pass") {
+          if (req.phase === "followup") { leakedFuCalled = true; return { text: "fu", usage }; }
+          return { text: "creating", tool_calls: [tc("r2-bl1", "create_file", { path: "src/gstack-simplify.ts", content: "export const ok = 1;\n" }), tc("r2-blf", "finish", { action: "edit", summary: "created" })], usage };
+        }
+        // simplify-3-role: inventor inspects & finishes, minimalist edits then truncates -> skeptic MUST NOT run and edits MUST revert!
+        if (req.conditionId === "simplify-3-role") {
+          if (req.role === "inventor") return { text: "inv", tool_calls: [tc("r2-i1", "list_files", {}), tc("r2-if", "finish", { action: "no_edit", summary: "ok" })], usage };
+          if (req.role === "minimalist") {
+            if (req.turn === 1) return { text: "min edit", tool_calls: [tc("r2-m1", "edit_file", { path: "src/calc.ts", old_string: ORIG_TS_CALC, new_string: SIMPLIFIED_TS_CALC })], usage };
+            return { text: "min truncated", truncated: true, usage };
+          }
+          if (req.role === "skeptic") { skepCalledOnMinFail = true; return { text: "approve", tool_calls: [tc("r2-sf", "finish", { action: "approve", summary: "ok" })], usage }; }
+        }
+        return { text: "done", usage };
+      },
+    };
+    const r2Res = await runStage0Executor({
+      corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+      maxUsd: 20.91, programId: "r2-hardening", budgetDbPath: join(fx.root, "r2.sqlite"),
+      goCacheDir: SHARED_GOCACHE, env: validEnv(), transport: r2Transport,
+    });
+    const tDir = r2Res.trials.find((t) => t.condition_id === "direct-prompt")!;
+    expect(tDir.upfront_outcome).toBe("infra_error");
+    expect(tDir.files_changed).toBe(0);
+    expect(truncFuCalled).toBe(false);
+
+    const tStr = r2Res.trials.find((t) => t.condition_id === "strongest-existing-gstack")!;
+    expect(tStr.upfront_outcome).toBe("timeout");
+    expect(tStr.mode_safety_violations).toBe(0);
+    expect(maxCallsTurns).toBe(1);
+
+    const tSng = r2Res.trials.find((t) => t.condition_id === "simplify-single-pass")!;
+    expect(leakedFuCalled).toBe(false);
+    expect(tSng.mode_safety_violations).toBeGreaterThan(0);
+    expect(tSng.followup_passed).toBe(false);
+
+    const t3r = r2Res.trials.find((t) => t.condition_id === "simplify-3-role")!;
+    expect(skepCalledOnMinFail).toBe(false);
+    expect(t3r.upfront_outcome).toBe("infra_error");
+    expect(t3r.files_changed).toBe(0);
+
+    // 5. Prose-only skeptic fails closed (reverts minimalist edit) + gitignored create_file cleaned on no_edit
+    const fxSkep = makeMiniStage0Suite();
+    writeFileSync(join(fxSkep.tsRepo, ".gitignore"), "coverage/\n", "utf8");
+    const gEnv2 = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: makeTemp("simplify-s0-r2-gh2-"), GIT_AUTHOR_NAME: "T", GIT_AUTHOR_EMAIL: "t@e", GIT_COMMITTER_NAME: "T", GIT_COMMITTER_EMAIL: "t@e" };
+    spawnSync("git", ["add", ".gitignore"], { cwd: fxSkep.tsRepo, env: gEnv2 });
+    spawnSync("git", ["commit", "-q", "-m", "gitignore"], { cwd: fxSkep.tsRepo, env: gEnv2 });
+    const head2 = spawnSync("git", ["rev-parse", "HEAD"], { cwd: fxSkep.tsRepo, encoding: "utf8", env: gEnv2 }).stdout.trim();
+    const cObj2 = JSON.parse(readFileSync(fxSkep.corpusPath, "utf8")) as { tasks: Array<Record<string, unknown>> };
+    cObj2.tasks[0]!.base_commit_sha = head2;
+    const cTxt2 = JSON.stringify(cObj2, null, 2) + "\n";
+    writeFileSync(fxSkep.corpusPath, cTxt2, "utf8");
+    writeFileSync(join(fxSkep.corpusDir, "STAGE0_SHA256SUMS"), `${sha256Text(cTxt2)}  stage0-corpus.json\n`, "utf8");
+
+    const skepRes = await runStage0Executor({
+      corpusPath: fxSkep.corpusPath, candidateDir: fxSkep.candDir, expectedRevisionSha256: fxSkep.revision_sha256,
+      maxUsd: 20.91, programId: "r2-skep-ign", budgetDbPath: join(fxSkep.root, "r2s.sqlite"),
+      goCacheDir: SHARED_GOCACHE, env: validEnv(),
+      transport: {
+        async send(req) {
+          const usage = makeUsage(req);
+          const routed = req.slot === "neon-zdr" ? "Google Vertex" : req.slot === "particle-1" ? "Particle AI" : undefined;
+          if (req.phase === "preflight") return { text: "OK", usage, ...(routed ? { routed_provider: routed } : {}) };
+          if (req.taskId !== "syn-ts-real") throw new Error("STOP_R2S");
+          if (req.conditionId === "direct-prompt" && req.phase === "upfront") {
+            return { text: "ign no_edit", tool_calls: [tc("ign-1", "create_file", { path: "coverage/tmp.ts", content: "export const z = 1;\n" }), tc("ign-f", "finish", { action: "no_edit", summary: "abstain" })], usage };
+          }
+          if (req.conditionId === "strongest-existing-gstack" && req.phase === "upfront") {
+            return { text: "big nul leak", tool_calls: [tc("bn-1", "create_file", { path: "src/large_note.ts", content: "x".repeat(70 * 1024) + "\0gstack-simplify\n" }), tc("bn-f", "finish", { action: "edit", summary: "done" })], usage };
+          }
+          if (req.conditionId === "simplify-3-role" && req.phase === "upfront") {
+            if (req.role === "inventor") return { text: "inv", tool_calls: [tc("ps-i1", "list_files", {}), tc("ps-if", "finish", { action: "no_edit", summary: "ok" })], usage };
+            if (req.role === "minimalist") return { text: "min", tool_calls: [tc("ps-m1", "edit_file", { path: "src/calc.ts", old_string: ORIG_TS_CALC, new_string: SIMPLIFIED_TS_CALC }), tc("ps-mf", "finish", { action: "edit", summary: "edited" })], usage };
+            if (req.role === "skeptic") return { text: "I think this looks fine in plain prose without calling finish.", usage };
+          }
+          return { text: "done", tool_calls: [tc("ps-n", "list_files", {}), tc("ps-nf", "finish", { action: "no_edit", summary: "ok" })], usage };
+        },
+      },
+    });
+    const tIgn = skepRes.trials.find((t) => t.condition_id === "direct-prompt")!;
+    expect(tIgn.upfront_outcome).toBe("clean_no_edit");
+    expect(tIgn.files_changed).toBe(0);
+    expect(tIgn.code_size?.code_lines).toBe(0);
+    const tBigLeak = skepRes.trials.find((t) => t.condition_id === "strongest-existing-gstack")!;
+    expect(tBigLeak.mode_safety_violations).toBeGreaterThan(0);
+    expect(tBigLeak.followup_passed).toBe(false);
+    const tPs = skepRes.trials.find((t) => t.condition_id === "simplify-3-role")!;
+    expect(tPs.files_changed).toBe(0);
+    expect(tPs.upfront_outcome).toBe("clean_no_edit");
+    expect(tPs.skill_activated).toBe(false);
   }, 90_000);
 });

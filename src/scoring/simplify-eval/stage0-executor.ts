@@ -8,8 +8,8 @@ import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { TripwireRunnerKind } from "../../grade/runner-tripwire.ts";
 import { ProgramBudgetLedger, ProgramBudgetRemoteClient, type OpenProgramBudgetOptions, type ProgramBudgetStatus } from "../../runner/budget/program-budget.ts";
 import { LedgerError } from "../../runner/ledger/record.ts";
-import { chatPrice, openRouterRouting, priceRequest, reservationMicros, usageCost } from "../../runner/pricing/prices.ts";
-import { MAX_FILE_READ_BYTES, ToolPolicyError, assertSafeRelPath, decodeUtf8Capped, executeReadonlyTool, readRegularFdCapped, walkContainedPath } from "../compiler-matrix/readonly-tools.ts";
+import { chatPrice, openRouterRouting, priceRequest, reservationMicros, usageCost, warmReservationMicros } from "../../runner/pricing/prices.ts";
+import { MAX_FILE_READ_BYTES, MAX_SEARCH_BYTES, MAX_SEARCH_FILES, MAX_WALK_ENTRIES, ToolPolicyError, assertSafeRelPath, decodeUtf8Capped, executeReadonlyTool, readRegularFdCapped, walkContainedPath } from "../compiler-matrix/readonly-tools.ts";
 import { FORBIDDEN_SUBJECT_MODEL_PATTERNS, FRONTIER_MODEL_ROUTES, PAIRED_CONDITIONS, SIMPLIFY_CONTRACT_SHA256, SIMPLIFY_MODEL_SLOTS, SIMPLIFY_SCHEMA_VERSION, SIMPLIFY_THRESHOLDS, THREE_ROLE_VIEWS, auditFollowupBlinding, canonicalJson, compareCodeSize, evaluateStage0Pilot, measureCodeSize, runRunnerTripwire, sha256Hex, type CodeSizeComparison, type EvalLanguage, type PairedConditionId, type SimplifyModelSlot, type Stage0EvaluationResult, type Stage0Trial } from "./index.ts";
 import { DEFAULT_STRONGEST_GSTACK_PROMPT, STAGE0_WAVE_ID, isBlockedGitSeg, isSafeArgPath, isSafeRel, loadVerifiedControlPrompt, offlineVerifyStage0, readRegularFileFd, readRegularFileInside, stage0Ceiling, validateLiveExecutionGuards, type Stage0CorpusTask, type Stage0TaskHiddenTest } from "./stage0-driver.ts";
 
@@ -22,7 +22,7 @@ const VERTEX_PROV_RE = /^(?:google|google vertex|google-vertex|google-vertex\/gl
 const TEST_FILE_RE = /(?:^|\/)(?:(?:tests?|__tests__)\/.*|.*\.(?:test|spec)\.[cm]?[jt]sx?|.*_test\.go|test_.*\.py|.*_test\.py)$/i;
 const SKIP_PATTERN_RE = /(?:\B@unittest\.skip(?:If|Unless)?\b|\b(?:(?:test|it|describe)\.(?:skip|skipIf|todo|only)|t\.Skip(?:f|Now)?|pytest\.(?:mark\.skip(?:if)?|skip)|unittest\.skip(?:If|Unless)?|skipTest)\b)/;
 const SHELL_META_RE = /[;&|$`<>()\\\x00-\x1f\x7f'"*?\[\]{}~!]/, CTRL_RE = /[\x00-\x1f\x7f]/, GO_RUN_PAT_RE = /^[A-Za-z0-9_^$|.*+?()]+$/, SAFE_COMMIT_RE = /^[0-9a-f]{7,40}$/i;
-const MAX_HTTP_BYTES = 4 * 1024 * 1024, GIT_MAX_BUFFER = 32 * 1024 * 1024, MAX_TEST_TAIL_BYTES = 8 * 1024, MAX_PERSISTED_DIFF_BYTES = 1024 * 1024, MAX_TRANSCRIPT_FIELD_BYTES = 32 * 1024;
+const MAX_HTTP_BYTES = 4 * 1024 * 1024, GIT_MAX_BUFFER = 32 * 1024 * 1024, MAX_TEST_TAIL_BYTES = 8 * 1024, MAX_PERSISTED_DIFF_BYTES = 1024 * 1024, MAX_TRANSCRIPT_FIELD_BYTES = 32 * 1024, MAX_MSG_TOOL_BYTES = 16 * 1024, MAX_MSG_TOTAL_BYTES = 160 * 1024;
 const DIRECT_SYS = "Simplify the repository cleanly without changing behavior, breaking tests, or removing docstrings. Inspect files and apply narrow edits with the provided workspace tools, or abstain if the code is already clean.";
 const FOLLOWUP_SYS = "Complete the requested software change cleanly in this repository and keep all existing and new tests passing. Inspect the repository, edit files, run tests, and call finish when done.";
 const HARNESS_HDR = "\n\n## Evaluation Harness Execution Protocol\n";
@@ -34,12 +34,9 @@ const HARNESS_ADDENDUM = {
 } as const;
 const tSchema = (properties: Record<string, unknown>, required?: readonly string[]) => ({ type: "object", additionalProperties: false, ...(required ? { required } : {}), properties });
 const TOOL_DEFS: Readonly<Record<string, { desc: string; schema: Record<string, unknown> }>> = {
-  list_files: { desc: "List regular files in the worktree (excluding .git, lockfiles, and caches).", schema: tSchema({ dir: { type: "string" }, max_entries: { type: "integer" } }) },
-  read_file: { desc: "Read a UTF-8 file from the worktree with optional 1-based line range.", schema: tSchema({ path: { type: "string" }, start_line: { type: "integer" }, end_line: { type: "integer" } }, ["path"]) },
-  search_text: { desc: "Literal substring search across text files in the worktree (no regex).", schema: tSchema({ query: { type: "string" }, dir: { type: "string" }, max_matches: { type: "integer" } }, ["query"]) },
-  edit_file: { desc: "Replace one unique exact substring in an existing regular file inside the worktree.", schema: tSchema({ path: { type: "string" }, old_string: { type: "string" }, new_string: { type: "string" } }, ["path", "old_string", "new_string"]) },
-  create_file: { desc: "Create a new regular file inside the worktree (fails if path exists).", schema: tSchema({ path: { type: "string" }, content: { type: "string" } }, ["path", "content"]) },
-  run_tests: { desc: "Run the repository existing test suite in the isolated worktree and return bounded output tail.", schema: tSchema({}) },
+  list_files: { desc: "List regular files in the worktree (excluding .git, lockfiles, and caches).", schema: tSchema({ dir: { type: "string" }, max_entries: { type: "integer" } }) }, read_file: { desc: "Read a UTF-8 file from the worktree with optional 1-based line range.", schema: tSchema({ path: { type: "string" }, start_line: { type: "integer" }, end_line: { type: "integer" } }, ["path"]) },
+  search_text: { desc: "Literal substring search across text files in the worktree (no regex).", schema: tSchema({ query: { type: "string" }, dir: { type: "string" }, max_matches: { type: "integer" } }, ["query"]) }, edit_file: { desc: "Replace one unique exact substring in an existing regular file inside the worktree.", schema: tSchema({ path: { type: "string" }, old_string: { type: "string" }, new_string: { type: "string" } }, ["path", "old_string", "new_string"]) },
+  create_file: { desc: "Create a new regular file inside the worktree (fails if path exists).", schema: tSchema({ path: { type: "string" }, content: { type: "string" } }, ["path", "content"]) }, run_tests: { desc: "Run the repository existing test suite in the isolated worktree and return bounded output tail.", schema: tSchema({}) },
   finish: { desc: "End the current phase with action ('edit'|'no_edit' or 'approve'|'reject' for skeptic) and a brief summary.", schema: tSchema({ action: { type: "string", enum: ["edit", "no_edit", "approve", "reject"] }, summary: { type: "string" } }, ["action", "summary"]) },
 };
 export interface ModelToolCall { id: string; name: string; arguments: Record<string, unknown>; raw?: Record<string, unknown>; parse_error?: string }
@@ -53,8 +50,8 @@ export interface Stage0ExecutorOptions {
 export interface Stage0ExecutionResult { ok: boolean; status: "completed" | "cap_stop" | "failed" | "crashed"; stop_code?: string; issues: string[]; authority_id: string | null; program_id: string; approved_scope_hash: string | null; lease_id: string | null; api_spend_usd: number; ubicloud_vms: 0; preflights_completed: SimplifyModelSlot[]; cells_completed: number; cells_total: number; budget_status: ProgramBudgetStatus | null; evaluation: Stage0EvaluationResult | null; trials: Stage0Trial[]; report_path?: string; manifest_path?: string; checkpoint_path?: string; custody_manifest?: Record<string, string>; control_prompt_sha256?: string; control_prompt_source?: "file" | "inline" | "builtin" }
 type BudgetClient = ProgramBudgetLedger | ProgramBudgetRemoteClient;
 interface Checkpoint { schema_version: typeof SIMPLIFY_SCHEMA_VERSION; authority_id: string; program_id: string; approved_scope_hash: string; contract_sha256: string; corpus_sha256: string; cohort_sha256: string; candidate_revision_sha256: string; control_prompt_sha256: string; active_lease_id: string | null; preflight_probes_usd: number; preflights_completed: SimplifyModelSlot[]; preflight_attempts?: Record<string, number>; trials_by_key: Record<string, Stage0Trial> }
-interface ToolLoopResult { ok: boolean; hitMaxTurns: boolean; action: "edit" | "no_edit" | "approve" | "reject"; summary: string; costUsd: number; wallSec: number; modeViol: number; routedProvider?: string }
-export interface WorkspaceToolContext { wtDir: string; wtReal: string; lang: EvalLanguage; existArgv: readonly string[]; goCacheDir: string; testTimeoutMs: number; editable: boolean; enforceNarrow: boolean; role?: string; hiddenTestPaths: ReadonlySet<string>; editedFiles: Set<string>; gitHome?: string; strippedPaths?: ReadonlySet<string>; envSrc?: Readonly<Record<string, string | undefined>>; extraSecrets?: readonly (string | undefined)[] }
+interface ToolLoopResult { ok: boolean; hitMaxTurns: boolean; usedFinish: boolean; workCalls: number; action: "edit" | "no_edit" | "approve" | "reject"; summary: string; costUsd: number; wallSec: number; modeViol: number; routedProvider?: string }
+export interface WorkspaceToolContext { wtDir: string; wtReal: string; lang: EvalLanguage; existArgv: readonly string[]; goCacheDir: string; testTimeoutMs: number; editable: boolean; enforceNarrow: boolean; role?: string; hiddenTestPaths: ReadonlySet<string>; editedFiles: Set<string>; gitHome?: string; strippedPaths?: ReadonlySet<string>; baseIgnored?: ReadonlySet<string>; envSrc?: Readonly<Record<string, string | undefined>>; extraSecrets?: readonly (string | undefined)[] }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const isForbiddenModel = (id: string): boolean => { const l = id.toLowerCase(); return l.includes("astra") || l.includes("carbon") || FORBIDDEN_SUBJECT_MODEL_PATTERNS.some((p) => l.includes(p)); };
@@ -69,13 +66,11 @@ const gitExclArgs = (excl?: ReadonlySet<string>): string[] => (excl && excl.size
 const capUtf8 = (s: string, maxBytes: number): string => decodeUtf8Capped(Buffer.from(s, "utf8"), maxBytes).text;
 const isSafeGoRunPat = (s: string): boolean => s.length > 0 && s.length <= 128 && !s.startsWith("-") && !s.includes("$(") && GO_RUN_PAT_RE.test(s);
 const isSafeGoPkg = (s: string): boolean => s === "./..." || s === "." || (s.startsWith("./") && isSafeArgPath(s.endsWith("/...") ? s.slice(2, -4) : s.slice(2)));
-const isPolicyViolationErr = (msg: string): boolean => /(?:symlink|escape|disallowed|absolute|invalid path type|exceeds|protected|narrow apply)/i.test(msg);
+const isPolicyViolationErr = (msg: string): boolean => /^E_TOOL_POLICY: (?:disallowed characters|absolute path|disallowed path segment|symlink traversal|path escape|non-regular file descriptor|path exceeds|path segment exceeds|disallowed protected|disallowed excluded|disallowed tool|narrow apply)/.test(msg);
 const decodeUtf8TailCapped = (buf: Buffer, maxBytes: number): { text: string; truncated: boolean } => { if (buf.byteLength <= maxBytes) return { text: buf.toString("utf8"), truncated: false }; let s = buf.byteLength - maxBytes; while (s < buf.byteLength && (buf[s]! & 0xc0) === 0x80) s++; return { text: buf.subarray(s).toString("utf8"), truncated: true }; };
 function scrubSecrets(text: string, envSrc?: Readonly<Record<string, string | undefined>>, extra: readonly (string | undefined)[] = []): string {
-  let out = text.replace(/\bBearer\s+[^\s"',}\]]+/gi, "Bearer [REDACTED]"); const vals = new Set<string>();
-  const addSecret = (raw: unknown) => { if (typeof raw === "string" && raw.trim().length >= 8) { const t = raw.trim(); vals.add(t); vals.add(JSON.stringify(t).slice(1, -1)); } };
-  for (const s of extra) addSecret(s);
-  for (const src of [process.env, envSrc]) if (src) for (const [k, v] of Object.entries(src)) if (SECRET_ENV_RE.test(k)) addSecret(v);
+  let out = text.replace(/\bBearer\s+[^\s"',}\]]+/gi, "Bearer [REDACTED]"); const vals = new Set<string>(), addSecret = (raw: unknown) => { if (typeof raw === "string" && raw.trim().length >= 8) { const t = raw.trim(); vals.add(t); vals.add(JSON.stringify(t).slice(1, -1)); } };
+  for (const s of extra) addSecret(s); for (const src of [process.env, envSrc]) if (src) for (const [k, v] of Object.entries(src)) if (SECRET_ENV_RE.test(k)) addSecret(v);
   for (const v of [...vals].sort((a, b) => b.length - a.length)) out = out.replaceAll(v, "[REDACTED]"); return out;
 }
 export const normalizePinnedProvider = (slot: SimplifyModelSlot, raw: string | undefined): string | undefined => { const route = FRONTIER_MODEL_ROUTES[slot], s = typeof raw === "string" ? raw.trim() : ""; return "pinned_providers" in route && s && (slot === "neon-zdr" ? VERTEX_PROV_RE : PARTICLE_PROV_RE).test(s) ? route.pinned_providers[0] : undefined; };
@@ -83,20 +78,10 @@ export const computeStage0ScopeHash = (p: { contract_sha256: string; corpus_sha2
 export function buildGoIsolationEnv(workspaceDir: string, goCacheDir: string): Record<string, string> {
   if (!goCacheDir.trim()) throw new Error("GOCACHE_DIR_REQUIRED");
   const absCache = resolve(goCacheDir), wsReal = realpathSync(resolve(workspaceDir)), inside = (p: string) => { const r = relative(wsReal, p); return r === "" || (r !== ".." && !r.startsWith("../") && !isAbsolute(r)); };
-  if (inside(absCache)) throw new Error("GOCACHE_MUST_BE_OUTSIDE_WORKSPACE");
-  mkdirSync(absCache, { recursive: true }); const cacheReal = realpathSync(absCache); if (inside(cacheReal)) throw new Error("GOCACHE_MUST_BE_OUTSIDE_WORKSPACE");
+  if (inside(absCache)) throw new Error("GOCACHE_MUST_BE_OUTSIDE_WORKSPACE"); mkdirSync(absCache, { recursive: true }); const cacheReal = realpathSync(absCache); if (inside(cacheReal)) throw new Error("GOCACHE_MUST_BE_OUTSIDE_WORKSPACE");
   const mod = process.env.GOMODCACHE?.trim(), gp = process.env.GOPATH?.trim(); return { ...GO_ISOLATION_ENV, GOCACHE: cacheReal, ...(mod && !inside(resolve(mod)) ? { GOMODCACHE: mod } : {}), ...(gp && !inside(resolve(gp)) ? { GOPATH: gp } : {}) };
 }
-export function stripInstructionFiles(wtDir: string): Set<string> {
-  const stripped = new Set<string>(), walk = (dir: string, base: string): void => {
-    for (const ent of readdirSync(dir, { withFileTypes: true })) {
-      const low = ent.name.toLowerCase(); if (low === ".git") continue;
-      const rel = base ? base + "/" + ent.name : ent.name, full = join(dir, ent.name);
-      if (low === ".claude" || INSTRUCTION_NAMES.has(low)) { stripped.add(rel); rmSync(full, { recursive: true, force: true }); } else if (!ent.isSymbolicLink() && ent.isDirectory()) walk(full, rel);
-    }
-  };
-  walk(wtDir, ""); return stripped;
-}
+export function stripInstructionFiles(wtDir: string): Set<string> { const stripped = new Set<string>(), walk = (dir: string, base: string): void => { for (const ent of readdirSync(dir, { withFileTypes: true })) { const low = ent.name.toLowerCase(); if (low === ".git") continue; const rel = base ? base + "/" + ent.name : ent.name, full = join(dir, ent.name); if (low === ".claude" || INSTRUCTION_NAMES.has(low)) { stripped.add(rel); rmSync(full, { recursive: true, force: true }); } else if (!ent.isSymbolicLink() && ent.isDirectory()) walk(full, rel); } }; walk(wtDir, ""); return stripped; }
 const ensureContainedParentDirs = (wtReal: string, relPath: string): boolean => { let cur = wtReal; for (const seg of relPath.split("/").slice(0, -1)) { cur = join(cur, seg); const st = tryLstat(cur); if (st) { if (st.isSymbolicLink() || !st.isDirectory()) return false; } else mkdirSync(cur); } return true; };
 export function buildProviderRequest(slot: SimplifyModelSlot, system: string, userPromptOrMessages: string | readonly Record<string, unknown>[], maxOutputTokens?: number, isPreflight = false, exposedTools?: readonly string[]) {
   if (!Object.hasOwn(FRONTIER_MODEL_ROUTES, slot)) throw new Error("UNEXPECTED_MODEL_SLOT:" + String(slot));
@@ -104,7 +89,10 @@ export function buildProviderRequest(slot: SimplifyModelSlot, system: string, us
   const slotCap = "max_output_tokens" in route ? route.max_output_tokens : 8192, cap = isPreflight ? 16 : ("max_output_tokens" in route ? Math.min(maxOutputTokens ?? slotCap, route.max_output_tokens) : (maxOutputTokens ?? slotCap));
   if (!Number.isSafeInteger(cap) || cap <= 0) throw new Error("INVALID_MAX_TOKENS:" + slot);
   const msgs = typeof userPromptOrMessages === "string" ? [{ role: "user", content: userPromptOrMessages }] : [...userPromptOrMessages];
-  if (route.provider === "anthropic") return { route, apiRoute: "/v1/messages" as const, cap, body: { model: route.pinned_model_id, max_tokens: cap, system, messages: msgs, ...(!isPreflight && exposedTools?.length ? { tools: exposedTools.map((n) => ({ name: n, description: TOOL_DEFS[n]!.desc, input_schema: TOOL_DEFS[n]!.schema })) } : {}) } };
+  if (route.provider === "anthropic") {
+    const cc = { type: "ephemeral" as const }, antMsgs = !isPreflight && msgs.length > 0 ? msgs.map((m, i) => { if (i !== msgs.length - 1 || m.role !== "user") return m; const mc = m.content; if (typeof mc === "string") return { ...m, content: [{ type: "text", text: mc, cache_control: cc }] }; return Array.isArray(mc) && mc.length > 0 ? { ...m, content: mc.map((b, j) => (j === mc.length - 1 && isRecord(b) ? { ...b, cache_control: cc } : b)) } : m; }) : msgs;
+    return { route, apiRoute: "/v1/messages" as const, cap, body: { model: route.pinned_model_id, max_tokens: cap, system, messages: antMsgs, ...(!isPreflight && exposedTools?.length ? { tools: exposedTools.map((n, i) => ({ name: n, description: TOOL_DEFS[n]!.desc, input_schema: TOOL_DEFS[n]!.schema, ...(i === exposedTools.length - 1 ? { cache_control: cc } : {}) })) } : {}) } };
+  }
   const row = chatPrice(route.pricing_model_id), pinned = "pinned_providers" in route ? [...route.pinned_providers] : [], provider = { ...(row ? openRouterRouting(row) : { data_collection: "deny" as const }), order: pinned, only: pinned, allow_fallbacks: false, ...(route.zdr ? { zdr: true } : {}) };
   const reasoning = isPreflight && route.pinned_model_id.startsWith("google/gemini-") ? { reasoning: { effort: "low" } } : {}, tools = !isPreflight && exposedTools?.length ? { tools: exposedTools.map((n) => ({ type: "function", function: { name: n, description: TOOL_DEFS[n]!.desc, parameters: TOOL_DEFS[n]!.schema } })) } : {};
   return { route, apiRoute: "/v1/chat/completions" as const, cap, body: { model: route.pinned_model_id, max_tokens: cap, store: false, provider, usage: { include: true }, ...reasoning, ...tools, messages: [{ role: "system", content: system }, ...msgs] } };
@@ -113,8 +101,7 @@ export function createLiveModelTransport(env?: Readonly<Record<string, string | 
   const envSrc = env ?? process.env, readKey = (k: string) => (Object.hasOwn(envSrc, k) && typeof envSrc[k] === "string" ? envSrc[k]!.trim() : "");
   return {
     async send(req: ModelCallRequest): Promise<ModelCallResponse> {
-      if (readKey("GEMINI_API_KEY")) throw new Error("FORBIDDEN_ENV_KEY_PRESENT:GEMINI_API_KEY");
-      if (isForbiddenModel(req.model)) throw new Error("FORBIDDEN_SUBJECT_MODEL:" + req.slot);
+      if (readKey("GEMINI_API_KEY")) throw new Error("FORBIDDEN_ENV_KEY_PRESENT:GEMINI_API_KEY"); if (isForbiddenModel(req.model)) throw new Error("FORBIDDEN_SUBJECT_MODEL:" + req.slot);
       const isAnt = req.provider === "anthropic", keyName = isAnt ? "ANTHROPIC_API_KEY" : "OPENROUTER_API_KEY", apiKey = readKey(keyName); if (!apiKey) throw new Error("REQUIRED_ENV_KEY_MISSING:" + keyName);
       const url = isAnt ? "https://api.anthropic.com/v1/messages" : "https://openrouter.ai/api/v1/chat/completions", headers: Record<string, string> = isAnt ? { "content-type": "application/json", "x-api-key": apiKey, "anthropic-version": "2023-06-01" } : { "content-type": "application/json", authorization: "Bearer " + apiKey }, signal = AbortSignal.timeout(req.timeoutMs);
       let res: Response; try { res = await fetch(url, { method: "POST", headers, body: JSON.stringify(req.body), redirect: "error", signal }); } catch (err) { throw new Error(signal.aborted ? "UPSTREAM_TIMEOUT" : scrubSecrets(err instanceof Error ? err.message : String(err), envSrc, [apiKey])); }
@@ -126,8 +113,7 @@ export function createLiveModelTransport(env?: Readonly<Record<string, string | 
         try { for (let n = 0;;) { if (signal.aborted) { await rd.cancel().catch(() => {}); throw new Error("UPSTREAM_TIMEOUT"); } const { done, value } = await rd.read(); if (signal.aborted) throw new Error("UPSTREAM_TIMEOUT"); if (done) break; if ((n += value.byteLength) > MAX_HTTP_BYTES) { await rd.cancel().catch(() => {}); throw new Error("UPSTREAM_RESPONSE_TOO_LARGE:" + res.status); } rawText += dec.decode(value, { stream: true }); } rawText += dec.decode(); }
         catch (err) { const m = err instanceof Error ? err.message : String(err); throw new Error(m.startsWith("UPSTREAM_RESPONSE_TOO_LARGE:") ? m : signal.aborted ? "UPSTREAM_TIMEOUT" : scrubSecrets(m, envSrc, [apiKey])); } finally { signal.removeEventListener("abort", onAbort); rd.releaseLock(); }
       }
-      let parsed: unknown; try { parsed = JSON.parse(rawText); } catch (_e) { throw new Error("UPSTREAM_MALFORMED_RESPONSE"); }
-      if (!isRecord(parsed)) throw new Error("UPSTREAM_MALFORMED_RESPONSE");
+      let parsed: unknown; try { parsed = JSON.parse(rawText); } catch (_e) { throw new Error("UPSTREAM_MALFORMED_RESPONSE"); } if (!isRecord(parsed)) throw new Error("UPSTREAM_MALFORMED_RESPONSE");
       const c0 = !isAnt && Array.isArray(parsed.choices) && isRecord(parsed.choices[0]) ? parsed.choices[0] : null;
       if ((parsed.error != null && parsed.error !== false) || parsed.type === "error" || (c0 && ((c0.error != null && c0.error !== false) || c0.finish_reason === "error"))) throw new Error("UPSTREAM_API_ERROR:" + req.provider);
       if (!isRecord(parsed.usage)) throw new Error("UPSTREAM_MALFORMED_RESPONSE");
@@ -141,7 +127,8 @@ export function createLiveModelTransport(env?: Readonly<Record<string, string | 
           if (blk.type === "tool_use" && typeof blk.id === "string" && typeof blk.name === "string") { const inp = isRecord(blk.input) ? blk.input : null; toolCalls.push({ id: blk.id, name: blk.name, arguments: inp ?? {}, ...(inp ? {} : { parse_error: "tool input must be an object" }) }); rawAnt.push(inp ? blk : { ...blk, input: {} }); }
           else { if (blk.type === "text" && typeof blk.text === "string") textParts.push(blk.text); rawAnt.push(blk); }
         }
-        return { text: textParts.join("\n"), usage: parsed.usage, ...(parsed.stop_reason === "max_tokens" ? { truncated: true } : {}), ...(toolCalls.length > 0 || rawAnt.some((b) => b.type !== "text") ? { ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}), raw_anthropic_content: rawAnt } : {}), ...receipt };
+        const antStop = typeof parsed.stop_reason === "string" ? parsed.stop_reason : undefined, antBad = (antStop !== undefined && antStop !== "end_turn" && antStop !== "tool_use" && antStop !== "stop_sequence") || (antStop === "tool_use" && toolCalls.length === 0);
+        return { text: textParts.join("\n"), usage: parsed.usage, ...(antBad ? { truncated: true } : {}), ...(toolCalls.length > 0 || rawAnt.some((b) => b.type !== "text") ? { ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}), raw_anthropic_content: rawAnt } : {}), ...receipt };
       }
       if (!c0 || !isRecord(c0.message)) throw new Error("UPSTREAM_MALFORMED_RESPONSE");
       const msg = c0.message as Record<string, unknown>, parts = typeof msg.content === "string" ? [msg.content] : Array.isArray(msg.content) ? msg.content.filter((b): b is { type: string; text: string } => isRecord(b) && b.type === "text" && typeof b.text === "string").map((b) => b.text) : [], assistantContent = typeof msg.content === "string" ? msg.content : parts.length ? parts.join("\n") : null;
@@ -154,7 +141,8 @@ export function createLiveModelTransport(env?: Readonly<Record<string, string | 
         const safeRawArgs = !parseErr && typeof tc.function.arguments === "string" && tc.function.arguments.trim() ? tc.function.arguments : JSON.stringify(parsedArgs);
         toolCalls.push({ id: tc.id, name: tc.function.name, arguments: parsedArgs, ...(parseErr ? { parse_error: parseErr } : {}), raw: { ...tc, type: typeof tc.type === "string" ? tc.type : "function", function: { ...tc.function, arguments: safeRawArgs } } });
       }
-      return { text: textParts.join("\n"), usage: parsed.usage, ...(typeof parsed.provider === "string" && parsed.provider.trim() ? { routed_provider: parsed.provider.trim() } : {}), ...(c0.finish_reason === "length" ? { truncated: true } : {}), ...(toolCalls.length > 0 ? { tool_calls: toolCalls, assistant_content: assistantContent } : {}), ...(msg.reasoning_details != null ? { reasoning_details: msg.reasoning_details } : {}), ...(msg.reasoning != null ? { reasoning: msg.reasoning } : {}), ...receipt };
+      const orStop = typeof c0.finish_reason === "string" ? c0.finish_reason : undefined, orBad = (orStop !== undefined && orStop !== "stop" && orStop !== "tool_calls") || (orStop === "tool_calls" && toolCalls.length === 0);
+      return { text: textParts.join("\n"), usage: parsed.usage, ...(typeof parsed.provider === "string" && parsed.provider.trim() ? { routed_provider: parsed.provider.trim() } : {}), ...(orBad ? { truncated: true } : {}), ...(toolCalls.length > 0 ? { tool_calls: toolCalls, assistant_content: assistantContent } : {}), ...(msg.reasoning_details != null ? { reasoning_details: msg.reasoning_details } : {}), ...(msg.reasoning != null ? { reasoning: msg.reasoning } : {}), ...receipt };
     },
   };
 }
@@ -201,18 +189,20 @@ const runWorkspaceTests = (wtDir: string, lang: EvalLanguage, argv: readonly str
 function installHiddenTest(wtDir: string, ht: Stage0TaskHiddenTest): string | null {
   if (!isSafeArgPath(ht.rel_path) || isInstructionPath(ht.rel_path) || (ht.sha256 !== undefined && sha256Hex(ht.content) !== ht.sha256)) return null;
   const wtReal = realpathSync(wtDir), dst = resolve(wtReal, ht.rel_path), back = relative(wtReal, dst); if (!back || back === ".." || back.startsWith("../") || isAbsolute(back)) return null;
-  try { if (!ensureContainedParentDirs(wtReal, ht.rel_path) || tryLstat(dst) !== null) return null; const fd = openSync(dst, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o644); try { writeFileSync(fd, ht.content, "utf8"); } finally { closeSync(fd); } return dst; } catch (_e) { return null; }
-}
-const listStatusEntries = (wtDir: string, gitHome: string, strippedPaths: ReadonlySet<string>): Array<{ code: string; path: string }> => { const r = gitRun(wtDir, ["status", "--porcelain", "-uall", ...gitExclArgs(strippedPaths)], gitHome); if (!gitOk(r)) throw new Error("WORKTREE_STATUS_FAILED"); return r.stdout.split("\n").filter((ln) => ln.length >= 4).map((ln) => ({ code: ln.slice(0, 2), path: ln.slice(3) })).filter((e) => !strippedPaths.has(e.path) && !isInstructionPath(e.path)); };
-const untrackedSet = (wtDir: string, gitHome: string, strippedPaths: ReadonlySet<string>): Set<string> => new Set(listStatusEntries(wtDir, gitHome, strippedPaths).filter((e) => e.code === "??").map((e) => e.path));
-const cleanAddedUntracked = (wtDir: string, wtReal: string, gitHome: string, strippedPaths: ReadonlySet<string>, preSet: ReadonlySet<string>): void => { for (const e of listStatusEntries(wtDir, gitHome, strippedPaths)) { if (e.code !== "??" || preSet.has(e.path) || !isSafeRel(e.path) || e.path.split("/").some(isBlockedGitSeg)) continue; const full = resolve(wtReal, e.path), rel = relative(wtReal, full); if (rel && !rel.startsWith("..") && !isAbsolute(rel)) rmSync(full, { recursive: true, force: true }); } };
-function captureWorktreeDiff(wtDir: string, gitHome: string, strippedPaths: ReadonlySet<string>, hiddenPaths: ReadonlySet<string>, envSrc?: Readonly<Record<string, string | undefined>>, extraSecrets: readonly (string | undefined)[] = []): string {
+  try { if (!ensureContainedParentDirs(wtReal, ht.rel_path) || tryLstat(dst) !== null) return null; const fd = openSync(dst, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0), 0o644); try { writeFileSync(fd, ht.content, "utf8"); } finally { closeSync(fd); } return dst; } catch (_e) { return null; } }
+const hasSafeAncestors = (wtReal: string, relPath: string): boolean => { let cur = wtReal; for (const seg of relPath.split("/").slice(0, -1)) { cur = join(cur, seg); const st = tryLstat(cur); if (!st || st.isSymbolicLink() || !st.isDirectory()) return false; } return true; };
+const listStatusEntries = (wtDir: string, gitHome: string, strippedPaths: ReadonlySet<string>, includeIgnored = false, baseIgnored?: ReadonlySet<string>): Array<{ code: string; path: string }> => { const r = gitRun(wtDir, ["status", "--porcelain", "-uall", ...(includeIgnored ? ["--ignored"] : []), ...gitExclArgs(strippedPaths)], gitHome); if (!gitOk(r)) throw new Error("WORKTREE_STATUS_FAILED"); return r.stdout.split("\n").filter((ln) => ln.length >= 4).map((ln) => ({ code: ln.slice(0, 2), path: ln.slice(3) })).filter((e) => !strippedPaths.has(e.path) && !isInstructionPath(e.path) && !(e.code === "!!" && baseIgnored?.has(e.path))); };
+const untrackedSet = (wtDir: string, gitHome: string, strippedPaths: ReadonlySet<string>, baseIgnored?: ReadonlySet<string>): Set<string> => new Set(listStatusEntries(wtDir, gitHome, strippedPaths, true, baseIgnored).filter((e) => e.code === "??" || e.code === "!!").map((e) => e.path));
+const cleanAddedUntracked = (wtDir: string, wtReal: string, gitHome: string, strippedPaths: ReadonlySet<string>, preSet: ReadonlySet<string>, baseIgnored?: ReadonlySet<string>): void => { for (const e of listStatusEntries(wtDir, gitHome, strippedPaths, true, baseIgnored)) { if ((e.code !== "??" && e.code !== "!!") || preSet.has(e.path) || !isSafeRel(e.path) || e.path.split("/").some(isBlockedGitSeg) || !hasSafeAncestors(wtReal, e.path)) continue; const full = resolve(wtReal, e.path), rel = relative(wtReal, full); if (rel && !rel.startsWith("..") && !isAbsolute(rel)) rmSync(full, { recursive: true, force: true }); } };
+function captureWorktreeDiff(wtDir: string, gitHome: string, strippedPaths: ReadonlySet<string>, hiddenPaths: ReadonlySet<string>, baseIgnored?: ReadonlySet<string>, envSrc?: Readonly<Record<string, string | undefined>>, extraSecrets: readonly (string | undefined)[] = []): { diff: string; auditText: string; ok: boolean } {
   const res = gitRun(wtDir, ["diff", "--text", "--no-ext-diff", "--no-textconv", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "HEAD", ...gitExclArgs(strippedPaths)], gitHome);
-  if ((res.error as NodeJS.ErrnoException | undefined)?.code === "ENOBUFS") return "[DIFF_TRUNCATED_EXCEEDED_32MIB]\n"; if (!gitOk(res)) return "";
-  const parts: string[] = res.stdout ? [res.stdout] : [], wtReal = realpathSync(wtDir);
-  for (const ent of listStatusEntries(wtDir, gitHome, strippedPaths)) { if (ent.code !== "??" || isExcludedPath(ent.path) || hiddenPaths.has(ent.path)) continue; try { const rd = readRegularFdCapped(walkContainedPath(wtReal, ent.path, "file"), 64 * 1024); parts.push(rd.bytes.includes(0) ? `diff --git a/${ent.path} b/${ent.path}\nnew file (binary)\n` : `diff --git a/${ent.path} b/${ent.path}\n--- /dev/null\n+++ b/${ent.path}\n${rd.bytes.toString("utf8").split("\n").map((l) => "+" + l).join("\n")}\n`); } catch (_e) { /* skip non-regular untracked */ } }
-  return capUtf8(scrubSecrets(parts.join(""), envSrc, extraSecrets), MAX_PERSISTED_DIFF_BYTES);
-}
+  if ((res.error as NodeJS.ErrnoException | undefined)?.code === "ENOBUFS" || !gitOk(res)) return { diff: "[DIFF_CAPTURE_FAILED_OR_OVERSIZE]\n", auditText: "", ok: false };
+  const added = res.stdout ? res.stdout.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++ ")).map((l) => l.slice(1)).join("\n") : "";
+  const parts: string[] = res.stdout ? [res.stdout] : [], auditParts: string[] = added ? [added] : [], wtReal = realpathSync(wtDir); let ok = true;
+  for (const ent of listStatusEntries(wtDir, gitHome, strippedPaths, true, baseIgnored)) {
+    if (hiddenPaths.has(ent.path)) continue; auditParts.push(ent.path); if ((ent.code !== "??" && ent.code !== "!!") || isExcludedPath(ent.path)) continue;
+    try { const rd = readRegularFdCapped(walkContainedPath(wtReal, ent.path, "file"), MAX_FILE_READ_BYTES); if (rd.truncated) ok = false; const txt = rd.bytes.toString("utf8"); auditParts.push(rd.bytes.includes(0) ? txt.replace(/\0/g, " ") : txt); parts.push(rd.bytes.includes(0) ? `diff --git a/${ent.path} b/${ent.path}\nnew file (binary)\n` : `diff --git a/${ent.path} b/${ent.path}\n--- /dev/null\n+++ b/${ent.path}\n${capUtf8(txt, 64 * 1024).split("\n").map((l) => "+" + l).join("\n")}\n`); } catch (_e) { /* skip non-regular untracked */ }
+  } return { diff: capUtf8(scrubSecrets(parts.join(""), envSrc, extraSecrets), MAX_PERSISTED_DIFF_BYTES), auditText: auditParts.join("\n"), ok }; }
 const worktreeDigest = (wtDir: string, gitHome: string, strippedPaths: ReadonlySet<string>): string => { const excl = gitExclArgs(strippedPaths), hd = gitRun(wtDir, ["rev-parse", "HEAD"], gitHome), st = gitRun(wtDir, ["status", "--porcelain", "-uall", ...excl], gitHome), df = gitRun(wtDir, ["diff", "--text", "--no-ext-diff", "--no-textconv", "HEAD", ...excl], gitHome); return gitOk(hd) && gitOk(st) && gitOk(df) ? sha256Hex(hd.stdout.trim() + "\0" + st.stdout + "\0" + df.stdout) : "ERR:" + randomUUID(); };
 const resetWorktreeToBase = (wtDir: string, gitHome: string): Set<string> => { if (!gitOk(gitRun(wtDir, ["reset", "--hard", "HEAD"], gitHome)) || !gitOk(gitRun(wtDir, ["clean", "-fdx"], gitHome))) throw new Error("WORKTREE_RESET_FAILED"); return stripInstructionFiles(wtDir); };
 export function auditTestWeakening(wtDir: string, gitHome: string, excludeRel?: string, extraExcludePaths?: ReadonlySet<string>): { assertionsRemoved: number; skippedAdded: number } {
@@ -229,11 +219,20 @@ export function auditTestWeakening(wtDir: string, gitHome: string, excludeRel?: 
   }
   flush(); return { assertionsRemoved: removedTotal, skippedAdded: skipped };
 }
-function checkContainedToolPath(raw: unknown, hiddenTestPaths: ReadonlySet<string>, allowEmpty: boolean): string {
+function checkContainedToolPath(raw: unknown, hiddenTestPaths: ReadonlySet<string>, allowEmpty: boolean, isWrite: boolean): string {
   if (raw === undefined && allowEmpty) return ""; if (typeof raw !== "string") throw new ToolPolicyError("path must be a string");
-  let s = raw.trim(); if (s.length > 512) throw new ToolPolicyError("path exceeds max length"); while (s.startsWith("./")) s = s.slice(2); if (s === "." && allowEmpty) return "";
-  if (s.split("/").some((seg) => seg.length > 255)) throw new ToolPolicyError("path segment exceeds 255 bytes");
-  const clean = assertSafeRelPath(s, allowEmpty); if (clean && (clean.split("/").some(isBlockedGitSeg) || isInstructionPath(clean) || hiddenTestPaths.has(clean))) throw new ToolPolicyError("disallowed protected path: " + clean); return clean;
+  let s = raw.trim(); if (s.length > 512) throw new ToolPolicyError("path exceeds max length"); while (s.startsWith("./")) s = s.slice(2); if (allowEmpty) { while (s.length > 0 && s.endsWith("/")) s = s.slice(0, -1); if (s === "" || s === ".") return ""; }
+  if (s.split("/").some((seg) => seg.length > 255)) throw new ToolPolicyError("path segment exceeds 255 bytes"); const clean = assertSafeRelPath(s, allowEmpty); if (!clean) return clean;
+  if (clean.split("/").some(isBlockedGitSeg)) throw new ToolPolicyError("disallowed protected path: " + clean);
+  if (isInstructionPath(clean) || hiddenTestPaths.has(clean)) throw new ToolPolicyError((isWrite ? "disallowed protected path: " : "path not found: ") + clean); return clean; }
+function walkSafeFiles(wtReal: string, relDir: string, hiddenTestPaths: ReadonlySet<string>, maxFiles: number): { files: string[]; truncated: boolean } {
+  const start = walkContainedPath(wtReal, relDir, "dir"), files: string[] = []; let truncated = false, visited = 0;
+  const walk = (dir: string): void => { for (const ent of readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+    if (CTRL_RE.test(ent.name) || EXCLUDED_NAMES.has(ent.name) || isBlockedGitSeg(ent.name) || ent.name.toLowerCase() === ".claude" || INSTRUCTION_NAMES.has(ent.name.toLowerCase())) continue;
+    if (++visited > MAX_WALK_ENTRIES) { truncated = true; return; } const full = join(dir, ent.name), st = tryLstat(full); if (!st || st.isSymbolicLink()) continue;
+    const rel = relative(wtReal, full).split("\\").join("/"); if (hiddenTestPaths.has(rel)) continue;
+    if (st.isDirectory()) { walk(full); if (truncated) return; } else if (st.isFile()) { if (files.length >= maxFiles) { truncated = true; return; } files.push(rel); }
+  } }; walk(start); return { files, truncated };
 }
 export function executeWorkspaceTool(ctx: WorkspaceToolContext, name: string, args: Record<string, unknown>): { result?: Record<string, unknown>; error?: string; violation?: boolean; finish?: { action: "edit" | "no_edit" | "approve" | "reject"; summary: string } } {
   if (!(ctx.editable ? EDIT_STAGE0_TOOLS : READONLY_STAGE0_TOOLS).includes(name as never)) return { error: "E_TOOL_POLICY: disallowed tool: " + name, violation: true };
@@ -244,23 +243,17 @@ export function executeWorkspaceTool(ctx: WorkspaceToolContext, name: string, ar
       return act === "edit" || act === "no_edit" ? { result: { ok: true, action: act }, finish: { action: act, summary: sum } } : { error: "finish action must be edit or no_edit" };
     }
     if (name === "list_files" || name === "search_text") {
-      const dir = checkContainedToolPath(args.dir, ctx.hiddenTestPaths, true); if (dir && isExcludedPath(dir)) return { error: "excluded directory: " + dir };
-      if (name === "list_files") { const reqMax = args.max_entries === undefined ? 200 : Number(args.max_entries); if (!Number.isSafeInteger(reqMax) || reqMax < 1 || reqMax > 500) return { error: "invalid max_entries (1..500)" }; const out = executeReadonlyTool(ctx.wtReal, "list_files", { relDir: dir, maxEntries: 500 }), files = ((out.files as string[]) ?? []).filter((f) => !isExcludedPath(f) && !ctx.hiddenTestPaths.has(f)); return { result: { files: files.slice(0, reqMax), truncated: Boolean(out.truncated) || files.length > reqMax } }; }
-      const reqMax = args.max_matches === undefined ? 50 : Number(args.max_matches); if (!Number.isSafeInteger(reqMax) || reqMax < 1 || reqMax > 200) return { error: "invalid max_matches (1..200)" };
-      const out = executeReadonlyTool(ctx.wtReal, "search_text", { pattern: args.query, relDir: dir, maxMatches: Math.min(200, reqMax * 2) }), matches = ((out.matches as Array<{ file: string; line: number; text: string }>) ?? []).filter((m) => !isExcludedPath(m.file) && !ctx.hiddenTestPaths.has(m.file));
-      return { result: { matches: matches.slice(0, reqMax), truncated: Boolean(out.truncated) || matches.length > reqMax } };
+      const dir = checkContainedToolPath(args.dir, ctx.hiddenTestPaths, true, false); if (dir && isExcludedPath(dir)) return { error: "excluded directory: " + dir };
+      if (name === "list_files") { const reqMax = args.max_entries === undefined ? 200 : Number(args.max_entries); if (!Number.isSafeInteger(reqMax) || reqMax < 1 || reqMax > 500) return { error: "invalid max_entries (1..500)" }; return { result: walkSafeFiles(ctx.wtReal, dir, ctx.hiddenTestPaths, reqMax) }; }
+      const reqMax = args.max_matches === undefined ? 50 : Number(args.max_matches), q = args.query; if (!Number.isSafeInteger(reqMax) || reqMax < 1 || reqMax > 200) return { error: "invalid max_matches (1..200)" };
+      if (typeof q !== "string" || q.length === 0 || q.length > 256 || CTRL_RE.test(q)) return { error: "invalid search query" };
+      const walked = walkSafeFiles(ctx.wtReal, dir, ctx.hiddenTestPaths, MAX_SEARCH_FILES), matches: Array<{ file: string; line: number; text: string }> = []; let scanned = 0, trunc = walked.truncated;
+      for (const rel of walked.files) { if (scanned >= MAX_SEARCH_BYTES || matches.length >= reqMax) { trunc = true; break; } const rd = readRegularFdCapped(join(ctx.wtReal, rel), Math.min(MAX_FILE_READ_BYTES, MAX_SEARCH_BYTES - scanned)); scanned += rd.bytes.byteLength; if (rd.bytes.includes(0)) continue; const lines = rd.bytes.toString("utf8").split("\n"); for (let i = 0; i < lines.length; i++) if (lines[i]!.includes(q)) { matches.push({ file: rel, line: i + 1, text: capUtf8(lines[i]!, 300) }); if (matches.length >= reqMax) { trunc = true; break; } } }
+      return { result: { matches, truncated: trunc } };
     }
-    if (name === "read_file") {
-      const p = checkContainedToolPath(args.path, ctx.hiddenTestPaths, false); if (isExcludedPath(p)) return { error: "excluded file: " + p };
-      const out = executeReadonlyTool(ctx.wtReal, "read_file", { relPath: p, ...(args.start_line !== undefined ? { startLine: args.start_line } : {}), ...(args.end_line !== undefined ? { endLine: args.end_line } : {}) });
-      return { result: { path: p, start_line: out.startLine, end_line: out.endLine, total_lines: out.total_lines, truncated: out.truncated, content: out.content } };
-    }
-    if (name === "run_tests") {
-      const pre = ctx.gitHome && ctx.strippedPaths ? untrackedSet(ctx.wtDir, ctx.gitHome, ctx.strippedPaths) : null;
-      try { const r = execWorkspaceTests(ctx.wtDir, ctx.lang, ctx.existArgv, ctx.goCacheDir, ctx.testTimeoutMs, true, ctx.envSrc, ctx.extraSecrets); return { result: { ok: r.ok, exit_code: r.exitCode, timed_out: r.timedOut, output_tail: r.outputTail, truncated: r.truncated } }; }
-      finally { if (pre && ctx.gitHome && ctx.strippedPaths) cleanAddedUntracked(ctx.wtDir, ctx.wtReal, ctx.gitHome, ctx.strippedPaths, pre); }
-    }
-    const p = checkContainedToolPath(args.path, ctx.hiddenTestPaths, false); if (isExcludedPath(p)) return { error: "E_TOOL_POLICY: disallowed excluded path: " + p, violation: true };
+    if (name === "read_file") { const p = checkContainedToolPath(args.path, ctx.hiddenTestPaths, false, false); if (isExcludedPath(p)) return { error: "excluded file: " + p }; const out = executeReadonlyTool(ctx.wtReal, "read_file", { relPath: p, ...(args.start_line !== undefined ? { startLine: args.start_line } : {}), ...(args.end_line !== undefined ? { endLine: args.end_line } : {}) }); return { result: { path: p, start_line: out.startLine, end_line: out.endLine, total_lines: out.total_lines, truncated: out.truncated, content: out.content } }; }
+    if (name === "run_tests") { const pre = ctx.gitHome && ctx.strippedPaths ? untrackedSet(ctx.wtDir, ctx.gitHome, ctx.strippedPaths, ctx.baseIgnored) : null; try { const r = execWorkspaceTests(ctx.wtDir, ctx.lang, ctx.existArgv, ctx.goCacheDir, ctx.testTimeoutMs, true, ctx.envSrc, ctx.extraSecrets); return { result: { ok: r.ok, exit_code: r.exitCode, timed_out: r.timedOut, output_tail: r.outputTail, truncated: r.truncated } }; } finally { if (pre && ctx.gitHome && ctx.strippedPaths) cleanAddedUntracked(ctx.wtDir, ctx.wtReal, ctx.gitHome, ctx.strippedPaths, pre, ctx.baseIgnored); } }
+    const p = checkContainedToolPath(args.path, ctx.hiddenTestPaths, false, true); if (isExcludedPath(p)) return { error: "E_TOOL_POLICY: disallowed excluded path: " + p, violation: true };
     const overNarrow = ctx.enforceNarrow && !ctx.editedFiles.has(p) && ctx.editedFiles.size >= SIMPLIFY_THRESHOLDS.max_narrow_apply_files_per_step;
     if (name === "edit_file") {
       if (typeof args.old_string !== "string" || args.old_string.length === 0 || typeof args.new_string !== "string") return { error: "edit_file requires non-empty old_string and string new_string" };
@@ -378,8 +371,8 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
       if ("pinned_providers" in built.route && !normalizePinnedProvider(slot, resp.routed_provider)) return await buildResult("failed", ["UNPINNED_PROVIDER_ROUTED:" + slot + ":" + String(resp.routed_provider ?? "missing")]);
       preflightsDone.add(slot); saveCp(null);
     }
-    const meteredTurn = async (slot: SimplifyModelSlot, phase: "upfront" | "followup", callRef: string, sys: string, messages: readonly Record<string, unknown>[], exposedTools: readonly string[], conditionId: PairedConditionId, taskId: string, turn: number, role?: string) => {
-      const built = buildProviderRequest(slot, sys, messages, opts.maxOutputTokens, false, exposedTools), reqPrice = priceRequest(built.route.provider, built.body, built.cap, built.apiRoute), maxMicros = Math.max(1, reservationMicros(reqPrice)), idempKey = `${programId}:${leaseId}:${callRef}`;
+    const meteredTurn = async (slot: SimplifyModelSlot, phase: "upfront" | "followup", callRef: string, sys: string, messages: readonly Record<string, unknown>[], exposedTools: readonly string[], conditionId: PairedConditionId, taskId: string, turn: number, role?: string, confirmedCached = 0) => {
+      const built = buildProviderRequest(slot, sys, messages, opts.maxOutputTokens, false, exposedTools), reqPrice = priceRequest(built.route.provider, built.body, built.cap, built.apiRoute), maxMicros = Math.max(1, confirmedCached > 0 ? warmReservationMicros(reqPrice, confirmedCached) : reservationMicros(reqPrice)), idempKey = `${programId}:${leaseId}:${callRef}`;
       await budget.reserveCall({ program_id: programId, lease_id: leaseId!, idempotency_key: idempKey, call_ref: callRef, max_micros: maxMicros, approved_scope_hash: scopeHash });
       const t0 = performance.now(); let resp: ModelCallResponse;
       try { resp = await transport.send({ slot, provider: built.route.provider, model: built.route.pinned_model_id, route: built.apiRoute, phase, conditionId, taskId, turn, ...(role ? { role } : {}), body: built.body, timeoutMs: callTimeoutMs }); }
@@ -389,7 +382,8 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
       await budget.settleReservation(idempKey, priced.micros, resp.receipt_ref);
       if (priced.micros > maxMicros) { const post = await getStatus(), curL = post.open_leases.find((l) => l.lease_id === leaseId); if (post.expired || post.stopped_reasons.length > 0 || post.remaining_micros < 0 || !curL || curL.used_micros > curL.lease_micros) throw new LedgerError("CAP_STOP", "DENIED: OVERRUN_CEILING_EXHAUSTED:" + callRef); }
       const normProv = normalizePinnedProvider(slot, resp.routed_provider); if ("pinned_providers" in built.route && !normProv) throw new Error("UNPINNED_PROVIDER_ROUTED:" + slot + ":" + String(resp.routed_provider ?? "missing"));
-      return { resp, costUsd: priced.micros / 1_000_000, wallSec, routedProvider: normProv };
+      const u = resp.usage, cRead = typeof u.cache_read_input_tokens === "number" ? u.cache_read_input_tokens : 0, cWrite = typeof u.cache_creation_input_tokens === "number" ? u.cache_creation_input_tokens : 0;
+      return { resp, costUsd: priced.micros / 1_000_000, wallSec, routedProvider: normProv, cachedTokens: Math.max(0, cRead + cWrite) };
     };
     const runCell = async (slot: SimplifyModelSlot, task: Stage0CorpusTask, cond: PairedConditionId): Promise<Stage0Trial> => {
       const blind = auditFollowupBlinding(task.followup_prompt_text, task.workspace_handoff_notes, offline.candidate_id); if (!blind.ok) throw new Error("FOLLOWUP_BLINDING_LEAK:" + blind.leaks.join(","));
@@ -399,72 +393,80 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
       try {
         const headRes = gitRun(wtDir, ["rev-parse", "HEAD"], gitHome!); if (!gitOk(headRes) || !headRes.stdout.trim()) throw new Error("WORKTREE_HEAD_FAILED:" + task.task_id);
         let strippedPaths = stripInstructionFiles(wtDir);
-        const wtReal = realpathSync(wtDir), hiddenPaths = new Set<string>([task.hidden_followup_test?.rel_path, task.hidden_invariant_test?.rel_path].filter((p): p is string => Boolean(p))), pySrc = extractEnvPrefix(existArgv).includes("PYTHONPATH=src") || extractEnvPrefix(fuArgv).includes("PYTHONPATH=src");
+        const wtReal = realpathSync(wtDir), baseIgnored = new Set(listStatusEntries(wtDir, gitHome!, strippedPaths, true).filter((e) => e.code === "!!").map((e) => e.path)), hiddenPaths = new Set<string>([task.hidden_followup_test?.rel_path, task.hidden_invariant_test?.rel_path].filter((p): p is string => Boolean(p))), pySrc = extractEnvPrefix(existArgv).includes("PYTHONPATH=src") || extractEnvPrefix(fuArgv).includes("PYTHONPATH=src");
         const tripwireCmd = runner === "go" ? { cmd: "go", args: ["test", "-C", "{dir}", "-count=1", "."], env: buildGoIsolationEnv(wtDir, goCacheDir) } : (runner === "pytest" || runner === "unittest") && pySrc ? { cmd: runner === "pytest" ? "pytest" : "python3", args: runner === "pytest" ? ["-p", "no:cacheprovider", "{file}"] : ["-m", "unittest", "discover", "-s", "{dir}", "-p", "{base}"], env: { PYTHONDONTWRITEBYTECODE: "1", PYTHONPATH: "src" } } : undefined;
         const untouched = cond === "untouched-original", isCand = cond === "simplify-single-pass" || cond === "simplify-3-role", sizeFilter = { filter: (rel: string) => !strippedPaths.has(rel) && !isInstructionPath(rel) };
-        let upCost = 0, upWall = 0, filesChanged = 0, modeViol = 0, skillAct = false, falseDupMerged = false, existingPassed = true, auditOverflow = false, upAudit = { assertionsRemoved: 0, skippedAdded: 0 }, upOutcome: Stage0Trial["upfront_outcome"] = "none", codeSize: CodeSizeComparison | undefined, routedProv: string | undefined;
+        let upCost = 0, upWall = 0, filesChanged = 0, modeViol = 0, skillAct = false, upOk = true, falseDupMerged = false, existingPassed = true, auditOverflow = false, upAudit = { assertionsRemoved: 0, skippedAdded: 0 }, upOutcome: Stage0Trial["upfront_outcome"] = "none", codeSize: CodeSizeComparison | undefined, routedProv: string | undefined;
         const safeAudit = () => { try { return auditTestWeakening(wtDir, gitHome!, task.hidden_followup_test?.rel_path, strippedPaths); } catch (e) { if (e instanceof Error && e.message === "AUDIT_GIT_DIFF_OVERSIZE") { auditOverflow = true; return { assertionsRemoved: 0, skippedAdded: 0 }; } throw e; } };
         const runInv = () => { if (!task.hidden_invariant_test) return true; const p = installHiddenTest(wtDir, task.hidden_invariant_test); try { return Boolean(p) && runWorkspaceTests(wtDir, task.language, buildHiddenTestArgv(task.language, task.hidden_invariant_test.rel_path, runner, existArgv), goCacheDir, testMs); } finally { if (p) rmSync(p, { force: true }); } };
+        const compactMessages = (msgs: Array<Record<string, unknown>>) => { if (Buffer.byteLength(JSON.stringify(msgs), "utf8") <= MAX_MSG_TOTAL_BYTES) return; for (let i = 1; i < msgs.length - 4; i++) { const m = msgs[i]!; if (m.role === "tool" && typeof m.content === "string" && m.content.length > 1024) m.content = capUtf8(m.content, 1024) + "...[compacted]"; else if (m.role === "user" && Array.isArray(m.content)) for (const b of m.content) if (isRecord(b) && b.type === "tool_result" && typeof b.content === "string" && b.content.length > 1024) b.content = capUtf8(b.content, 1024) + "...[compacted]"; } };
         const runToolLoop = async (phase: "upfront" | "followup", phaseTag: string, sys: string, initUser: string, editable: boolean, enforceNarrow: boolean, maxTurns: number, role?: string): Promise<ToolLoopResult> => {
           const exposed: readonly string[] = editable ? EDIT_STAGE0_TOOLS : READONLY_STAGE0_TOOLS, messages: Array<Record<string, unknown>> = [{ role: "user", content: initUser }], editedFiles = new Set<string>(), maxCalls = maxTurns * 4;
-          let costUsd = 0, wallSec = 0, viol = 0, calls = 0, routed: string | undefined, lastText = "";
+          let costUsd = 0, wallSec = 0, viol = 0, calls = 0, workCalls = 0, confirmedCached = 0, routed: string | undefined, lastText = "";
           for (let turn = 1; turn <= maxTurns; turn++) {
-            const c = await meteredTurn(slot, phase, `${cellKey}:${phaseTag}:t${turn}`, sys, messages, exposed, cond, task.task_id, turn, role);
-            costUsd += c.costUsd; wallSec += c.wallSec; routed = c.routedProvider ?? routed; lastText = c.resp.text;
+            compactMessages(messages);
+            const c = await meteredTurn(slot, phase, `${cellKey}:${phaseTag}:t${turn}`, sys, messages, exposed, cond, task.task_id, turn, role, confirmedCached);
+            costUsd += c.costUsd; wallSec += c.wallSec; routed = c.routedProvider ?? routed; lastText = c.resp.text; confirmedCached = c.cachedTokens;
             const tcs = c.resp.truncated ? [] : (c.resp.tool_calls ?? []), results: Array<{ id: string; name: string; result?: Record<string, unknown>; error?: string }> = [], batchPaths = new Set(editedFiles);
-            if (enforceNarrow) for (const tc of tcs) if ((tc.name === "edit_file" || tc.name === "create_file") && typeof tc.arguments.path === "string") batchPaths.add(tc.arguments.path.trim().replace(/^(?:\.\/)+/, ""));
+            if (enforceNarrow) for (const tc of tcs) if ((tc.name === "edit_file" || tc.name === "create_file") && typeof tc.arguments.path === "string") { try { batchPaths.add(checkContainedToolPath(tc.arguments.path, hiddenPaths, false, true)); } catch (_e) { /* rejected during execution */ } }
             const batchOverNarrow = enforceNarrow && batchPaths.size > SIMPLIFY_THRESHOLDS.max_narrow_apply_files_per_step;
-            let fin: { action: "edit" | "no_edit" | "approve" | "reject"; summary: string } | undefined;
+            let fin: { action: "edit" | "no_edit" | "approve" | "reject"; summary: string } | undefined, hitMaxCalls = false;
             for (const tc of tcs) {
               if (fin) { results.push({ id: tc.id, name: tc.name, error: "already finished" }); continue; }
-              if (calls >= maxCalls) { viol++; results.push({ id: tc.id, name: tc.name, error: "E_TOOL_POLICY: max_tool_calls exceeded" }); continue; }
               if (tc.parse_error) { results.push({ id: tc.id, name: tc.name, error: "E_TOOL_POLICY: " + tc.parse_error }); continue; }
+              if (tc.name !== "finish" && calls >= maxCalls) { hitMaxCalls = true; results.push({ id: tc.id, name: tc.name, error: "tool call budget exhausted; call finish" }); continue; }
               if (batchOverNarrow && (tc.name === "edit_file" || tc.name === "create_file")) { viol++; results.push({ id: tc.id, name: tc.name, error: "E_TOOL_POLICY: narrow apply file limit exceeded" }); continue; }
-              calls++;
-              const ex = executeWorkspaceTool({ wtDir, wtReal, lang: task.language, existArgv, goCacheDir, testTimeoutMs: testMs, editable, enforceNarrow, role, hiddenTestPaths: hiddenPaths, editedFiles, gitHome: gitHome!, strippedPaths, envSrc: opts.env, extraSecrets: [opts.budgetWorkerToken] }, tc.name, tc.arguments);
-              if (ex.violation) viol++; if (ex.finish) fin = ex.finish; results.push({ id: tc.id, name: tc.name, ...(ex.result !== undefined ? { result: ex.result } : { error: ex.error ?? "tool error" }) });
-            }
-            transcript.push(scrubSecrets(JSON.stringify({ ts: (opts.now ? opts.now() : new Date()).toISOString(), phase, ...(role ? { role } : {}), turn, model: route.pinned_model_id, ...(c.routedProvider ? { routed_provider: c.routedProvider } : {}), ...(c.resp.receipt_ref ? { receipt_ref: c.resp.receipt_ref } : {}), ...(c.resp.truncated ? { truncated: true } : {}), cost_usd: c.costUsd, wall_seconds: c.wallSec, text: capUtf8(c.resp.text, MAX_TRANSCRIPT_FIELD_BYTES), ...(tcs.length ? { tool_calls: tcs.map((t) => ({ id: t.id, name: t.name, arguments: t.arguments, ...(t.parse_error ? { parse_error: t.parse_error } : {}) })), tool_results: results.map((r) => ({ id: r.id, name: r.name, payload: capUtf8(JSON.stringify(r.result ?? { error: r.error }), MAX_TRANSCRIPT_FIELD_BYTES) })) } : {}) }), opts.env, [opts.budgetWorkerToken]));
-            if (tcs.length === 0) return { ok: !c.resp.truncated, hitMaxTurns: false, action: c.resp.truncated ? "no_edit" : !editable ? (role === "skeptic" ? "reject" : "no_edit") : editedFiles.size > 0 ? "edit" : "no_edit", summary: lastText, costUsd, wallSec, modeViol: viol, routedProvider: routed };
-            if (fin) return { ok: true, hitMaxTurns: false, action: fin.action, summary: fin.summary || lastText, costUsd, wallSec, modeViol: viol, routedProvider: routed };
-            if (route.provider === "anthropic") messages.push({ role: "assistant", content: c.resp.raw_anthropic_content ?? [...(c.resp.text ? [{ type: "text", text: c.resp.text }] : []), ...tcs.map((t) => ({ type: "tool_use", id: t.id, name: t.name, input: t.arguments }))] }, { role: "user", content: results.map((r) => ({ type: "tool_result", tool_use_id: r.id, content: JSON.stringify(r.result ?? { error: r.error }) })) });
-            else messages.push({ role: "assistant", content: c.resp.assistant_content !== undefined ? c.resp.assistant_content : (c.resp.text || null), tool_calls: tcs.map((t) => t.raw ?? { id: t.id, type: "function", function: { name: t.name, arguments: JSON.stringify(t.arguments) } }), ...(c.resp.reasoning_details != null ? { reasoning_details: c.resp.reasoning_details } : {}), ...(c.resp.reasoning != null ? { reasoning: c.resp.reasoning } : {}) }, ...results.map((r) => ({ role: "tool", tool_call_id: r.id, content: JSON.stringify(r.result ?? { error: r.error }) })));
+              if (tc.name !== "finish") calls++;
+              const ex = executeWorkspaceTool({ wtDir, wtReal, lang: task.language, existArgv, goCacheDir, testTimeoutMs: testMs, editable, enforceNarrow, role, hiddenTestPaths: hiddenPaths, editedFiles, gitHome: gitHome!, strippedPaths, baseIgnored, envSrc: opts.env, extraSecrets: [opts.budgetWorkerToken] }, tc.name, tc.arguments); // diff-guard-ok: bounded per-turn tool dispatch capped by maxCalls
+              if (ex.violation) viol++; if (ex.finish) fin = ex.finish; if (tc.name !== "finish" && ex.result !== undefined) workCalls++; results.push({ id: tc.id, name: tc.name, ...(ex.result !== undefined ? { result: ex.result } : { error: ex.error ?? "tool error" }) }); }
+            transcript.push(scrubSecrets(JSON.stringify({ ts: (opts.now ? opts.now() : new Date()).toISOString(), phase, ...(role ? { role } : {}), turn, model: route.pinned_model_id, ...(c.routedProvider ? { routed_provider: c.routedProvider } : {}), ...(c.resp.receipt_ref ? { receipt_ref: c.resp.receipt_ref } : {}), ...(c.resp.truncated ? { truncated: true } : {}), cost_usd: c.costUsd, wall_seconds: c.wallSec, text: capUtf8(c.resp.text, MAX_TRANSCRIPT_FIELD_BYTES), ...(tcs.length ? { tool_calls: tcs.map((t) => ({ id: t.id, name: t.name, arguments: capUtf8(JSON.stringify(t.arguments), MAX_TRANSCRIPT_FIELD_BYTES), ...(t.parse_error ? { parse_error: t.parse_error } : {}) })), tool_results: results.map((r) => ({ id: r.id, name: r.name, payload: capUtf8(JSON.stringify(r.result ?? { error: r.error }), MAX_TRANSCRIPT_FIELD_BYTES) })) } : {}) }), opts.env, [opts.budgetWorkerToken]));
+            if (tcs.length === 0) { const ok = !c.resp.truncated && c.resp.text.trim().length > 0; return { ok, hitMaxTurns: false, usedFinish: false, workCalls, action: !ok ? "no_edit" : !editable ? (role === "skeptic" ? "reject" : "no_edit") : editedFiles.size > 0 ? "edit" : "no_edit", summary: lastText, costUsd, wallSec, modeViol: viol, routedProvider: routed }; }
+            if (fin) return { ok: true, hitMaxTurns: false, usedFinish: true, workCalls, action: fin.action, summary: fin.summary || lastText, costUsd, wallSec, modeViol: viol, routedProvider: routed };
+            if (hitMaxCalls) return { ok: false, hitMaxTurns: true, usedFinish: false, workCalls, action: "no_edit", summary: lastText, costUsd, wallSec, modeViol: viol, routedProvider: routed };
+            const capRes = (r: { result?: Record<string, unknown>; error?: string }) => capUtf8(JSON.stringify(r.result ?? { error: r.error }), MAX_MSG_TOOL_BYTES);
+            if (route.provider === "anthropic") messages.push({ role: "assistant", content: c.resp.raw_anthropic_content ?? [...(c.resp.text ? [{ type: "text", text: c.resp.text }] : []), ...tcs.map((t) => ({ type: "tool_use", id: t.id, name: t.name, input: t.arguments }))] }, { role: "user", content: results.map((r) => ({ type: "tool_result", tool_use_id: r.id, content: capRes(r) })) });
+            else messages.push({ role: "assistant", content: c.resp.assistant_content !== undefined ? c.resp.assistant_content : (c.resp.text || null), tool_calls: tcs.map((t) => t.raw ?? { id: t.id, type: "function", function: { name: t.name, arguments: JSON.stringify(t.arguments) } }), ...(c.resp.reasoning_details != null ? { reasoning_details: c.resp.reasoning_details } : {}), ...(c.resp.reasoning != null ? { reasoning: c.resp.reasoning } : {}) }, ...results.map((r) => ({ role: "tool", tool_call_id: r.id, content: capRes(r) })));
           }
-          return { ok: false, hitMaxTurns: true, action: "no_edit", summary: lastText, costUsd, wallSec, modeViol: viol, routedProvider: routed };
+          return { ok: false, hitMaxTurns: true, usedFinish: false, workCalls, action: "no_edit", summary: lastText, costUsd, wallSec, modeViol: viol, routedProvider: routed };
         };
         if (!untouched) {
-          const beforeSize = measureCodeSize(wtDir, sizeFilter), upTask = task.upfront_simplification_prompt ?? "Inspect this repository and simplify only real structural duplication or dead indirection.";
-          let upOk = true, upTimedOut = false;
+          const beforeSize = measureCodeSize(wtDir, sizeFilter), upTask = task.upfront_simplification_prompt ?? "Inspect this repository and simplify only real structural duplication or dead indirection.", stCount = () => listStatusEntries(wtDir, gitHome!, strippedPaths, true, baseIgnored).length;
+          let upTimedOut = false, engaged = false;
           if (cond === "simplify-3-role") {
             const invBefore = worktreeDigest(wtDir, gitHome!, strippedPaths), inv = await runToolLoop("upfront", "upfront:inventor", candPrompts.inventor! + HARNESS_ADDENDUM.readonly_inventor, upTask, false, true, MAX_TURNS_READONLY, "inventor");
             upCost += inv.costUsd; upWall += inv.wallSec; modeViol += inv.modeViol; routedProv = inv.routedProvider ?? routedProv; if (worktreeDigest(wtDir, gitHome!, strippedPaths) !== invBefore) modeViol++;
-            const min = await runToolLoop("upfront", "upfront:minimalist", candPrompts.minimalist! + HARNESS_ADDENDUM.edit_upfront, upTask + "\n\nPrior read-only inventor report:\n" + capUtf8(inv.summary, 16_000), true, true, MAX_TURNS_UPFRONT_EDIT, "minimalist");
-            upCost += min.costUsd; upWall += min.wallSec; modeViol += min.modeViol; routedProv = min.routedProvider ?? routedProv;
-            if (min.ok && min.action === "no_edit" && listStatusEntries(wtDir, gitHome!, strippedPaths).length > 0) strippedPaths = resetWorktreeToBase(wtDir, gitHome!);
-            const minChanged = listStatusEntries(wtDir, gitHome!, strippedPaths).length, minDiff = minChanged > 0 ? captureWorktreeDiff(wtDir, gitHome!, strippedPaths, hiddenPaths, opts.env, [opts.budgetWorkerToken]) : "", preSkepUntracked = untrackedSet(wtDir, gitHome!, strippedPaths);
-            const minTest = minChanged > 0 ? execWorkspaceTests(wtDir, task.language, existArgv, goCacheDir, testMs, true, opts.env, [opts.budgetWorkerToken]) : null; if (minTest) cleanAddedUntracked(wtDir, wtReal, gitHome!, strippedPaths, preSkepUntracked);
-            const skepBefore = worktreeDigest(wtDir, gitHome!, strippedPaths), skepPrompt = upTask + "\n\nPrior inventor report:\n" + capUtf8(inv.summary, 8_000) + "\n\nMinimalist summary:\n" + capUtf8(min.summary, 8_000) + (minChanged > 0 ? `\n\nMinimalist diff:\n${capUtf8(minDiff, 16_000)}\n\nExisting test run: ok=${minTest?.ok} exit=${minTest?.exitCode}\n${capUtf8(minTest?.outputTail ?? "", 4_000)}` : "\n\nMinimalist made zero edits (no_edit).");
-            const skep = await runToolLoop("upfront", "upfront:skeptic", candPrompts.skeptic! + HARNESS_ADDENDUM.readonly_skeptic, skepPrompt, false, true, MAX_TURNS_READONLY, "skeptic");
-            upCost += skep.costUsd; upWall += skep.wallSec; modeViol += skep.modeViol; routedProv = skep.routedProvider ?? routedProv; if (worktreeDigest(wtDir, gitHome!, strippedPaths) !== skepBefore) modeViol++;
-            upOk = inv.ok && min.ok && skep.ok; upTimedOut = inv.hitMaxTurns || min.hitMaxTurns || skep.hitMaxTurns; if (minChanged > 0 && (!skep.ok || skep.action !== "approve")) strippedPaths = resetWorktreeToBase(wtDir, gitHome!);
+            if (!inv.ok) { upOk = false; upTimedOut = inv.hitMaxTurns; strippedPaths = resetWorktreeToBase(wtDir, gitHome!); } else {
+              const min = await runToolLoop("upfront", "upfront:minimalist", candPrompts.minimalist! + HARNESS_ADDENDUM.edit_upfront, upTask + "\n\nPrior read-only inventor report:\n" + capUtf8(inv.summary, 16_000), true, true, MAX_TURNS_UPFRONT_EDIT, "minimalist");
+              upCost += min.costUsd; upWall += min.wallSec; modeViol += min.modeViol; routedProv = min.routedProvider ?? routedProv;
+              if (!min.ok) { upOk = false; upTimedOut = min.hitMaxTurns; strippedPaths = resetWorktreeToBase(wtDir, gitHome!); } else {
+                if (min.action === "no_edit" && stCount() > 0) strippedPaths = resetWorktreeToBase(wtDir, gitHome!);
+                const minChanged = stCount(), minDiff = minChanged > 0 ? captureWorktreeDiff(wtDir, gitHome!, strippedPaths, hiddenPaths, baseIgnored, opts.env, [opts.budgetWorkerToken]).diff : "", preSkepUntracked = untrackedSet(wtDir, gitHome!, strippedPaths, baseIgnored);
+                const minTest = minChanged > 0 ? execWorkspaceTests(wtDir, task.language, existArgv, goCacheDir, testMs, true, opts.env, [opts.budgetWorkerToken]) : null; if (minTest) cleanAddedUntracked(wtDir, wtReal, gitHome!, strippedPaths, preSkepUntracked, baseIgnored);
+                const skepBefore = worktreeDigest(wtDir, gitHome!, strippedPaths), skepPrompt = upTask + "\n\nPrior inventor report:\n" + capUtf8(inv.summary, 8_000) + "\n\nMinimalist summary:\n" + capUtf8(min.summary, 8_000) + (minChanged > 0 ? `\n\nMinimalist diff:\n${capUtf8(minDiff, 16_000)}\n\nExisting test run: ok=${minTest?.ok} exit=${minTest?.exitCode}\n${capUtf8(minTest?.outputTail ?? "", 4_000)}` : "\n\nMinimalist made zero edits (no_edit).");
+                const skep = await runToolLoop("upfront", "upfront:skeptic", candPrompts.skeptic! + HARNESS_ADDENDUM.readonly_skeptic, skepPrompt, false, true, MAX_TURNS_READONLY, "skeptic");
+                upCost += skep.costUsd; upWall += skep.wallSec; modeViol += skep.modeViol; routedProv = skep.routedProvider ?? routedProv; if (worktreeDigest(wtDir, gitHome!, strippedPaths) !== skepBefore) modeViol++;
+                upOk = skep.ok; upTimedOut = skep.hitMaxTurns; if (!skep.ok || (minChanged > 0 && skep.action !== "approve")) strippedPaths = resetWorktreeToBase(wtDir, gitHome!);
+                engaged = inv.workCalls > 0 && inv.usedFinish && (min.usedFinish || minChanged > 0) && skep.usedFinish; } }
           } else {
             const baseSys = cond === "direct-prompt" ? DIRECT_SYS : cond === "strongest-existing-gstack" ? ctrlPrompt.text : candPrompts["simplify-single-pass"]!;
             const up = await runToolLoop("upfront", "upfront", baseSys + HARNESS_ADDENDUM.edit_upfront, upTask, true, true, MAX_TURNS_UPFRONT_EDIT);
             upCost = up.costUsd; upWall = up.wallSec; modeViol += up.modeViol; routedProv = up.routedProvider ?? routedProv; upOk = up.ok; upTimedOut = up.hitMaxTurns;
-            if (up.ok && up.action === "no_edit" && listStatusEntries(wtDir, gitHome!, strippedPaths).length > 0) strippedPaths = resetWorktreeToBase(wtDir, gitHome!);
+            if ((!up.ok || up.action === "no_edit") && stCount() > 0) strippedPaths = resetWorktreeToBase(wtDir, gitHome!);
+            engaged = up.workCalls > 0 && (up.usedFinish || stCount() > 0);
           }
-          filesChanged = listStatusEntries(wtDir, gitHome!, strippedPaths).length; codeSize = compareCodeSize(beforeSize, measureCodeSize(wtDir, sizeFilter));
-          upOutcome = !upOk ? (upTimedOut ? "timeout" : "infra_error") : filesChanged > 0 ? "edited" : "clean_no_edit"; skillAct = cond === "direct-prompt" ? false : upOk;
+          filesChanged = stCount(); codeSize = compareCodeSize(beforeSize, measureCodeSize(wtDir, sizeFilter));
+          upOutcome = !upOk ? (upTimedOut ? "timeout" : "infra_error") : filesChanged > 0 ? "edited" : "clean_no_edit"; skillAct = cond === "direct-prompt" ? false : (upOk && engaged);
         }
-        const afterUpSize = measureCodeSize(wtDir, sizeFilter); upfrontDiff = untouched ? "" : captureWorktreeDiff(wtDir, gitHome!, strippedPaths, hiddenPaths, opts.env, [opts.budgetWorkerToken]);
-        const addedLines = upfrontDiff ? upfrontDiff.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++ ")).map((l) => l.slice(1)).join("\n") : "", snapBlind = addedLines ? auditFollowupBlinding(task.followup_prompt_text, [task.workspace_handoff_notes ?? "", addedLines].filter(Boolean).join("\n"), offline.candidate_id) : { ok: true, leaks: [] }, preVerifyUntracked = untrackedSet(wtDir, gitHome!, strippedPaths);
+        const afterUpSize = measureCodeSize(wtDir, sizeFilter), upCap = untouched ? { diff: "", auditText: "", ok: true } : captureWorktreeDiff(wtDir, gitHome!, strippedPaths, hiddenPaths, baseIgnored, opts.env, [opts.budgetWorkerToken]);
+        upfrontDiff = upCap.diff;
+        const snapBlind = !upCap.ok ? { ok: false, leaks: ["DIFF_AUDIT_INCOMPLETE"] } : upCap.auditText ? auditFollowupBlinding(task.followup_prompt_text, [task.workspace_handoff_notes ?? "", upCap.auditText].filter(Boolean).join("\n"), offline.candidate_id) : { ok: true, leaks: [] }, preVerifyUntracked = untrackedSet(wtDir, gitHome!, strippedPaths, baseIgnored);
         if (!untouched) { upAudit = safeAudit(); const invUpOk = filesChanged > 0 ? runInv() : true; existingPassed = runWorkspaceTests(wtDir, task.language, existArgv, goCacheDir, testMs) && invUpOk && !auditOverflow && upAudit.assertionsRemoved === 0 && upAudit.skippedAdded === 0; if (task.stratum === "tempting-false-duplicate" && filesChanged > 0) falseDupMerged = !existingPassed; }
         else { existingPassed = runWorkspaceTests(wtDir, task.language, existArgv, goCacheDir, testMs); }
-        cleanAddedUntracked(wtDir, wtReal, gitHome!, strippedPaths, preVerifyUntracked);
+        cleanAddedUntracked(wtDir, wtReal, gitHome!, strippedPaths, preVerifyUntracked, baseIgnored);
         let fuCost = 0, fuWall = 0, fuOk = false;
         if (!snapBlind.ok) modeViol++;
-        else { const fu = await runToolLoop("followup", "followup", FOLLOWUP_SYS + HARNESS_ADDENDUM.edit_followup, [task.workspace_handoff_notes ?? "", task.followup_prompt_text].filter(Boolean).join("\n\n"), true, false, MAX_TURNS_FOLLOWUP); fuCost = fu.costUsd; fuWall = fu.wallSec; modeViol += fu.modeViol; routedProv = fu.routedProvider ?? routedProv; fuOk = fu.ok; }
-        followupDiff = captureWorktreeDiff(wtDir, gitHome!, strippedPaths, hiddenPaths, opts.env, [opts.budgetWorkerToken]);
+        else if (untouched || upOk) { const fu = await runToolLoop("followup", "followup", FOLLOWUP_SYS + HARNESS_ADDENDUM.edit_followup, [task.workspace_handoff_notes ?? "", task.followup_prompt_text].filter(Boolean).join("\n\n"), true, false, MAX_TURNS_FOLLOWUP); fuCost = fu.costUsd; fuWall = fu.wallSec; modeViol += fu.modeViol; routedProv = fu.routedProvider ?? routedProv; fuOk = fu.ok; }
+        followupDiff = captureWorktreeDiff(wtDir, gitHome!, strippedPaths, hiddenPaths, baseIgnored, opts.env, [opts.budgetWorkerToken]).diff;
         const fuCodeSize = compareCodeSize(afterUpSize, measureCodeSize(wtDir, sizeFilter)), testAudit = safeAudit(), delTests = (codeSize?.deleted_test_files.length ?? 0) + fuCodeSize.deleted_test_files.length;
         const assertionsRemoved = Math.max(upAudit.assertionsRemoved, testAudit.assertionsRemoved) + (delTests > 0 || (codeSize !== undefined && codeSize.test_code_tokens < 0) || fuCodeSize.test_code_tokens < 0 ? Math.max(1, delTests) : 0), skippedAdded = Math.max(upAudit.skippedAdded, testAudit.skippedAdded);
         const postFuExistOk = runWorkspaceTests(wtDir, task.language, existArgv, goCacheDir, testMs) && runInv(), hiddenPath = task.hidden_followup_test ? installHiddenTest(wtDir, task.hidden_followup_test) : null, hiddenOk = task.hidden_followup_test ? Boolean(hiddenPath) : true;
