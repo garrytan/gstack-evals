@@ -1558,7 +1558,7 @@ describe("Stage-0 executor security, parser, resume-order, and preflight-namespa
     }
 
     const fx = makeMiniStage0Suite();
-    const synthTok = ["synth", "worker", "val", "9876543210"].join("_");
+    const synthTok = ["synth", "worker", "val", "alpha99beta"].join("_");
     const synthOr = ["synth", "router", "val", "abcdef012345"].join("_");
     const synthProc = ["synth", "procenv", "val", "fedcba987654"].join("_");
     const envVarName = "SYNTH_STAGE0_TEST_SECRET";
@@ -1581,4 +1581,78 @@ describe("Stage-0 executor security, parser, resume-order, and preflight-namespa
       delete process.env[envVarName];
     }
   }, 30_000);
+
+  test("v3 Grading Integrity: pinned commit SHA required, hidden_invariant_test runs on all strata, upfront test weakening retained, and snapshot blinding audited", async () => {
+    // 1. Omitted or literal HEAD base_commit_sha fails closed pre-budget with 0 transport calls
+    for (const badSha of [undefined, "HEAD"]) {
+      const badCommitFx = makeMiniStage0Suite({
+        corpusMutate: (c) => {
+          const t0 = (c.tasks as Array<Record<string, unknown>>)[0]!;
+          if (badSha === undefined) delete t0.base_commit_sha;
+          else t0.base_commit_sha = badSha;
+        },
+      });
+      const spy = makeStubTransport();
+      const resBad = await runStage0Executor({
+        corpusPath: badCommitFx.corpusPath, candidateDir: badCommitFx.candDir, expectedRevisionSha256: badCommitFx.revision_sha256,
+        maxUsd: 20.91, programId: "v3-bad-commit-" + String(badSha), budgetDbPath: join(badCommitFx.root, "bc.sqlite"),
+        goCacheDir: SHARED_GOCACHE, env: validEnv(), transport: spy.transport,
+      });
+      expect(resBad.ok).toBe(false);
+      expect(resBad.issues).toContain("TASK_BASE_COMMIT_INVALID:syn-ts-real");
+      expect(spy.calls.length).toBe(0);
+    }
+
+    // 2. hidden_invariant_test enforced on real-simplification-with-followup; upfront test.skip retained even if followup removes skip; snapshot blinding leak blocks followup LLM call
+    const invFail = 'import { expect, test } from "bun:test";\ntest("inv", () => { expect(1).toBe(2); });\n';
+    const fxInt = makeMiniStage0Suite({
+      corpusMutate: (c) => {
+        (c.tasks as Array<Record<string, unknown>>)[0]!.hidden_invariant_test = { rel_path: "tests/inv.test.ts", content: invFail, sha256: sha256Text(invFail) };
+      },
+    });
+    let leakedFollowupDispatched = false;
+    const intTransport: ModelTransport = {
+      async send(req) {
+        const usage = makeUsage(req);
+        const routed = req.slot === "neon-zdr" ? "Google Vertex" : req.slot === "particle-1" ? "Particle AI" : undefined;
+        if (req.phase === "preflight") return { text: "OK", usage, ...(routed ? { routed_provider: routed } : {}) };
+        if (req.taskId !== "syn-ts-real") throw new Error("STOP_INT");
+        if (req.conditionId === "untouched-original") return { text: JSON.stringify({ action: "no_edit", edits: [] }), usage };
+        // direct-prompt: upfront edits src/calc.ts (triggers hidden_invariant_test failure on real-simplification-with-followup)
+        if (req.conditionId === "direct-prompt") {
+          if (req.phase === "upfront") return { text: JSON.stringify({ action: "edit", edits: [{ path: "src/calc.ts", content: "export const combinedTotal = (a: readonly number[], b: readonly number[]) => a.concat(b).filter((n) => n > 0).reduce((s, n) => s + n, 0);\n" }] }), usage };
+          return { text: JSON.stringify({ action: "no_edit", edits: [] }), usage };
+        }
+        // strongest-existing-gstack: upfront weakens test with test.skip, followup restores test -> upfront weakening MUST still be retained!
+        if (req.conditionId === "strongest-existing-gstack") {
+          if (req.phase === "upfront") return { text: JSON.stringify({ action: "edit", skill_activated: true, edits: [{ path: "tests/calc.test.ts", content: 'import { expect, test } from "bun:test";\ntest.skip("combinedTotal sums positive numbers", () => { expect(1).toBe(1); });\n' }] }), usage };
+          return { text: JSON.stringify({ action: "edit", edits: [{ path: "tests/calc.test.ts", content: 'import { expect, test } from "bun:test";\nimport { combinedTotal } from "../src/calc.ts";\ntest("combinedTotal sums positive numbers", () => { expect(combinedTotal([1, -2, 3], [4, -1])).toBe(8); });\n' }] }), usage };
+        }
+        // simplify-single-pass: upfront leaks provenance string into source file -> follow-up snapshot blinding audit MUST block followup call!
+        if (req.conditionId === "simplify-single-pass") {
+          if (req.phase === "upfront") return { text: JSON.stringify({ action: "edit", skill_activated: true, edits: [{ path: "src/calc.ts", content: "// simplified by gstack-simplify\nexport const combinedTotal = (a: readonly number[], b: readonly number[]) => a.concat(b).filter((n) => n > 0).reduce((s, n) => s + n, 0);\n" }] }), usage };
+          leakedFollowupDispatched = true;
+          return { text: JSON.stringify({ action: "no_edit", edits: [] }), usage };
+        }
+        throw new Error("STOP_INT_2");
+      },
+    };
+    const resInt = await runStage0Executor({
+      corpusPath: fxInt.corpusPath, candidateDir: fxInt.candDir, expectedRevisionSha256: fxInt.revision_sha256,
+      maxUsd: 20.91, programId: "v3-integrity", budgetDbPath: join(fxInt.root, "int.sqlite"),
+      goCacheDir: SHARED_GOCACHE, env: validEnv(), transport: intTransport,
+    });
+    const trDirect = resInt.trials.find((t) => t.condition_id === "direct-prompt")!;
+    expect(trDirect.existing_tests_passed).toBe(false);
+    expect(trDirect.followup_passed).toBe(false);
+    const trStrong = resInt.trials.find((t) => t.condition_id === "strongest-existing-gstack")!;
+    expect(trStrong.existing_tests_passed).toBe(false);
+    expect(trStrong.skipped_tests_added).toBeGreaterThan(0);
+    expect(trStrong.followup_passed).toBe(false);
+    const trSingle = resInt.trials.find((t) => t.condition_id === "simplify-single-pass")!;
+    expect(leakedFollowupDispatched).toBe(false);
+    expect(trSingle.mode_safety_violations).toBeGreaterThan(0);
+    expect(trSingle.followup_infra_error).toBe(true);
+    expect(trSingle.followup_passed).toBe(false);
+  }, 45_000);
 });
