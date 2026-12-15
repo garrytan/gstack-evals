@@ -9,7 +9,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve } from "node:pat
 import type { TripwireRunnerKind } from "../../grade/runner-tripwire.ts";
 import { EXCLUDED_PRIOR_SUITE_SHA256S, FORBIDDEN_SUBJECT_MODEL_PATTERNS, FRONTIER_MODEL_ROUTES, PAIRED_CONDITIONS, REQUIRED_CANDIDATE_PROMPT_KEYS, SHA256_HEX_RE, SIMPLIFY_CONTRACT_SHA256, SIMPLIFY_EVAL_CONTRACT, SIMPLIFY_MODEL_SLOTS, SIMPLIFY_SCHEMA_VERSION, STAGE0_REQUIRED_LANGUAGES, TASK_STRATA, auditFollowupBlinding, evaluateStage0Pilot, quoteSimplifyEvalFromPrices, validateCandidateManifest, verifyContractDigest, type CodeSizeComparison, type EvalLanguage, type Stage0Trial, type TaskStratum } from "./index.ts";
 export const STAGE0_EXPECTED_USD = 17.42, STAGE0_MAX_USD_CEILING = 20.91, STAGE0_WAVE_ID = "stage0_smoke" as const, MAX_STAGE0_FILE_BYTES = 16 * 1024 * 1024, DEFAULT_BUDGET_WORKER_TOKEN_ENV = "STAGE0_BUDGET_WORKER_TOKEN" as const;
-export const DEFAULT_STRONGEST_GSTACK_PROMPT = 'Apply gstack Principle 10 clear-thinking subtraction with /review, /port, and /deslop-shared-libs discipline: delete real duplication and dead indirection, refuse false duplicates, abstain on lean code, keep all tests green. Reply ONLY with JSON: {"action":"edit"|"no_edit","skill_activated":true|false,"edits":[{"path":"rel/path","content":"full file or null"}]}.';
+export const DEFAULT_STRONGEST_GSTACK_PROMPT = "Apply gstack Principle 10 clear-thinking subtraction with /review, /port, and /deslop-shared-libs discipline: delete real duplication and dead indirection, refuse false duplicates, abstain on lean code, keep all tests green.";
 export type DriverMode = "offline-verify" | "dry-run" | "execute-stage0";
 export interface Stage0TaskHiddenTest { rel_path: string; content: string; sha256?: string }
 export interface Stage0TaskToolchain { existing_test_cmd?: string; hidden_followup_test_cmd?: string; tripwire_runner?: TripwireRunnerKind }
@@ -27,7 +27,7 @@ export const stage0Ceiling = (): number => Math.min(STAGE0_MAX_USD_CEILING, quot
 export const validStage0Cap = (v: unknown, ceiling: number): v is number => typeof v === "number" && Number.isFinite(v) && v > 0 && v <= ceiling && Math.floor(v * 1_000_000 + 1e-6) > 0;
 const LANG_RUNNERS: Readonly<Record<string, readonly string[]>> = { typescript: ["bun"], go: ["go"], python: ["pytest", "unittest"] };
 function validateHiddenTest(v: unknown): { kind: "absent" } | { kind: "invalid" } | { kind: "ok"; test: Stage0TaskHiddenTest } {
-  if (v === undefined) return { kind: "absent" };
+  if (v === undefined || v === null) return { kind: "absent" };
   if (!isRecord(v) || typeof v.rel_path !== "string" || !isSafeArgPath(v.rel_path) || typeof v.content !== "string" || !v.content.trim()) return { kind: "invalid" };
   if (v.sha256 !== undefined && (typeof v.sha256 !== "string" || !SHA256_HEX_RE.test(v.sha256) || sha256Bytes(Buffer.from(v.content, "utf8")) !== v.sha256)) return { kind: "invalid" };
   return { kind: "ok", test: { rel_path: v.rel_path, content: v.content, ...(typeof v.sha256 === "string" ? { sha256: v.sha256 } : {}) } };
