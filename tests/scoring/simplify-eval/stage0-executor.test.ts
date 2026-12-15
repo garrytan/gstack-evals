@@ -1790,12 +1790,38 @@ describe("Stage-0 executor security, parser, resume-order, and preflight-namespa
       await expect(live.send({ slot: "opus-5-5", provider: "anthropic", model: "claude-opus-5-5", route: "/v1/messages", phase: "preflight", body: {}, timeoutMs: 2000 })).rejects.toThrow("UPSTREAM_RESPONSE_TOO_LARGE:200");
     } finally { globalThis.fetch = origFetch; }
 
-    // E. auditTestWeakening: commented-out assertion does NOT offset real removal, prose "assertion" does NOT false-positive
+    // E. auditTestWeakening: whole-line comments stripped, URL // and CSS # literals preserve assertions/skips, assert_* calls counted, prose "assertion" does NOT false-positive
     const cRepo = makeTemp("simplify-s0-comment-audit-"), cGit = makeTemp("simplify-s0-comment-home-");
-    initGitRepo(cRepo, { "tests/a.test.ts": ["test(\"checks assertion prose\", () => {", "  // helper assertion note", "  expect(1).toBe(1);", "});", ""].join("\n") });
-    writeFileSync(join(cRepo, "tests/a.test.ts"), ["test(\"checks value\", () => {", "  // expect(1).toBe(1);", "});", ""].join("\n"), "utf8");
-    expect(auditTestWeakening(cRepo, cGit).assertionsRemoved).toBe(1);
-    writeFileSync(join(cRepo, "tests/a.test.ts"), ["test(\"checks renamed prose\", () => {", "  // helper note", "  expect(1).toBe(1);", "});", ""].join("\n"), "utf8");
+    initGitRepo(cRepo, {
+      "tests/a.test.ts": [
+        'test("checks assertion prose", () => {',
+        "  // helper assertion note",
+        '  const u = "https://api.test/x"; expect(u).toBe("https://api.test/x");',
+        '  const el = "#root"; expect(el).toBe("#root");',
+        "  mock.assert_called_once_with(1);",
+        "});",
+        "",
+      ].join("\n"),
+    });
+    writeFileSync(join(cRepo, "tests/a.test.ts"), [
+      'test("checks value", () => {',
+      "  // expect(1).toBe(1);",
+      '  const u = "https://api.test/x"; it.skip("y", () => {});',
+      "});",
+      "",
+    ].join("\n"), "utf8");
+    const audRemoved = auditTestWeakening(cRepo, cGit);
+    expect(audRemoved.assertionsRemoved).toBe(3);
+    expect(audRemoved.skippedAdded).toBe(1);
+    writeFileSync(join(cRepo, "tests/a.test.ts"), [
+      'test("checks renamed prose", () => {',
+      "  // helper note",
+      '  const u = "https://api.test/x"; expect(u).toBe("https://api.test/x");',
+      '  const el = "#root"; expect(el).toBe("#root");',
+      "  mock.assert_called_once_with(1);",
+      "});",
+      "",
+    ].join("\n"), "utf8");
     expect(auditTestWeakening(cRepo, cGit).assertionsRemoved).toBe(0);
 
     // F. Pre-budget invalid commit SHA & whitespace-only hidden test rejected with 0 calls

@@ -200,7 +200,7 @@ export function auditTestWeakening(wtDir: string, gitHome: string, excludeRel?: 
     if (line.startsWith("diff --git ")) { flush(); continue; }
     if (!inHunk) { if (line.startsWith("--- a/")) prevPath = line.slice(6).trim(); else if (line.startsWith("+++ b/")) { const p = line.slice(6).trim(); inTest = p !== excludeRel && TEST_FILE_RE.test(p); } else if (line.trim() === "+++ /dev/null") { inTest = Boolean(prevPath) && prevPath !== excludeRel && TEST_FILE_RE.test(prevPath); fileDel = inTest; } else if (line.startsWith("@@ ")) inHunk = true; continue; }
     if (!inTest || line.startsWith("@@ ")) continue;
-    if (line.startsWith("-") || line.startsWith("+")) { const code = line.slice(1).replace(/(?:\/\/|#).*$/, ""), n = code.match(/\b(?:expect\(|assert(?:\b|\s*\(|\.)|t\.(?:Fatal|Error|Fail)|self\.assert\w*)/g)?.length ?? 0; if (line.startsWith("+") && SKIP_PATTERN_RE.test(code)) skipped++; if (line.startsWith("-")) fileRem += n; else fileAdd += n; }
+    if (line.startsWith("-") || line.startsWith("+")) { const body = line.slice(1), code = /^\s*(?:\/\/|#)/.test(body) ? "" : body, n = code.match(/\b(?:expect\(|assert(?:\b|\w*\s*\(|\.)|t\.(?:Fatal|Error|Fail)|self\.assert\w*)/g)?.length ?? 0; if (line.startsWith("+") && SKIP_PATTERN_RE.test(code)) skipped++; if (line.startsWith("-")) fileRem += n; else fileAdd += n; }
   }
   flush(); return { assertionsRemoved: removedTotal, skippedAdded: skipped };
 }
