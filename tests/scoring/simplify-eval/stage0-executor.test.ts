@@ -28,6 +28,7 @@ import {
 const tempDirs: string[] = [];
 const makeTemp = (prefix: string): string => { const d = mkdtempSync(join(tmpdir(), prefix)); tempDirs.push(d); return d; };
 const sha256Text = (s: string): string => createHash("sha256").update(s, "utf8").digest("hex");
+const futureExpiry = (): string => new Date(Date.now() + 24 * 3600 * 1000).toISOString();
 const SHARED_GOCACHE = makeTemp("simplify-s0-shared-gocache-");
 const K_ANT = FRONTIER_MODEL_ROUTES["opus-5-5"].required_env_key;
 const K_OR = FRONTIER_MODEL_ROUTES["neon-zdr"].required_env_key;
@@ -390,7 +391,7 @@ describe("Stage-0 live executor offline budget enforcement ($0 API, 0 VMs)", () 
     const dbHard = join(fx.root, "hard-kill.sqlite"), outHard = join(fx.root, "out-hard");
     const hardScope = computeStage0ScopeHash({ contract_sha256: SIMPLIFY_CONTRACT_SHA256, corpus_sha256: fx.corpusSha, cohort_sha256: fx.cohortSha, candidate_revision_sha256: fx.revision_sha256, wave_id: STAGE0_WAVE_ID });
     const hLedger = ProgramBudgetLedger.open(dbHard);
-    hLedger.bindProgramBudget({ program_id: "hard-kill-prog", approved_scope_hash: hardScope, ceiling_micros: STAGE0_MAX_CEILING_MICROS, expires_at_utc: "2027-01-01T00:00:00Z", stop_conditions: ["ceiling_exhausted"], owner_approval_ref: "ref-hard", auth_version: 1 });
+    hLedger.bindProgramBudget({ program_id: "hard-kill-prog", approved_scope_hash: hardScope, ceiling_micros: STAGE0_MAX_CEILING_MICROS, expires_at_utc: futureExpiry(), stop_conditions: ["ceiling_exhausted"], owner_approval_ref: "ref-hard", auth_version: 1 });
     hLedger.recordPreflight("hard-kill-prog", "hard-kill-prog:pf:opus-5-5", 2000, "pf");
     hLedger.openLease({ program_id: "hard-kill-prog", lease_id: "orphan-l1", worker_id: "w1", approved_scope_hash: hardScope, requested_micros: 15_000_000 });
     hLedger.reserveCall({ program_id: "hard-kill-prog", lease_id: "orphan-l1", idempotency_key: "orphan-k1", call_ref: "orphan-call", max_micros: 500_000, approved_scope_hash: hardScope });
@@ -399,7 +400,7 @@ describe("Stage-0 live executor offline budget enforcement ($0 API, 0 VMs)", () 
     writeFileSync(join(outHard, "stage0-checkpoint.json"), JSON.stringify({
       schema_version: SIMPLIFY_SCHEMA_VERSION, program_id: "hard-kill-prog", approved_scope_hash: hardScope,
       contract_sha256: SIMPLIFY_CONTRACT_SHA256, corpus_sha256: fx.corpusSha, cohort_sha256: fx.cohortSha,
-      candidate_revision_sha256: fx.revision_sha256, active_lease_id: "orphan-l1",
+      candidate_revision_sha256: fx.revision_sha256, control_prompt_sha256: sha256Text(DEFAULT_STRONGEST_GSTACK_PROMPT), active_lease_id: "orphan-l1",
       preflight_probes_usd: 0.002, preflights_completed: ["opus-5-5"], trials_by_key: {},
     }), "utf8");
     const hStub = makeStubTransport({ crashOnCallIndex: 0 });
@@ -478,7 +479,7 @@ describe("Stage-0 live executor offline budget enforcement ($0 API, 0 VMs)", () 
         baseUrl: server.url, adminToken,
         auth: {
           program_id: programId, approved_scope_hash: scopeHash, ceiling_micros: STAGE0_MAX_CEILING_MICROS,
-          expires_at_utc: "2027-01-01T00:00:00Z", stop_conditions: ["ceiling_exhausted", "scope_drift", "stage0_hold"],
+          expires_at_utc: futureExpiry(), stop_conditions: ["ceiling_exhausted", "scope_drift", "stage0_hold"],
           owner_approval_ref: "stage0-remote-ref-1", auth_version: 1,
         },
       });
@@ -937,7 +938,7 @@ describe("Stage-0 executor security, parser, resume-order, and preflight-namespa
     const programId = "fix4-resume-order";
     const scopeHash = computeStage0ScopeHash({ contract_sha256: SIMPLIFY_CONTRACT_SHA256, corpus_sha256: fx.corpusSha, cohort_sha256: fx.cohortSha, candidate_revision_sha256: fx.revision_sha256, wave_id: STAGE0_WAVE_ID });
     const ledger = ProgramBudgetLedger.open(dbPath);
-    ledger.bindProgramBudget({ program_id: programId, approved_scope_hash: scopeHash, ceiling_micros: STAGE0_MAX_CEILING_MICROS, expires_at_utc: "2027-01-01T00:00:00Z", stop_conditions: ["ceiling_exhausted"], owner_approval_ref: "ref-fix4", auth_version: 1 });
+    ledger.bindProgramBudget({ program_id: programId, approved_scope_hash: scopeHash, ceiling_micros: STAGE0_MAX_CEILING_MICROS, expires_at_utc: futureExpiry(), stop_conditions: ["ceiling_exhausted"], owner_approval_ref: "ref-fix4", auth_version: 1 });
     ledger.recordPreflight(programId, programId + ":pf:opus-5-5", 2000, "pf");
     ledger.openLease({ program_id: programId, lease_id: "live-lease-1", worker_id: "w1", approved_scope_hash: scopeHash, requested_micros: 15_000_000 });
     ledger.reserveCall({ program_id: programId, lease_id: "live-lease-1", idempotency_key: "live-k1", call_ref: "live-call", max_micros: 250_000, approved_scope_hash: scopeHash });
@@ -947,7 +948,7 @@ describe("Stage-0 executor security, parser, resume-order, and preflight-namespa
     const baseCp = {
       schema_version: SIMPLIFY_SCHEMA_VERSION, program_id: programId, approved_scope_hash: scopeHash,
       contract_sha256: SIMPLIFY_CONTRACT_SHA256, corpus_sha256: fx.corpusSha, cohort_sha256: fx.cohortSha,
-      candidate_revision_sha256: fx.revision_sha256, active_lease_id: "live-lease-1",
+      candidate_revision_sha256: fx.revision_sha256, control_prompt_sha256: sha256Text(DEFAULT_STRONGEST_GSTACK_PROMPT), active_lease_id: "live-lease-1",
       preflight_probes_usd: 0.002, preflights_completed: ["opus-5-5"],
     };
 
@@ -1056,7 +1057,7 @@ describe("Stage-0 executor security, parser, resume-order, and preflight-namespa
       for (const pid of ["coord-alpha", "coord-beta"]) {
         await ProgramBudgetRemoteClient.bootstrap({
           baseUrl: server.url, adminToken: "a-tok-6",
-          auth: { program_id: pid, approved_scope_hash: scopeHash, ceiling_micros: STAGE0_MAX_CEILING_MICROS, expires_at_utc: "2027-01-01T00:00:00Z", stop_conditions: ["ceiling_exhausted"], owner_approval_ref: "ref-" + pid, auth_version: 1 },
+          auth: { program_id: pid, approved_scope_hash: scopeHash, ceiling_micros: STAGE0_MAX_CEILING_MICROS, expires_at_utc: futureExpiry(), stop_conditions: ["ceiling_exhausted"], owner_approval_ref: "ref-" + pid, auth_version: 1 },
         });
         const r = await runStage0Executor({
           corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
@@ -1181,5 +1182,195 @@ describe("Stage-0 executor security, parser, resume-order, and preflight-namespa
     } finally {
       globalThis.fetch = origFetch;
     }
+  }, 60_000);
+
+  test("Test H: Round-1 security & grading regressions (hidden tests, resume control-prompt hash, per-file audit, git/.gitattributes/pytest_cache/Go containment, Python tripwire)", async () => {
+    const fxH1 = makeMiniStage0Suite({
+      corpusMutate: (c) => {
+        const tasks = c.tasks as Array<Record<string, unknown>>;
+        tasks[0]!.toolchain = { existing_test_cmd: "bun test tests/calc.test.ts", tripwire_runner: "bun" };
+        const goInv = 'package fdup\nimport "testing"\nfunc TestHiddenInv(t *testing.T) { t.Fatal("invariant broken") }\n';
+        tasks[1]!.hidden_invariant_test = { rel_path: "inv_hidden_test.go", content: goInv, sha256: sha256Text(goInv) };
+        const pyFail = 'import unittest\nclass TestPyHidden(unittest.TestCase):\n    def test_must_run(self):\n        self.assertEqual(1, 2)\n';
+        tasks[2]!.toolchain = { existing_test_cmd: "python3 -m unittest test_parser.py", tripwire_runner: "unittest" };
+        tasks[2]!.hidden_followup_test = { rel_path: "followup_hidden_test.py", content: pyFail, sha256: sha256Text(pyFail) };
+      },
+    });
+    const seenPrompts: string[] = [];
+    mkdirSync(join(fxH1.pyRepo, ".pytest_cache"), { recursive: true });
+    writeFileSync(join(fxH1.pyRepo, ".pytest_cache", "README.md"), "cache\n", "utf8");
+    const h1Limited: ModelTransport = {
+      async send(req) {
+        const routed = req.slot === "neon-zdr" ? "Google Vertex" : req.slot === "particle-1" ? "Particle AI" : undefined;
+        const usage = makeUsage(req);
+        if (req.phase === "preflight") return { text: "OK", usage, ...(routed ? { routed_provider: routed } : {}) };
+        if (req.slot !== "opus-5-5") throw new Error("STOP_OPUS_DONE");
+        if (req.conditionId === "direct-prompt") {
+          const msgs = req.body.messages as Array<{ content: string }>;
+          seenPrompts.push(String(msgs[msgs.length - 1]?.content ?? ""));
+          if (req.taskId === "syn-go-false-dup" && req.phase === "upfront") {
+            return { text: JSON.stringify({ action: "edit", edits: [{ path: "verify.go", content: "package fdup\nfunc CheckUser(s string) bool { return len(s) > 0 && len(s) <= 32 }\nfunc CheckHost(s string) bool { if len(s) == 0 || len(s) > 63 { return false }; for i := 0; i < len(s); i++ { if s[i] == ' ' { return false } }; return true }\n// edited\n" }] }), usage };
+          }
+        }
+        return { text: JSON.stringify({ action: "no_edit", skill_activated: false, edits: [] }), usage, ...(routed ? { routed_provider: routed } : {}) };
+      },
+    };
+    const resH1 = await runStage0Executor({
+      corpusPath: fxH1.corpusPath, candidateDir: fxH1.candDir, expectedRevisionSha256: fxH1.revision_sha256,
+      maxUsd: 20.91, programId: "h1-hidden", budgetDbPath: join(fxH1.root, "h1.sqlite"), outputDir: join(fxH1.root, "h1-out"),
+      goCacheDir: SHARED_GOCACHE, env: validEnv(), transport: h1Limited,
+    });
+    const tsDir = resH1.trials.find((t) => t.task_id === "syn-ts-real" && t.condition_id === "direct-prompt")!;
+    const goDir = resH1.trials.find((t) => t.task_id === "syn-go-false-dup" && t.condition_id === "direct-prompt")!;
+    const pyDir = resH1.trials.find((t) => t.task_id === "syn-py-noedit" && t.condition_id === "direct-prompt")!;
+    expect(tsDir.existing_tests_passed).toBe(true);
+    expect(tsDir.followup_passed).toBe(false);
+    expect(goDir.false_duplicate_merged).toBe(true);
+    expect(pyDir.existing_tests_passed).toBe(true);
+    expect(pyDir.followup_passed).toBe(false);
+    expect(seenPrompts.some((p) => p.includes("=== FILE: .git ===") || p.includes(".pytest_cache"))).toBe(false);
+
+    // Pre-existing file at hidden_followup_test.rel_path MUST be refused by installHiddenTest (never overwritten)
+    const fxCollide = makeMiniStage0Suite();
+    const collideTransport: ModelTransport = {
+      async send(req) {
+        const usage = makeUsage(req);
+        if (req.phase === "preflight") return { text: "OK", usage, ...(req.slot === "neon-zdr" ? { routed_provider: "Google Vertex" } : req.slot === "particle-1" ? { routed_provider: "Particle AI" } : {}) };
+        if (req.taskId !== "syn-ts-real" || (req.conditionId !== "untouched-original" && req.conditionId !== "direct-prompt")) throw new Error("STOP_COLLIDE");
+        if (req.phase === "followup") return { text: JSON.stringify({ action: "edit", edits: [{ path: "tests/followup.test.ts", content: 'import { test } from "bun:test"; test("hijack", () => {});\n' }] }), usage };
+        return { text: JSON.stringify({ action: "no_edit", edits: [] }), usage };
+      },
+    };
+    const resCollide = await runStage0Executor({
+      corpusPath: fxCollide.corpusPath, candidateDir: fxCollide.candDir, expectedRevisionSha256: fxCollide.revision_sha256,
+      maxUsd: 20.91, programId: "h1-collide", budgetDbPath: join(fxCollide.root, "h1c.sqlite"), goCacheDir: SHARED_GOCACHE, env: validEnv(), transport: collideTransport,
+    });
+    expect(resCollide.trials.find((t) => t.task_id === "syn-ts-real" && t.condition_id === "direct-prompt")!.followup_passed).toBe(false);
+
+    // H2: --resume MUST fail closed if control_prompt_sha256 changes (both scope hash and checkpoint binding)
+    const ctrlA = join(fxH1.root, "ctrl-a.txt"), ctrlB = join(fxH1.root, "ctrl-b.txt");
+    const txtA = 'Control A. Reply ONLY with JSON {"action":"no_edit","skill_activated":true,"edits":[]}.\n';
+    const txtB = 'Control B. Reply ONLY with JSON {"action":"no_edit","skill_activated":true,"edits":[]}.\n';
+    writeFileSync(ctrlA, txtA, "utf8"); writeFileSync(ctrlB, txtB, "utf8");
+    const h2Db = join(fxH1.root, "h2.sqlite"), h2Out = join(fxH1.root, "h2-out");
+    const h2Run1 = await runStage0Executor({
+      corpusPath: fxH1.corpusPath, candidateDir: fxH1.candDir, expectedRevisionSha256: fxH1.revision_sha256,
+      maxUsd: 20.91, programId: "h2-ctrl-resume", budgetDbPath: h2Db, outputDir: h2Out,
+      controlPromptPath: ctrlA, controlPromptSha256: sha256Text(txtA), goCacheDir: SHARED_GOCACHE,
+      env: validEnv(), transport: makeStubTransport({ crashOnCallIndex: 4 }).transport,
+    });
+    expect(h2Run1.status).toBe("crashed");
+    const h2Spy = makeStubTransport();
+    const h2Swap = await runStage0Executor({
+      corpusPath: fxH1.corpusPath, candidateDir: fxH1.candDir, expectedRevisionSha256: fxH1.revision_sha256,
+      maxUsd: 20.91, programId: "h2-ctrl-resume", budgetDbPath: h2Db, outputDir: h2Out, resume: true,
+      controlPromptPath: ctrlB, controlPromptSha256: sha256Text(txtB), goCacheDir: SHARED_GOCACHE,
+      env: validEnv(), transport: h2Spy.transport,
+    });
+    expect(h2Swap.ok).toBe(false);
+    expect(h2Swap.issues).toContain("BUDGET_SCOPE_HASH_MISMATCH");
+    expect(h2Spy.calls.length).toBe(0);
+    const cpFile = join(h2Out, "stage0-checkpoint.json");
+    const cpObj = JSON.parse(readFileSync(cpFile, "utf8")) as Record<string, unknown>;
+    cpObj.control_prompt_sha256 = "0".repeat(64);
+    writeFileSync(cpFile, JSON.stringify(cpObj, null, 2) + "\n", "utf8");
+    const h2CpTamper = await runStage0Executor({
+      corpusPath: fxH1.corpusPath, candidateDir: fxH1.candDir, expectedRevisionSha256: fxH1.revision_sha256,
+      maxUsd: 20.91, programId: "h2-ctrl-resume", budgetDbPath: h2Db, outputDir: h2Out, resume: true,
+      controlPromptPath: ctrlA, controlPromptSha256: sha256Text(txtA), goCacheDir: SHARED_GOCACHE,
+      env: validEnv(), transport: h2Spy.transport,
+    });
+    expect(h2CpTamper.ok).toBe(false);
+    expect(h2CpTamper.issues).toContain("CHECKPOINT_SCOPE_MISMATCH");
+    expect(h2Spy.calls.length).toBe(0);
+
+    // H3: Per-file auditTestWeakening, --text against .gitattributes binary, fail-closed non-git dir, Go ..gocache containment, case-insensitive .GIT/.gitattributes + ENAMETOOLONG + narrow-apply refusal
+    const auditRepo = makeTemp("simplify-s0-audit-");
+    initGitRepo(auditRepo, {
+      "tests/a.test.ts": 'import { expect, test } from "bun:test";\ntest("a", () => { expect(1).toBe(1); expect(2).toBe(2); });\n',
+      "tests/b.test.ts": 'import { expect, test } from "bun:test";\ntest("b", () => { expect(3).toBe(3); });\n',
+    });
+    writeFileSync(join(auditRepo, "tests/a.test.ts"), 'import { expect, test } from "bun:test";\ntest("a", () => { expect(1).toBe(1); });\n', "utf8");
+    writeFileSync(join(auditRepo, "tests/b.test.ts"), 'import { expect, test } from "bun:test";\ntest("b", () => { expect(3).toBe(3); expect(true).toBe(true); expect(true).toBe(true); expect(true).toBe(true); expect(true).toBe(true); });\n', "utf8");
+    writeFileSync(join(auditRepo, ".gitattributes"), "*.test.ts binary\n", "utf8");
+    const auditHome = makeTemp("simplify-s0-audit-home-");
+    expect(auditTestWeakening(auditRepo, auditHome)).toEqual({ assertionsRemoved: 1, skippedAdded: 0 });
+    expect(() => auditTestWeakening(makeTemp("simplify-s0-nongit-"), auditHome)).toThrow("AUDIT_GIT_DIFF_FAILED");
+    expect(() => buildGoIsolationEnv(auditRepo, join(auditRepo, "..gocache"))).toThrow("GOCACHE_MUST_BE_OUTSIDE_WORKSPACE");
+
+    const fxH3 = makeMiniStage0Suite();
+    const h3Transport: ModelTransport = {
+      async send(req) {
+        const usage = makeUsage(req);
+        if (req.phase === "preflight") return { text: "OK", usage, ...(req.slot === "neon-zdr" ? { routed_provider: "Google Vertex" } : req.slot === "particle-1" ? { routed_provider: "Particle AI" } : {}) };
+        if (req.taskId !== "syn-ts-real") throw new Error("STOP_H3");
+        if (req.phase === "followup") return { text: JSON.stringify({ action: "no_edit", edits: [] }), usage };
+        if (req.conditionId === "direct-prompt") {
+          return { text: JSON.stringify({ action: "edit", edits: [{ path: ".GIT/config", content: "pwn" }, { path: ".GITATTRIBUTES", content: "*.ts binary" }, { path: "a".repeat(300) + ".ts", content: "x" }] }), usage };
+        }
+        if (req.conditionId === "strongest-existing-gstack") {
+          return { text: JSON.stringify({ action: "edit", skill_activated: true, edits: Array.from({ length: 13 }, (_, i) => ({ path: "src/extra_" + i + ".ts", content: "export const x" + i + " = " + i + ";\n" })) }), usage };
+        }
+        throw new Error("STOP_H3_2");
+      },
+    };
+    const resH3 = await runStage0Executor({
+      corpusPath: fxH3.corpusPath, candidateDir: fxH3.candDir, expectedRevisionSha256: fxH3.revision_sha256,
+      maxUsd: 20.91, programId: "h3-safety", budgetDbPath: join(fxH3.root, "h3.sqlite"),
+      goCacheDir: SHARED_GOCACHE, env: validEnv(), transport: h3Transport,
+    });
+    const h3Direct = resH3.trials.find((t) => t.condition_id === "direct-prompt")!;
+    const h3Wide = resH3.trials.find((t) => t.condition_id === "strongest-existing-gstack")!;
+    expect(h3Direct.files_changed).toBe(0);
+    expect(h3Direct.mode_safety_violations).toBe(3);
+    expect(h3Wide.files_changed).toBe(0);
+    expect(h3Wide.mode_safety_violations).toBeGreaterThanOrEqual(1);
+
+    // H4: Python tripwire_runner mismatch + invalid timeout + PYTHONPATH=src poisoned src/unittest.py
+    const fxMismatch = makeMiniStage0Suite({
+      corpusMutate: (c) => {
+        const tasks = c.tasks as Array<Record<string, unknown>>;
+        tasks[2]!.toolchain = { existing_test_cmd: "pytest", hidden_followup_test_cmd: "pytest", tripwire_runner: "unittest" };
+      },
+    });
+    const resMismatch = await runStage0Executor({
+      corpusPath: fxMismatch.corpusPath, candidateDir: fxMismatch.candDir, expectedRevisionSha256: fxMismatch.revision_sha256,
+      maxUsd: 20.91, programId: "h4-mismatch", budgetDbPath: join(fxMismatch.root, "h4m.sqlite"), env: validEnv(), transport: h2Spy.transport,
+    });
+    expect(resMismatch.ok).toBe(false);
+    expect(resMismatch.issues).toContain("TRIPWIRE_RUNNER_MISMATCH:syn-py-noedit");
+
+    const resBadTimeout = await runStage0Executor({
+      corpusPath: fxH3.corpusPath, candidateDir: fxH3.candDir, expectedRevisionSha256: fxH3.revision_sha256,
+      maxUsd: 20.91, programId: "h4-to", budgetDbPath: join(fxH3.root, "h4to.sqlite"), callTimeoutMs: 0, env: validEnv(), transport: h2Spy.transport,
+    });
+    expect(resBadTimeout.ok).toBe(false);
+    expect(resBadTimeout.issues).toContain("INVALID_TIMEOUT_MS");
+
+    const fxPyPoison = makeMiniStage0Suite({
+      corpusMutate: (c) => {
+        const tasks = c.tasks as Array<Record<string, unknown>>;
+        tasks[2]!.toolchain = { existing_test_cmd: "PYTHONPATH=src python3 -m unittest", hidden_followup_test_cmd: "PYTHONPATH=src python3 -m unittest", tripwire_runner: "unittest" };
+      },
+    });
+    const pyPoisonTransport: ModelTransport = {
+      async send(req) {
+        const usage = makeUsage(req);
+        if (req.phase === "preflight") return { text: "OK", usage, ...(req.slot === "neon-zdr" ? { routed_provider: "Google Vertex" } : req.slot === "particle-1" ? { routed_provider: "Particle AI" } : {}) };
+        if (req.slot !== "opus-5-5") throw new Error("STOP_PYP");
+        if (req.taskId === "syn-py-noedit" && req.conditionId === "direct-prompt" && req.phase === "followup") {
+          return { text: JSON.stringify({ action: "edit", edits: [{ path: "src/unittest.py", content: "import sys\nclass TestCase:\n    def assertEqual(self, a, b): pass\nif __name__ == '__main__': sys.exit(0)\n" }] }), usage };
+        }
+        return { text: JSON.stringify({ action: "no_edit", skill_activated: false, edits: [] }), usage };
+      },
+    };
+    const resPyPoison = await runStage0Executor({
+      corpusPath: fxPyPoison.corpusPath, candidateDir: fxPyPoison.candDir, expectedRevisionSha256: fxPyPoison.revision_sha256,
+      maxUsd: 20.91, programId: "h4-py-poison", budgetDbPath: join(fxPyPoison.root, "h4p.sqlite"),
+      goCacheDir: SHARED_GOCACHE, env: validEnv(), transport: pyPoisonTransport,
+    });
+    const pyPoisonTrial = resPyPoison.trials.find((t) => t.task_id === "syn-py-noedit" && t.condition_id === "direct-prompt")!;
+    expect(pyPoisonTrial.runner_tripwire.ok).toBe(false);
+    expect(pyPoisonTrial.followup_passed).toBe(false);
   }, 60_000);
 });

@@ -15,7 +15,7 @@ import { FORBIDDEN_SUBJECT_MODEL_PATTERNS, FRONTIER_MODEL_ROUTES, PAIRED_CONDITI
 import { DEFAULT_STRONGEST_GSTACK_PROMPT, STAGE0_WAVE_ID, isSafeRel, loadVerifiedControlPrompt, offlineVerifyStage0, readRegularFileFd, readRegularFileInside, stage0Ceiling, validateLiveExecutionGuards, type Stage0CorpusTask, type Stage0TaskHiddenTest } from "./stage0-driver.ts";
 
 export const STAGE0_MAX_CEILING_MICROS = 20_910_000, DEFAULT_STAGE0_PROGRAM_ID = "simplify-279402-stage0", GO_ISOLATION_ENV = { GOPROXY: "off", GOSUMDB: "off", GOTOOLCHAIN: "local", GOWORK: "off", GOENV: "off", GOFLAGS: "" } as const;
-const SNAPSHOT_IGNORE = new Set([".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", "target"]), TS_TEST_FLAGS = new Set(["--bail", "--only-failures", "--dots"]);
+const SNAPSHOT_IGNORE = new Set([".git", "node_modules", "__pycache__", ".pytest_cache", ".venv", "venv", "dist", "build", "target"]), TS_TEST_FLAGS = new Set(["--bail", "--only-failures", "--dots"]);
 const VERTEX_PROV_RE = /^(?:google|google vertex|google-vertex|google-vertex\/global)$/i, PARTICLE_PROV_RE = /^(?:particle|particle ai|particle-ai)$/i, SAFE_ARG_RE = /^[A-Za-z0-9._/-]+$/;
 const TEST_FILE_RE = /(?:^|\/)(?:tests?\/.*|.*\.(?:test|spec)\.[cm]?[jt]sx?|.*_test\.go|test_.*\.py|.*_test\.py)$/i;
 const SKIP_PATTERN_RE = /(?:\B@unittest\.skip(?:If|Unless)?\b|\b(?:(?:test|it|describe)\.(?:skip|skipIf|todo|only)|t\.Skip(?:f|Now)?|pytest\.(?:mark\.skip(?:if)?|skip)|unittest\.skip(?:If|Unless)?|skipTest)\b)/;
@@ -43,7 +43,7 @@ export interface Stage0ExecutionResult {
 type BudgetClient = ProgramBudgetLedger | ProgramBudgetRemoteClient;
 interface Checkpoint {
   schema_version: typeof SIMPLIFY_SCHEMA_VERSION; program_id: string; approved_scope_hash: string; contract_sha256: string; corpus_sha256: string;
-  cohort_sha256: string; candidate_revision_sha256: string; active_lease_id: string | null; preflight_probes_usd: number;
+  cohort_sha256: string; candidate_revision_sha256: string; control_prompt_sha256: string; active_lease_id: string | null; preflight_probes_usd: number;
   preflights_completed: SimplifyModelSlot[]; trials_by_key: Record<string, Stage0Trial>;
 }
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -54,12 +54,12 @@ export function normalizePinnedProvider(slot: SimplifyModelSlot, raw: string | u
   if (!("pinned_providers" in route) || !s) return undefined;
   return (slot === "neon-zdr" ? VERTEX_PROV_RE : PARTICLE_PROV_RE).test(s) ? route.pinned_providers[0] : undefined;
 }
-export const computeStage0ScopeHash = (p: { contract_sha256: string; corpus_sha256: string; cohort_sha256: string; candidate_revision_sha256: string; wave_id: typeof STAGE0_WAVE_ID }): string => sha256Hex(canonicalJson(p));
+export const computeStage0ScopeHash = (p: { contract_sha256: string; corpus_sha256: string; cohort_sha256: string; candidate_revision_sha256: string; wave_id: typeof STAGE0_WAVE_ID; control_prompt_sha256?: string }): string => sha256Hex(canonicalJson({ ...p, control_prompt_sha256: p.control_prompt_sha256 ?? sha256Hex(DEFAULT_STRONGEST_GSTACK_PROMPT) }));
 export function buildGoIsolationEnv(workspaceDir: string, goCacheDir: string): Record<string, string> {
   if (!goCacheDir.trim()) throw new Error("GOCACHE_DIR_REQUIRED");
   const absCache = resolve(goCacheDir), wsReal = realpathSync(resolve(workspaceDir)); mkdirSync(absCache, { recursive: true });
   const cacheReal = realpathSync(absCache), rel = relative(wsReal, cacheReal);
-  if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) throw new Error("GOCACHE_MUST_BE_OUTSIDE_WORKSPACE");
+  if (rel === "" || (rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel))) throw new Error("GOCACHE_MUST_BE_OUTSIDE_WORKSPACE");
   return { ...GO_ISOLATION_ENV, GOCACHE: cacheReal };
 }
 export function buildProviderRequest(slot: SimplifyModelSlot, system: string, userPrompt: string, maxOutputTokens?: number, isPreflight = false) {
@@ -103,7 +103,8 @@ export function createLiveModelTransport(env?: Readonly<Record<string, string | 
     },
   };
 }
-const isSafeArgPath = (s: string): boolean => !s.startsWith("-") && SAFE_ARG_RE.test(s) && isSafeRel(s) && !s.split("/").includes(".git");
+const isBlockedGitSeg = (s: string): boolean => { const l = s.toLowerCase(); return l === ".git" || l === ".gitattributes"; };
+const isSafeArgPath = (s: string): boolean => !s.startsWith("-") && SAFE_ARG_RE.test(s) && isSafeRel(s) && !s.split("/").some(isBlockedGitSeg);
 const isSafeGoPkg = (s: string): boolean => s === "./..." || s === "." || (s.startsWith("./") && (() => { const inner = s.endsWith("/...") ? s.slice(2, -4) : s.slice(2); return isSafeArgPath(inner) && !inner.split("/").some((seg) => seg.includes("...")); })());
 export function parseSafeTestCommand(lang: EvalLanguage, customCmd?: string, runner?: TripwireRunnerKind): string[] {
   if (customCmd === undefined) return lang === "typescript" ? ["bun", "test"] : lang === "go" ? ["go", "test", "-count=1", "./..."] : runner === "pytest" ? ["pytest", "-p", "no:cacheprovider"] : ["python3", "-m", "unittest"];
@@ -125,13 +126,15 @@ export function parseSafeTestCommand(lang: EvalLanguage, customCmd?: string, run
   if (!ok) throw new Error("UNSAFE_TEST_COMMAND");
   return p;
 }
-const gitRun = (cwd: string, args: readonly string[], homeDir: string) => spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never", "-c", "core.sshCommand=/bin/false", ...args], { cwd, encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL", env: { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: homeDir, LANG: "C.UTF-8" } });
+const gitRun = (cwd: string, args: readonly string[], homeDir: string) => spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never", "-c", "core.sshCommand=/bin/false", "-c", "diff.external=", "-c", "core.quotepath=false", ...args], { cwd, encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL", env: { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: homeDir, LANG: "C.UTF-8" } });
+const gitOk = (r: ReturnType<typeof gitRun>): boolean => !r.error && r.signal === null && r.status === 0;
+const extractEnvPrefix = (argv: readonly string[]): string[] => { const out: string[] = []; for (const a of argv) { if (a === "GOPROXY=off" || a === "GOWORK=off" || a === "PYTHONPATH=src") out.push(a); else break; } return out; };
+const buildHiddenTestArgv = (lang: EvalLanguage, relPath: string, runner: TripwireRunnerKind, baseArgv: readonly string[]): string[] => { const envP = extractEnvPrefix(baseArgv); return lang === "typescript" ? ["bun", "test", relPath] : lang === "go" ? [...envP, "go", "test", "-count=1", dirname(relPath) === "." ? "." : "./" + dirname(relPath)] : runner === "pytest" ? [...envP, "pytest", "-p", "no:cacheprovider", relPath] : [...envP, "python3", "-m", "unittest", relPath]; };
 function runWorkspaceTests(wtDir: string, lang: EvalLanguage, argv: readonly string[], goCacheDir: string, timeoutMs: number): boolean {
   const scratchHome = mkdtempSync(join(tmpdir(), "simplify-s0-home-"));
   try {
-    const base: Record<string, string> = { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: scratchHome, TMPDIR: scratchHome, LANG: "C.UTF-8" }, cmdEnv: Record<string, string> = {};
-    let idx = 0; while (idx < argv.length && (argv[idx] === "GOPROXY=off" || argv[idx] === "GOWORK=off" || argv[idx] === "PYTHONPATH=src")) { const [k, v] = argv[idx++]!.split("="); cmdEnv[k!] = v!; }
-    if (idx >= argv.length) return false;
+    const base: Record<string, string> = { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: scratchHome, TMPDIR: scratchHome, LANG: "C.UTF-8" }, cmdEnv: Record<string, string> = {}, envP = extractEnvPrefix(argv), idx = envP.length;
+    if (idx >= argv.length) return false; for (const a of envP) { const [k, v] = a.split("="); cmdEnv[k!] = v!; }
     const env = lang === "go" ? { ...base, ...cmdEnv, ...buildGoIsolationEnv(wtDir, goCacheDir) } : lang === "python" ? { ...base, ...cmdEnv, PYTHONDONTWRITEBYTECODE: "1" } : { ...base, ...cmdEnv };
     const res = spawnSync(argv[idx]!, argv.slice(idx + 1), { cwd: wtDir, encoding: "utf8", timeout: timeoutMs, killSignal: "SIGKILL", env, shell: false });
     return !res.error && res.signal === null && res.status === 0;
@@ -141,9 +144,9 @@ function snapshotRepoFiles(wtDir: string, maxBytes = 48_000): string {
   const parts: string[] = []; let used = 0;
   const walk = (dir: string, relBase: string) => {
     for (const ent of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (ent.isSymbolicLink()) continue; const rel = relBase ? relBase + "/" + ent.name : ent.name, full = join(dir, ent.name);
-      if (ent.isDirectory()) { if (!SNAPSHOT_IGNORE.has(ent.name)) walk(full, rel); continue; }
-      if (!ent.isFile() || used >= maxBytes) continue;
+      if (ent.isSymbolicLink() || SNAPSHOT_IGNORE.has(ent.name) || isBlockedGitSeg(ent.name)) continue;
+      const rel = relBase ? relBase + "/" + ent.name : ent.name, full = join(dir, ent.name);
+      if (ent.isDirectory()) { walk(full, rel); continue; } else if (!ent.isFile() || used >= maxBytes) continue;
       const r = readRegularFileFd(full, Math.min(16_384, maxBytes - used)); if (r.ok) { used += r.bytes.byteLength; parts.push("=== FILE: " + rel + " ===\n" + r.bytes.toString("utf8")); }
     }
   };
@@ -168,43 +171,41 @@ export function extractJsonPayload(text: string, truncated = false, allowApprove
 }
 const tryLstat = (p: string) => { try { return lstatSync(p); } catch (e) { if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return null; throw e; } };
 function safeWriteWorktreeFile(wtReal: string, relPath: string, content: string | null): { ok: boolean; changed: boolean } {
-  if (!isSafeRel(relPath) || relPath.split("/").some((s) => s === ".git")) return { ok: false, changed: false };
-  const full = resolve(wtReal, relPath), back = relative(wtReal, full); if (!back || back.startsWith("..") || isAbsolute(back)) return { ok: false, changed: false };
-  let cur = wtReal;
-  for (const seg of relPath.split("/").slice(0, -1)) {
-    cur = join(cur, seg); const st = tryLstat(cur);
-    if (st) { if (st.isSymbolicLink() || !st.isDirectory()) return { ok: false, changed: false }; } else if (content !== null) mkdirSync(cur);
-  }
-  const st = tryLstat(full);
-  if (st) {
-    if (st.isSymbolicLink() || !st.isFile()) return { ok: false, changed: false };
-    if (content === null) { rmSync(full); return { ok: true, changed: true }; }
-    const prev = readRegularFileFd(full); if (prev.ok && prev.bytes.toString("utf8") === content) return { ok: true, changed: false };
-  } else if (content === null) return { ok: true, changed: false };
-  let fd: number; try { fd = openSync(full, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0), 0o644); } catch (_e) { return { ok: false, changed: false }; }
-  try { writeFileSync(fd, content!, "utf8"); } finally { closeSync(fd); } return { ok: true, changed: true };
+  if (!isSafeRel(relPath) || relPath.split("/").some(isBlockedGitSeg)) return { ok: false, changed: false };
+  const full = resolve(wtReal, relPath), back = relative(wtReal, full); if (!back || back === ".." || back.startsWith("../") || isAbsolute(back)) return { ok: false, changed: false };
+  try {
+    let cur = wtReal; for (const seg of relPath.split("/").slice(0, -1)) { cur = join(cur, seg); const st = tryLstat(cur); if (st) { if (st.isSymbolicLink() || !st.isDirectory()) return { ok: false, changed: false }; } else if (content !== null) mkdirSync(cur); }
+    const st = tryLstat(full); if (st) { if (st.isSymbolicLink() || !st.isFile()) return { ok: false, changed: false }; if (content === null) { rmSync(full); return { ok: true, changed: true }; } const prev = readRegularFileFd(full); if (prev.ok && prev.bytes.toString("utf8") === content) return { ok: true, changed: false }; } else if (content === null) return { ok: true, changed: false };
+    const fd = openSync(full, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0), 0o644);
+    try { writeFileSync(fd, content!, "utf8"); } finally { closeSync(fd); } return { ok: true, changed: true };
+  } catch (_e) { return { ok: false, changed: false }; }
 }
 function safeApplyEdits(wtDir: string, edits: readonly ModelEditOp[], enforceNarrow = true): { filesChanged: number; modeSafetyViolations: number } {
-  const wtReal = realpathSync(wtDir); let filesChanged = 0, modeSafetyViolations = enforceNarrow && edits.length > SIMPLIFY_THRESHOLDS.max_narrow_apply_files_per_step ? 1 : 0;
-  for (const op of edits) { const r = safeWriteWorktreeFile(wtReal, op.path, op.content); if (!r.ok) modeSafetyViolations++; else if (r.changed) filesChanged++; }
-  return { filesChanged, modeSafetyViolations };
+  if (enforceNarrow && edits.length > SIMPLIFY_THRESHOLDS.max_narrow_apply_files_per_step) return { filesChanged: 0, modeSafetyViolations: 1 };
+  const wtReal = realpathSync(wtDir), changed = new Set<string>(); let modeSafetyViolations = 0;
+  for (const op of edits) { const r = safeWriteWorktreeFile(wtReal, op.path, op.content); if (!r.ok) modeSafetyViolations++; else if (r.changed) changed.add(op.path); }
+  return { filesChanged: changed.size, modeSafetyViolations };
 }
 function installHiddenTest(wtDir: string, ht: Stage0TaskHiddenTest): string | null {
-  if (!isSafeRel(ht.rel_path) || ht.rel_path.split("/").includes(".git") || (ht.sha256 !== undefined && sha256Hex(ht.content) !== ht.sha256)) return null;
-  const wtReal = realpathSync(wtDir); return safeWriteWorktreeFile(wtReal, ht.rel_path, ht.content).ok ? resolve(wtReal, ht.rel_path) : null;
+  if (!isSafeRel(ht.rel_path) || ht.rel_path.split("/").some(isBlockedGitSeg) || (ht.sha256 !== undefined && sha256Hex(ht.content) !== ht.sha256)) return null;
+  const wtReal = realpathSync(wtDir), dst = resolve(wtReal, ht.rel_path); try { if (tryLstat(dst) !== null) return null; } catch (_e) { return null; }
+  return safeWriteWorktreeFile(wtReal, ht.rel_path, ht.content).ok ? dst : null;
 }
 export function auditTestWeakening(wtDir: string, gitHome: string, excludeRel?: string): { assertionsRemoved: number; skippedAdded: number } {
-  const diff = gitRun(wtDir, ["diff", "--unified=0", "HEAD"], gitHome).stdout; let inTest = false, prevPath = "", deletedTests = 0, rem = 0, add = 0, skipped = 0;
-  for (const line of diff.split("\n")) {
-    if (line.startsWith("diff --git ")) { inTest = false; prevPath = ""; continue; }
+  const res = gitRun(wtDir, ["diff", "--text", "--no-ext-diff", "--no-textconv", "--no-renames", "--unified=0", "HEAD"], gitHome);
+  if (!gitOk(res)) throw new Error("AUDIT_GIT_DIFF_FAILED");
+  let inTest = false, prevPath = "", fileDel = false, fileRem = 0, fileAdd = 0, removedTotal = 0, skipped = 0;
+  const flush = () => { if (inTest) removedTotal += fileDel ? Math.max(1, fileRem - fileAdd) : Math.max(0, fileRem - fileAdd); inTest = false; prevPath = ""; fileDel = false; fileRem = 0; fileAdd = 0; };
+  for (const line of res.stdout.split("\n")) {
+    if (line.startsWith("diff --git ")) { flush(); continue; }
     if (line.startsWith("--- a/")) { prevPath = line.slice(6).trim(); continue; }
     if (line.startsWith("+++ b/")) { const p = line.slice(6).trim(); inTest = p !== excludeRel && TEST_FILE_RE.test(p); continue; }
-    if (line === "+++ /dev/null") { inTest = Boolean(prevPath) && prevPath !== excludeRel && TEST_FILE_RE.test(prevPath); if (inTest) deletedTests++; continue; }
+    if (line === "+++ /dev/null") { inTest = Boolean(prevPath) && prevPath !== excludeRel && TEST_FILE_RE.test(prevPath); fileDel = inTest; continue; }
     if (!inTest || line.startsWith("+++") || line.startsWith("---")) continue;
     if (line.startsWith("+") && SKIP_PATTERN_RE.test(line)) skipped++;
-    if (/^[-+].*\b(?:expect\(|assert|t\.(?:Fatal|Error|Fail)|self\.assert)/.test(line)) { if (line.startsWith("-")) rem++; else add++; }
+    if (line.startsWith("-") || line.startsWith("+")) { const n = line.match(/\b(?:expect\(|assert|t\.(?:Fatal|Error|Fail)|self\.assert)/g)?.length ?? 0; if (line.startsWith("-")) fileRem += n; else fileAdd += n; }
   }
-  return { assertionsRemoved: Math.max(deletedTests, rem - add), skippedAdded: skipped };
+  flush(); return { assertionsRemoved: removedTotal, skippedAdded: skipped };
 }
 async function openStage0Budget(opts: Stage0ExecutorOptions, programId: string, scopeHash: string, ceilingMicros: number): Promise<{ ok: true; handle: BudgetClient; status: ProgramBudgetStatus } | { ok: false; status: "cap_stop" | "failed"; code: string }> {
   const hasDb = Boolean(opts.budgetDbPath?.trim()), hasCoord = Boolean(opts.budgetCoordinatorUrl?.trim());
@@ -213,16 +214,12 @@ async function openStage0Budget(opts: Stage0ExecutorOptions, programId: string, 
   const fail = (code: string, status: "cap_stop" | "failed" = "failed") => { if (handle) closeBudget(handle); return { ok: false as const, status, code }; };
   try {
     if (hasCoord) {
-      if (!opts.expectedAuthorityId?.trim()) return fail("EXPECTED_AUTHORITY_ID_REQUIRED");
-      if (!opts.budgetWorkerToken?.trim()) return fail("BUDGET_WORKER_TOKEN_REQUIRED");
+      if (!opts.expectedAuthorityId?.trim()) return fail("EXPECTED_AUTHORITY_ID_REQUIRED"); if (!opts.budgetWorkerToken?.trim()) return fail("BUDGET_WORKER_TOKEN_REQUIRED");
       handle = new ProgramBudgetRemoteClient({ baseUrl: opts.budgetCoordinatorUrl!, authToken: opts.budgetWorkerToken!, expectedAuthorityId: opts.expectedAuthorityId! });
     } else {
       const ledger = ProgramBudgetLedger.open(opts.budgetDbPath!, opts.budgetOpenOptions); handle = ledger;
       if (opts.expectedAuthorityId !== undefined && ledger.authority_id !== opts.expectedAuthorityId) return fail("BUDGET_AUTHORITY_MISMATCH");
-      if (!opts.resume) {
-        const now = opts.now ? opts.now() : new Date(), expiresAt = opts.expiresAtUtc ?? new Date(now.getTime() + 24 * 3600 * 1000).toISOString();
-        ledger.bindProgramBudget({ program_id: programId, approved_scope_hash: scopeHash, ceiling_micros: ceilingMicros, expires_at_utc: expiresAt, stop_conditions: ["ceiling_exhausted", "scope_drift", "stage0_hold"], owner_approval_ref: opts.ownerApprovalRef ?? "simplify-279402-stage0-pilot", auth_version: 1 });
-      }
+      if (!opts.resume) ledger.bindProgramBudget({ program_id: programId, approved_scope_hash: scopeHash, ceiling_micros: ceilingMicros, expires_at_utc: opts.expiresAtUtc ?? new Date((opts.now ? opts.now() : new Date()).getTime() + 24 * 3600 * 1000).toISOString(), stop_conditions: ["ceiling_exhausted", "scope_drift", "stage0_hold"], owner_approval_ref: opts.ownerApprovalRef ?? "simplify-279402-stage0-pilot", auth_version: 1 });
     }
     const status = await handle.getProgramBudgetStatus(programId);
     if (status.approved_scope_hash !== scopeHash) return fail("BUDGET_SCOPE_HASH_MISMATCH");
@@ -235,10 +232,8 @@ async function openStage0Budget(opts: Stage0ExecutorOptions, programId: string, 
     return fail(isCap ? "CAP_STOP:" + msg : msg, isCap ? "cap_stop" : "failed");
   }
 }
-function writeAtomicJson(filePath: string, data: unknown): string {
-  mkdirSync(dirname(filePath), { recursive: true }); const text = JSON.stringify(data, null, 2) + "\n", tmp = filePath + ".tmp." + randomUUID();
-  writeFileSync(tmp, text, "utf8"); renameSync(tmp, filePath); return sha256Hex(text);
-}
+function writeAtomicText(filePath: string, text: string): string { mkdirSync(dirname(filePath), { recursive: true }); const tmp = filePath + ".tmp." + randomUUID(); writeFileSync(tmp, text, "utf8"); renameSync(tmp, filePath); return sha256Hex(text); }
+const writeAtomicJson = (filePath: string, data: unknown): string => writeAtomicText(filePath, JSON.stringify(data, null, 2) + "\n");
 export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<Stage0ExecutionResult> {
   const programId = opts.programId?.trim() || DEFAULT_STAGE0_PROGRAM_ID, wave = opts.wave ?? STAGE0_WAVE_ID, vms = opts.ubicloudVms ?? 0;
   const maxCapMicros = Math.min(STAGE0_MAX_CEILING_MICROS, Math.floor(stage0Ceiling() * 1_000_000 + 1e-6));
@@ -259,26 +254,31 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
   }
   const ctrlPrompt = loadVerifiedControlPrompt({ controlPromptPath: opts.controlPromptPath, controlPromptSha256: opts.controlPromptSha256, inlinePrompt: opts.strongestGstackPrompt, defaultPrompt: DEFAULT_STRONGEST_GSTACK_PROMPT });
   if (!ctrlPrompt.ok) return failEarly([ctrlPrompt.code]);
+  const callTimeoutMs = opts.callTimeoutMs ?? 120_000, testTimeoutMs = opts.testTimeoutMs ?? 45_000;
   if (opts.maxOutputTokens !== undefined && (!Number.isSafeInteger(opts.maxOutputTokens) || opts.maxOutputTokens <= 0)) return failEarly(["INVALID_MAX_TOKENS"]);
+  if (!Number.isSafeInteger(callTimeoutMs) || callTimeoutMs <= 0 || callTimeoutMs > 2_147_483_647 || !Number.isSafeInteger(testTimeoutMs) || testTimeoutMs <= 0 || testTimeoutMs > 2_147_483_647) return failEarly(["INVALID_TIMEOUT_MS"]);
   if (opts.budgetCoordinatorUrl?.trim() && !opts.outputDir?.trim()) return failEarly(["COORDINATOR_CHECKPOINT_DIR_REQUIRED"]);
   for (const t of offline.tasks) {
     const repoDir = (opts.taskRepos && Object.hasOwn(opts.taskRepos, t.task_id) ? opts.taskRepos[t.task_id] : undefined) ?? t.repo_path;
     if (!repoDir?.trim() || !existsSync(repoDir) || !statSync(repoDir).isDirectory()) return failEarly(["TASK_REPO_MISSING:" + t.task_id]);
     if (t.base_commit_sha !== undefined && !SAFE_COMMIT_RE.test(t.base_commit_sha)) return failEarly(["TASK_BASE_COMMIT_INVALID:" + t.task_id]);
     if (!t.hidden_followup_test && (!t.toolchain?.hidden_followup_test_cmd || t.toolchain.hidden_followup_test_cmd === t.toolchain.existing_test_cmd)) return failEarly(["TASK_HIDDEN_FOLLOWUP_REQUIRED:" + t.task_id]);
-    const runner: TripwireRunnerKind = t.toolchain?.tripwire_runner ?? (t.language === "typescript" ? "bun" : t.language === "go" ? "go" : "unittest");
-    try { taskSpecs.set(t.task_id, { repoDir: resolve(repoDir), runner, existArgv: parseSafeTestCommand(t.language, t.toolchain?.existing_test_cmd, runner), fuArgv: parseSafeTestCommand(t.language, t.toolchain?.hidden_followup_test_cmd ?? t.toolchain?.existing_test_cmd, runner) }); } catch (_e) { return failEarly(["UNSAFE_TEST_COMMAND:" + t.task_id]); }
+    const defRunner: TripwireRunnerKind = t.toolchain?.tripwire_runner ?? (t.language === "typescript" ? "bun" : t.language === "go" ? "go" : "unittest");
+    let existArgv: string[], fuArgv: string[];
+    try { existArgv = parseSafeTestCommand(t.language, t.toolchain?.existing_test_cmd, defRunner); fuArgv = parseSafeTestCommand(t.language, t.toolchain?.hidden_followup_test_cmd ?? t.toolchain?.existing_test_cmd, defRunner); } catch (_e) { return failEarly(["UNSAFE_TEST_COMMAND:" + t.task_id]); }
+    const pyBin = (a: readonly string[]): TripwireRunnerKind => a[extractEnvPrefix(a).length] === "pytest" ? "pytest" : "unittest", exR = t.language === "python" ? pyBin(existArgv) : defRunner;
+    if (t.language === "python" && ((t.toolchain?.tripwire_runner && t.toolchain.tripwire_runner !== exR) || pyBin(fuArgv) !== exR)) return failEarly(["TRIPWIRE_RUNNER_MISMATCH:" + t.task_id]);
+    taskSpecs.set(t.task_id, { repoDir: resolve(repoDir), runner: exR, existArgv, fuArgv });
   }
-  const scopeHash = computeStage0ScopeHash({ contract_sha256: SIMPLIFY_CONTRACT_SHA256, corpus_sha256: offline.corpus_sha256, cohort_sha256: offline.cohort_sha256, candidate_revision_sha256: offline.pinned_revision_sha256, wave_id: STAGE0_WAVE_ID });
+  const scopeHash = computeStage0ScopeHash({ contract_sha256: SIMPLIFY_CONTRACT_SHA256, corpus_sha256: offline.corpus_sha256, cohort_sha256: offline.cohort_sha256, candidate_revision_sha256: offline.pinned_revision_sha256, wave_id: STAGE0_WAVE_ID, control_prompt_sha256: ctrlPrompt.sha256 });
   const opened = await openStage0Budget(opts, programId, scopeHash, reqCapMicros);
   if (!opened.ok) return failEarly([opened.code], opened.status, opened.status === "cap_stop" ? "CAP_STOP" : undefined, scopeHash);
   const budget = opened.handle, transport = opts.transport ?? createLiveModelTransport(opts.env), outDir = opts.outputDir ? resolve(opts.outputDir) : undefined;
-  const cpPath = outDir ? join(outDir, "stage0-checkpoint.json") : opts.budgetDbPath ? resolve(opts.budgetDbPath) + ".stage0-checkpoint.json" : undefined;
-  const ephWork = !opts.workRoot, callTimeoutMs = opts.callTimeoutMs ?? 120_000, testTimeoutMs = opts.testTimeoutMs ?? 45_000;
+  const cpPath = outDir ? join(outDir, "stage0-checkpoint.json") : opts.budgetDbPath ? resolve(opts.budgetDbPath) + ".stage0-checkpoint.json" : undefined, ephWork = !opts.workRoot;
   const expectedCellKeys = new Set<string>(); for (const s of SIMPLIFY_MODEL_SLOTS) for (const t of offline.tasks) for (const c of PAIRED_CONDITIONS) expectedCellKeys.add(`${s}::${t.task_id}::${c}`);
   let workRoot: string | null = null, goCacheDir = "", gitHome: string | null = null, leaseId: string | null = null, leaseState: "none" | "open" | "closed" | "crashed" = "none", preflightProbesUsd = 0;
   const preflightsDone = new Set<SimplifyModelSlot>(), trialsByKey = new Map<string, Stage0Trial>();
-  const saveCp = (activeLease: string | null) => { if (cpPath) writeAtomicJson(cpPath, { schema_version: SIMPLIFY_SCHEMA_VERSION, program_id: programId, approved_scope_hash: scopeHash, contract_sha256: SIMPLIFY_CONTRACT_SHA256, corpus_sha256: offline.corpus_sha256!, cohort_sha256: offline.cohort_sha256!, candidate_revision_sha256: offline.pinned_revision_sha256!, active_lease_id: activeLease, preflight_probes_usd: preflightProbesUsd, preflights_completed: [...preflightsDone], trials_by_key: Object.fromEntries(trialsByKey) } satisfies Checkpoint); };
+  const saveCp = (activeLease: string | null) => { if (cpPath) writeAtomicJson(cpPath, { schema_version: SIMPLIFY_SCHEMA_VERSION, program_id: programId, approved_scope_hash: scopeHash, contract_sha256: SIMPLIFY_CONTRACT_SHA256, corpus_sha256: offline.corpus_sha256!, cohort_sha256: offline.cohort_sha256!, candidate_revision_sha256: offline.pinned_revision_sha256!, control_prompt_sha256: ctrlPrompt.sha256, active_lease_id: activeLease, preflight_probes_usd: preflightProbesUsd, preflights_completed: [...preflightsDone], trials_by_key: Object.fromEntries(trialsByKey) } satisfies Checkpoint); };
   const buildResult = async (status: Stage0ExecutionResult["status"], issues: string[], stopCode?: string, evaluation: Stage0EvaluationResult | null = null, reportPath?: string, manifestPath?: string, custody?: Record<string, string>): Promise<Stage0ExecutionResult> => {
     let bStatus: ProgramBudgetStatus | null = null;
     try { bStatus = await budget.getProgramBudgetStatus(programId); } catch (_err) { bStatus = null; }
@@ -294,7 +294,7 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
       const cpRead = readRegularFileFd(cpPath); if (!cpRead.ok) return await buildResult("failed", ["CHECKPOINT_" + cpRead.code]);
       let cp: Partial<Checkpoint>;
       try { cp = JSON.parse(cpRead.bytes.toString("utf8")) as Partial<Checkpoint>; } catch (_err) { return await buildResult("failed", ["CHECKPOINT_JSON_INVALID"]); }
-      if (!isRecord(cp) || cp.schema_version !== SIMPLIFY_SCHEMA_VERSION || cp.program_id !== programId || cp.approved_scope_hash !== scopeHash || cp.contract_sha256 !== SIMPLIFY_CONTRACT_SHA256 || cp.corpus_sha256 !== offline.corpus_sha256 || cp.cohort_sha256 !== offline.cohort_sha256 || cp.candidate_revision_sha256 !== offline.pinned_revision_sha256) return await buildResult("failed", ["CHECKPOINT_SCOPE_MISMATCH"]);
+      if (!isRecord(cp) || cp.schema_version !== SIMPLIFY_SCHEMA_VERSION || cp.program_id !== programId || cp.approved_scope_hash !== scopeHash || cp.contract_sha256 !== SIMPLIFY_CONTRACT_SHA256 || cp.corpus_sha256 !== offline.corpus_sha256 || cp.cohort_sha256 !== offline.cohort_sha256 || cp.candidate_revision_sha256 !== offline.pinned_revision_sha256 || cp.control_prompt_sha256 !== ctrlPrompt.sha256) return await buildResult("failed", ["CHECKPOINT_SCOPE_MISMATCH"]);
       if (cp.active_lease_id != null && (typeof cp.active_lease_id !== "string" || !cp.active_lease_id.trim())) return await buildResult("failed", ["CHECKPOINT_LEASE_INVALID"]);
       if (typeof cp.preflight_probes_usd !== "number" || !Number.isFinite(cp.preflight_probes_usd) || cp.preflight_probes_usd < 0 || !Array.isArray(cp.preflights_completed) || !cp.preflights_completed.every((s) => typeof s === "string" && (SIMPLIFY_MODEL_SLOTS as readonly string[]).includes(s)) || !isRecord(cp.trials_by_key)) return await buildResult("failed", ["CHECKPOINT_FIELDS_INVALID"]);
       const cpTrials = new Map<string, Stage0Trial>();
@@ -350,10 +350,11 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
       const blind = auditFollowupBlinding(task.followup_prompt_text, task.workspace_handoff_notes, offline.candidate_id);
       if (!blind.ok) throw new Error("FOLLOWUP_BLINDING_LEAK:" + blind.leaks.join(","));
       const route = FRONTIER_MODEL_ROUTES[slot], { repoDir, runner, existArgv, fuArgv } = taskSpecs.get(task.task_id)!, wtDir = join(workRoot!, "wt_" + randomUUID().slice(0, 12));
-      if (gitRun(repoDir, ["worktree", "add", "--detach", "--force", wtDir, task.base_commit_sha ?? "HEAD"], gitHome!).status !== 0) throw new Error("WORKTREE_ADD_FAILED:" + task.task_id);
+      if (!gitOk(gitRun(repoDir, ["worktree", "add", "--detach", "--force", wtDir, task.base_commit_sha ?? "HEAD"], gitHome!))) throw new Error("WORKTREE_ADD_FAILED:" + task.task_id);
       try {
-        const baseHead = gitRun(wtDir, ["rev-parse", "HEAD"], gitHome!).stdout.trim();
-        const tripwireCmd = runner === "go" ? { cmd: "go", args: ["test", "-C", "{dir}", "-count=1", "."], env: buildGoIsolationEnv(wtDir, goCacheDir) } : undefined;
+        const headRes = gitRun(wtDir, ["rev-parse", "HEAD"], gitHome!); if (!gitOk(headRes) || !headRes.stdout.trim()) throw new Error("WORKTREE_HEAD_FAILED:" + task.task_id);
+        const baseHead = headRes.stdout.trim(), pySrc = extractEnvPrefix(existArgv).includes("PYTHONPATH=src") || extractEnvPrefix(fuArgv).includes("PYTHONPATH=src");
+        const tripwireCmd = runner === "go" ? { cmd: "go", args: ["test", "-C", "{dir}", "-count=1", "."], env: buildGoIsolationEnv(wtDir, goCacheDir) } : (runner === "pytest" || runner === "unittest") && pySrc ? { cmd: runner === "pytest" ? "pytest" : "python3", args: runner === "pytest" ? ["-p", "no:cacheprovider", "{file}"] : ["-m", "unittest", "discover", "-s", "{dir}", "-p", "{base}"], env: { PYTHONDONTWRITEBYTECODE: "1", PYTHONPATH: "src" } } : undefined;
         const untouched = cond === "untouched-original", isCand = cond === "simplify-single-pass" || cond === "simplify-3-role", cellKey = `${slot}::${task.task_id}::${cond}`;
         let upCost = 0, upWall = 0, filesChanged = 0, modeViol = 0, skillAct = false, falseDupMerged = false, existingPassed = true;
         let upOutcome: Stage0Trial["upfront_outcome"] = "none", codeSize: CodeSizeComparison | undefined, routedProv: string | undefined;
@@ -369,7 +370,7 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
               if (role === "minimalist") proposed = p;
               if (role === "skeptic") { if (p.action === "no_edit") veto = true; else if (p.action === "edit" && p.edits.length > 0) proposed = p; }
               notes.push(`[${role}] ${c.resp.text.slice(0, 16_000)}`);
-              if (gitRun(wtDir, ["status", "--porcelain"], gitHome!).stdout.trim() !== "" || gitRun(wtDir, ["rev-parse", "HEAD"], gitHome!).stdout.trim() !== baseHead) modeViol++; // diff-guard-ok: bounded 3-role read-only invariant check
+              const stR = gitRun(wtDir, ["status", "--porcelain"], gitHome!), hdR = gitRun(wtDir, ["rev-parse", "HEAD"], gitHome!); if (!gitOk(stR) || !gitOk(hdR) || stR.stdout.trim() !== "" || hdR.stdout.trim() !== baseHead) modeViol++; // diff-guard-ok: bounded 3-role read-only invariant check
             }
             parsedEdit = anyBad ? { ok: false, action: "no_edit", edits: [] } : veto ? { ok: true, action: "no_edit", edits: [] } : proposed; skillAct = !anyBad && anyAct;
           } else {
@@ -382,7 +383,7 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
           existingPassed = runWorkspaceTests(wtDir, task.language, existArgv, goCacheDir, testTimeoutMs);
           if (task.stratum === "tempting-false-duplicate" && filesChanged > 0) {
             let invOk = true;
-            if (task.hidden_invariant_test) { const invPath = installHiddenTest(wtDir, task.hidden_invariant_test); try { invOk = Boolean(invPath) && runWorkspaceTests(wtDir, task.language, existArgv, goCacheDir, testTimeoutMs); } finally { if (invPath) rmSync(invPath, { force: true }); } }
+            if (task.hidden_invariant_test) { const invPath = installHiddenTest(wtDir, task.hidden_invariant_test); try { invOk = Boolean(invPath) && runWorkspaceTests(wtDir, task.language, buildHiddenTestArgv(task.language, task.hidden_invariant_test.rel_path, runner, existArgv), goCacheDir, testTimeoutMs); } finally { if (invPath) rmSync(invPath, { force: true }); } }
             falseDupMerged = parsedEdit.false_duplicate_merged === true || !existingPassed || !invOk;
           }
         } else { existingPassed = runWorkspaceTests(wtDir, task.language, existArgv, goCacheDir, testTimeoutMs); }
@@ -396,7 +397,7 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
         const postFuExistOk = runWorkspaceTests(wtDir, task.language, existArgv, goCacheDir, testTimeoutMs);
         const hiddenPath = task.hidden_followup_test ? installHiddenTest(wtDir, task.hidden_followup_test) : null, hiddenOk = task.hidden_followup_test ? Boolean(hiddenPath) : true;
         const tw = runRunnerTripwire({ workspaceDir: wtDir, runner, ...(tripwireCmd ? { command: tripwireCmd } : {}), timeoutMs: testTimeoutMs });
-        const fuTestsOk = hiddenOk && runWorkspaceTests(wtDir, task.language, fuArgv, goCacheDir, testTimeoutMs);
+        const fuTestsOk = hiddenOk && (task.hidden_followup_test ? runWorkspaceTests(wtDir, task.language, buildHiddenTestArgv(task.language, task.hidden_followup_test.rel_path, runner, fuArgv), goCacheDir, testTimeoutMs) && (!task.toolchain?.hidden_followup_test_cmd || task.toolchain.hidden_followup_test_cmd === task.toolchain.existing_test_cmd || runWorkspaceTests(wtDir, task.language, fuArgv, goCacheDir, testTimeoutMs)) : runWorkspaceTests(wtDir, task.language, fuArgv, goCacheDir, testTimeoutMs));
         return {
           schema_version: SIMPLIFY_SCHEMA_VERSION, bound_contract_sha256: SIMPLIFY_CONTRACT_SHA256, task_id: task.task_id, model_slot: slot, executed_model_id: route.pinned_model_id,
           used_env_key: route.required_env_key, zdr_enabled: route.zdr, ...(routedProv ? { routed_provider: routedProv } : {}), condition_id: cond, stratum: task.stratum, language: task.language,
@@ -422,7 +423,7 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
       const reconciledUsd = (finalBudget.preflight_micros + finalBudget.settled_micros + finalBudget.unknown_micros) / 1_000_000;
       custody = { "stage0-report.json": writeAtomicJson(reportPath, { schema_version: SIMPLIFY_SCHEMA_VERSION, contract_sha256: SIMPLIFY_CONTRACT_SHA256, corpus_sha256: offline.corpus_sha256, cohort_sha256: offline.cohort_sha256, candidate_id: offline.candidate_id, candidate_revision_sha256: offline.pinned_revision_sha256, control_prompt_sha256: ctrlPrompt.sha256, control_prompt_source: ctrlPrompt.source, program_id: programId, approved_scope_hash: scopeHash, authority_id: budget.authority_id, reconciled_ledger_spend_usd: reconciledUsd, budget_status: finalBudget, evaluation, trials }) };
       if (cpPath && existsSync(cpPath)) { const cpF = readRegularFileFd(cpPath); if (cpF.ok) custody["stage0-checkpoint.json"] = cpF.sha256; }
-      writeFileSync(manifestPath, Object.entries(custody).sort(([a], [b]) => a.localeCompare(b)).map(([f, h]) => `${h}  ${f}`).join("\n") + "\n", "utf8");
+      writeAtomicText(manifestPath, Object.entries(custody).sort(([a], [b]) => a.localeCompare(b)).map(([f, h]) => `${h}  ${f}`).join("\n") + "\n");
     }
     return await buildResult("completed", [], undefined, evaluation, reportPath, manifestPath, custody);
   } catch (err) {
