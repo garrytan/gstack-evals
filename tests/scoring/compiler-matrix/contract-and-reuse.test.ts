@@ -871,6 +871,8 @@ describe("compatible evidence reuse and zero sample-size inflation", () => {
 
     const protoOwnProp = JSON.parse('{"__proto__":{"start":1,"end":2}}') as Record<string, unknown>;
     const protoMutated = Object.setPrototypeOf({ "src/auth/guard.ts": { start: 1, end: 2 } }, { start: 1, end: 2 });
+    const sparseAnchors: unknown[] = [{ start: 1, end: 2 }];
+    sparseAnchors.length = 2;
     const badInputs: unknown[] = [
       [{ file: "src/auth/guard.ts", line: 31 }],
       null,
@@ -902,6 +904,17 @@ describe("compatible evidence reuse and zero sample-size inflation", () => {
       protoMutated,
       { prototype: { start: 1, end: 2 } },
       { constructor: { start: 1, end: 2 } },
+      { " src/auth/guard.ts": { start: 1, end: 2 } },
+      { "src/auth/guard.ts ": { start: 1, end: 2 } },
+      { "src/auth/\u0000guard.ts": { start: 1, end: 2 } },
+      { "src/auth/\nguard.ts": { start: 1, end: 2 } },
+      { "src/auth/guard.ts": sparseAnchors },
+      { "src/auth/guard.ts": [10, 0] },
+      { "src/auth/guard.ts": "31" },
+      { "src/auth/guard.ts": Number.NaN },
+      { "src/auth/guard.ts": Number.MAX_SAFE_INTEGER + 1 },
+      { "src/auth/guard.ts": { start: 1 } },
+      { "src/auth/orphan-not-in-paths.ts": { start: 1, end: 2 } },
     ];
 
     for (const bad of badInputs) {

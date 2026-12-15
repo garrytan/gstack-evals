@@ -3091,64 +3091,82 @@ describe("8. failing-first Stage-0 v2 preflight hotfix regressions (neon-4 ZDR a
     expect(cellDrift.stage0_receipt!.gates.served_model_drift).toBe(1);
   });
 
-  test("P1: final turn (t === max_turns) omits tools and appends final-turn nudge on Anthropic and OpenRouter so models emit final review JSON cleanly", async () => {
+  test("P1: final turn (t === max_turns) disables tool calls via tool_choice none while retaining tool schemas across liveHttpTransport on Anthropic and OpenRouter", async () => {
     const base = makeTmp("cm-final-turn-");
     const { cohort, schedule } = buildSyntheticFixture(base);
     const fixedNow = () => new Date("2026-12-15T04:00:00.000Z");
     const maxTurns = STANDARD_READONLY_TOOL_POLICY.max_turns;
-    const seenByCell = new Map<string, Array<{ turn: number; body: Record<string, unknown> }>>();
+    const seenByProvider: Record<string, Array<Record<string, unknown>>> = { anthropic: [], openrouter: [] };
+    const origFetch = globalThis.fetch;
 
-    const res = await runCompilerMatrixLive({
-      programId: "final-turn-guard", cohort, schedule, outDir: join(base, "out-ft"), ledgerPath: join(base, "ft.sqlite"),
-      cellFilter: ["opus-5.5::bare::u-clean-1", "neon-4::bare::u-large-1"], now: fixedNow, env: {},
-      transport: async (req) => {
-        if (req.is_preflight) return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 20, 5) };
-        const arr = seenByCell.get(req.cell_key) ?? [];
-        arr.push({ turn: req.turn, body: structuredClone(req.body) });
-        seenByCell.set(req.cell_key, arr);
-        const hasTools = Array.isArray(req.body.tools) && (req.body.tools as unknown[]).length > 0;
-        if (hasTools) {
-          return {
-            served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 100, 20),
-            tool_calls: [{ id: "tc_" + req.turn, name: "glob", arguments: {} }],
-          };
+    // Exercise real liveHttpTransport enforcing provider schema contract: tool history requires tools present, final turn uses tool_choice none
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      const isAnt = url.includes("api.anthropic.com");
+      const msgs = body.messages as Array<{ role: string; content: unknown; tool_calls?: unknown }>;
+      if (!body.tools) {
+        // Preflight only (single user message, no prior tool history)
+        const hasToolHistory = msgs.some((m) => m.role === "tool" || Boolean(m.tool_calls) || (Array.isArray(m.content) && (m.content as Array<{ type?: string }>).some((b) => b.type === "tool_use" || b.type === "tool_result")));
+        if (hasToolHistory) return new Response(JSON.stringify({ error: { message: "tool history requires tools definitions" } }), { status: 400 });
+        if (isAnt) return new Response(JSON.stringify({ id: "pf_ant", model: "claude-opus-5-5", usage: { input_tokens: 20, output_tokens: 5 }, content: [{ type: "text", text: "OK" }] }), { status: 200 });
+        return new Response(JSON.stringify({ id: "pf_or", model: body.model === PINNED_NEON_ZDR_MODEL_ID ? "google/gemini-4-neon" : body.model, usage: { prompt_tokens: 20, completion_tokens: 5, cost: 0.0001 }, choices: [{ message: { role: "assistant", content: "OK" } }] }), { status: 200 });
+      }
+      seenByProvider[isAnt ? "anthropic" : "openrouter"]!.push(structuredClone(body));
+      const toolsDisabled = isAnt
+        ? (body.tool_choice as { type?: string } | undefined)?.type === "none"
+        : body.tool_choice === "none";
+      if (!toolsDisabled) {
+        const turnNum = seenByProvider[isAnt ? "anthropic" : "openrouter"]!.length;
+        if (isAnt) {
+          return new Response(JSON.stringify({ id: "ant_t" + turnNum, model: "claude-opus-5-5", usage: { input_tokens: 100, output_tokens: 20 }, content: [{ type: "tool_use", id: "tu_" + turnNum, name: "glob", input: {} }] }), { status: 200 });
         }
-        return {
-          served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 150, 40),
-          final_review: { declared_verdict: "clean", counterevidence_summary: "Emitted final JSON cleanly on final turn with tools omitted.", blockers: [] },
-        };
-      },
-    });
+        return new Response(JSON.stringify({ id: "or_t" + turnNum, model: "google/gemini-4-neon", usage: { prompt_tokens: 100, completion_tokens: 20, cost: 0.0005 }, choices: [{ message: { role: "assistant", content: null, tool_calls: [{ id: "tc_" + turnNum, type: "function", function: { name: "glob", arguments: "{}" } }] } }] }), { status: 200 });
+      }
+      const reviewJson = JSON.stringify({ declared_verdict: "clean", counterevidence_summary: "Emitted final JSON cleanly on final turn with tool_choice none.", blockers: [] });
+      if (isAnt) return new Response(JSON.stringify({ id: "ant_final", model: "claude-opus-5-5", usage: { input_tokens: 150, output_tokens: 40 }, content: [{ type: "text", text: reviewJson }] }), { status: 200 });
+      return new Response(JSON.stringify({ id: "or_final", model: "google/gemini-4-neon", usage: { prompt_tokens: 150, completion_tokens: 40, cost: 0.0008 }, choices: [{ message: { role: "assistant", content: reviewJson } }] }), { status: 200 });
+    }) as typeof fetch;
 
-    expect(res.cells.length).toBe(2);
-    for (const cell of res.cells) {
-      expect(cell.completed).toBe(true);
-      expect(cell.abstention_reason).toBeNull();
-      expect(cell.turns_executed).toBe(maxTurns);
-      expect(cell.tool_calls_executed).toBe(maxTurns - 1);
-      expect([...cell.tools_exposed].sort()).toEqual([...STANDARD_READONLY_TOOL_POLICY.allowed_tools].sort());
-      const reqs = seenByCell.get(cell.cell_key)!;
-      expect(reqs.length).toBe(maxTurns);
-      for (let i = 0; i < maxTurns - 1; i++) {
-        expect(Array.isArray(reqs[i]!.body.tools)).toBe(true);
-        expect((reqs[i]!.body.tools as unknown[]).length).toBe(STANDARD_READONLY_TOOL_POLICY.allowed_tools.length);
+    try {
+      const res = await runCompilerMatrixLive({
+        programId: "final-turn-guard", cohort, schedule, outDir: join(base, "out-ft"), ledgerPath: join(base, "ft.sqlite"),
+        armPrompts: makePinnedArmPrompts(), cellFilter: ["opus-5.5::bare::u-clean-1", "neon-4::bare::u-large-1"], now: fixedNow,
+        env: { ANTHROPIC_API_KEY: "stub-ant", OPENROUTER_API_KEY: "stub-or" },
+      });
+      expect(res.cells.length).toBe(2);
+      expect(res.budget_status.unknown_micros).toBe(0);
+      for (const cell of res.cells) {
+        expect(cell.completed).toBe(true);
+        expect(cell.abstention_reason).toBeNull();
+        expect(cell.turns_executed).toBe(maxTurns);
+        expect(cell.tool_calls_executed).toBe(maxTurns - 1);
+        expect([...cell.tools_exposed].sort()).toEqual([...STANDARD_READONLY_TOOL_POLICY.allowed_tools].sort());
+        const reqs = seenByProvider[cell.model_slot === "opus-5.5" ? "anthropic" : "openrouter"]!;
+        expect(reqs.length).toBe(maxTurns);
+        for (let i = 0; i < maxTurns - 1; i++) {
+          expect((reqs[i]!.tools as unknown[]).length).toBe(STANDARD_READONLY_TOOL_POLICY.allowed_tools.length);
+          expect(reqs[i]!.tool_choice).toBeUndefined();
+        }
+        const lastBody = reqs[maxTurns - 1]!;
+        expect((lastBody.tools as unknown[]).length).toBe(STANDARD_READONLY_TOOL_POLICY.allowed_tools.length);
+        const msgs = lastBody.messages as Array<{ role: string; content: unknown }>;
+        const lastMsg = msgs[msgs.length - 1]!;
+        expect(lastMsg.role).toBe("user");
+        if (cell.model_slot === "opus-5.5") {
+          expect(lastBody.tool_choice).toEqual({ type: "none" });
+          for (let i = 1; i < msgs.length; i++) expect(msgs[i]!.role).not.toBe(msgs[i - 1]!.role);
+          expect(Array.isArray(lastMsg.content)).toBe(true);
+          const blocks = lastMsg.content as Array<{ type: string; text?: string }>;
+          expect(blocks[blocks.length - 1]).toEqual({ type: "text", text: "Final turn reached: do not call tools; return your final review JSON now." });
+        } else {
+          expect(lastBody.tool_choice).toBe("none");
+          expect(msgs[msgs.length - 2]!.role).toBe("tool");
+          expect(lastMsg.content).toBe("Final turn reached: do not call tools; return your final review JSON now.");
+        }
       }
-      const lastBody = reqs[maxTurns - 1]!.body;
-      expect(lastBody.tools).toBeUndefined();
-      const msgs = lastBody.messages as Array<{ role: string; content: unknown }>;
-      const lastMsg = msgs[msgs.length - 1]!;
-      expect(lastMsg.role).toBe("user");
-      if (cell.model_slot === "opus-5.5") {
-        // Anthropic keeps strict user/assistant alternation (nudge appended as text block inside last user tool_result message)
-        for (let i = 1; i < msgs.length; i++) expect(msgs[i]!.role).not.toBe(msgs[i - 1]!.role);
-        expect(Array.isArray(lastMsg.content)).toBe(true);
-        const blocks = lastMsg.content as Array<{ type: string; text?: string }>;
-        expect(blocks[blocks.length - 1]).toEqual({ type: "text", text: "Final turn reached: do not call tools; return your final review JSON now." });
-      } else {
-        // OpenRouter appends user nudge after role: "tool" result
-        expect(msgs[msgs.length - 2]!.role).toBe("tool");
-        expect(lastMsg.content).toBe("Final turn reached: do not call tools; return your final review JSON now.");
-      }
+    } finally {
+      globalThis.fetch = origFetch;
     }
 
     // Rogue model still returning a tool_call on final turn is denied fail-closed (E_TOOL_POLICY, 0 tool execution on final turn)

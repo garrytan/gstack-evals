@@ -8,6 +8,7 @@ import {
   canonicalJson,
   sha256Hex,
 } from "../review-calibration/contract.ts";
+import { normalizeRepoPath } from "../review-calibration/blinding.ts";
 import { validateRoutePolicy } from "../review-calibration/rubric.ts";
 import {
   ABSTENTION_REASONS,
@@ -66,10 +67,10 @@ const isSafePathLinesKey = (k: string): boolean => {
 };
 const isValidPathLineAnchor = (v: unknown): boolean =>
   isPosInt(v) || (isPlainObj(v) && Object.getOwnPropertyNames(v).length === 2 && Object.hasOwn(v, "start") && Object.hasOwn(v, "end") && isPosInt(v.start) && isPosInt(v.end) && v.start <= v.end);
-const isValidPathLines = (v: unknown): boolean => {
+const isValidPathLines = (v: unknown, allowedPaths: ReadonlySet<string>): boolean => {
   if (!isPlainObj(v)) return false;
   const keys = Object.getOwnPropertyNames(v);
-  return keys.length > 0 && keys.every((k) => { const a = v[k]; return isSafePathLinesKey(k) && (Array.isArray(a) ? a.length > 0 && Array.from(a).every(isValidPathLineAnchor) : isValidPathLineAnchor(a)); });
+  return keys.length > 0 && keys.every((k) => { const a = v[k]; return isSafePathLinesKey(k) && allowedPaths.has(normalizeRepoPath(k)) && (Array.isArray(a) ? a.length > 0 && Array.from(a).every(isValidPathLineAnchor) : isValidPathLineAnchor(a)); });
 };
 
 /** Deterministic SHA-256 over the functional fields of a tool access and budget policy. */
@@ -837,7 +838,8 @@ export function validateCompilerCohort(manifest: CompilerCohortManifest): Matrix
         ) {
           push("E_COHORT_SCHEMA", "unit " + unit.unit_id + " defect " + d.defect_id + " has invalid paths");
         }
-        if (d.path_lines !== undefined && !isValidPathLines(d.path_lines)) {
+        const allowedPaths = new Set<string>([normalizeRepoPath(d.file), ...(Array.isArray(d.paths) ? d.paths.filter((p): p is string => typeof p === "string" && p.trim().length > 0).map(normalizeRepoPath) : [])]);
+        if (d.path_lines !== undefined && !isValidPathLines(d.path_lines, allowedPaths)) {
           push("E_COHORT_SCHEMA", "unit " + unit.unit_id + " defect " + d.defect_id + " has invalid path_lines");
         }
       }
