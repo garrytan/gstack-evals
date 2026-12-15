@@ -1,7 +1,7 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, truncateSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ReasonCode } from "../../../src/errors/codes.ts";
@@ -805,6 +805,15 @@ describe("8. multi-environment authoritative HTTP coordinator, role separation, 
       await workerD.reserveCall({ program_id: auth.program_id, lease_id: "http-rem-exact", idempotency_key: "hd-1", call_ref: "dirD/c1", max_micros: 100_000 });
       expect((await workerD.markReservationUnknown("hd-1")).state).toBe("unknown");
       expect((await workerD.closeLease("http-rem-exact", "closed")).lease.state).toBe("closed");
+      const amendedHttp = await ownerClient.amendProgramBudget({ ...auth, ceiling_micros: 25_000_000, auth_version: 2, owner_approval_ref: "owner-http-v2" });
+      expect(amendedHttp.ceiling_micros).toBe(25_000_000);
+      const stoppedHttp = await ownerClient.tripStopCondition(auth.program_id, "stage0_hold", "owner http halt");
+      expect(stoppedHttp.reason).toBe("stage0_hold");
+      await expectDeniedAsync(
+        () => workerD.authorizeLease({ program_id: auth.program_id, lease_id: "http-after-stop", worker_id: "worker-dirD", approved_scope_hash: SCOPE_A, requested_micros: 1 }),
+        /DENIED: STOP_CONDITION_TRIPPED/,
+        "CAP_STOP",
+      );
 
       // Protocol guards: 405 GET, 401 missing/wrong auth, 404 unknown route, 400 array JSON
       expect((await fetch(serverA.url + "/status", { method: "GET" })).status).toBe(405);
@@ -1037,6 +1046,50 @@ describe("9. money-safety invariants (failing-first against prior revision) and 
     const dropHashBefore = createHash("sha256").update(readFileSync(allDropPath)).digest("hex");
     expectDenied(() => ProgramBudgetLedger.open(allDropPath), /DENIED: CORRUPT_OR_AMBIGUOUS_STATE/, "E_LEDGER_RECORD");
     expect(createHash("sha256").update(readFileSync(allDropPath)).digest("hex")).toBe(dropHashBefore);
+
+    // Existing 0-byte truncated ledger file fails closed without reinitializing or mutating the file
+    const truncPath = join(dir, "truncated.sqlite");
+    const tl = ProgramBudgetLedger.open(truncPath, { now: () => new Date(BASE_NOW) });
+    tl.bindProgramBudget(makeAuth({ program_id: "trunc-prog" }));
+    tl.close();
+    truncateSync(truncPath, 0);
+    utimesSync(truncPath, fixedPast, fixedPast);
+    const truncMtime = statSync(truncPath).mtimeMs;
+    expectDenied(() => ProgramBudgetLedger.open(truncPath), /existing ledger file is empty/, "E_LEDGER_RECORD");
+    expect(statSync(truncPath).size).toBe(0);
+    expect(statSync(truncPath).mtimeMs).toBe(truncMtime);
+
+    // Non-regular path (directory), dangling symlink to NFS mount, live symlink, and volatile tmpfs/ramfs mounts fail closed
+    expectDenied(() => ProgramBudgetLedger.open(dir), /not a regular file/, "E_LEDGER_RECORD");
+    const nfsDir = makeDir("pbudget-fake-nfs-");
+    const danglingLink = join(dir, "dangling.sqlite");
+    const nfsTarget = join(nfsDir, "budget.sqlite");
+    symlinkSync(nfsTarget, danglingLink);
+    expectDenied(
+      () => ProgramBudgetLedger.open(danglingLink, { mounts: [{ point: "/", type: "ext4" }, { point: nfsDir, type: "nfs4" }] }),
+      /DENIED: SYMLINK_LEDGER_FORBIDDEN/,
+      "E_LEDGER_PATH",
+    );
+    expect(existsSync(nfsTarget)).toBe(false);
+
+    const liveLink = join(dir, "live.sqlite");
+    symlinkSync(dbPath, liveLink);
+    expectDenied(() => ProgramBudgetLedger.open(liveLink), /DENIED: SYMLINK_LEDGER_FORBIDDEN/, "E_LEDGER_PATH");
+
+    const volDir = makeDir("pbudget-vol-");
+    const volParentLink = join(dir, "vol-dir-link");
+    symlinkSync(volDir, volParentLink);
+    expectDenied(
+      () => ProgramBudgetLedger.open(join(volDir, "shm.sqlite"), { mounts: [{ point: "/", type: "ext4" }, { point: volDir, type: "tmpfs" }] }),
+      /DENIED: EPHEMERAL_LEDGER_FORBIDDEN/,
+      "E_LEDGER_PATH",
+    );
+    expectDenied(
+      () => ProgramBudgetLedger.open(join(volParentLink, "shm.sqlite"), { mounts: [{ point: "/", type: "ext4" }, { point: volDir, type: "tmpfs" }] }),
+      /DENIED: EPHEMERAL_LEDGER_FORBIDDEN/,
+      "E_LEDGER_PATH",
+    );
+    expect(existsSync(join(volDir, "shm.sqlite"))).toBe(false);
   });
 
   test("9e. timeout idempotency (openLease, amendProgramBudget), non-string scope validation, overrun guard, and HTTP body/redirect/IPv6 hardenings", async () => {
@@ -1072,6 +1125,13 @@ describe("9. money-safety invariants (failing-first against prior revision) and 
     expect(stAbsorb.stopped_reasons).toEqual([]);
     expect(stAbsorb.remaining_micros).toBe(-1 * DOLLAR);
 
+    // While remaining_micros < 0, openLease idempotent replay fails closed with CAP_STOP
+    expectDenied(
+      () => ledger.openLease({ program_id: auth.program_id, lease_id: "hl-1", worker_id: "w-1", approved_scope_hash: SCOPE_A, requested_micros: 8 * DOLLAR }),
+      /DENIED: CEILING_EXCEEDED/,
+      "CAP_STOP",
+    );
+
     // Closing hl-1 makes openLease replay fail closed with E_LEASE_CLOSED
     ledger.closeLease("hl-1", "closed");
     expectDenied(
@@ -1079,6 +1139,29 @@ describe("9. money-safety invariants (failing-first against prior revision) and 
       /DENIED: LEASE_CLOSED/,
       "E_LEASE_CLOSED",
     );
+
+    // Active settleReservation overrun exhausting ceiling trips overrun_ceiling_exhausted
+    const authOv = makeAuth({ program_id: "active-overrun", ceiling_micros: 1_000_000 });
+    ledger.bindProgramBudget(authOv);
+    ledger.openLease({ program_id: authOv.program_id, lease_id: "ov-1", worker_id: "w-1", approved_scope_hash: SCOPE_A, requested_micros: 1_000_000 });
+    ledger.reserveCall({ program_id: authOv.program_id, lease_id: "ov-1", idempotency_key: "ov-k1", call_ref: "c1", max_micros: 500_000 });
+    ledger.settleReservation("ov-k1", 1_100_000, "rcpt-ov");
+    expect(ledger.getProgramBudgetStatus(authOv.program_id).stopped_reasons).toContain("overrun_ceiling_exhausted");
+
+    // Negative validation on validateAuth, parseCoordinatorUrl (credentials/query/hash/scheme), and malformed coordinator result
+    expectDenied(() => ledger.bindProgramBudget(makeAuth({ program_id: "bad-c", ceiling_micros: 0 })), /ceiling_micros/, "E_USAGE");
+    expectDenied(() => ledger.bindProgramBudget(makeAuth({ program_id: "bad-d", stop_conditions: ["dup", "dup"] })), /duplicate stop_condition/, "E_USAGE");
+    expectDenied(() => new ProgramBudgetRemoteClient({ baseUrl: "ftp://127.0.0.1:9999", authToken: "tok", expectedAuthorityId: ledger.authority_id }), /http or https/, "E_USAGE");
+    expectDenied(() => new ProgramBudgetRemoteClient({ baseUrl: "http://acct" + ":pw" + "@127.0.0.1:8080", authToken: "tok", expectedAuthorityId: ledger.authority_id }), /credentials, query, or hash/, "E_USAGE");
+    expectDenied(() => new ProgramBudgetRemoteClient({ baseUrl: "http://127.0.0.1:8080?x=1", authToken: "tok", expectedAuthorityId: ledger.authority_id }), /credentials, query, or hash/, "E_USAGE");
+    const noResSrv = Bun.serve({
+      hostname: "127.0.0.1", port: 0,
+      fetch() { return new Response(JSON.stringify({ ok: true, authority_id: ledger.authority_id }), { status: 200, headers: { "content-type": "application/json" } }); },
+    });
+    try {
+      const noResClient = new ProgramBudgetRemoteClient({ baseUrl: noResSrv.url.origin, authToken: "tok", expectedAuthorityId: ledger.authority_id });
+      await expectDeniedAsync(() => noResClient.getProgramBudgetStatus(auth.program_id), /missing or invalid result/, "E_LEDGER_RECORD");
+    } finally { noResSrv.stop(true); }
 
     // amendProgramBudget timeout idempotency returns current auth; conflicting replay or stale version fails closed
     const v2 = { ...auth, ceiling_micros: 12 * DOLLAR, auth_version: 2, owner_approval_ref: "approval-ref-v2" };
@@ -1123,6 +1206,28 @@ describe("9. money-safety invariants (failing-first against prior revision) and 
         srv6.stop();
       }
     }
+    // Two concurrent OS processes cold-opening the same brand-new ledger path observe the exact same authority_id
+    const coldPath = join(dir, "cold-race.sqlite");
+    const coldScript = join(dir, "cold-open.ts");
+    writeFileSync(
+      coldScript,
+      `import { ProgramBudgetLedger } from ${JSON.stringify(MODULE_PATH)};
+const l = ProgramBudgetLedger.open(Bun.argv[2]!);
+console.log(l.authority_id);
+l.close();
+`,
+    );
+    const runCold = () => {
+      const p = Bun.spawn([process.execPath, "--no-env-file", coldScript, coldPath], { stdout: "pipe", stderr: "pipe" });
+      return Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
+    };
+    const [[out1, err1, c1], [out2, err2, c2]] = await Promise.all([runCold(), runCold()]);
+    expect(c1).toBe(0);
+    expect(c2).toBe(0);
+    expect(err1.trim()).toBe("");
+    expect(err2.trim()).toBe("");
+    expect(out1.trim()).toMatch(/^pba_/);
+    expect(out1.trim()).toBe(out2.trim());
     ledger.close();
   });
 });

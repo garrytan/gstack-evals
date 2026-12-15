@@ -3,8 +3,8 @@
 // crashes, resumes, and unresolved unknown charges. A restart cannot create spending authority.
 import { Database } from "bun:sqlite";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, linkSync, lstatSync, mkdirSync, realpathSync, rmSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { CODES, type ReasonCode } from "../../errors/codes.ts";
 import { isMicros, usd } from "../ledger/money.ts";
 import { readMounts, remoteMount, type Mount } from "../ledger/paths.ts";
@@ -13,10 +13,8 @@ import { LedgerError } from "../ledger/record.ts";
 const FORMAT = "gstack-evals-program-budget/1";
 const REQUIRED_TABLES = ["meta", "program_auth", "program_leases", "program_reservations", "program_preflights", "program_stops"] as const;
 const ADMIN_ROUTES = new Set(["/bind", "/amend", "/reconcile-unknown", "/trip-stop"]);
-const SHA256_HEX = /^[0-9a-f]{64}$/;
-const ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:@/-]{0,127}$/;
+const SHA256_HEX = /^[0-9a-f]{64}$/, ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:@/-]{0,127}$/, VOLATILE_MOUNT = /^(tmpfs|ramfs|devtmpfs)$/i;
 const ISO_UTC = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?Z$/;
-
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS program_auth (program_id TEXT NOT NULL, auth_version INTEGER NOT NULL CHECK (auth_version >= 1), approved_scope_hash TEXT NOT NULL, ceiling_micros INTEGER NOT NULL CHECK (ceiling_micros > 0), expires_at_utc TEXT NOT NULL, stop_conditions_json TEXT NOT NULL, owner_approval_ref TEXT NOT NULL, created_at_utc TEXT NOT NULL, PRIMARY KEY (program_id, auth_version), UNIQUE (program_id, owner_approval_ref));
@@ -24,12 +22,8 @@ CREATE TABLE IF NOT EXISTS program_leases (lease_id TEXT PRIMARY KEY, program_id
 CREATE TABLE IF NOT EXISTS program_reservations (reservation_id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE, program_id TEXT NOT NULL, lease_id TEXT NOT NULL REFERENCES program_leases (lease_id), call_ref TEXT NOT NULL, max_micros INTEGER NOT NULL CHECK (max_micros > 0), state TEXT NOT NULL CHECK (state IN ('reserved', 'settled', 'unknown')), actual_micros INTEGER CHECK (actual_micros IS NULL OR actual_micros >= 0), provider_receipt_ref TEXT, created_at_utc TEXT NOT NULL, settled_at_utc TEXT);
 CREATE TABLE IF NOT EXISTS program_preflights (preflight_id TEXT PRIMARY KEY, program_id TEXT NOT NULL, micros INTEGER NOT NULL CHECK (micros >= 0), note TEXT NOT NULL, recorded_at_utc TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS program_stops (stop_id TEXT PRIMARY KEY, program_id TEXT NOT NULL, reason TEXT NOT NULL, detail TEXT NOT NULL, tripped_at_utc TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS program_leases_program ON program_leases (program_id, state);
-CREATE INDEX IF NOT EXISTS program_reservations_program ON program_reservations (program_id, state);
-CREATE INDEX IF NOT EXISTS program_reservations_lease ON program_reservations (lease_id, state);
-CREATE INDEX IF NOT EXISTS program_preflights_program ON program_preflights (program_id);
-CREATE INDEX IF NOT EXISTS program_stops_program ON program_stops (program_id);
-`;
+CREATE INDEX IF NOT EXISTS program_leases_program ON program_leases (program_id, state); CREATE INDEX IF NOT EXISTS program_reservations_program ON program_reservations (program_id, state); CREATE INDEX IF NOT EXISTS program_reservations_lease ON program_reservations (lease_id, state);
+CREATE INDEX IF NOT EXISTS program_preflights_program ON program_preflights (program_id); CREATE INDEX IF NOT EXISTS program_stops_program ON program_stops (program_id);`;
 
 export interface ProgramBudgetAuth {
   program_id: string; approved_scope_hash: string; ceiling_micros: number; expires_at_utc: string;
@@ -66,14 +60,27 @@ const safeAdd = (a: number, b: number): number => { const s = a + b; checkCorrup
 const assertId = (v: unknown, label: string): string => { if (typeof v !== "string" || !ID_RE.test(v)) throw new LedgerError("E_USAGE", `invalid ${label}: ${JSON.stringify(v)}`); return v; };
 const assertNonEmpty = (v: unknown, label: string): string => { if (typeof v !== "string" || !v.trim() || v !== v.trim()) throw new LedgerError("E_USAGE", `${label} must be a non-empty trimmed string`); return v; };
 
+const mapSqliteErr = (err: unknown): LedgerError => err instanceof LedgerError ? err : typeof (err as { code?: unknown })?.code === "string" && /^SQLITE_(?:BUSY|LOCKED)/.test((err as { code: string }).code) ? new LedgerError("E_LEDGER_UNAVAILABLE", `DENIED: LEDGER_BUSY: ${(err as Error).message}`) : corruptErr((err as Error).message);
+function volatileMount(path: string, mounts: Mount[]): string | null {
+  let dir = resolve(path);
+  while (!existsSync(dir) && dirname(dir) !== dir) dir = dirname(dir);
+  const real = realpathSync(dir), m = mounts.filter((x) => real === x.point || real.startsWith(x.point.endsWith("/") ? x.point : x.point + "/")).sort((a, b) => b.point.length - a.point.length)[0];
+  return m && VOLATILE_MOUNT.test(m.type) ? m.type : null;
+}
+function checkExistingStat(path: string, requireExists = false): boolean {
+  let st: ReturnType<typeof lstatSync>;
+  try { st = lstatSync(path); } catch (e) { if (!requireExists && (e as NodeJS.ErrnoException)?.code === "ENOENT") return false; throw new LedgerError("E_LEDGER_PATH", `cannot stat ledger path: ${(e as Error).message}`); }
+  if (st.isSymbolicLink()) throw new LedgerError("E_LEDGER_PATH", `DENIED: SYMLINK_LEDGER_FORBIDDEN: symbolic link ledger path not allowed: ${path}`);
+  if (!st.isFile()) throw corruptErr(`ledger path is not a regular file: ${path}`);
+  if (st.size === 0) throw corruptErr(`existing ledger file is empty (0 bytes): ${path}`);
+  return true;
+}
 export function parseStrictIsoUtc(text: unknown): number | null {
-  if (typeof text !== "string") return null;
-  const m = ISO_UTC.exec(text);
+  const m = typeof text === "string" ? ISO_UTC.exec(text) : null;
   if (!m) return null;
   const [y, mo, d, h, mi, s] = m.slice(1, 7).map(Number) as [number, number, number, number, number, number];
   const dt = new Date(Date.UTC(y, mo - 1, d, h, mi, s, Number((m[7] ?? "").slice(0, 3).padEnd(3, "0"))));
-  if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== mo - 1 || dt.getUTCDate() !== d || dt.getUTCHours() !== h || dt.getUTCMinutes() !== mi || dt.getUTCSeconds() !== s) return null;
-  return dt.getTime();
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d && dt.getUTCHours() === h && dt.getUTCMinutes() === mi && dt.getUTCSeconds() === s ? dt.getTime() : null;
 }
 
 function validateAuth(auth: ProgramBudgetAuth, corrupt = false): { norm: ProgramBudgetAuth; expires_ms: number } {
@@ -107,44 +114,46 @@ export class ProgramBudgetLedger {
   static open(path: string, opts: OpenProgramBudgetOptions = {}): ProgramBudgetLedger {
     if (opts.requireRemoteCoordinator) throw new LedgerError("E_LEDGER_PATH", "DENIED: E_INDEPENDENT_LOCAL_LEDGER_FORBIDDEN: remote coordinator required; independent local SQLite ledgers cannot enforce a program-wide ceiling");
     if (typeof path !== "string" || !path.trim() || path !== path.trim() || path.includes("\0") || /^:(memory|temp):$/i.test(path) || /^file:/i.test(path)) throw new LedgerError("E_LEDGER_PATH", `DENIED: EPHEMERAL_LEDGER_FORBIDDEN: durable local filesystem path required, got ${JSON.stringify(path)}`);
-    const mount = remoteMount(path, opts.mounts ?? readMounts());
-    if (mount) throw new LedgerError("E_LEDGER_PATH", `program budget ledger ${path} is on a ${mount} mount where SQLite locking does not hold`);
-    mkdirSync(dirname(path), { recursive: true });
+    const existed = checkExistingStat(path), mounts = opts.mounts ?? readMounts();
+    let remote: string | null = null, vol: string | null = null;
+    try { remote = remoteMount(path, mounts); vol = volatileMount(path, mounts); } catch (e) { throw new LedgerError("E_LEDGER_PATH", `cannot inspect mount for ${path}: ${(e as Error).message}`); }
+    if (remote) throw new LedgerError("E_LEDGER_PATH", `program budget ledger ${path} is on a ${remote} mount where SQLite locking does not hold`);
+    if (vol) throw new LedgerError("E_LEDGER_PATH", `DENIED: EPHEMERAL_LEDGER_FORBIDDEN: program budget ledger ${path} is on a volatile ${vol} mount`);
+    if (!existed) {
+      try { mkdirSync(dirname(path), { recursive: true }); } catch (e) { throw new LedgerError("E_LEDGER_PATH", `cannot create ledger dir: ${(e as Error).message}`); }
+      const tmp = `${path}.init.${randomUUID()}`; let initDb: Database | null = null;
+      try {
+        initDb = new Database(tmp, { create: true, strict: true });
+        initDb.exec("PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL;"); initDb.exec(SCHEMA);
+        initDb.run("INSERT INTO meta (key, value) VALUES ('format', ?), ('authority_id', ?)", [FORMAT, "pba_" + randomUUID()]);
+        initDb.close(); initDb = null;
+        try { linkSync(tmp, path); } catch (e) { if ((e as NodeJS.ErrnoException)?.code !== "EEXIST") throw new LedgerError("E_LEDGER_PATH", `cannot link ledger file: ${(e as Error).message}`); }
+      } catch (e) { throw mapSqliteErr(e); } finally { try { initDb?.close(); } catch {} rmSync(tmp, { force: true }); rmSync(tmp + "-journal", { force: true }); }
+      checkExistingStat(path, true);
+    }
     let db: Database;
-    try { db = new Database(path, { create: true, strict: true }); } catch (err) { throw corruptErr(`cannot open ledger: ${(err as Error).message}`); }
+    try { db = new Database(path, { create: false, strict: true }); } catch (err) { throw mapSqliteErr(err); }
     try {
       db.exec("PRAGMA busy_timeout = 20000; PRAGMA foreign_keys = ON;");
       checkCorrupt((db.query("PRAGMA quick_check").get() as { quick_check?: string } | null)?.quick_check === "ok", "sqlite quick_check failed");
       const authorityId = db.transaction(() => {
         const tables = new Set((db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((t) => t.name));
-        if (tables.size === 0) {
-          checkCorrupt(((db.query("PRAGMA schema_version").get() as { schema_version?: number } | null)?.schema_version ?? 1) === 0, "existing sqlite database has no tables");
-          const aid = "pba_" + randomUUID();
-          db.exec(SCHEMA);
-          db.run("INSERT INTO meta (key, value) VALUES ('format', ?), ('authority_id', ?)", [FORMAT, aid]);
-          return aid;
-        }
-        const fmt = tables.has("meta") ? (db.query("SELECT value FROM meta WHERE key = 'format'").get() as { value: string } | null)?.value : undefined;
+        const metaVal = (k: string) => (tables.has("meta") ? (db.query("SELECT value FROM meta WHERE key = ?").get(k) as { value: string } | null)?.value : undefined);
+        const fmt = metaVal("format"), missing = REQUIRED_TABLES.filter((t) => !tables.has(t)), aid = metaVal("authority_id");
         checkCorrupt(fmt === FORMAT, `unexpected sqlite format ${JSON.stringify(fmt)}`);
-        const missing = REQUIRED_TABLES.filter((t) => !tables.has(t));
         checkCorrupt(missing.length === 0, `missing required tables: ${missing.join(", ")}`);
-        const aid = (db.query("SELECT value FROM meta WHERE key = 'authority_id'").get() as { value: string } | null)?.value;
         checkCorrupt(typeof aid === "string" && Boolean(aid.trim()) && aid === aid.trim(), "missing or corrupt authority_id");
         return aid!;
-      }).immediate();
-      db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");
+      }).deferred();
+      const jm = (db.query("PRAGMA journal_mode = WAL").get() as { journal_mode?: string } | null)?.journal_mode;
+      checkCorrupt(typeof jm === "string" && jm.toLowerCase() === "wal", `expected WAL journal_mode, got ${JSON.stringify(jm)}`);
+      db.exec("PRAGMA synchronous = FULL;");
       return new ProgramBudgetLedger(path, authorityId, db, opts.now ?? (() => new Date()));
-    } catch (err) { db.close(); if (err instanceof LedgerError) throw err; throw corruptErr((err as Error).message); }
+    } catch (err) { db.close(); throw mapSqliteErr(err); }
   }
 
   close(): void { this.db.close(); }
-  private tx<T>(fn: () => T, readOnly = false): T {
-    try { return readOnly ? this.db.transaction(fn).deferred() : this.db.transaction(fn).immediate(); } catch (err) {
-      if (err instanceof LedgerError) throw err;
-      const c = (err as { code?: string })?.code;
-      throw c === "SQLITE_BUSY" || c === "SQLITE_LOCKED" ? new LedgerError("E_LEDGER_UNAVAILABLE", `DENIED: LEDGER_BUSY: ${(err as Error).message}`) : corruptErr((err as Error).message);
-    }
-  }
+  private tx<T>(fn: () => T, readOnly = false): T { try { return readOnly ? this.db.transaction(fn).deferred() : this.db.transaction(fn).immediate(); } catch (err) { throw mapSqliteErr(err); } }
   private verifyMeta(): void {
     const q = (k: string) => (this.db.query("SELECT value FROM meta WHERE key = ?").get(k) as { value: string } | null)?.value;
     checkCorrupt(q("format") === FORMAT && q("authority_id") === this.authority_id, "ledger metadata mismatch");
@@ -192,18 +201,14 @@ export class ProgramBudgetLedger {
       checkCorrupt(isMicros(p.micros), `corrupt preflight ${p.preflight_id}`); preflight = safeAdd(preflight, p.micros);
     }
     const stopped_reasons = (this.db.query("SELECT reason FROM program_stops WHERE program_id = ? ORDER BY rowid ASC").all(program_id) as { reason: string }[]).map((s) => { checkCorrupt(Boolean(s.reason && s.reason.trim()), "empty stop reason"); return s.reason; });
-    const leases = new Map<string, ProgramLease>(), open_leases: ProgramLease[] = [];
-    let openHeadroom = 0;
+    const leases = new Map<string, ProgramLease>(), open_leases: ProgramLease[] = []; let openHeadroom = 0;
     for (const l of leaseRows) {
       const used = leaseUsed.get(l.lease_id) ?? 0, headroom = l.state === "open" ? Math.max(0, l.lease_micros - used) : 0;
-      const item: ProgramLease = { ...l, used_micros: used, headroom_micros: headroom };
-      leases.set(l.lease_id, item);
+      const item: ProgramLease = { ...l, used_micros: used, headroom_micros: headroom }; leases.set(l.lease_id, item);
       if (l.state === "open") { open_leases.push(item); openHeadroom = safeAdd(openHeadroom, headroom); }
     }
-    const committed = safeAdd(safeAdd(settled, active), safeAdd(unknown, preflight));
-    const unspent_micros = latest.norm.ceiling_micros - committed;
-    const remaining_micros = latest.norm.ceiling_micros - safeAdd(committed, openHeadroom);
-    const expired = this.now().getTime() >= latest.expires_ms;
+    const committed = safeAdd(safeAdd(settled, active), safeAdd(unknown, preflight)), unspent_micros = latest.norm.ceiling_micros - committed;
+    const remaining_micros = latest.norm.ceiling_micros - safeAdd(committed, openHeadroom), expired = this.now().getTime() >= latest.expires_ms;
     const status: ProgramBudgetStatus["status"] = stopped_reasons.length > 0 ? "stopped" : expired ? "expired" : remaining_micros <= 0 ? "exhausted" : "active";
     return {
       auth: latest.norm, expires_ms: latest.expires_ms, unspent_micros, leases,
@@ -398,7 +403,7 @@ export function startProgramBudgetServer(opts: { ledger: ProgramBudgetLedger; au
     "/status": (b) => ledger.getProgramBudgetStatus(b.program_id as string),
   };
   const server = Bun.serve({
-    hostname: opts.hostname ?? "127.0.0.1", port: opts.port ?? 0, maxRequestBodySize: 65_536,
+    hostname: opts.hostname ?? "127.0.0.1", port: opts.port ?? 0, maxRequestBodySize: 65_536, idleTimeout: 30,
     async fetch(req) {
       const json = (status: number, body: object, withId = true) => new Response(JSON.stringify(withId ? { authority_id: ledger.authority_id, ...body } : body), { status, headers: { "content-type": "application/json" } });
       if (req.method !== "POST") return json(405, { ok: false, code: "E_USAGE", message: "DENIED: METHOD_NOT_ALLOWED" }, false);
@@ -408,11 +413,8 @@ export function startProgramBudgetServer(opts: { ledger: ProgramBudgetLedger; au
       const handler = Object.hasOwn(routes, route) ? routes[route] : undefined;
       if (!handler) return json(404, { ok: false, code: "E_USAGE", message: "DENIED: UNKNOWN_ROUTE" });
       let b: Record<string, unknown>;
-      try {
-        const parsed = await req.json();
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("body must be JSON object");
-        b = parsed as Record<string, unknown>;
-      } catch (err) { return json(400, { ok: false, code: "E_USAGE", message: `DENIED: BAD_JSON: ${(err as Error).message}` }); }
+      try { const parsed = await req.json(); if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("body must be JSON object"); b = parsed as Record<string, unknown>; }
+      catch (err) { return json(400, { ok: false, code: "E_USAGE", message: `DENIED: BAD_JSON: ${(err as Error).message}` }); }
       try { return json(200, { ok: true, result: handler(b) }); } catch (err) {
         const code: ReasonCode = err instanceof LedgerError ? err.code : "E_LEDGER_RECORD";
         return json(code === "E_USAGE" ? 400 : code === "E_LEDGER_MISSING" ? 404 : code === "E_LEDGER_UNAVAILABLE" ? 503 : 409, { ok: false, code, message: (err as Error).message });
@@ -424,39 +426,37 @@ export function startProgramBudgetServer(opts: { ledger: ProgramBudgetLedger; au
 
 function parseCoordinatorUrl(baseUrl: string, timeoutMs = 25_000): { url: string; timeoutMs: number } {
   let parsed: URL;
-  try { parsed = new URL(baseUrl); } catch { throw new LedgerError("E_USAGE", `invalid coordinator baseUrl: ${baseUrl}`); }
+  try { parsed = new URL(baseUrl); } catch { throw new LedgerError("E_USAGE", "invalid coordinator baseUrl"); }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") throw new LedgerError("E_USAGE", "coordinator baseUrl must use http or https");
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) throw new LedgerError("E_USAGE", "coordinator baseUrl must not include credentials, query, or hash");
   if (!isPosInt(timeoutMs)) throw new LedgerError("E_USAGE", "timeoutMs must be a positive safe integer");
   return { url: baseUrl.replace(/\/+$/, ""), timeoutMs };
 }
 
 async function postCoordinator<T>(baseUrl: string, bearerHeader: string, timeoutMs: number, route: string, body: object, expectedAuthorityId: string | null): Promise<{ authority_id: string; result: T }> {
-  let res: Response;
-  try { res = await fetch(baseUrl + route, { method: "POST", headers: { "content-type": "application/json", authorization: bearerHeader }, body: JSON.stringify(body), redirect: "error", signal: AbortSignal.timeout(timeoutMs) }); }
+  let res: Response, text: string, raw: unknown;
+  try { res = await fetch(baseUrl + route, { method: "POST", headers: { "content-type": "application/json", authorization: bearerHeader }, body: JSON.stringify(body), redirect: "error", signal: AbortSignal.timeout(timeoutMs) }); text = await res.text(); }
   catch (err) { throw new LedgerError("E_LEDGER_UNAVAILABLE", `DENIED: COORDINATOR_UNREACHABLE: ${(err as Error).message}`); }
-  let raw: unknown;
-  try { raw = await res.json(); } catch { throw new LedgerError("E_LEDGER_UNAVAILABLE", `DENIED: COORDINATOR_UNREACHABLE: invalid JSON (HTTP ${res.status})`); }
+  if (text.length > 1_048_576) throw new LedgerError("E_LEDGER_UNAVAILABLE", `DENIED: COORDINATOR_UNREACHABLE: oversized response (HTTP ${res.status})`);
+  try { raw = JSON.parse(text); } catch { throw new LedgerError("E_LEDGER_UNAVAILABLE", `DENIED: COORDINATOR_UNREACHABLE: invalid JSON (HTTP ${res.status})`); }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new LedgerError("E_LEDGER_UNAVAILABLE", `DENIED: COORDINATOR_UNREACHABLE: non-object JSON (HTTP ${res.status})`);
   const payload = raw as { ok?: unknown; authority_id?: unknown; result?: T; code?: unknown; message?: unknown };
   if (res.status === 401) throw new LedgerError("E_APPROVAL_BYPASS", typeof payload.message === "string" ? payload.message : "DENIED: UNAUTHORIZED");
-  if (typeof payload.authority_id !== "string" || !payload.authority_id.trim()) throw corruptErr("missing authority_id");
+  if (typeof payload.authority_id !== "string" || !payload.authority_id.trim() || payload.authority_id !== payload.authority_id.trim()) throw corruptErr("missing authority_id");
   if (expectedAuthorityId !== null && payload.authority_id !== expectedAuthorityId) throw new LedgerError("E_LEDGER_RECORD", `DENIED: AUTHORITY_MISMATCH: expected ${expectedAuthorityId}, got ${payload.authority_id}`);
   if (!res.ok || payload.ok !== true) throw new LedgerError(typeof payload.code === "string" && Object.hasOwn(CODES, payload.code) ? (payload.code as ReasonCode) : "E_LEDGER_UNAVAILABLE", typeof payload.message === "string" ? payload.message : `DENIED: COORDINATOR_REFUSED (HTTP ${res.status})`);
+  if (!Object.hasOwn(payload, "result") || payload.result === null || typeof payload.result !== "object" || Array.isArray(payload.result)) throw corruptErr("missing or invalid result");
   return { authority_id: payload.authority_id, result: payload.result as T };
 }
 
 export class ProgramBudgetRemoteClient {
-  private readonly baseUrl: string; private readonly bearerHeader: string; private readonly timeoutMs: number;
-  readonly authority_id: string;
+  private readonly baseUrl: string; private readonly bearerHeader: string; private readonly timeoutMs: number; readonly authority_id: string;
   constructor(opts: { baseUrl: string; authToken: string; expectedAuthorityId: string; timeoutMs?: number }) {
     const cfg = parseCoordinatorUrl(opts.baseUrl, opts.timeoutMs);
-    this.baseUrl = cfg.url; this.timeoutMs = cfg.timeoutMs;
-    this.bearerHeader = "Bearer " + assertNonEmpty(opts.authToken, "authToken");
-    this.authority_id = assertNonEmpty(opts.expectedAuthorityId, "expectedAuthorityId");
+    this.baseUrl = cfg.url; this.timeoutMs = cfg.timeoutMs; this.bearerHeader = "Bearer " + assertNonEmpty(opts.authToken, "authToken"); this.authority_id = assertNonEmpty(opts.expectedAuthorityId, "expectedAuthorityId");
   }
   static async bootstrap(opts: { baseUrl: string; adminToken: string; auth: ProgramBudgetAuth; timeoutMs?: number }): Promise<{ auth: ProgramBudgetAuth; authority_id: string }> {
-    const cfg = parseCoordinatorUrl(opts.baseUrl, opts.timeoutMs);
-    const { authority_id, result } = await postCoordinator<ProgramBudgetAuth>(cfg.url, "Bearer " + assertNonEmpty(opts.adminToken, "adminToken"), cfg.timeoutMs, "/bind", opts.auth, null);
+    const cfg = parseCoordinatorUrl(opts.baseUrl, opts.timeoutMs), { authority_id, result } = await postCoordinator<ProgramBudgetAuth>(cfg.url, "Bearer " + assertNonEmpty(opts.adminToken, "adminToken"), cfg.timeoutMs, "/bind", opts.auth, null);
     return { auth: result, authority_id };
   }
   private rpc<T>(route: string, body: object): Promise<T> { return postCoordinator<T>(this.baseUrl, this.bearerHeader, this.timeoutMs, route, body, this.authority_id).then((r) => r.result); }
