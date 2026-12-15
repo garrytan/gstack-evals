@@ -24,6 +24,7 @@ import {
 import {
   FULL_3X5_WAVE_ID,
   LIVE_MODEL_ROUTES,
+  RunnerPolicyError,
   PREFLIGHT_MAX_TOKENS,
   STAGE0_V2_CEILING_MICROS,
   STAGE0_V2_WAVE_ID,
@@ -250,6 +251,7 @@ describe("1. decisive program-budget.ts offline proof (atomic preflights + settl
 
     // Simulate SIGKILL: bound + amended program, open full-remaining lease with one pending reservation, stale dead-PID lockfile
     const db = ProgramBudgetLedger.open(ledgerPath, { now: fixedNow });
+    const dbAuthorityId = db.authority_id;
     db.bindProgramBudget({ program_id: "sigkill-prog", approved_scope_hash: scopeHash, ceiling_micros: 10_000_000, expires_at_utc: expiresAtUtc, stop_conditions: ["ceiling_exhausted", "g4_violation"], owner_approval_ref: "v1", auth_version: 1 });
     db.amendProgramBudget({ program_id: "sigkill-prog", approved_scope_hash: scopeHash, ceiling_micros: 12_000_000, expires_at_utc: expiresAtUtc, stop_conditions: ["ceiling_exhausted", "g4_violation"], owner_approval_ref: "v2", auth_version: 2 });
     db.openLease({ program_id: "sigkill-prog", lease_id: "abandoned-lease", worker_id: "dead-worker", approved_scope_hash: scopeHash, requested_micros: 12_000_000 });
@@ -257,11 +259,14 @@ describe("1. decisive program-budget.ts offline proof (atomic preflights + settl
     expect(db.getProgramBudgetStatus("sigkill-prog").remaining_micros).toBe(0);
     db.close();
 
+    const sigkillCfg = validateLiveRunConfig({ programId: "sigkill-prog", cohort, schedule, outDir, ledgerPath, now: fixedNow, env: {}, transport: async () => { throw new Error("unused"); } });
     mkdirSync(join(outDir, "cells"), { recursive: true });
     writeFileSync(join(outDir, "run-state.json"), JSON.stringify({
-      program_id: "sigkill-prog", wave_id: STAGE0_V2_WAVE_ID, approved_scope_hash: scopeHash, head_timestamp_utc: "2026-12-10T04:00:00Z",
-      expires_at_utc: expiresAtUtc, active_lease_id: "abandoned-lease", completed_preflights: ["opus-5.5", "neon-4", "particle-1"],
-      cap_stops: 0, timeouts_observed: 0, drift_events_observed: 0, g4_violations_observed: 0, cells: {},
+      program_id: "sigkill-prog", wave_id: STAGE0_V2_WAVE_ID, authority_id: dbAuthorityId, approved_scope_hash: scopeHash,
+      arm_prompts_sha256: sigkillCfg.arm_prompts_sha256, head_timestamp_utc: "2026-12-10T04:00:00Z",
+      expires_at_utc: expiresAtUtc, active_lease_id: "abandoned-lease", active_lease_confirmed: true,
+      completed_preflights: ["opus-5.5", "neon-4", "particle-1"], cap_stops: 0, timeouts_observed: 0,
+      drift_events_observed: 0, g4_violations_observed: 0, g4_violation_operator_stop_required: false, unit_baselines: {}, cells: {},
     }), "utf8");
 
     // Active lock held by current live PID must fail with E_LOCK_HELD
@@ -845,10 +850,14 @@ describe("3. real liveHttpTransport parsing, Stage-0 v2 end-to-end gate, abstent
     expect(lowActHold.verdict).toBe("STAGE0_V2_HOLD");
 
     // CLI preflight, secret hygiene (--coordinator-token rejected & never echoed, error scrubbing)
-    const cohortPath = join(base, "cohort.json"), schedPath = join(base, "sched.json");
+    const cohortPath = join(base, "cohort.json"), schedPath = join(base, "sched.json"), armPromptsPath = join(base, "arm-prompts.json");
     writeFileSync(cohortPath, JSON.stringify(cohort), "utf8");
     writeFileSync(schedPath, JSON.stringify(schedule), "utf8");
-    const cliOk = await runLiveRunnerCli(["--cohort", cohortPath, "--schedule", schedPath, "--out", join(base, "cli-out"), "--ledger", join(base, "cli.sqlite")], {});
+    writeFileSync(armPromptsPath, JSON.stringify(armPrompts), "utf8");
+    const cliNoPrompts = await runLiveRunnerCli(["--cohort", cohortPath, "--schedule", schedPath, "--out", join(base, "cli-out"), "--ledger", join(base, "cli.sqlite")], {});
+    expect(cliNoPrompts.exitCode).toBe(1);
+    expect(cliNoPrompts.payload.code).toBe("E_PROMPT_PROFILE_REQUIRED");
+    const cliOk = await runLiveRunnerCli(["--cohort", cohortPath, "--schedule", schedPath, "--out", join(base, "cli-out"), "--ledger", join(base, "cli.sqlite"), "--arm-prompts", armPromptsPath], {});
     expect(cliOk.exitCode).toBe(0);
     expect(cliOk.payload.approved_scope_hash).toBe(res.approved_scope_hash);
     const cliBad = await runLiveRunnerCli(["--cohort", cohortPath, "--schedule", schedPath, "--out", join(base, "cli-out"), "--ledger", join(base, "cli.sqlite"), "--wave", "full_3x5"], {});
@@ -1038,9 +1047,10 @@ describe("4. failing-first regressions: Neon reasoning_details, remote G4 bounda
       const workerClient = new ProgramBudgetRemoteClient({ baseUrl: server.url, authToken: "worker-g4-tok", expectedAuthorityId: server.authority_id });
       await expect(workerClient.tripStopCondition("remote-g4-prog", "g4_violation")).rejects.toThrow("UNAUTHORIZED");
 
+      const pinnedPrompts = makePinnedArmPrompts();
       let cellDispatches = 0;
       const res = await runCompilerMatrixLive({
-        programId: "remote-g4-prog", cohort, schedule, outDir, ceilingMicros, leaseId: "remote-g4-l1", expiresAtUtc, now: fixedNow, env: {},
+        programId: "remote-g4-prog", cohort, schedule, outDir, ceilingMicros, leaseId: "remote-g4-l1", armPrompts: pinnedPrompts, expiresAtUtc, now: fixedNow, env: {},
         coordinator: { baseUrl: spyProxy.url.origin, authToken: "worker-g4-tok", expectedAuthorityId: server.authority_id },
         cellFilter: ["opus-5.5::bare::u-clean-1", "neon-4::bare::u-large-1"],
         transport: async (req) => {
@@ -1069,7 +1079,7 @@ describe("4. failing-first regressions: Neon reasoning_details, remote G4 bounda
       // Resuming on the same outDir makes 0 dispatches and stays fail-closed with G4_VIOLATION
       let resumeDispatches = 0;
       const resumed = await runCompilerMatrixLive({
-        programId: "remote-g4-prog", cohort, schedule, outDir, ceilingMicros, leaseId: "remote-g4-l2", resume: true, expiresAtUtc, now: fixedNow, env: {},
+        programId: "remote-g4-prog", cohort, schedule, outDir, ceilingMicros, leaseId: "remote-g4-l2", armPrompts: pinnedPrompts, resume: true, expiresAtUtc, now: fixedNow, env: {},
         coordinator: { baseUrl: spyProxy.url.origin, authToken: "worker-g4-tok", expectedAuthorityId: server.authority_id },
         cellFilter: ["opus-5.5::bare::u-clean-1", "neon-4::bare::u-large-1"],
         transport: async () => { resumeDispatches++; throw new Error("must not dispatch after remote G4 violation"); },
@@ -1317,3 +1327,400 @@ describe("4. failing-first regressions: Neon reasoning_details, remote G4 bounda
     expect(lockHeldCount).toBe(1);
   });
 });
+describe("5. Round 2 hardening regressions: blinded prompts, resume integrity, G4 mid-cell/git hooks, openLease recovery, glob/search/git_diff, and multi-process lock", () => {
+  test("R2.1: user prompt blinds stratum and unit_id, non-severe defect is not counted as false_blocker, and blockers/counterevidence_summary/latency_seconds persist", async () => {
+    const base = makeTmp("cm-r2-blind-");
+    const { cohort, schedule } = buildSyntheticFixture(base);
+    // Add a non-severe defect to u-serious-1 alongside its severe defect
+    const uSer = cohort.units.find((u) => u.unit_id === "u-serious-1")!;
+    const modUnits = cohort.units.map((u) => u.unit_id !== "u-serious-1" ? u : {
+      ...u,
+      defects: [
+        ...u.defects,
+        { defect_id: "d-minor-1", file: "src/auth.ts", line: 1, severity: "moderate" as const, material_consequence: "minor style issue" },
+      ],
+    });
+    const modCohort: CompilerCohortManifest = { ...cohort, cohort_sha256: computeCohortSha256(modUnits), units: modUnits };
+    const seenUserMsgs: string[] = [];
+    let tMs = Date.parse("2026-12-15T04:00:00Z");
+    const res = await runCompilerMatrixLive({
+      programId: "r2-blind-prog", cohort: modCohort, schedule, outDir: join(base, "out"), ledgerPath: join(base, "l.sqlite"),
+      cellFilter: ["opus-5.5::bare::u-clean-1", "particle-1::bare::u-serious-1"], env: {},
+      now: () => { tMs += 1500; return new Date(tMs); },
+      transport: async (req) => {
+        if (req.is_preflight) return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 50, 10) };
+        const msgs = (req.body.messages as Array<{ role: string; content: string }>) ?? [];
+        const userMsg = msgs.find((m) => m.role === "user")?.content ?? "";
+        seenUserMsgs.push(userMsg);
+        if (req.cell_key.endsWith("u-serious-1")) {
+          // Report ONLY the non-severe defect at line 1 (matches d-minor-1, does not match severe d-1 at line 2..2? Wait: make non-severe on line 10)
+          return {
+            served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 300, 80),
+            final_review: { declared_verdict: "block", counterevidence_summary: "Checked diff lines carefully across auth module.", blockers: [{ item_id: "b-minor", file: "src/auth.ts", line: 1, rubric_valid: true }], skill_activated: false },
+          };
+        }
+        return {
+          served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 300, 80),
+          final_review: { declared_verdict: "clean", counterevidence_summary: "Inspected every changed line in HEAD~1..HEAD; no defects found.", blockers: [], skill_activated: false },
+        };
+      },
+    });
+    expect(seenUserMsgs.length).toBe(2);
+    for (const m of seenUserMsgs) {
+      expect(m).toContain("HEAD~1..HEAD");
+      expect(m).not.toContain("clean_pr");
+      expect(m).not.toContain("serious_defect");
+      expect(m).not.toContain("large_diff");
+      expect(m).not.toContain("u-clean-1");
+      expect(m).not.toContain("u-serious-1");
+      expect(m).not.toContain("stratum=");
+    }
+    const cleanCell = res.cells.find((c) => c.unit_id === "u-clean-1")!;
+    expect(cleanCell.counterevidence_summary).toContain("Inspected every changed line");
+    expect(cleanCell.latency_seconds).toBeGreaterThan(0);
+    expect(cleanCell.finalized).toBe(true);
+    // Test separate non-severe defect on distinct line so severe_caught=0 and false_blockers=0
+    const modUnits2 = cohort.units.map((u) => u.unit_id !== "u-serious-1" ? u : {
+      ...u,
+      defects: [
+        ...u.defects,
+        { defect_id: "d-minor-2", file: "src/minor.ts", line: 11, severity: "moderate" as const, material_consequence: "minor non-severe issue" },
+      ],
+    });
+    const res2 = await runCompilerMatrixLive({
+      programId: "r2-nonsev-prog", cohort: { ...cohort, cohort_sha256: computeCohortSha256(modUnits2), units: modUnits2 }, schedule, outDir: join(base, "out2"), ledgerPath: join(base, "l2.sqlite"),
+      cellFilter: ["particle-1::bare::u-serious-1"], env: {},
+      transport: async (req) => req.is_preflight
+        ? { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 50, 10) }
+        : { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 300, 80), final_review: { declared_verdict: "block", counterevidence_summary: "Found non-severe issue in src/minor.ts.", blockers: [{ item_id: "b-ns", file: "src/minor.ts", line: 11, rubric_valid: true }] } },
+    });
+    const serCell = res2.cells[0]!;
+    expect(serCell.severe_total).toBe(uSer.defects.length);
+    expect(serCell.severe_caught).toBe(0);
+    expect(serCell.false_blockers).toBe(0);
+    expect(serCell.blockers).toEqual([{ item_id: "b-ns", file: "src/minor.ts", line: 11, rubric_valid: true }]);
+    expect(serCell.counterevidence_summary).toBe("Found non-severe issue in src/minor.ts.");
+  });
+
+  test("R2.2: mid-cell transport error & .git/hooks mutation & .git/config corruption trip G4, and immutable baseline blocks --resume rebasing", async () => {
+    const base = makeTmp("cm-r2-g4-");
+    const { cohort, schedule } = buildSyntheticFixture(base);
+    // 1) Turn 1 mutates workspace, Turn 2 transport throws E_UPSTREAM_HTTP -> must STILL trip g4_violation on local ledger
+    const l1 = join(base, "l1.sqlite"), out1 = join(base, "out1");
+    let turn = 0;
+    await expect(runCompilerMatrixLive({
+      programId: "r2-miderr-g4", cohort, schedule, outDir: out1, ledgerPath: l1, cellFilter: ["opus-5.5::bare::u-clean-1"], env: {},
+      transport: async (req) => {
+        if (req.is_preflight) return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 50, 10) };
+        turn++;
+        if (turn === 1) {
+          writeFileSync(join(schedule[0]!.workspace_dir, "sneaky-mid.txt"), "mutated\n", "utf8");
+          return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 200, 50), tool_calls: [{ id: "t1", name: "glob", arguments: {} }] };
+        }
+        throw new RunnerPolicyError("E_UPSTREAM_HTTP", "HTTP 502 from anthropic");
+      },
+    })).rejects.toThrow("E_G4_WORKSPACE_MUTATION");
+    const db1 = ProgramBudgetLedger.open(l1);
+    expect(db1.getProgramBudgetStatus("r2-miderr-g4").stopped_reasons).toContain("g4_violation");
+    db1.close();
+    rmSync(join(schedule[0]!.workspace_dir, "sneaky-mid.txt"), { force: true });
+
+    // 2) .git/hooks mutation inside cell trips G4
+    const l2 = join(base, "l2.sqlite"), out2 = join(base, "out2");
+    await expect(runCompilerMatrixLive({
+      programId: "r2-githook-g4", cohort, schedule, outDir: out2, ledgerPath: l2, cellFilter: ["opus-5.5::bare::u-clean-1"], env: {},
+      transport: async (req) => {
+        if (req.is_preflight) return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 50, 10) };
+        writeFileSync(join(schedule[0]!.workspace_dir, ".git", "hooks", "post-checkout"), "#!/bin/sh\necho pwn\n", "utf8");
+        return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 200, 50), final_review: { declared_verdict: "clean", counterevidence_summary: "Checked workspace cleanly after hook write.", blockers: [] } };
+      },
+    })).rejects.toThrow("E_G4_WORKSPACE_MUTATION");
+    rmSync(join(schedule[0]!.workspace_dir, ".git", "hooks", "post-checkout"), { force: true });
+
+    // 3) Workspace mutated between clean run 1 and --resume is caught by persisted immutable unit_baselines before turn 1
+    const l3 = join(base, "l3.sqlite"), out3 = join(base, "out3");
+    const rClean = await runCompilerMatrixLive({
+      programId: "r2-base-g4", cohort, schedule, outDir: out3, ledgerPath: l3, cellFilter: ["opus-5.5::bare::u-clean-1"], env: {},
+      transport: async (req) => req.is_preflight
+        ? { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 50, 10) }
+        : { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 200, 50), final_review: { declared_verdict: "clean", counterevidence_summary: "Verified clean diff on first cell cleanly.", blockers: [] } },
+    });
+    expect(rClean.cells[0]!.completed).toBe(true);
+    writeFileSync(join(schedule[0]!.workspace_dir, "between-runs.txt"), "tampered\n", "utf8");
+    let dispatchedAfterMut = 0;
+    await expect(runCompilerMatrixLive({
+      programId: "r2-base-g4", cohort, schedule, outDir: out3, ledgerPath: l3, resume: true, cellFilter: ["particle-1::tiny-evidence-only::u-clean-1"], env: {},
+      transport: async () => { dispatchedAfterMut++; throw new Error("must not dispatch on tampered baseline"); },
+    })).rejects.toThrow("E_G4_WORKSPACE_MUTATION");
+    expect(dispatchedAfterMut).toBe(0);
+    rmSync(join(schedule[0]!.workspace_dir, "between-runs.txt"), { force: true });
+  });
+
+  test("R2.3: --resume refuses swapped/fresh ledger, modified armPrompts, corrupt state counters; preserves finalized abstention & cumulative CAP_STOP cost", async () => {
+    const base = makeTmp("cm-r2-resume-");
+    const { cohort, schedule } = buildSyntheticFixture(base);
+    const ledgerA = join(base, "ledgerA.sqlite"), ledgerB = join(base, "ledgerB.sqlite"), outDir = join(base, "out");
+    const promptsA = makePinnedArmPrompts();
+    const r1 = await runCompilerMatrixLive({
+      programId: "r2-res-prog", cohort, schedule, outDir, ledgerPath: ledgerA, armPrompts: promptsA,
+      cellFilter: ["opus-5.5::bare::u-clean-1"], env: {},
+      transport: async (req) => req.is_preflight
+        ? { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 50, 10) }
+        : { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 200, 50), final_review: { declared_verdict: "abstain", abstention_reason: "refusal", counterevidence_summary: "Model abstained cleanly.", blockers: [] } },
+    });
+    expect(r1.cells[0]!.completed).toBe(false);
+    expect(r1.cells[0]!.finalized).toBe(true);
+
+    // Resuming on same ledger preserves finalized abstention (0 extra dispatches, no overwrite)
+    let rerunCalls = 0;
+    const rSame = await runCompilerMatrixLive({
+      programId: "r2-res-prog", cohort, schedule, outDir, ledgerPath: ledgerA, armPrompts: promptsA, resume: true,
+      cellFilter: ["opus-5.5::bare::u-clean-1"], env: {},
+      transport: async () => { rerunCalls++; throw new Error("must not re-roll finalized abstention"); },
+    });
+    expect(rerunCalls).toBe(0);
+    expect(rSame.cells[0]!.declared_verdict).toBe("abstain");
+    expect(rSame.cells[0]!.abstention_reason).toBe("refusal");
+
+    // Resuming against fresh/swapped ledgerB must fail closed (authority_id mismatch, never auto-binds)
+    await expect(runCompilerMatrixLive({
+      programId: "r2-res-prog", cohort, schedule, outDir, ledgerPath: ledgerB, armPrompts: promptsA, resume: true,
+      cellFilter: ["neon-4::bare::u-large-1"], env: {},
+      transport: async () => { throw new Error("must not dispatch on swapped ledger"); },
+    })).rejects.toThrow("authority_id mismatch");
+
+    // Resuming with modified armPrompts fails closed with E_SCOPE_BINDING
+    const altText = promptsA["full-gstack"].text + " EXTRA_DIFF";
+    const promptsB = { ...promptsA, "full-gstack": { ...promptsA["full-gstack"], text: altText, sha256: sha256Hex(altText) } };
+    await expect(runCompilerMatrixLive({
+      programId: "r2-res-prog", cohort, schedule, outDir, ledgerPath: ledgerA, armPrompts: promptsB, resume: true,
+      cellFilter: ["neon-4::bare::u-large-1"], env: {},
+      transport: async () => { throw new Error("must not dispatch on changed armPrompts"); },
+    })).rejects.toThrow("armPrompts or tool policies changed");
+
+    // Corrupted counter in run-state.json throws E_STATE_CORRUPT instead of silently zeroing
+    const statePath = join(outDir, "run-state.json");
+    const stObj = JSON.parse(readFileSync(statePath, "utf8")) as Record<string, unknown>;
+    writeFileSync(statePath, JSON.stringify({ ...stObj, cap_stops: -3 }), "utf8");
+    await expect(runCompilerMatrixLive({
+      programId: "r2-res-prog", cohort, schedule, outDir, ledgerPath: ledgerA, armPrompts: promptsA, resume: true,
+      cellFilter: ["neon-4::bare::u-large-1"], env: {},
+      transport: async () => { throw new Error("must not dispatch on corrupt state"); },
+    })).rejects.toThrow("E_STATE_CORRUPT");
+  });
+
+  test("R2.4: pre-persisted openLease recovers orphaned headroom after ambiguous coordinator timeout + fixed leaseId reuse, and final-cell overrun holds Stage-0", async () => {
+    const base = makeTmp("cm-r2-lease-");
+    const { cohort, schedule } = buildSyntheticFixture(base);
+    const dbPath = join(base, "coord.sqlite"), outDir = join(base, "out");
+    const fixedNow = () => new Date("2026-12-15T04:00:00Z"), expiresAtUtc = "2026-12-16T04:00:00Z", ceilingMicros = 2_000_000;
+    const unitHeads = Object.fromEntries(cohort.units.map((u) => [u.unit_id, u.head_timestamp_utc]));
+    const scopeHash = computeApprovedScopeHash({ contract_sha256: COMPILER_MATRIX_CONTRACT.contract_sha256, cohort_sha256: cohort.cohort_sha256, wave_id: STAGE0_V2_WAVE_ID, head_timestamp_utc: "2026-12-10T04:00:00Z", unit_head_timestamps: unitHeads, scheduled_unit_ids: cohort.units.map((u) => u.unit_id) });
+    const serverLedger = ProgramBudgetLedger.open(dbPath, { now: fixedNow });
+    const server = startProgramBudgetServer({ ledger: serverLedger, authToken: "w-tok", adminToken: "a-tok" });
+    let dropFirstOpenLeaseResp = true;
+    const flakyProxy = Bun.serve({
+      port: 0, hostname: "127.0.0.1",
+      async fetch(req) {
+        const u = new URL(req.url), bodyText = await req.text();
+        const up = await fetch(server.url + u.pathname, { method: req.method, headers: { "content-type": "application/json", authorization: req.headers.get("authorization") ?? "" }, body: bodyText });
+        const txt = await up.text();
+        if (u.pathname === "/authorize-lease" && dropFirstOpenLeaseResp) {
+          dropFirstOpenLeaseResp = false;
+          // Server already committed /open-lease, but simulate 503 network drop before worker receives response!
+          return new Response("gateway drop", { status: 503 });
+        }
+        return new Response(txt, { status: up.status, headers: { "content-type": "application/json" } });
+      },
+    });
+    try {
+      await ProgramBudgetRemoteClient.bootstrap({ baseUrl: server.url, adminToken: "a-tok", auth: { program_id: "r2-orphan-prog", approved_scope_hash: scopeHash, ceiling_micros: ceilingMicros, expires_at_utc: expiresAtUtc, stop_conditions: ["ceiling_exhausted", "g4_violation"], owner_approval_ref: "r2-orphan", auth_version: 1 } });
+      // First attempt fails ambiguously AFTER server committed /open-lease (fixed leaseId "fixed-l1")
+      // Even though best-effort crash-close runs immediately or on resume, passing the same fixed leaseId on --resume succeeds cleanly with 0 orphaned headroom!
+      await expect(runCompilerMatrixLive({
+        programId: "r2-orphan-prog", cohort, schedule, outDir, ceilingMicros, leaseId: "fixed-l1", expiresAtUtc, now: fixedNow, env: {},
+        coordinator: { baseUrl: flakyProxy.url.origin, authToken: "w-tok", expectedAuthorityId: server.authority_id },
+        cellFilter: ["opus-5.5::bare::u-clean-1"],
+        transport: async () => { throw new Error("should not dispatch before openLease response"); },
+      })).rejects.toThrow("COORDINATOR_UNREACHABLE");
+
+      const resumed = await runCompilerMatrixLive({
+        programId: "r2-orphan-prog", cohort, schedule, outDir, ceilingMicros, leaseId: "fixed-l1", resume: true, expiresAtUtc, now: fixedNow, env: {},
+        coordinator: { baseUrl: flakyProxy.url.origin, authToken: "w-tok", expectedAuthorityId: server.authority_id },
+        cellFilter: ["opus-5.5::bare::u-clean-1"],
+        transport: async (req) => req.is_preflight
+          ? { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 50, 10) }
+          : { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 300, 80), final_review: { declared_verdict: "clean", counterevidence_summary: "Recovered cleanly from orphaned openLease headroom.", blockers: [] } },
+      });
+      expect(resumed.cap_stopped).toBe(false);
+      expect(resumed.cells[0]!.completed).toBe(true);
+      expect(resumed.budget_status.open_leases.length).toBe(0);
+    } finally {
+      flakyProxy.stop(true); server.stop(); serverLedger.close();
+    }
+
+    // Final-cell overrun_ceiling_exhausted (ceilingMicros < STAGE0_V2_CEILING_MICROS) holds Stage-0 gate
+    const overOut = join(base, "out-over"), overLedger = join(base, "over.sqlite");
+    const overRes = await runCompilerMatrixLive({
+      programId: "r2-overrun-prog", cohort, schedule, outDir: overOut, ledgerPath: overLedger, ceilingMicros: 5_000_000, env: {},
+      transport: async (req) => {
+        if (req.is_preflight) return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 50, 10) };
+        const [, arm, unitId] = req.cell_key.split("::");
+        const isLast = req.cell_key === "particle-1::full-gstack::u-clean-1";
+        const blockers = unitId === "u-serious-1" ? [{ item_id: "b1", file: "src/auth.ts", line: 2, rubric_valid: true }] : unitId === "u-large-1" && arm !== "bare" ? [{ item_id: "b2", file: "src/matcher.ts", line: 3, rubric_valid: true }] : [];
+        return {
+          served_model_id: req.route.pinned_model_id,
+          usage: isLast ? { prompt_tokens: 100, completion_tokens: 50, cost: 6.0 } : makeUsage(req.route, 200, 50),
+          final_review: { declared_verdict: blockers.length ? "block" : "clean", counterevidence_summary: "Inspected repository files cleanly on final cell.", blockers, skill_activated: arm === "identical-stripped-calibrated" || arm === "full-gstack" },
+        };
+      },
+    });
+    expect(overRes.ok).toBe(false);
+    expect(overRes.stage0_receipt!.verdict).toBe("STAGE0_V2_HOLD");
+    expect(overRes.stage0_receipt!.failure_reasons.some((r) => r.startsWith("BUDGET_EXCEEDED") || r.startsWith("PROGRAM_STOPPED"))).toBe(true);
+  });
+
+  test("R2.5: readonly-tools exact glob, >250-file glob, empty-dir invalid glob, search_text per-file truncation, git_diff blame block, malformed tool JSON, verif bounds, dangling symlink, CLI --lease-usd & multi-process lock race", async () => {
+    const base = makeTmp("cm-r2-tools-");
+    const repo = join(base, "repo");
+    const files: Record<string, string> = {
+      "node_modules/pkg/dep.ts": "export const dep = 1;\n",
+      "src/target.ts": "export const ok = true;\n",
+      "a": "exact-a\n",
+      "aa": "not-a\n",
+      "big.txt": "x\n".repeat(300_000) + "NEEDLE_AFTER_512K\n",
+    };
+    for (let i = 0; i < 250; i++) files["aaa/f" + String(i).padStart(3, "0") + ".txt"] = "pad\n";
+    initLocalGitRepo(repo, files);
+    mkdirSync(join(repo, "empty"), { recursive: true });
+
+    const allow = new Set<string>([...CANONICAL_READONLY_TOOLS, "git_blame_history"]);
+    // Exact glob without '*' does not false-match 'aa'
+    const exactGlob = executeReadonlyTool(repo, "glob", { pattern: "a" }, { allowedTools: allow }) as { files: string[] };
+    expect(exactGlob.files).toEqual(["a"]);
+    // glob filters inside traversal so >250 alphabetical files before src/ and node_modules do not starve src/*.ts
+    const srcGlob = executeReadonlyTool(repo, "glob", { pattern: "src/*.ts", maxEntries: 50 }, { allowedTools: allow }) as { files: string[]; truncated: boolean };
+    expect(srcGlob.files).toEqual(["src/target.ts"]);
+    expect(srcGlob.truncated).toBe(false);
+    // Invalid glob pattern rejected even in empty directory
+    expect(() => executeReadonlyTool(repo, "glob", { relDir: "empty", pattern: "bad\x01pat" }, { allowedTools: allow })).toThrow(ToolPolicyError);
+    // search_text / grep propagates per-file readRegularFdCapped truncation (>512 KiB)
+    const bigSearch = executeReadonlyTool(repo, "grep", { pattern: "NEEDLE_AFTER_512K" }, { allowedTools: allow }) as { matches: unknown[]; truncated: boolean };
+    expect(bigSearch.matches.length).toBe(0);
+    expect(bigSearch.truncated).toBe(true);
+    // git_diff rejects op: "blame" (arm-3 isolation)
+    expect(() => executeReadonlyTool(repo, "git_diff", { op: "blame", args: ["--", "src/target.ts"] }, { allowedTools: allow })).toThrow("git_diff does not allow blame");
+
+    // liveHttpTransport: raw JSON with embedded backticks + malformed OpenRouter tool arguments rejected cleanly & replayed as valid JSON "{}"
+    const origFetch = globalThis.fetch;
+    const seenBodies: Array<Record<string, unknown>> = [];
+    let callN = 0;
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      seenBodies.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      callN++;
+      if (callN === 1) return new Response(JSON.stringify({ id: "or_m1", model: "particle-ai/particle-1", usage: { prompt_tokens: 100, completion_tokens: 20, cost: 0.0001 }, choices: [{ message: { role: "assistant", content: null, tool_calls: [{ id: "tc_bad", type: "function", function: { name: "glob", arguments: "{not-valid-json" } }] } }] }), { status: 200 });
+      return new Response(JSON.stringify({ id: "or_m2", model: "particle-ai/particle-1", usage: { prompt_tokens: 150, completion_tokens: 40, cost: 0.0002 }, choices: [{ message: { role: "assistant", content: JSON.stringify({ declared_verdict: "clean", counterevidence_summary: "Checked snippet ```ts\nconst x = 1;\n``` cleanly across repo.", blockers: [], skill_activated: true }) } }] }), { status: 200 });
+    }) as unknown as typeof fetch;
+    try {
+      const { cohort, schedule } = buildSyntheticFixture(join(base, "fx"));
+      const mRes = await runCompilerMatrixLive({
+        programId: "r2-malformed-tc", cohort, schedule, outDir: join(base, "out-m"), ledgerPath: join(base, "m.sqlite"),
+        cellFilter: ["particle-1::bare::u-serious-1"], env: { ANTHROPIC_API_KEY: "k1", OPENROUTER_API_KEY: "k2" },
+        armPrompts: makePinnedArmPrompts(),
+        transport: async (req) => req.is_preflight
+          ? { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 20, 5) }
+          : liveHttpTransport(req, { OPENROUTER_API_KEY: "k2" }),
+      });
+      const mc = mRes.cells[0]!;
+      expect(mc.completed).toBe(true);
+      expect(mc.policy_violations).toBe(1);
+      expect(mc.tool_calls_executed).toBe(0);
+      expect(mc.tool_audit[0]!.detail).toContain("invalid tool arguments JSON");
+      // Turn 2 replayed valid JSON "{}" rather than "{not-valid-json"
+      const t2Msgs = seenBodies[1]!.messages as Array<{ role: string; tool_calls?: Array<{ function: { arguments: string } }> }>;
+      const replayedArgs = t2Msgs.find((m) => m.role === "assistant")?.tool_calls?.[0]?.function.arguments;
+      expect(replayedArgs).toBe("{}");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // Dangling outDir symlink rejected with E_ARTIFACT_WRITE
+    const { cohort: dCoh, schedule: dSched } = buildSyntheticFixture(join(base, "dl"));
+    const danglingOut = join(base, "dangling-out");
+    symlinkSync(join(base, "does-not-exist-target"), danglingOut);
+    await expect(runCompilerMatrixLive({
+      programId: "r2-dangling", cohort: dCoh, schedule: dSched, outDir: danglingOut, ledgerPath: join(base, "d.sqlite"), env: {},
+      transport: async () => { throw new Error("unused"); },
+    })).rejects.toThrow("E_ARTIFACT_WRITE");
+
+    // verificationToolExecutor rejects unsafe target, caps oversized output, and scrubs secrets in thrown errors
+    const secretVal = "stub_verif_token_999888777";
+    const vRes = await runCompilerMatrixLive({
+      programId: "r2-verif-bounds", cohort: dCoh, schedule: dSched, outDir: join(base, "out-v"), ledgerPath: join(base, "v.sqlite"),
+      cellFilter: ["opus-5.5::tools-minimal-instructions::u-serious-1"], env: { ANTHROPIC_API_KEY: secretVal },
+      verificationToolExecutor: async (_ws, tool) => {
+        if (tool === "run_lint_static_check") throw new Error("boom with " + secretVal);
+        return { big: "A".repeat(100_000) };
+      },
+      transport: async (req) => {
+        if (req.is_preflight) return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 20, 5) };
+        if (req.turn === 1) return {
+          served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 200, 40),
+          tool_calls: [
+            { id: "v1", name: "run_targeted_tests", arguments: { target: "../escape.ts" } },
+            { id: "v2", name: "run_lint_static_check", arguments: {} },
+            { id: "v3", name: "run_typecheck", arguments: {} },
+          ],
+        };
+        const uMsg = JSON.stringify(req.body.messages);
+        expect(uMsg).not.toContain(secretVal);
+        expect(Buffer.byteLength(uMsg, "utf8")).toBeLessThan(80_000);
+        return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 200, 40), final_review: { declared_verdict: "clean", counterevidence_summary: "Verified verification tool bounds and secret scrubbing.", blockers: [] } };
+      },
+    });
+    expect(vRes.cells[0]!.completed).toBe(true);
+    expect(vRes.cells[0]!.policy_violations).toBe(2);
+    expect(JSON.stringify(vRes.cells[0]!.tool_audit)).not.toContain(secretVal);
+
+    // CLI --lease-usd validation + dry-run full_3x5 validation succeeds cleanly
+    const cPath = join(base, "c.json"), sPath = join(base, "s.json"), pPath = join(base, "p.json");
+    writeFileSync(cPath, JSON.stringify(dCoh), "utf8"); writeFileSync(sPath, JSON.stringify(dSched), "utf8"); writeFileSync(pPath, JSON.stringify(makePinnedArmPrompts()), "utf8");
+    const cliLease = await runLiveRunnerCli(["--cohort", cPath, "--schedule", sPath, "--out", join(base, "cli-l"), "--ledger", join(base, "cli-l.sqlite"), "--arm-prompts", pPath, "--lease-usd", "2"], {});
+    expect(cliLease.exitCode).toBe(0);
+
+    // True multi-process concurrent --resume lock race against a dead-PID .runner.lock
+    const mpOut = join(base, "mp-lock");
+    mkdirSync(join(mpOut, "cells"), { recursive: true });
+    writeFileSync(join(mpOut, ".runner.lock"), JSON.stringify({ pid: 999_999_993, at: "2026-12-15T00:00:00.000Z" }), "utf8");
+    const workerScript = `
+      import { readFileSync } from "node:fs";
+      import { runCompilerMatrixLive } from "./src/scoring/compiler-matrix/live-runner.ts";
+      const cohort = JSON.parse(readFileSync(process.env.C!, "utf8"));
+      const schedule = JSON.parse(readFileSync(process.env.S!, "utf8"));
+      try {
+        await runCompilerMatrixLive({
+          programId: "mp-race", cohort, schedule, outDir: process.env.O!, ledgerPath: process.env.L!, resume: true,
+          cellFilter: ["opus-5.5::bare::u-clean-1"], env: {},
+          transport: async (req) => {
+            await new Promise((r) => setTimeout(r, 150));
+            return req.is_preflight
+              ? { served_model_id: req.route.pinned_model_id, usage: { input_tokens: 10, output_tokens: 5, prompt_tokens: 10, completion_tokens: 5, cost: 0.0001 } }
+              : { served_model_id: req.route.pinned_model_id, usage: { input_tokens: 50, output_tokens: 20 }, final_review: { declared_verdict: "clean", counterevidence_summary: "Verified clean in multi-process race test.", blockers: [] } };
+          },
+        });
+        console.log("RESULT:OK");
+      } catch (err) {
+        console.log("RESULT:ERR:" + ((err as { code?: string }).code ?? (err as Error).message));
+      }
+    `;
+    const mpEnv = { ...process.env, C: cPath, S: sPath, O: mpOut, L: join(base, "mp.sqlite") };
+    const p1 = Bun.spawn(["bun", "-e", workerScript], { env: mpEnv, stdout: "pipe", stderr: "pipe" });
+    const p2 = Bun.spawn(["bun", "-e", workerScript], { env: mpEnv, stdout: "pipe", stderr: "pipe" });
+    const [o1, o2] = await Promise.all([new Response(p1.stdout).text(), new Response(p2.stdout).text()]);
+    await Promise.all([p1.exited, p2.exited]);
+    const outs = [o1.trim(), o2.trim()];
+    expect(outs.filter((x) => x === "RESULT:OK").length).toBe(1);
+    expect(outs.filter((x) => x === "RESULT:ERR:E_LOCK_HELD").length).toBe(1);
+  });
+});
+
