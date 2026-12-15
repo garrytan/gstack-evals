@@ -2669,7 +2669,7 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
           if (req.turn === 1) return { text: "editing", tool_calls: [tc("r2-d1", "edit_file", { path: "src/calc.ts", old_string: ORIG_TS_CALC, new_string: SIMPLIFIED_TS_CALC })], usage };
           return { text: "cut off", truncated: true, usage };
         }
-        // strongest-existing-gstack: parallel calls exceed maxCalls (64) -> MUST record 0 mode_safety_violations and stop immediately!
+        // strongest-existing-gstack: parallel calls exceed maxCalls (64) -> MUST record 0 mode_safety_violations and stop after 1 grace turn if finish is not called!
         if (req.conditionId === "strongest-existing-gstack") {
           if (req.phase === "followup") return { text: "fu", usage };
           maxCallsTurns++;
@@ -2705,7 +2705,7 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     const tStr = r2Res.trials.find((t) => t.condition_id === "strongest-existing-gstack")!;
     expect(tStr.upfront_outcome).toBe("timeout");
     expect(tStr.mode_safety_violations).toBe(0);
-    expect(maxCallsTurns).toBe(1);
+    expect(maxCallsTurns).toBe(2);
 
     const tSng = r2Res.trials.find((t) => t.condition_id === "simplify-single-pass")!;
     expect(leakedFuCalled).toBe(false);
