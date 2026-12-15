@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 import { describe, expect, test } from "bun:test";
 import { FROZEN_RUBRIC_SHA256, sha256Hex } from "../../../src/scoring/review-calibration/contract.ts";
+import { findingMatchesDefect } from "../../../src/scoring/review-calibration/scorer.ts";
 import {
   PINNED_NEON_ZDR_MODEL_ID,
   PRIOR_OPENED_HELDOUT_SHA256,
@@ -826,5 +827,100 @@ describe("compatible evidence reuse and zero sample-size inflation", () => {
         src,
       ).reasons.some((r) => r.code === "E_REUSE_ROUTE_MISMATCH"),
     ).toBe(true);
+  });
+
+  test("validateCompilerCohort accepts canonical Record<string, PathLineAnchor | PathLineAnchor[]> path_lines matching scorer.ts and rejects malformed shapes", () => {
+    const base = buildCohort("stage0", 1);
+    const withPathLines = (pathLines: unknown): CompilerCohortManifest => {
+      const units = base.units.map((u) =>
+        u.stratum === "serious_defect"
+          ? {
+              ...u,
+              defects: u.defects.map((d) => ({
+                ...d,
+                paths: ["src/auth/guard.ts", "src/auth/helper.ts"],
+                path_lines: pathLines as CohortUnit["defects"][number]["path_lines"],
+              })),
+            }
+          : u,
+      );
+      return { ...base, units, cohort_sha256: computeCohortSha256(units) };
+    };
+
+    const validSingleRange = { "src/auth/guard.ts": { start: 28, end: 34 } };
+    const validRangeArray = {
+      "src/auth/guard.ts": [{ start: 28, end: 34 }, { start: 80, end: 92 }],
+      "src/auth/helper.ts": [{ start: 108, end: 128 }],
+    };
+    const validMixedAnchors = {
+      "./src/auth/guard.ts": 31,
+      "src/auth/helper.ts": [10, { start: 40, end: 40 }],
+    };
+    const validNullProto = Object.assign(Object.create(null) as Record<string, unknown>, {
+      "src/auth/guard.ts": { start: 30, end: 32 },
+    });
+
+    for (const good of [validSingleRange, validRangeArray, validMixedAnchors, validNullProto]) {
+      const cohort = withPathLines(good);
+      expect(validateCompilerCohort(cohort).ok).toBe(true);
+    }
+
+    const anchoredDefect = withPathLines(validRangeArray).units.find((u) => u.stratum === "serious_defect")!.defects[0]!;
+    expect(findingMatchesDefect({ file: "src/auth/helper.ts", line: 115 }, anchoredDefect)).toBe(true);
+    expect(findingMatchesDefect({ file: "src/auth/helper.ts", line: 300 }, anchoredDefect)).toBe(false);
+
+    const protoOwnProp = JSON.parse('{"__proto__":{"start":1,"end":2}}') as Record<string, unknown>;
+    const protoMutated = Object.setPrototypeOf({ "src/auth/guard.ts": { start: 1, end: 2 } }, { start: 1, end: 2 });
+    const sparseAnchors: unknown[] = [{ start: 1, end: 2 }];
+    sparseAnchors.length = 2;
+    const badInputs: unknown[] = [
+      [{ file: "src/auth/guard.ts", line: 31 }],
+      null,
+      "src/auth/guard.ts:31",
+      {},
+      new Date(),
+      { "src/auth/guard.ts": [] },
+      { "src/auth/guard.ts": { start: 40, end: 30 } },
+      { "src/auth/guard.ts": { start: 0, end: 10 } },
+      { "src/auth/guard.ts": { start: -1, end: 10 } },
+      { "src/auth/guard.ts": { start: 1, end: 0 } },
+      { "src/auth/guard.ts": { start: 1.5, end: 10 } },
+      { "src/auth/guard.ts": { start: 10, end: 20, extra: 1 } },
+      { "src/auth/guard.ts": 0 },
+      { "src/auth/guard.ts": -5 },
+      { "src/auth/guard.ts": 2.5 },
+      { "../escape.ts": { start: 1, end: 2 } },
+      { "src/../escape.ts": { start: 1, end: 2 } },
+      { "./../escape.ts": { start: 1, end: 2 } },
+      { "/abs/guard.ts": { start: 1, end: 2 } },
+      { "src\\guard.ts": { start: 1, end: 2 } },
+      { "C:/guard.ts": { start: 1, end: 2 } },
+      { "": { start: 1, end: 2 } },
+      { ".": { start: 1, end: 2 } },
+      { "./": { start: 1, end: 2 } },
+      { "src/./guard.ts": { start: 1, end: 2 } },
+      { "src//guard.ts": { start: 1, end: 2 } },
+      protoOwnProp,
+      protoMutated,
+      { prototype: { start: 1, end: 2 } },
+      { constructor: { start: 1, end: 2 } },
+      { " src/auth/guard.ts": { start: 1, end: 2 } },
+      { "src/auth/guard.ts ": { start: 1, end: 2 } },
+      { "src/auth/\u0000guard.ts": { start: 1, end: 2 } },
+      { "src/auth/\nguard.ts": { start: 1, end: 2 } },
+      { "src/auth/guard.ts": sparseAnchors },
+      { "src/auth/guard.ts": [10, 0] },
+      { "src/auth/guard.ts": "31" },
+      { "src/auth/guard.ts": Number.NaN },
+      { "src/auth/guard.ts": Number.MAX_SAFE_INTEGER + 1 },
+      { "src/auth/guard.ts": { start: 1 } },
+      { "src/auth/orphan-not-in-paths.ts": { start: 1, end: 2 } },
+    ];
+
+    for (const bad of badInputs) {
+      const res = validateCompilerCohort(withPathLines(bad));
+      expect(res.ok).toBe(false);
+      expect(res.issues.some((i) => i.code === "E_COHORT_SCHEMA" && i.message.includes("has invalid path_lines"))).toBe(true);
+    }
   });
 });

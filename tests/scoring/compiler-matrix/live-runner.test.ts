@@ -2982,4 +2982,208 @@ describe("7. failing-first pre-Stage-0 hardening regressions (..out boundary, di
   });
 });
 
+describe("8. failing-first Stage-0 v2 preflight hotfix regressions (neon-4 ZDR allowlist and final-turn tool omission)", () => {
+  test("P0.1: neon-4 accepts pinned and un-dated OpenRouter ZDR alias while recording raw served_model_id and rejecting drifted/other-slot aliases", async () => {
+    const base = makeTmp("cm-neon-alias-");
+    const { cohort, schedule } = buildSyntheticFixture(base);
+    const fixedNow = () => new Date("2026-12-15T04:00:00.000Z");
+
+    expect(LIVE_MODEL_ROUTES["neon-4"].accepted_served_model_ids).toEqual([
+      PINNED_NEON_ZDR_MODEL_ID,
+      "google/gemini-4-neon",
+    ]);
+    expect(LIVE_MODEL_ROUTES["opus-5.5"].accepted_served_model_ids).toBeUndefined();
+    expect(LIVE_MODEL_ROUTES["particle-1"].accepted_served_model_ids).toBeUndefined();
+
+    // Widening accepted_served_model_ids via opts.routes must fail closed on every slot
+    const baseCfg = { programId: "alias-cfg", cohort, schedule, outDir: join(base, "out-cfg"), ledgerPath: join(base, "cfg.sqlite"), env: {}, transport: async () => { throw new Error("unused"); } };
+    expect(() => validateLiveRunConfig({
+      ...baseCfg,
+      routes: { ...LIVE_MODEL_ROUTES, "neon-4": { ...LIVE_MODEL_ROUTES["neon-4"], accepted_served_model_ids: [PINNED_NEON_ZDR_MODEL_ID, "google/gemini-4-carbon"] } },
+    })).toThrow("E_ROUTE_POLICY_VIOLATION");
+    expect(() => validateLiveRunConfig({
+      ...baseCfg,
+      routes: { ...LIVE_MODEL_ROUTES, "opus-5.5": { ...LIVE_MODEL_ROUTES["opus-5.5"], accepted_served_model_ids: ["anthropic/claude-opus-5-5", "claude-opus-5-5"] } },
+    })).toThrow("E_ROUTE_POLICY_VIOLATION");
+    expect(() => validateLiveRunConfig({
+      ...baseCfg,
+      routes: { ...LIVE_MODEL_ROUTES, "particle-1": { ...LIVE_MODEL_ROUTES["particle-1"], accepted_served_model_ids: ["particle-ai/particle-1", "particle-1"] } },
+    })).toThrow("E_ROUTE_POLICY_VIOLATION");
+
+    // 1) neon-4 returning "google/gemini-4-neon" on preflight + cell turn passes cleanly and records raw served_model_id verbatim
+    for (const neonServed of ["google/gemini-4-neon", PINNED_NEON_ZDR_MODEL_ID]) {
+      const slug = neonServed.replace(/[^a-z0-9]/gi, "_");
+      const res = await runCompilerMatrixLive({
+        programId: "neon-ok-" + slug, cohort, schedule, outDir: join(base, "out-" + slug), ledgerPath: join(base, slug + ".sqlite"),
+        cellFilter: ["neon-4::bare::u-large-1"], now: fixedNow, env: {},
+        transport: async (req) => {
+          const served = req.route.slot === "neon-4" ? neonServed : req.route.pinned_model_id;
+          if (req.is_preflight) return { served_model_id: served, usage: makeUsage(req.route, 20, 5) };
+          return { served_model_id: served, usage: makeUsage(req.route, 100, 20), final_review: { declared_verdict: "clean", counterevidence_summary: "Inspected all diff lines cleanly on neon-4 ZDR.", blockers: [] } };
+        },
+      });
+      expect(res.cells.length).toBe(1);
+      expect(res.cells[0]!.completed).toBe(true);
+      expect(res.cells[0]!.served_model_drift).toBe(false);
+      expect(res.cells[0]!.pinned_model_id).toBe(PINNED_NEON_ZDR_MODEL_ID);
+      expect(res.cells[0]!.served_model_id).toBe(neonServed);
+      expect(res.stage0_receipt!.gates.served_model_drift).toBe(0);
+    }
+
+    // 2) Real liveHttpTransport returning OpenRouter data.model="google/gemini-4-neon" passes without drift and keeps raw served_model_id
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      if (url.includes("api.anthropic.com")) {
+        return new Response(JSON.stringify({ id: "ant_pf", model: "claude-opus-5-5", usage: { input_tokens: 20, output_tokens: 5 }, content: [{ type: "text", text: "OK" }] }), { status: 200 });
+      }
+      const isNeon = body.model === PINNED_NEON_ZDR_MODEL_ID;
+      const respModel = isNeon ? "google/gemini-4-neon" : body.model;
+      const content = !body.tools ? "OK" : JSON.stringify({ declared_verdict: "clean", counterevidence_summary: "Verified diff cleanly via OpenRouter ZDR transport.", blockers: [] });
+      return new Response(JSON.stringify({ id: "or_alias_1", model: respModel, usage: { prompt_tokens: 40, completion_tokens: 15, cost: 0.0004 }, choices: [{ message: { role: "assistant", content } }] }), { status: 200 });
+    }) as typeof fetch;
+    try {
+      const httpRes = await runCompilerMatrixLive({
+        programId: "neon-http-alias", cohort, schedule, outDir: join(base, "out-http"), ledgerPath: join(base, "http.sqlite"),
+        armPrompts: makePinnedArmPrompts(), cellFilter: ["neon-4::bare::u-large-1"], now: fixedNow,
+        env: { ANTHROPIC_API_KEY: "stub-ant", OPENROUTER_API_KEY: "stub-or" },
+      });
+      expect(httpRes.cells[0]!.completed).toBe(true);
+      expect(httpRes.cells[0]!.served_model_drift).toBe(false);
+      expect(httpRes.cells[0]!.served_model_id).toBe("google/gemini-4-neon");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 3) Unexpected neon-4 models (and empty string) + opus-5.5 / particle-1 aliases still fail closed as E_SERVED_MODEL_DRIFT
+    const badCases: Array<{ slot: "neon-4" | "opus-5.5" | "particle-1"; badModel: string }> = [
+      { slot: "neon-4", badModel: "google/gemini-4-carbon" },
+      { slot: "neon-4", badModel: "google/gemini-4-neon-20260901" },
+      { slot: "neon-4", badModel: "google/gemini-3.8-flash" },
+      { slot: "neon-4", badModel: "google/gemini-4-neon-preview" },
+      { slot: "neon-4", badModel: "" },
+      { slot: "opus-5.5", badModel: "claude-opus-5-5" },
+      { slot: "opus-5.5", badModel: "anthropic/claude-opus-5-5-20260101" },
+      { slot: "particle-1", badModel: "particle-1" },
+      { slot: "particle-1", badModel: "particle-ai/particle-1-20261118" },
+    ];
+    for (let i = 0; i < badCases.length; i++) {
+      const c = badCases[i]!;
+      await expect(runCompilerMatrixLive({
+        programId: "pf-bad-" + i, cohort, schedule, outDir: join(base, "out-pfbad-" + i), ledgerPath: join(base, "pfbad-" + i + ".sqlite"),
+        now: fixedNow, env: {},
+        transport: async (req) => ({ served_model_id: req.route.slot === c.slot ? c.badModel : req.route.pinned_model_id, usage: makeUsage(req.route, 20, 5) }),
+      })).rejects.toThrow("E_SERVED_MODEL_DRIFT");
+    }
+
+    // Cell-turn drift on neon-4 (e.g. old snapshot google/gemini-4-neon-20260901) marks served_model_drift=true and fails completion
+    const cellDrift = await runCompilerMatrixLive({
+      programId: "neon-cell-drift", cohort, schedule, outDir: join(base, "out-ncd"), ledgerPath: join(base, "ncd.sqlite"),
+      cellFilter: ["neon-4::bare::u-large-1"], now: fixedNow, env: {},
+      transport: async (req) => req.is_preflight
+        ? { served_model_id: req.route.slot === "neon-4" ? "google/gemini-4-neon" : req.route.pinned_model_id, usage: makeUsage(req.route, 20, 5) }
+        : { served_model_id: "google/gemini-4-neon-20260901", usage: makeUsage(req.route, 100, 20), final_review: { declared_verdict: "clean", counterevidence_summary: "Drifted snapshot should not complete.", blockers: [] } },
+    });
+    expect(cellDrift.cells[0]!.completed).toBe(false);
+    expect(cellDrift.cells[0]!.served_model_drift).toBe(true);
+    expect(cellDrift.cells[0]!.served_model_id).toBe("google/gemini-4-neon-20260901");
+    expect(cellDrift.stage0_receipt!.gates.served_model_drift).toBe(1);
+  });
+
+  test("P1: final turn (t === max_turns) disables tool calls via tool_choice none while retaining tool schemas across liveHttpTransport on Anthropic and OpenRouter", async () => {
+    const base = makeTmp("cm-final-turn-");
+    const { cohort, schedule } = buildSyntheticFixture(base);
+    const fixedNow = () => new Date("2026-12-15T04:00:00.000Z");
+    const maxTurns = STANDARD_READONLY_TOOL_POLICY.max_turns;
+    const seenByProvider: Record<string, Array<Record<string, unknown>>> = { anthropic: [], openrouter: [] };
+    const origFetch = globalThis.fetch;
+
+    // Exercise real liveHttpTransport enforcing provider schema contract: tool history requires tools present, final turn uses tool_choice none
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      const isAnt = url.includes("api.anthropic.com");
+      const msgs = body.messages as Array<{ role: string; content: unknown; tool_calls?: unknown }>;
+      if (!body.tools) {
+        // Preflight only (single user message, no prior tool history)
+        const hasToolHistory = msgs.some((m) => m.role === "tool" || Boolean(m.tool_calls) || (Array.isArray(m.content) && (m.content as Array<{ type?: string }>).some((b) => b.type === "tool_use" || b.type === "tool_result")));
+        if (hasToolHistory) return new Response(JSON.stringify({ error: { message: "tool history requires tools definitions" } }), { status: 400 });
+        if (isAnt) return new Response(JSON.stringify({ id: "pf_ant", model: "claude-opus-5-5", usage: { input_tokens: 20, output_tokens: 5 }, content: [{ type: "text", text: "OK" }] }), { status: 200 });
+        return new Response(JSON.stringify({ id: "pf_or", model: body.model === PINNED_NEON_ZDR_MODEL_ID ? "google/gemini-4-neon" : body.model, usage: { prompt_tokens: 20, completion_tokens: 5, cost: 0.0001 }, choices: [{ message: { role: "assistant", content: "OK" } }] }), { status: 200 });
+      }
+      seenByProvider[isAnt ? "anthropic" : "openrouter"]!.push(structuredClone(body));
+      const toolsDisabled = isAnt
+        ? (body.tool_choice as { type?: string } | undefined)?.type === "none"
+        : body.tool_choice === "none";
+      if (!toolsDisabled) {
+        const turnNum = seenByProvider[isAnt ? "anthropic" : "openrouter"]!.length;
+        if (isAnt) {
+          return new Response(JSON.stringify({ id: "ant_t" + turnNum, model: "claude-opus-5-5", usage: { input_tokens: 100, output_tokens: 20 }, content: [{ type: "tool_use", id: "tu_" + turnNum, name: "glob", input: {} }] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ id: "or_t" + turnNum, model: "google/gemini-4-neon", usage: { prompt_tokens: 100, completion_tokens: 20, cost: 0.0005 }, choices: [{ message: { role: "assistant", content: null, tool_calls: [{ id: "tc_" + turnNum, type: "function", function: { name: "glob", arguments: "{}" } }] } }] }), { status: 200 });
+      }
+      const reviewJson = JSON.stringify({ declared_verdict: "clean", counterevidence_summary: "Emitted final JSON cleanly on final turn with tool_choice none.", blockers: [] });
+      if (isAnt) return new Response(JSON.stringify({ id: "ant_final", model: "claude-opus-5-5", usage: { input_tokens: 150, output_tokens: 40 }, content: [{ type: "text", text: reviewJson }] }), { status: 200 });
+      return new Response(JSON.stringify({ id: "or_final", model: "google/gemini-4-neon", usage: { prompt_tokens: 150, completion_tokens: 40, cost: 0.0008 }, choices: [{ message: { role: "assistant", content: reviewJson } }] }), { status: 200 });
+    }) as typeof fetch;
+
+    try {
+      const res = await runCompilerMatrixLive({
+        programId: "final-turn-guard", cohort, schedule, outDir: join(base, "out-ft"), ledgerPath: join(base, "ft.sqlite"),
+        armPrompts: makePinnedArmPrompts(), cellFilter: ["opus-5.5::bare::u-clean-1", "neon-4::bare::u-large-1"], now: fixedNow,
+        env: { ANTHROPIC_API_KEY: "stub-ant", OPENROUTER_API_KEY: "stub-or" },
+      });
+      expect(res.cells.length).toBe(2);
+      expect(res.budget_status.unknown_micros).toBe(0);
+      for (const cell of res.cells) {
+        expect(cell.completed).toBe(true);
+        expect(cell.abstention_reason).toBeNull();
+        expect(cell.turns_executed).toBe(maxTurns);
+        expect(cell.tool_calls_executed).toBe(maxTurns - 1);
+        expect([...cell.tools_exposed].sort()).toEqual([...STANDARD_READONLY_TOOL_POLICY.allowed_tools].sort());
+        const reqs = seenByProvider[cell.model_slot === "opus-5.5" ? "anthropic" : "openrouter"]!;
+        expect(reqs.length).toBe(maxTurns);
+        for (let i = 0; i < maxTurns - 1; i++) {
+          expect((reqs[i]!.tools as unknown[]).length).toBe(STANDARD_READONLY_TOOL_POLICY.allowed_tools.length);
+          expect(reqs[i]!.tool_choice).toBeUndefined();
+        }
+        const lastBody = reqs[maxTurns - 1]!;
+        expect((lastBody.tools as unknown[]).length).toBe(STANDARD_READONLY_TOOL_POLICY.allowed_tools.length);
+        const msgs = lastBody.messages as Array<{ role: string; content: unknown }>;
+        const lastMsg = msgs[msgs.length - 1]!;
+        expect(lastMsg.role).toBe("user");
+        if (cell.model_slot === "opus-5.5") {
+          expect(lastBody.tool_choice).toEqual({ type: "none" });
+          for (let i = 1; i < msgs.length; i++) expect(msgs[i]!.role).not.toBe(msgs[i - 1]!.role);
+          expect(Array.isArray(lastMsg.content)).toBe(true);
+          const blocks = lastMsg.content as Array<{ type: string; text?: string }>;
+          expect(blocks[blocks.length - 1]).toEqual({ type: "text", text: "Final turn reached: do not call tools; return your final review JSON now." });
+        } else {
+          expect(lastBody.tool_choice).toBe("none");
+          expect(msgs[msgs.length - 2]!.role).toBe("tool");
+          expect(lastMsg.content).toBe("Final turn reached: do not call tools; return your final review JSON now.");
+        }
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // Rogue model still returning a tool_call on final turn is denied fail-closed (E_TOOL_POLICY, 0 tool execution on final turn)
+    const rogueRes = await runCompilerMatrixLive({
+      programId: "final-turn-rogue", cohort, schedule, outDir: join(base, "out-ft-rogue"), ledgerPath: join(base, "ft-rogue.sqlite"),
+      cellFilter: ["neon-4::bare::u-large-1"], now: fixedNow, env: {},
+      transport: async (req) => req.is_preflight
+        ? { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 20, 5) }
+        : { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 100, 20), tool_calls: [{ id: "rogue_" + req.turn, name: "glob", arguments: {} }] },
+    });
+    const rogueCell = rogueRes.cells[0]!;
+    expect(rogueCell.completed).toBe(false);
+    expect(rogueCell.abstention_reason).toBe("incomplete");
+    expect(rogueCell.tool_calls_executed).toBe(maxTurns - 1);
+    expect(rogueCell.policy_violations).toBe(1);
+    expect(rogueCell.tool_audit.some((a) => a.turn === maxTurns && !a.allowed && a.policy_code === "E_TOOL_POLICY")).toBe(true);
+  });
+});
+
 
