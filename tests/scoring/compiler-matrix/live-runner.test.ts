@@ -2757,6 +2757,24 @@ describe("7. failing-first pre-Stage-0 hardening regressions (..out boundary, di
     const brAuthorRes = verifyWorkspaceGitBinding(branchAuthorRepo, brDiff, Date.parse("2026-12-10T02:00:00Z"));
     expect(brAuthorRes.ok).toBe(false);
     expect(brAuthorRes.code).toBe("E_MANIFEST_CUTOFF_MISMATCH");
+
+    // 5) Annotated tagger timestamps on refs/tags/*: pre-cutoff annotated tag passes, post-cutoff annotated tag fails closed
+    const tagRepo = join(base, "tag-cutoff");
+    mkdirSync(tagRepo, { recursive: true });
+    runGitFixture(tagRepo, ["init", "-q"]);
+    writeFileSync(join(tagRepo, "a.txt"), "1\n", "utf8");
+    runGitFixture(tagRepo, ["add", "."]);
+    runGitFixture(tagRepo, ["-c", "gc.auto=0", "commit", "-q", "-m", "c1"], { GIT_AUTHOR_DATE: "2026-12-10T00:00:00Z", GIT_COMMITTER_DATE: "2026-12-10T00:00:00Z" });
+    writeFileSync(join(tagRepo, "a.txt"), "2\n", "utf8");
+    runGitFixture(tagRepo, ["add", "."]);
+    runGitFixture(tagRepo, ["-c", "gc.auto=0", "commit", "-q", "-m", "c2"], { GIT_AUTHOR_DATE: "2026-12-10T01:00:00Z", GIT_COMMITTER_DATE: "2026-12-10T01:00:00Z" });
+    const tagDiff = sha256Hex(runGitFixture(tagRepo, ["diff", "--no-ext-diff", "--no-textconv", "HEAD~1..HEAD"]));
+    runGitFixture(tagRepo, ["tag", "-a", "v1-pre", "-m", "pre-cutoff release"], { GIT_COMMITTER_DATE: "2026-12-10T01:30:00Z" });
+    expect(verifyWorkspaceGitBinding(tagRepo, tagDiff, Date.parse("2026-12-10T02:00:00Z")).ok).toBe(true);
+    runGitFixture(tagRepo, ["tag", "-a", "v2-post", "-m", "post-cutoff fix notes"], { GIT_COMMITTER_DATE: "2026-12-12T00:00:00Z" });
+    const postTagRes = verifyWorkspaceGitBinding(tagRepo, tagDiff, Date.parse("2026-12-10T02:00:00Z"));
+    expect(postTagRes.ok).toBe(false);
+    expect(postTagRes.code).toBe("E_MANIFEST_CUTOFF_MISMATCH");
   });
 
   test("H4 (2000ms abort grace window & injectable abortGraceMs override): allows 250ms cleanup by default, honors short abortGraceMs override, and rejects invalid bounds", async () => {
@@ -2789,25 +2807,176 @@ describe("7. failing-first pre-Stage-0 hardening regressions (..out boundary, di
 
     // 2) Injectable abortGraceMs override lets unit tests enforce a tight grace window without waiting 2000ms
     let curMs2 = baseMs;
-    const t0 = Date.now();
+    let execStartMs = 0;
     await expect(runCompilerMatrixLive({
       programId: "h4-override-fast", cohort, schedule, outDir: join(base, "out-ov"), ledgerPath: join(base, "ov.sqlite"),
       cellFilter: [targetCell], now: () => new Date(curMs2), env: {},
       abortGraceMs: 40,
-      verificationToolExecutor: () => new Promise<Record<string, unknown>>(() => { /* intentionally ignores AbortSignal */ }),
+      verificationToolExecutor: () => { execStartMs = Date.now(); return new Promise<Record<string, unknown>>(() => { /* intentionally ignores AbortSignal */ }); },
       transport: async (req) => {
         if (req.is_preflight) return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 20, 5) };
         curMs2 = baseMs + 299_970;
         return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 100, 20), tool_calls: [{ id: "g_hang", name: "run_targeted_tests", arguments: {} }] };
       },
     })).rejects.toThrow("E_G4_WORKSPACE_MUTATION");
+    expect(execStartMs).toBeGreaterThan(0);
     // gstack-timing-ok: verifies abortGraceMs=40 override fails closed well before the 2000ms default window
-    expect(Date.now() - t0).toBeLessThan(1200);
+    expect(Date.now() - execStartMs).toBeLessThan(1200);
 
     // 3) Invalid abortGraceMs bounds rejected fail-closed with E_USAGE
     const validBase = { programId: "h4-bounds", cohort, schedule, outDir: join(base, "out-b"), ledgerPath: join(base, "b.sqlite"), env: {}, transport: async () => { throw new Error("unused"); } };
     for (const badGrace of [0, -1, 1.5, Number.NaN, 60_001]) {
       expect(() => validateLiveRunConfig({ ...validBase, abortGraceMs: badGrace })).toThrow("E_USAGE");
+    }
+  });
+
+  test("H5 (Pass-1 state-machine hardening): resume prioritizes baselined G4 over unbaselined dirty order, catches gitignored & git-layer mutations with crashed-lease close, rejects missing .git before baseline, covers coordinator resume G4, and rejects empty outDir", async () => {
+    const base = makeTmp("cm-h5-sm-");
+    const okTransport: ModelTransport = async (req) => {
+      if (req.is_preflight) return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 20, 5) };
+      return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 80, 15), final_review: { declared_verdict: "clean", counterevidence_summary: "Reviewed diff cleanly with no severe defects found.", blockers: [] } };
+    };
+
+    // 1) Empty / whitespace outDir rejected fail-closed with E_USAGE
+    {
+      const { cohort, schedule } = buildSyntheticFixture(join(base, "empty-out"));
+      for (const badOut of ["", "   "]) {
+        await expect(runCompilerMatrixLive({
+          programId: "h5-empty-out", cohort, schedule, outDir: badOut, ledgerPath: join(base, "empty.sqlite"), env: {},
+          transport: okTransport,
+        })).rejects.toThrow("E_USAGE");
+      }
+    }
+
+    // 2) Dirty unbaselined schedule[0] + dirty baselined schedule[1]: resume MUST trip G4 (never masked by E_SCOPE_BINDING)
+    {
+      const { cohort, schedule } = buildSyntheticFixture(join(base, "order"));
+      const outDir = join(base, "out-order"), ledgerPath = join(base, "order.sqlite");
+      const r1 = await runCompilerMatrixLive({
+        programId: "h5-order", cohort, schedule, outDir, ledgerPath, cellFilter: ["neon-4::bare::u-large-1"], env: {}, transport: okTransport,
+      });
+      expect(r1.cells.length).toBe(1);
+      writeFileSync(join(schedule[0]!.workspace_dir, "unbaselined-dirty.txt"), "u0\n", "utf8");
+      writeFileSync(join(schedule[1]!.workspace_dir, "baselined-dirty.txt"), "u1\n", "utf8");
+      await expect(runCompilerMatrixLive({
+        programId: "h5-order", cohort, schedule, outDir, ledgerPath, resume: true, env: {},
+        transport: async () => { throw new Error("must not dispatch"); },
+      })).rejects.toThrow("E_G4_WORKSPACE_MUTATION");
+      const ledger = ProgramBudgetLedger.open(ledgerPath);
+      try { expect(ledger.getProgramBudgetStatus("h5-order").status).toBe("stopped"); } finally { ledger.close(); }
+    }
+
+    // 3) Missing .git deleted during preflight before a unit's first baseline capture trips G4 (never persists null baseline)
+    {
+      const { cohort, schedule } = buildSyntheticFixture(join(base, "rmgit"));
+      const outDir = join(base, "out-rmgit"), ledgerPath = join(base, "rmgit.sqlite");
+      let deleted = false;
+      await expect(runCompilerMatrixLive({
+        programId: "h5-rmgit", cohort, schedule, outDir, ledgerPath, cellFilter: ["opus-5.5::bare::u-clean-1"], env: {},
+        transport: async (req) => {
+          if (req.is_preflight) {
+            if (!deleted) { deleted = true; rmSync(join(schedule[0]!.workspace_dir, ".git"), { recursive: true, force: true }); }
+            return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 20, 5) };
+          }
+          throw new Error("must not run cell after .git deleted");
+        },
+      })).rejects.toThrow("E_G4_WORKSPACE_MUTATION");
+      const saved = JSON.parse(readFileSync(join(outDir, "run-state.json"), "utf8")) as { g4_violations_observed: number; unit_baselines: Record<string, unknown> };
+      expect(saved.g4_violations_observed).toBeGreaterThanOrEqual(1);
+      expect(saved.unit_baselines["u-clean-1"]).toBeUndefined();
+    }
+
+    // 4) Gitignored mutation on already-completed baselined unit trips G4 on resume BEFORE opening lease or dispatching another unit
+    {
+      const { cohort, schedule } = buildSyntheticFixture(join(base, "ignored"));
+      writeFileSync(join(schedule[0]!.workspace_dir, ".gitignore"), "build-cache.tmp\n", "utf8");
+      runGitFixture(schedule[0]!.workspace_dir, ["add", ".gitignore"]);
+      runGitFixture(schedule[0]!.workspace_dir, ["-c", "gc.auto=0", "commit", "-q", "-m", "ignore"], { GIT_AUTHOR_DATE: "2026-12-10T01:00:00Z", GIT_COMMITTER_DATE: "2026-12-10T01:00:00Z" });
+      const newDiff = sha256Hex(runGitFixture(schedule[0]!.workspace_dir, ["diff", "--no-ext-diff", "--no-textconv", "HEAD~1..HEAD"]));
+      const units2 = [{ ...cohort.units[0]!, diff_digest_sha256: newDiff }, ...cohort.units.slice(1)];
+      const cohort2: CompilerCohortManifest = { ...cohort, units: units2, cohort_sha256: computeCohortSha256(units2) };
+      const outDir = join(base, "out-ignored"), ledgerPath = join(base, "ignored.sqlite");
+      const r1 = await runCompilerMatrixLive({
+        programId: "h5-ignored", cohort: cohort2, schedule, outDir, ledgerPath, cellFilter: ["opus-5.5::bare::u-clean-1"], env: {}, transport: okTransport,
+      });
+      expect(r1.cells.length).toBe(1);
+      // Write a .gitignore-matched artifact (invisible to git status --porcelain, visible to snapshotWorkspaceState)
+      writeFileSync(join(schedule[0]!.workspace_dir, "build-cache.tmp"), "mutated-cache\n", "utf8");
+      let dispatches = 0;
+      await expect(runCompilerMatrixLive({
+        programId: "h5-ignored", cohort: cohort2, schedule, outDir, ledgerPath, resume: true, cellFilter: ["neon-4::bare::u-large-1"], env: {},
+        transport: async () => { dispatches++; throw new Error("must not dispatch"); },
+      })).rejects.toThrow("E_G4_WORKSPACE_MUTATION");
+      expect(dispatches).toBe(0);
+    }
+
+    // 5) Git-layer mutation (unreachable blob from git add + reset) on baselined unit with open crashed lease: closes lease AND trips G4
+    {
+      const { cohort, schedule } = buildSyntheticFixture(join(base, "gitlayer"));
+      const outDir = join(base, "out-gitlayer"), ledgerPath = join(base, "gitlayer.sqlite");
+      const r1 = await runCompilerMatrixLive({
+        programId: "h5-gitlayer", cohort, schedule, outDir, ledgerPath, cellFilter: ["opus-5.5::bare::u-clean-1"], env: {}, transport: okTransport,
+      });
+      expect(r1.cells.length).toBe(1);
+      // Open a synthetic crashed lease in both ledger and run-state.json
+      const preL = ProgramBudgetLedger.open(ledgerPath);
+      const stFile = join(outDir, "run-state.json");
+      const rawSt = JSON.parse(readFileSync(stFile, "utf8")) as { approved_scope_hash: string; active_lease_id: string | null; active_lease_confirmed: boolean };
+      try {
+        preL.openLease({ program_id: "h5-gitlayer", lease_id: "lease-prior-crash", worker_id: "w1", approved_scope_hash: rawSt.approved_scope_hash, requested_micros: 100_000 });
+      } finally { preL.close(); }
+      rawSt.active_lease_id = "lease-prior-crash";
+      rawSt.active_lease_confirmed = true;
+      writeFileSync(stFile, JSON.stringify(rawSt), "utf8");
+      // Create an unreachable blob inside baselined u-clean-1 (caught by fsck --unreachable)
+      writeFileSync(join(schedule[0]!.workspace_dir, "dangling.txt"), "secret-dangling\n", "utf8");
+      runGitFixture(schedule[0]!.workspace_dir, ["add", "dangling.txt"]);
+      runGitFixture(schedule[0]!.workspace_dir, ["reset", "-q", "HEAD", "dangling.txt"]);
+      rmSync(join(schedule[0]!.workspace_dir, "dangling.txt"), { force: true });
+
+      await expect(runCompilerMatrixLive({
+        programId: "h5-gitlayer", cohort, schedule, outDir, ledgerPath, resume: true, env: {},
+        transport: async () => { throw new Error("must not dispatch"); },
+      })).rejects.toThrow("E_G4_WORKSPACE_MUTATION");
+      const postL = ProgramBudgetLedger.open(ledgerPath);
+      try {
+        const st = postL.getProgramBudgetStatus("h5-gitlayer");
+        expect(st.status).toBe("stopped");
+        expect(st.open_leases.length).toBe(0);
+        expect(st.stopped_reasons.some((r) => r.includes("g4_violation"))).toBe(true);
+      } finally { postL.close(); }
+      const postState = JSON.parse(readFileSync(stFile, "utf8")) as { active_lease_id: string | null; g4_violations_observed: number };
+      expect(postState.active_lease_id).toBeNull();
+      expect(postState.g4_violations_observed).toBeGreaterThanOrEqual(1);
+    }
+
+    // 6) Coordinator mode resume on dirty baselined unit returns stop_code G4_VIOLATION with zero dispatches and no new lease
+    {
+      const { cohort, schedule } = buildSyntheticFixture(join(base, "coord"));
+      const outDir = join(base, "out-coord"), srvLedger = ProgramBudgetLedger.open(join(base, "coord-srv.sqlite"));
+      const server = startProgramBudgetServer({ ledger: srvLedger, authToken: "w-tok", adminToken: "a-tok" });
+      try {
+        const validated = validateLiveRunConfig({ programId: "h5-coord", cohort, schedule, outDir, ledgerPath: join(base, "unused.sqlite"), env: {}, transport: okTransport });
+        await ProgramBudgetRemoteClient.bootstrap({
+          baseUrl: server.url, adminToken: "a-tok",
+          auth: { program_id: "h5-coord", approved_scope_hash: validated.approved_scope_hash, ceiling_micros: STAGE0_V2_CEILING_MICROS, expires_at_utc: "2026-12-20T00:00:00.000Z", stop_conditions: ["ceiling_exhausted", "g4_violation"], owner_approval_ref: "h5-coord-test", auth_version: 1 },
+        });
+        const coord = { baseUrl: server.url, authToken: "w-tok", expectedAuthorityId: server.authority_id };
+        const r1 = await runCompilerMatrixLive({
+          programId: "h5-coord", cohort, schedule, outDir, coordinator: coord, cellFilter: ["opus-5.5::bare::u-clean-1"], env: {}, transport: okTransport,
+        });
+        expect(r1.cells.length).toBe(1);
+        writeFileSync(join(schedule[0]!.workspace_dir, "coord-tamper.txt"), "mutated\n", "utf8");
+        let dispatches = 0;
+        const res = await runCompilerMatrixLive({
+          programId: "h5-coord", cohort, schedule, outDir, coordinator: coord, resume: true, cellFilter: ["neon-4::bare::u-large-1"], env: {},
+          transport: async () => { dispatches++; throw new Error("must not dispatch"); },
+        });
+        expect(dispatches).toBe(0);
+        expect(res.stop_code).toBe("G4_VIOLATION");
+        expect(res.g4_violation_operator_stop_required).toBe(true);
+        expect(res.lease_id).toBeNull();
+      } finally { server.stop(); srvLedger.close(); }
     }
   });
 });

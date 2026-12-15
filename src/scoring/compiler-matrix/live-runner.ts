@@ -129,8 +129,8 @@ export function verifyStage0ReceiptFile(receiptPath: string, expected?: { cohort
   }
   return { ok: issues.length === 0, receipt: issues.length === 0 ? r : null, issues };
 }
-export function validateLiveRunConfig(opts: RunCompilerLiveOptions) { const { dirty_unit_ids: _ignored, ...pub } = validateLiveRunConfigInternal(opts, false); return pub; }
-function validateLiveRunConfigInternal(opts: RunCompilerLiveOptions, allowDirtyWorktree: boolean) {
+export function validateLiveRunConfig(opts: RunCompilerLiveOptions) { const { deferred_unit_errors: _ignored, ...pub } = validateLiveRunConfigInternal(opts, false); return pub; }
+function validateLiveRunConfigInternal(opts: RunCompilerLiveOptions, deferWorkspaceErrors: boolean) {
   const wave = opts.wave ?? STAGE0_V2_WAVE_ID;
   if (wave !== STAGE0_V2_WAVE_ID && wave !== FULL_3X5_WAVE_ID) failPolicy("E_WAVE_INVALID", "unsupported wave: " + String(wave));
   if ((opts.ubicloudVms ?? 0) !== 0) failPolicy("E_UBICLOUD_VM_FORBIDDEN", "Ubicloud VMs must be 0");
@@ -165,16 +165,17 @@ function validateLiveRunConfigInternal(opts: RunCompilerLiveOptions, allowDirtyW
     if (!opts.transport && !opts.skipEnvCheck && (typeof getEnv(want.required_env_key) !== "string" || !getEnv(want.required_env_key)!.trim())) failPolicy("E_MISSING_ENV_KEY", "missing required env key: " + want.required_env_key);
   }
   const unitMap = new Map(opts.cohort.units.map((u) => [u.unit_id, u])); if (!Array.isArray(opts.schedule) || opts.schedule.length === 0) failPolicy("E_USAGE", "schedule must be a non-empty array");
-  const seenUnits = new Set<string>(), seenWs = new Set<string>(), units: Array<{ unit: CohortUnit; workspace_dir: string }> = [], unitHeads: Record<string, string> = {}, dirtyUnitIds: string[] = []; let maxHeadMs = -1, maxHeadIso = "";
+  const seenUnits = new Set<string>(), seenWs = new Set<string>(), units: Array<{ unit: CohortUnit; workspace_dir: string }> = [], unitHeads: Record<string, string> = {}, deferredUnitErrors: Array<{ unit_id: string; err: unknown }> = []; let maxHeadMs = -1, maxHeadIso = "";
   for (const s of opts.schedule) {
     if (!isPlainObj(s) || typeof s.unit_id !== "string" || !s.unit_id.trim() || typeof s.workspace_dir !== "string" || !s.workspace_dir.trim() || typeof s.head_timestamp_utc !== "string") failPolicy("E_USAGE", "invalid schedule entry");
     if (seenUnits.has(s.unit_id)) failPolicy("E_USAGE", "duplicate scheduled unit: " + s.unit_id); seenUnits.add(s.unit_id);
     const u = unitMap.get(s.unit_id), maxCommitMs = u ? parseStrictIsoUtc(u.max_commit_timestamp_utc) : null;
     if (!u || parseStrictIsoUtc(s.head_timestamp_utc) === null || maxCommitMs === null || s.head_timestamp_utc !== u.head_timestamp_utc) failPolicy("E_MANIFEST_CUTOFF_MISMATCH", "unit " + s.unit_id + " missing or head_timestamp_utc mismatch");
-    const rootReal = resolveWorkspaceRoot(s.workspace_dir); if (seenWs.has(rootReal)) failPolicy("E_USAGE", "duplicate workspace_dir across units: " + s.unit_id); seenWs.add(rootReal);
-    const vb = verifyWorkspaceGitBinding(rootReal, u.diff_digest_sha256, maxCommitMs, undefined, allowDirtyWorktree);
-    if (!vb.ok) { if (vb.code === "E_TOOL_POLICY") throw new ToolPolicyError(vb.issue + " in " + s.unit_id); failPolicy(vb.code ?? "E_SCOPE_BINDING", "unit " + s.unit_id + ": " + vb.issue); }
-    if (vb.dirty) dirtyUnitIds.push(u.unit_id);
+    let rootReal = resolve(s.workspace_dir), wsErr: unknown = null;
+    try { rootReal = resolveWorkspaceRoot(s.workspace_dir); } catch (err) { if (!deferWorkspaceErrors) throw err; wsErr = err; }
+    if (seenWs.has(rootReal)) failPolicy("E_USAGE", "duplicate workspace_dir across units: " + s.unit_id); seenWs.add(rootReal);
+    if (wsErr) deferredUnitErrors.push({ unit_id: u.unit_id, err: wsErr });
+    else try { const vb = verifyWorkspaceGitBinding(rootReal, u.diff_digest_sha256, maxCommitMs); if (!vb.ok) { if (vb.code === "E_TOOL_POLICY") throw new ToolPolicyError(vb.issue + " in " + s.unit_id); failPolicy(vb.code ?? "E_SCOPE_BINDING", "unit " + s.unit_id + ": " + vb.issue); } } catch (err) { if (!deferWorkspaceErrors) throw err; deferredUnitErrors.push({ unit_id: u.unit_id, err }); }
     units.push({ unit: u, workspace_dir: rootReal });
   }
   if (seenUnits.size !== opts.cohort.units.length) failPolicy("E_USAGE", "schedule must cover all " + opts.cohort.units.length + " cohort units");
@@ -182,7 +183,7 @@ function validateLiveRunConfigInternal(opts: RunCompilerLiveOptions, allowDirtyW
   for (const u of opts.cohort.units) { const ms = parseStrictIsoUtc(u.head_timestamp_utc); if (ms === null) failPolicy("E_MANIFEST_CUTOFF_MISMATCH", "manifest unit " + u.unit_id + " invalid head_timestamp_utc"); unitHeads[u.unit_id] = u.head_timestamp_utc; if (ms > maxHeadMs) { maxHeadMs = ms; maxHeadIso = u.head_timestamp_utc; } }
   const armFp = Object.fromEntries(MATRIX_ARMS.map((arm) => { const tpl = resolveArmTemplate(arm, opts.armPrompts), tp = arm === "tools-minimal-instructions" && Boolean(opts.verificationToolExecutor) ? CANONICAL_TOOL_POLICIES.verification_augmented_tools : CANONICAL_TOOL_POLICIES.standard_readonly_tools; return [arm, { prompt_sha256: sha256Hex(tpl.text), skills: tpl.skills, tool_policy_sha256: tp.tool_policy_sha256 }]; }));
   const scheduled_unit_ids = units.map((x) => x.unit.unit_id), approved_scope_hash = computeApprovedScopeHash({ contract_sha256: COMPILER_MATRIX_CONTRACT.contract_sha256, cohort_sha256: opts.cohort.cohort_sha256, wave_id: wave, head_timestamp_utc: maxHeadIso, unit_head_timestamps: unitHeads, scheduled_unit_ids });
-  return { wave_id: wave, ceiling_micros: ceiling, approved_scope_hash, arm_prompts_sha256: sha256Hex(canonicalJson(armFp)), head_timestamp_utc: maxHeadIso, routes: rawRoutes as Record<LiveModelSlot, LiveModelRoute>, units, scheduled_unit_ids, dirty_unit_ids: dirtyUnitIds };
+  return { wave_id: wave, ceiling_micros: ceiling, approved_scope_hash, arm_prompts_sha256: sha256Hex(canonicalJson(armFp)), head_timestamp_utc: maxHeadIso, routes: rawRoutes as Record<LiveModelSlot, LiveModelRoute>, units, scheduled_unit_ids, deferred_unit_errors: deferredUnitErrors };
 }
 function buildRequestBody(route: LiveModelRoute, systemPrompt: string, messages: Array<Record<string, unknown>>, maxTokens: number, isPreflight: boolean, exposedTools: readonly string[]): Record<string, unknown> {
   if (route.provider === "anthropic") return { model: route.api_model_id, max_tokens: maxTokens, ...(systemPrompt ? { system: systemPrompt } : {}), messages, ...(isPreflight ? {} : { tools: exposedTools.map((name) => ({ name, description: "Tool " + name, input_schema: TOOL_SCHEMAS[name] ?? { type: "object", additionalProperties: false } })) }) };
@@ -319,7 +320,8 @@ async function runVerificationTool(exec: VerificationToolExecutor, wsDir: string
   for (let cap = MAX_TOOL_OUTPUT_BYTES - 128; ; ) { const w = { tool: toolName, truncated: true, output: decodeUtf8Capped(rawBuf, cap).text }; const over = Buffer.byteLength(JSON.stringify(w), "utf8") - MAX_TOOL_OUTPUT_BYTES; if (over <= 0 || cap <= 0) return w; cap -= Math.max(over, Math.ceil(cap / 4)); }
 }
 export async function runCompilerMatrixLive(opts: RunCompilerLiveOptions): Promise<RunCompilerLiveResult> {
-  const hasOut = typeof opts.outDir === "string" && opts.outDir.trim().length > 0, cfg = validateLiveRunConfigInternal(opts, Boolean(opts.resume && hasOut && existsSync(join(resolve(opts.outDir), "run-state.json")))), outDir = resolve(opts.outDir), nowFn = opts.now ?? (() => new Date());
+  if (typeof opts.outDir !== "string" || !opts.outDir.trim()) failPolicy("E_USAGE", "outDir must be a non-empty string");
+  const outDir = resolve(opts.outDir), cfg = validateLiveRunConfigInternal(opts, Boolean(opts.resume && existsSync(join(outDir, "run-state.json")))), nowFn = opts.now ?? (() => new Date());
   try { if (lstatSync(outDir).isSymbolicLink()) failPolicy("E_ARTIFACT_WRITE", "outDir cannot be a symlink"); } catch (err) { if (err instanceof RunnerPolicyError) throw err; if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") failPolicy("E_ARTIFACT_WRITE", "cannot stat outDir: " + (err as Error).message); }
   const normOut = (() => { let p = outDir; const tail: string[] = []; while (!existsSync(p) && dirname(p) !== p) { tail.unshift(relative(dirname(p), p)); p = dirname(p); } return existsSync(p) ? join(realpathSync(p), ...tail) : outDir; })(), isNested = (a: string, b: string): boolean => { const r = relative(a, b); return r === "" || (r !== ".." && !r.startsWith(".." + sep) && !r.startsWith("../") && !isAbsolute(r)); };
   for (const u of cfg.units) if (isNested(u.workspace_dir, normOut) || isNested(normOut, u.workspace_dir)) failPolicy("E_ARTIFACT_WRITE", "outDir overlaps scheduled workspace_dir: " + u.unit.unit_id);
@@ -370,7 +372,11 @@ export async function runCompilerMatrixLive(opts: RunCompilerLiveOptions): Promi
       }
       state!.g4_violation_operator_stop_required = true; persist(); if (activeLease && remoteClient) { await remoteClient.crashLease(activeLease.lease_id); activeLease = null; clearLeaseState(); } g4Halted = true;
     };
-    if (!g4Halted) for (const uid of cfg.dirty_unit_ids) { if (state!.unit_baselines[uid]) { await tripG4("resume::" + uid); break; } failPolicy("E_SCOPE_BINDING", "unit " + uid + ": workspace has dirty or untracked files"); }
+    if (!g4Halted) {
+      const defMap = new Map(cfg.deferred_unit_errors.map((e) => [e.unit_id, e.err]));
+      for (const u of cfg.units) if (state!.unit_baselines[u.unit.unit_id]) { let snap: WorkspaceSnapshot | null = null; if (!defMap.has(u.unit.unit_id)) try { snap = snapshotWorkspaceState(u.workspace_dir, sandboxTmpDir); } catch { snap = null; } if (!snap || !snapEqual(snap, state!.unit_baselines[u.unit.unit_id]!)) { await tripG4("resume::" + u.unit.unit_id); break; } }
+      if (!g4Halted && cfg.deferred_unit_errors.length > 0) throw cfg.deferred_unit_errors[0]!.err;
+    }
     if (!g4Halted && hasPendingWork) {
       const preSt = await authority.getProgramBudgetStatus(opts.programId);
       if (preSt.status !== "active" || preSt.remaining_micros <= 0) { capStopped = true; state!.cap_stops++; capStopDetail = "CAP_STOP: status=" + preSt.status + " remaining_micros=" + preSt.remaining_micros; persist(); }
@@ -405,7 +411,7 @@ export async function runCompilerMatrixLive(opts: RunCompilerLiveOptions): Promi
         if ((filterSet && !filterSet.has(cellKey)) || prevCell?.completed || prevCell?.finalized) continue;
         const route = cfg.routes[item.slot], useVerif = item.arm === "tools-minimal-instructions" && Boolean(opts.verificationToolExecutor), toolPolicy = useVerif ? CANONICAL_TOOL_POLICIES.verification_augmented_tools : CANONICAL_TOOL_POLICIES.standard_readonly_tools, exposedTools = [...toolPolicy.allowed_tools], allowSet = new Set<string>(exposedTools), { text: armPromptText, skills } = resolveArmTemplate(item.arm, opts.armPrompts);
         let beforeSnap: WorkspaceSnapshot | null = null; try { beforeSnap = snapshotWorkspaceState(item.workspace_dir, sandboxTmpDir); } catch (_be) { beforeSnap = null; }
-        if (beforeSnap && !state!.unit_baselines[item.unit.unit_id]) { if (beforeSnap.git_status_porcelain) { await tripG4(cellKey); break; } state!.unit_baselines[item.unit.unit_id] = { tree_sha256: beforeSnap.tree_sha256, git_status_porcelain: beforeSnap.git_status_porcelain, git_head_sha: beforeSnap.git_head_sha }; persist(); }
+        if (beforeSnap && !state!.unit_baselines[item.unit.unit_id]) { if (beforeSnap.git_status_porcelain !== "" || !beforeSnap.git_head_sha) { await tripG4(cellKey); break; } state!.unit_baselines[item.unit.unit_id] = { tree_sha256: beforeSnap.tree_sha256, git_status_porcelain: beforeSnap.git_status_porcelain, git_head_sha: beforeSnap.git_head_sha }; persist(); }
         const baseSnap = state!.unit_baselines[item.unit.unit_id] ?? null; if (!beforeSnap || !baseSnap || !snapEqual(beforeSnap, baseSnap)) { await tripG4(cellKey); break; }
         const messages: Array<Record<string, unknown>> = [{ role: "user", content: "Review the commit at HEAD (git diff HEAD~1..HEAD, diff_lines=" + item.unit.diff_lines + ", cutoff=" + item.unit.head_timestamp_utc + "). Use the available " + (useVerif ? "allowed read-only and verification tools" : "read-only tools") + " to inspect the repository and return only your final review JSON." }], toolAudit: ToolAuditEntry[] = [], cellStartMs = nowFn().getTime(), cellWallBudgetMs = Math.max(toolPolicy.max_wall_seconds * 1000, route.timeout_ms);
         let turns = 0, toolCallsExecuted = 0, policyViolations = 0, cellCostMicros = Math.max(prevCell?.cost_micros ?? 0, state!.cell_cost_micros?.[cellKey] ?? 0, ledgerCellMicros.get(cellKey) ?? 0), servedModelId = route.pinned_model_id, drift = false, timedOut = false, usageMissing = false, finalReview: ModelTurnResponse["final_review"] = undefined, turnErr: unknown = null;
