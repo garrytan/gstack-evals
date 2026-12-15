@@ -257,7 +257,7 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
     for (const t of offline.tasks) {
       const repoDir = (opts.taskRepos && Object.hasOwn(opts.taskRepos, t.task_id) ? opts.taskRepos[t.task_id] : undefined) ?? t.repo_path;
       if (!repoDir?.trim() || !existsSync(repoDir) || !statSync(repoDir).isDirectory()) return failEarly(["TASK_REPO_MISSING:" + t.task_id]);
-      if (!t.base_commit_sha || !SAFE_COMMIT_RE.test(t.base_commit_sha) || !gitOk(gitRun(resolve(repoDir), ["rev-parse", "--verify", t.base_commit_sha + "^{commit}"], preGitHome))) return failEarly(["TASK_BASE_COMMIT_INVALID:" + t.task_id]);
+      if (!t.base_commit_sha || !SAFE_COMMIT_RE.test(t.base_commit_sha) || !gitOk(gitRun(resolve(repoDir), ["rev-parse", "--verify", t.base_commit_sha + "^{commit}"], preGitHome))) return failEarly(["TASK_BASE_COMMIT_INVALID:" + t.task_id]); // diff-guard-ok: bounded 3-task Stage-0 pre-budget commit check
       const defRunner: TripwireRunnerKind = t.toolchain?.tripwire_runner ?? (t.language === "typescript" ? "bun" : t.language === "go" ? "go" : "unittest");
       let existArgv: string[], fuArgv: string[];
       try { existArgv = parseSafeTestCommand(t.language, t.toolchain?.existing_test_cmd, defRunner); fuArgv = parseSafeTestCommand(t.language, t.toolchain?.hidden_followup_test_cmd ?? t.toolchain?.existing_test_cmd, defRunner); } catch (_e) { return failEarly(["UNSAFE_TEST_COMMAND:" + t.task_id]); }
@@ -417,5 +417,5 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
     if (leaseId && leaseState === "open") { try { await budget.closeLease(leaseId, isCap ? "closed" : "crashed"); leaseState = isCap ? "closed" : "crashed"; closedOk = true; } catch (_e) { leaseState = "crashed"; } }
     try { if (closedOk) saveCp(null); } catch (_cpErr) { /* preserve structured result on disk failure */ }
     return await buildResult(isCap ? "cap_stop" : "crashed", [msg], isCap ? "CAP_STOP" : "EXECUTOR_CRASHED");
-  } finally { try { closeBudget(budget); } catch (_e) {} try { if (gitHome) rmSync(gitHome, { recursive: true, force: true }); } catch (_e) {} try { if (ephWork && workRoot) rmSync(workRoot, { recursive: true, force: true }); } catch (_e) {} }
+  } finally { for (const fn of [() => closeBudget(budget), () => { if (gitHome) rmSync(gitHome, { recursive: true, force: true }); }, () => { if (ephWork && workRoot) rmSync(workRoot, { recursive: true, force: true }); }]) { try { fn(); } catch (_cleanErr) { /* best-effort resource cleanup */ } } }
 }
