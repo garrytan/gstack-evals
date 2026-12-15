@@ -10,7 +10,7 @@ import { closeSync, constants, existsSync, fstatSync, mkdirSync, openSync, readS
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
-export type TripwireRunnerKind = "bun" | "pytest" | "unittest";
+export type TripwireRunnerKind = "bun" | "pytest" | "unittest" | "go";
 export interface TripwireCommand { cmd: string; args: readonly string[]; env?: Readonly<Record<string, string>> }
 export interface RunnerTripwireOptions {
   workspaceDir: string; runner: TripwireRunnerKind; command?: TripwireCommand;
@@ -26,13 +26,16 @@ export interface RunnerTripwireVerdict {
 }
 
 const DEFAULT_TIMEOUT_MS = 15_000;
+const DEFAULT_GO_TIMEOUT_MS = 45_000;
 const MAX_TIMEOUT_MS = 2_147_483_647;
 const MAX_MARKER_BYTES = 4096;
 const PY_ENV = { PYTHONDONTWRITEBYTECODE: "1" } as const;
+const GO_ENV = { GOPROXY: "off", GOSUMDB: "off", GOTOOLCHAIN: "local", GOWORK: "off", GOENV: "off", GOFLAGS: "" } as const;
 const DEFAULT_COMMANDS: Record<TripwireRunnerKind, TripwireCommand> = {
   bun: { cmd: "bun", args: ["test", "{file}"] },
   pytest: { cmd: "pytest", args: ["-p", "no:cacheprovider", "{file}"], env: PY_ENV },
   unittest: { cmd: "python3", args: ["-m", "unittest", "discover", "-s", "{dir}", "-p", "{base}"], env: PY_ENV },
+  go: { cmd: "go", args: ["test", "-C", "{dir}", "-count=1", "."], env: GO_ENV },
 };
 
 function sentinelSource(
@@ -56,6 +59,22 @@ test("case_${id}", () => {
   expect(${lhs} + ${rhs}).toBe(${expected});
   appendFileSync(${m}, ${end});
 });
+`;
+  }
+  if (runner === "go") {
+    return `package tripwire
+import ("os"; "testing")
+func mark_${id}(p, s string) error {
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil { return err }
+	_, w := f.WriteString(s)
+	if c := f.Close(); w != nil { return w } else { return c }
+}
+func TestCase_${id}(t *testing.T) {
+	if err := mark_${id}(${m}, ${start}); err != nil { t.Fatalf("mark start: %v", err) }
+	if ${lhs}+${rhs} != ${expected} { t.Fatalf("mismatch: %d != %d", ${lhs}+${rhs}, ${expected}) }
+	if err := mark_${id}(${m}, ${end}); err != nil { t.Fatalf("mark end: %v", err) }
+}
 `;
   }
   if (runner === "pytest") {
@@ -164,7 +183,7 @@ function diagnose(label: "pass" | "fail", run: SentinelRunDetail, timeoutMs: num
  */
 export function runRunnerTripwire(opts: RunnerTripwireOptions): RunnerTripwireVerdict {
   const { runner } = opts;
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutMs = opts.timeoutMs ?? (runner === "go" ? DEFAULT_GO_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMEOUT_MS) return failVerdict(runner, "timeoutMs must be a positive integer <= 2147483647");
   const workspaceDir = resolve(opts.workspaceDir);
   if (!existsSync(workspaceDir) || !statSync(workspaceDir).isDirectory()) return failVerdict(runner, "workspace directory does not exist: " + opts.workspaceDir);
@@ -174,6 +193,7 @@ export function runRunnerTripwire(opts: RunnerTripwireOptions): RunnerTripwireVe
   if (!existsSync(parentDir) || !statSync(parentDir).isDirectory()) return failVerdict(runner, "sentinel parent directory does not exist: " + parentDir);
 
   const defaultCmd = DEFAULT_COMMANDS[runner];
+  if (!defaultCmd) return failVerdict(runner, "unsupported runner: " + String(runner));
   const command = opts.command ?? defaultCmd;
   const rand = randomBytes(18);
   const nonce = rand.subarray(0, 8).toString("hex");
@@ -183,18 +203,25 @@ export function runRunnerTripwire(opts: RunnerTripwireOptions): RunnerTripwireVe
   const rhs = 10 + (rand[17]! % 40);
   const sentinelDir = join(parentDir, "_s_" + nonce);
   const homeDir = join(sentinelDir, "_h");
-  const ext = (id: string) => (runner === "bun" ? `case_${id}.test.ts` : `test_case_${id}.py`);
-  const passFile = join(sentinelDir, ext(passId));
-  const failFile = join(sentinelDir, ext(failId));
+  const passDir = runner === "go" ? join(sentinelDir, "p_" + passId) : sentinelDir;
+  const failDir = runner === "go" ? join(sentinelDir, "f_" + failId) : sentinelDir;
+  const ext = (id: string) => (runner === "bun" ? `case_${id}.test.ts` : runner === "go" ? `case_${id}_test.go` : `test_case_${id}.py`);
+  const passFile = join(passDir, ext(passId));
+  const failFile = join(failDir, ext(failId));
   const passMark = join(sentinelDir, "_m1.txt");
   const failMark = join(sentinelDir, "_m2.txt");
 
   try {
     mkdirSync(homeDir, { recursive: true });
+    if (runner === "go") { mkdirSync(passDir, { recursive: true }); mkdirSync(failDir, { recursive: true }); }
   } catch (err) {
     return failVerdict(runner, "failed to create sentinel directory: " + (err instanceof Error ? err.message : String(err)));
   }
   try {
+    if (runner === "go") {
+      writeFileSync(join(passDir, "go.mod"), "module tripwirep\n\ngo 1.20\n", "utf8");
+      writeFileSync(join(failDir, "go.mod"), "module tripwiref\n\ngo 1.20\n", "utf8");
+    }
     writeFileSync(passFile, sentinelSource(runner, passId, passMark, nonce, lhs, rhs, false), "utf8");
     writeFileSync(failFile, sentinelSource(runner, failId, failMark, nonce, lhs, rhs, true), "utf8");
     const varsFor = (filePath: string) => ({

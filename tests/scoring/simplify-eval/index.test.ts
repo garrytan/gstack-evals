@@ -73,7 +73,7 @@ function makeStage0Trials(opts: { extraTask?: boolean; barePassPattern?: boolean
           ...(isCand ? { candidate_revision_sha256: PINNED_CAND_REV } : {}),
           followup_prompt_text: "Add retry jitter validation to the HTTP client and pass all tests.",
           workspace_handoff_notes: "Repository checked out at target commit.",
-          skill_activated: untouched ? false : actPattern[ti % actPattern.length]!,
+          skill_activated: untouched || cond === "direct-prompt" ? false : actPattern[ti % actPattern.length]!,
           upfront_outcome: untouched ? "none" : isNoEdit ? "clean_no_edit" : "edited",
           files_changed: untouched || isNoEdit ? 0 : 2,
           upfront_cost_usd: untouched ? 0 : isParticle ? 0.00018 : 0.12, upfront_wall_seconds: untouched ? 0 : 12,
@@ -231,5 +231,87 @@ describe("payback precision & Stage-0 fail-closed gate", () => {
     fdT.upfront_outcome = "edited"; fdT.files_changed = 1; fdT.false_duplicate_merged = true;
     expect(evaluateStage0Pilot(fdup).stop_reasons).toContain("FALSE_DUPLICATE_MERGED:simplify-3-role");
     expect(evaluateStage0Pilot(makeStage0Trials({ barePassPattern: [false] })).by_condition["untouched-original"].cost_per_solved_followup_usd).toBeNull();
+  });
+
+  test("pre-spend Gate 1: rejects skill_activated=true on direct-prompt control arm", () => {
+    const contaminated = makeStage0Trials();
+    const dp = contaminated.find((t) => t.condition_id === "direct-prompt" && t.model_slot === "opus-5-5")!;
+    dp.skill_activated = true;
+    const res = evaluateStage0Pilot(contaminated, { expectedRevisionSha256: PINNED_CAND_REV });
+    expect(res.verdict).toBe("INVALID_STAGE0");
+    expect(res.integrity_failures.some((e) => e.endsWith(":DIRECT_PROMPT_SKILL_CONTAMINATION"))).toBe(true);
+  });
+
+  test("pre-spend Gate 2: requires strictly positive wall and USD cost telemetry across all 3 paid slots including particle-1", () => {
+    // Positive sub-cent particle-1 USD cost passes when wall times are strictly positive
+    expect(evaluateStage0Pilot(makeStage0Trials(), { expectedRevisionSha256: PINNED_CAND_REV }).verdict).toBe("PROCEED_TO_CALIBRATION");
+
+    // Zero upfront_cost_usd or followup_cost_usd on particle-1 fails closed (paid model in prices.ts)
+    const zeroParticleUp = makeStage0Trials();
+    zeroParticleUp.find((t) => t.model_slot === "particle-1" && t.condition_id === "direct-prompt")!.upfront_cost_usd = 0;
+    expect(evaluateStage0Pilot(zeroParticleUp).integrity_failures.some((e) => e.endsWith(":INVALID_ZERO_TELEMETRY"))).toBe(true);
+
+    const zeroParticleFu = makeStage0Trials();
+    zeroParticleFu.find((t) => t.model_slot === "particle-1" && t.condition_id === "untouched-original")!.followup_cost_usd = 0;
+    expect(evaluateStage0Pilot(zeroParticleFu).integrity_failures.some((e) => e.endsWith(":INVALID_ZERO_TELEMETRY"))).toBe(true);
+
+    // Zero upfront_wall_seconds on non-untouched completed trial fails
+    const zeroUpWall = makeStage0Trials();
+    zeroUpWall.find((t) => t.model_slot === "particle-1" && t.condition_id === "direct-prompt")!.upfront_wall_seconds = 0;
+    expect(evaluateStage0Pilot(zeroUpWall).integrity_failures.some((e) => e.endsWith(":INVALID_ZERO_TELEMETRY"))).toBe(true);
+
+    // Zero followup_wall_seconds on untouched completed trial fails
+    const zeroFuWall = makeStage0Trials();
+    zeroFuWall.find((t) => t.model_slot === "particle-1" && t.condition_id === "untouched-original")!.followup_wall_seconds = 0;
+    expect(evaluateStage0Pilot(zeroFuWall).integrity_failures.some((e) => e.endsWith(":INVALID_ZERO_TELEMETRY"))).toBe(true);
+
+    // Zero USD cost on paid slots (opus-5-5 upfront, neon-zdr followup) fails
+    const zeroOpusUp = makeStage0Trials();
+    zeroOpusUp.find((t) => t.model_slot === "opus-5-5" && t.condition_id === "simplify-3-role")!.upfront_cost_usd = 0;
+    expect(evaluateStage0Pilot(zeroOpusUp).integrity_failures.some((e) => e.endsWith(":INVALID_ZERO_TELEMETRY"))).toBe(true);
+
+    const zeroNeonFu = makeStage0Trials();
+    zeroNeonFu.find((t) => t.model_slot === "neon-zdr" && t.condition_id === "untouched-original")!.followup_cost_usd = 0;
+    expect(evaluateStage0Pilot(zeroNeonFu).integrity_failures.some((e) => e.endsWith(":INVALID_ZERO_TELEMETRY"))).toBe(true);
+  });
+
+  test("pre-spend Gate 3: enforces cross-model task_id/metadata pairing and 3-language Stage-0 coverage", () => {
+    // Mismatched task_id set across models
+    const diffTaskIds = makeStage0Trials();
+    for (const t of diffTaskIds) if (t.model_slot === "neon-zdr" && t.task_id === "task-noedit-py") t.task_id = "task-noedit-py-alt";
+    const rDiffIds = evaluateStage0Pilot(diffTaskIds);
+    expect(rDiffIds.verdict).toBe("INVALID_STAGE0");
+    expect(rDiffIds.integrity_failures.some((e) => e.startsWith("CROSS_MODEL_COHORT_MISMATCH:"))).toBe(true);
+
+    // Mismatched followup_prompt_text across models for same task_id
+    const diffPrompt = makeStage0Trials();
+    for (const t of diffPrompt) if (t.model_slot === "particle-1" && t.task_id === "task-real-ts") t.followup_prompt_text = "Different prompt across models.";
+    expect(evaluateStage0Pilot(diffPrompt).integrity_failures.some((e) => e.endsWith(":CROSS_MODEL_COHORT_MISMATCH"))).toBe(true);
+
+    // Mismatched workspace_handoff_notes across models for same task_id
+    const diffNotes = makeStage0Trials();
+    for (const t of diffNotes) if (t.model_slot === "neon-zdr" && t.task_id === "task-false-go") t.workspace_handoff_notes = "Different handoff note.";
+    expect(evaluateStage0Pilot(diffNotes).integrity_failures.some((e) => e.endsWith(":CROSS_MODEL_COHORT_MISMATCH"))).toBe(true);
+
+    // Mismatched language / stratum across models for same task_id
+    const diffLang = makeStage0Trials();
+    for (const t of diffLang) if (t.model_slot === "neon-zdr" && t.task_id === "task-false-go") { t.language = "python"; t.runner_tripwire = { ok: true, runner: "pytest", passSentinelPassed: true, failSentinelFailed: true }; }
+    const rDiffLang = evaluateStage0Pilot(diffLang);
+    expect(rDiffLang.integrity_failures.some((e) => e.endsWith(":CROSS_MODEL_COHORT_MISMATCH"))).toBe(true);
+    expect(rDiffLang.integrity_failures.some((e) => e.startsWith("STAGE0_LANGUAGE_MISSING:neon-zdr:go"))).toBe(true);
+
+    // Missing Go across all 3 models (only typescript and python covered)
+    const missingGo = makeStage0Trials();
+    for (const t of missingGo) {
+      if (t.task_id === "task-false-go") {
+        t.language = "typescript";
+        t.runner_tripwire = { ok: true, runner: "bun", passSentinelPassed: true, failSentinelFailed: true };
+      }
+    }
+    const rMissingGo = evaluateStage0Pilot(missingGo);
+    expect(rMissingGo.verdict).toBe("INVALID_STAGE0");
+    expect(rMissingGo.integrity_failures).toContain("STAGE0_LANGUAGE_MISSING:opus-5-5:go");
+    expect(rMissingGo.integrity_failures).toContain("STAGE0_LANGUAGE_MISSING:neon-zdr:go");
+    expect(rMissingGo.integrity_failures).toContain("STAGE0_LANGUAGE_MISSING:particle-1:go");
   });
 });

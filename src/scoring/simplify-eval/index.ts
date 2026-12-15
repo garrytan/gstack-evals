@@ -22,6 +22,7 @@ export const PAIRED_CONDITIONS = ["untouched-original", ...SIMPLIFICATION_ARMS] 
 export const SKILL_ACTIVATION_ARMS = ["strongest-existing-gstack", "simplify-single-pass", "simplify-3-role"] as const;
 export const TASK_STRATA = ["real-simplification-with-followup", "tempting-false-duplicate", "no-edit-is-right"] as const;
 export const SUPPORTED_LANGUAGES = ["typescript", "go", "python", "rust"] as const;
+export const STAGE0_REQUIRED_LANGUAGES = ["typescript", "go", "python"] as const;
 export const SIMPLIFY_MODEL_SLOTS = ["opus-5-5", "neon-zdr", "particle-1"] as const;
 export const THREE_ROLE_VIEWS = ["inventor", "minimalist", "skeptic"] as const;
 export const REQUIRED_CANDIDATE_PROMPT_KEYS = ["simplify-single-pass", ...THREE_ROLE_VIEWS] as const;
@@ -348,7 +349,7 @@ export function computePaybackEconomics(input: {
     break_even_future_changes_by_wall: vWall && savWall > 0 ? input.upfront_simplification_wall_seconds / savWall : null,
   };
 }
-export type Stage0TripwireVerdict = Pick<RunnerTripwireVerdict, "ok" | "passSentinelPassed" | "failSentinelFailed"> & { runner: TripwireRunnerKind | "go" | "cargo" };
+export type Stage0TripwireVerdict = Pick<RunnerTripwireVerdict, "ok" | "passSentinelPassed" | "failSentinelFailed"> & { runner: TripwireRunnerKind | "cargo" };
 export type UpfrontOutcome = "none" | "edited" | "clean_no_edit" | "infra_error" | "timeout";
 export type Stage0Verdict = "PROCEED_TO_CALIBRATION" | "STAGE0_STOP_HOLD" | "INVALID_STAGE0";
 export interface Stage0Trial {
@@ -435,7 +436,9 @@ export function evaluateStage0Pilot(trials: readonly Stage0Trial[], opts: { pref
   if (!Array.isArray(trials) || trials.length === 0) integrity.push("TRIALS_EMPTY");
   const seenKeys = new Set<string>(), untouchedByKey = new Map<string, Stage0Trial>();
   const taskGroups = new Map<string, { stratum: TaskStratum; language: EvalLanguage; prompt: string; notes: string; conditions: Set<PairedConditionId> }>();
+  const taskCanonical = new Map<string, { firstSlot: SimplifyModelSlot; stratum: TaskStratum; language: EvalLanguage; prompt: string; notes: string; slots: Set<SimplifyModelSlot> }>();
   const modelStrata = new Map<SimplifyModelSlot, Set<TaskStratum>>();
+  const modelLangs = new Map<SimplifyModelSlot, Set<EvalLanguage>>();
   let totalCost = finiteNonNeg(probes) ? probes : 0, seenCandRev: string | null = null;
   for (let i = 0; i < (Array.isArray(trials) ? trials.length : 0); i++) {
     const t = trials[i] as Partial<Stage0Trial> & Record<string, unknown>, tag = "trial[" + i + "]";
@@ -476,6 +479,9 @@ export function evaluateStage0Pilot(trials: readonly Stage0Trial[], opts: { pref
       typeof tw.runner !== "string" || !LANGUAGE_RUNNERS[t.language as EvalLanguage].includes(tw.runner)) integrity.push(tag + ":RUNNER_TRIPWIRE_FAILED");
     const upInfra = t.upfront_outcome === "infra_error" || t.upfront_outcome === "timeout";
     if (upInfra || t.followup_infra_error) integrity.push(tag + ":INFRA_CRASH_PRESENT");
+    const badUpTel = t.condition_id !== "untouched-original" && !upInfra && ((t.upfront_wall_seconds as number) <= 0 || (t.upfront_cost_usd as number) <= 0);
+    const badFuTel = !upInfra && !t.followup_infra_error && ((t.followup_wall_seconds as number) <= 0 || (t.followup_cost_usd as number) <= 0);
+    if (badUpTel || badFuTel) integrity.push(tag + ":INVALID_ZERO_TELEMETRY");
 
     const isZeroDiff = (cs: CodeSizeComparison) => cs.code_tokens === 0 && cs.code_lines === 0 && cs.code_bytes === 0 && cs.comment_bytes === 0 && cs.docstring_bytes === 0 && cs.test_code_tokens === 0 && cs.structural_constructs === 0;
     if (t.condition_id === "untouched-original") {
@@ -484,6 +490,7 @@ export function evaluateStage0Pilot(trials: readonly Stage0Trial[], opts: { pref
       if (t.code_size !== undefined) { const err = checkCodeSizeGuard(t.code_size); if (err || !isZeroDiff(t.code_size)) integrity.push(tag + ":UNTOUCHED_MODIFIED"); }
       if (!untouchedByKey.has(t.model_slot + "::" + t.task_id)) untouchedByKey.set(t.model_slot + "::" + t.task_id, t as Stage0Trial);
     } else {
+      if (t.condition_id === "direct-prompt" && t.skill_activated) integrity.push(tag + ":DIRECT_PROMPT_SKILL_CONTAMINATION");
       if (t.upfront_outcome === "none") integrity.push(tag + ":UPFRONT_OUTCOME_NONE");
       if (!upInfra || t.code_size !== undefined) {
         const err = checkCodeSizeGuard(t.code_size);
@@ -507,8 +514,16 @@ export function evaluateStage0Pilot(trials: readonly Stage0Trial[], opts: { pref
       if (grp.prompt !== pText || grp.notes !== hText) integrity.push(tag + ":FOLLOWUP_PROMPT_MISMATCH");
       grp.conditions.add(t.condition_id as PairedConditionId);
     }
+    const canon = taskCanonical.get(t.task_id);
+    if (!canon) taskCanonical.set(t.task_id, { firstSlot: t.model_slot as SimplifyModelSlot, stratum: t.stratum as TaskStratum, language: t.language as EvalLanguage, prompt: pText, notes: hText, slots: new Set([t.model_slot as SimplifyModelSlot]) });
+    else {
+      if (t.model_slot !== canon.firstSlot && (canon.stratum !== t.stratum || canon.language !== t.language || canon.prompt !== pText || canon.notes !== hText)) integrity.push(tag + ":CROSS_MODEL_COHORT_MISMATCH");
+      canon.slots.add(t.model_slot as SimplifyModelSlot);
+    }
     const ms = modelStrata.get(t.model_slot as SimplifyModelSlot) ?? new Set<TaskStratum>();
     ms.add(t.stratum as TaskStratum); modelStrata.set(t.model_slot as SimplifyModelSlot, ms);
+    const ml = modelLangs.get(t.model_slot as SimplifyModelSlot) ?? new Set<EvalLanguage>();
+    ml.add(t.language as EvalLanguage); modelLangs.set(t.model_slot as SimplifyModelSlot, ml);
     totalCost += (t.upfront_cost_usd as number) + (t.followup_cost_usd as number);
     valid.push(t as Stage0Trial);
   }
@@ -516,7 +531,10 @@ export function evaluateStage0Pilot(trials: readonly Stage0Trial[], opts: { pref
     const ms = modelStrata.get(slot);
     if (!ms) { integrity.push("MODEL_MISSING:" + slot); continue; }
     for (const s of TASK_STRATA) if (!ms.has(s)) integrity.push("STRATUM_MISSING:" + slot + ":" + s);
+    const ml = modelLangs.get(slot)!;
+    for (const lang of STAGE0_REQUIRED_LANGUAGES) if (!ml.has(lang)) integrity.push("STAGE0_LANGUAGE_MISSING:" + slot + ":" + lang);
   }
+  for (const [taskId, canon] of taskCanonical) for (const slot of SIMPLIFY_MODEL_SLOTS) if (!canon.slots.has(slot)) integrity.push("CROSS_MODEL_COHORT_MISMATCH:" + slot + ":" + taskId);
   for (const [gKey, grp] of taskGroups) for (const c of PAIRED_CONDITIONS) if (!grp.conditions.has(c)) integrity.push("PAIRED_CONDITION_MISSING:" + gKey + ":" + c);
   const by_condition = {} as Record<PairedConditionId, Stage0ConditionSummary>;
   for (const cond of PAIRED_CONDITIONS) by_condition[cond] = summarizeCell(valid.filter((t) => t.condition_id === cond), untouchedByKey, cond);

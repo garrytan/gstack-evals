@@ -397,4 +397,53 @@ describe("runRunnerTripwire", () => {
     expect(pyVerdict.ok).toBe(true);
     expect(remainingTripwires(scratch)).toEqual([]);
   });
+
+  test("passes on a real local go workspace with zero network, isolates from broken workspace go.mod/tests, and cleans up", () => {
+    const ws = makeDir("tripwire-go-clean-");
+    writeFileSync(join(ws, "go.mod"), "module example.invalid/broken\n\ngo 1.21\nrequire example.invalid/missing v9.9.9\n", "utf8");
+    writeFileSync(join(ws, "unrelated_test.go"), 'package broken\nimport "testing"\nfunc TestFail(t *testing.T) { t.Fatal("unrelated") }\n', "utf8");
+
+    const verdict = runRunnerTripwire({ workspaceDir: ws, runner: "go" });
+    expect(verdict.ok).toBe(true);
+    expect(verdict.runner).toBe("go");
+    expect(verdict.passSentinelPassed).toBe(true);
+    expect(verdict.failSentinelFailed).toBe(true);
+    expect(verdict.passRun.executed).toBe(true);
+    expect(verdict.failRun.executed).toBe(true);
+    expect(verdict.failRun.bypassed).toBe(false);
+    expect(verdict.reason).toBeUndefined();
+    expect(remainingTripwires(ws)).toEqual([]);
+  }, 60_000);
+
+  test("catches tampered always-pass, always-fail, and filter-skip go runners", () => {
+    const ws = makeDir("tripwire-go-tamper-");
+    const goCache = makeDir("tripwire-go-cache-");
+    const alwaysPass = writeExecutable(ws, "go_always_pass.sh", '#!/usr/bin/env bash\ngo test -C "$1" -count=1 . >/dev/null 2>&1 || true\nexit 0\n');
+    const vPass = runRunnerTripwire({ workspaceDir: ws, runner: "go", command: { cmd: alwaysPass, args: ["{dir}"], env: { GOCACHE: goCache } } });
+    expect(vPass.ok).toBe(false);
+    expect(vPass.passSentinelPassed).toBe(true);
+    expect(vPass.failSentinelFailed).toBe(false);
+    expect(vPass.failRun.executed).toBe(true);
+    expect(vPass.reason).toContain("always-pass");
+
+    const alwaysFail = writeExecutable(ws, "go_always_fail.sh", '#!/usr/bin/env bash\ngo test -C "$1" -count=1 . >/dev/null 2>&1 || true\nexit 1\n');
+    const vFail = runRunnerTripwire({ workspaceDir: ws, runner: "go", command: { cmd: alwaysFail, args: ["{dir}"], env: { GOCACHE: goCache } } });
+    expect(vFail.ok).toBe(false);
+    expect(vFail.passSentinelPassed).toBe(false);
+    expect(vFail.passRun.executed).toBe(true);
+    expect(vFail.failSentinelFailed).toBe(true);
+
+    const skipAll = writeExecutable(ws, "go_skip_all.sh", '#!/usr/bin/env bash\ngo test -C "$1" -count=1 -run "^$" .\n');
+    const vSkip = runRunnerTripwire({ workspaceDir: ws, runner: "go", command: { cmd: skipAll, args: ["{dir}"], env: { GOCACHE: goCache } } });
+    expect(vSkip.ok).toBe(false);
+    expect(vSkip.passSentinelPassed).toBe(false);
+    expect(vSkip.failSentinelFailed).toBe(false);
+    expect(vSkip.passRun.executed).toBe(false);
+    expect(vSkip.failRun.executed).toBe(false);
+    expect(remainingTripwires(ws)).toEqual([]);
+
+    const badRunner = runRunnerTripwire({ workspaceDir: ws, runner: "cargo" as never });
+    expect(badRunner.ok).toBe(false);
+    expect(badRunner.reason).toContain("unsupported runner");
+  }, 90_000);
 });
