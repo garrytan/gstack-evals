@@ -5,7 +5,7 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, constants as fsC, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const READONLY_TOOL_NAMES = ["git_readonly", "list_files", "read_file", "search_text"] as const, CANONICAL_READONLY_TOOLS = ["git_diff", "glob", "grep", "read_file"] as const, ALL_READONLY_TOOL_NAMES = ["git_blame_history", "git_diff", "git_readonly", "glob", "grep", "list_files", "read_file", "search_text"] as const, ALLOWED_GIT_OPS = ["blame", "diff", "log", "rev-parse", "show", "status"] as const;
 export type ReadonlyToolName = (typeof ALL_READONLY_TOOL_NAMES)[number]; export type AllowedGitOp = (typeof ALLOWED_GIT_OPS)[number];
@@ -50,7 +50,7 @@ export function walkContainedPath(rootReal: string, relPath: unknown, kind: "fil
     if (i < parts.length - 1 ? !st.isDirectory() : (kind === "dir" && !st.isDirectory()) || (kind === "file" && !st.isFile()) || (!st.isFile() && !st.isDirectory())) throw new ToolPolicyError("invalid path type: " + clean);
   }
   const relBack = relative(rootReal, cur);
-  if (relBack.startsWith("..") || isAbsolute(relBack) || realpathSync(cur) !== cur) throw new ToolPolicyError("path escape rejected: " + clean);
+  if (relBack === ".." || relBack.startsWith(".." + sep) || relBack.startsWith("../") || isAbsolute(relBack) || realpathSync(cur) !== cur) throw new ToolPolicyError("path escape rejected: " + clean);
   return cur;
 }
 function withRegularFd<T>(absPath: string, fn: (fd: number) => T): T {
@@ -205,18 +205,31 @@ export function snapshotWorkspaceState(workspaceRoot: string, sandboxTmpDir?: st
   }
   return { root_real: rootReal, tree_sha256: hash.digest("hex"), file_count: fileCount, git_status_porcelain: hasGit ? runGitReadonly(rootReal, "status", ["--porcelain"], sandboxTmpDir, MAX_GIT_SPAWN_BYTES).output : null, git_head_sha: hasGit ? runGitReadonly(rootReal, "rev-parse", ["HEAD"], sandboxTmpDir, 1024).output.trim() : null };
 }
-export function verifyWorkspaceGitBinding(workspaceRoot: string, expectedDiffSha256: string, maxCommitUtcMs: number, sandboxTmpDir?: string): { ok: boolean; code?: "E_TOOL_POLICY" | "E_SCOPE_BINDING" | "E_MANIFEST_CUTOFF_MISMATCH"; issue?: string } {
+export function verifyWorkspaceGitBinding(workspaceRoot: string, expectedDiffSha256: string, maxCommitUtcMs: number, sandboxTmpDir?: string, allowDirtyWorktree = false): { ok: boolean; code?: "E_TOOL_POLICY" | "E_SCOPE_BINDING" | "E_MANIFEST_CUTOFF_MISMATCH"; issue?: string; dirty?: boolean } {
   const rootReal = resolveWorkspaceRoot(workspaceRoot), gitDir = join(rootReal, ".git"), audit = auditGitDirSafety(rootReal);
   if (!audit.ok) return { ok: false, code: "E_TOOL_POLICY", issue: "unsafe .git/config: " + audit.issues.join(", ") };
   const run = (argv: string[]) => spawnSync(resolveGitBin(), ["--git-dir=" + gitDir, "--work-tree=" + rootReal, ...GIT_SAFE_PREFIX, ...argv], { cwd: rootReal, env: buildIsolatedEnv(sandboxTmpDir, gitDir), shell: false, timeout: 15_000, maxBuffer: MAX_GIT_SPAWN_BYTES, encoding: "buffer" });
+  const st = run(["status", "--porcelain", "--untracked-files=all"]);
+  if (st.error || st.status !== 0 || !Buffer.isBuffer(st.stdout)) return { ok: false, code: "E_SCOPE_BINDING", issue: "cannot inspect workspace git status" };
+  const dirty = st.stdout.byteLength > 0;
+  if (dirty && !allowDirtyWorktree) return { ok: false, code: "E_SCOPE_BINDING", issue: "workspace has dirty or untracked files", dirty: true };
   const diff = run(["diff", "--no-ext-diff", "--no-textconv", "HEAD~1..HEAD"]);
   if (diff.error || diff.status !== 0 || !Buffer.isBuffer(diff.stdout)) return { ok: false, code: "E_SCOPE_BINDING", issue: "cannot compute HEAD~1..HEAD diff" };
   if (createHash("sha256").update(diff.stdout).digest("hex") !== expectedDiffSha256.toLowerCase()) return { ok: false, code: "E_SCOPE_BINDING", issue: "workspace HEAD~1..HEAD diff_digest_sha256 mismatch" };
-  if (!Number.isFinite(maxCommitUtcMs)) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "invalid cutoff timestamp" };
-  const log = run(["rev-list", "--all", "HEAD", "--format=%at %ct"]); if (log.error || log.status !== 0 || !Buffer.isBuffer(log.stdout)) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "cannot inspect commit history" };
+  if (!Number.isFinite(maxCommitUtcMs) || maxCommitUtcMs < 0 || maxCommitUtcMs > 253_402_300_799_000) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "invalid cutoff timestamp" };
   const maxSec = Math.floor(maxCommitUtcMs / 1000);
-  for (const ln of log.stdout.toString("utf8").split(/\r?\n/)) { if (!ln || ln.startsWith("commit ")) continue; for (const tok of ln.trim().split(/\s+/)) if (!/^\d+$/.test(tok) || Number(tok) > maxSec) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "commit timestamp exceeds cutoff (" + tok + " > " + maxSec + ")" }; }
-  return { ok: true };
+  const after = run(["rev-list", "--max-count=1", "--since-as-filter=@" + (maxSec + 1), "--all", "HEAD"]);
+  if (after.error || after.status !== 0 || !Buffer.isBuffer(after.stdout)) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "cannot inspect commit history" };
+  if (after.stdout.toString("utf8").trim().length > 0) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "commit timestamp exceeds cutoff" };
+  const headTs = run(["rev-list", "--max-count=2", "--format=%at %ct", "HEAD"]);
+  if (headTs.error || headTs.status !== 0 || !Buffer.isBuffer(headTs.stdout)) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "cannot inspect HEAD commit timestamps" };
+  let tsChecked = 0;
+  for (const ln of headTs.stdout.toString("utf8").split(/\r?\n/)) { if (!ln || ln.startsWith("commit ")) continue; tsChecked++; const toks = ln.trim().split(/\s+/); if (toks.length !== 2 || toks.some((tok) => !/^\d+$/.test(tok) || Number(tok) > maxSec)) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "commit timestamp exceeds cutoff" }; }
+  if (tsChecked < 2) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "missing HEAD commit timestamps" };
+  const fsck = run(["fsck", "--no-progress", "--no-reflogs", "--unreachable", "--connectivity-only"]);
+  if (fsck.error || fsck.status !== 0 || !Buffer.isBuffer(fsck.stdout)) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "cannot inspect git object reachability" };
+  if (fsck.stdout.toString("utf8").trim().length > 0) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "unreachable git objects present" };
+  return { ok: true, dirty };
 }
 function matchSimpleGlob(path: string, glob: string): boolean {
   if (glob.length === 0 || glob.length > 128 || CTRL_RE.test(glob)) throw new ToolPolicyError("invalid glob pattern");

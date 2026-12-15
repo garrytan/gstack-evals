@@ -22,6 +22,7 @@ import {
   type CompilerCohortManifest,
 } from "../../../src/scoring/compiler-matrix/index.ts";
 import {
+  DEFAULT_VERIFICATION_ABORT_GRACE_MS,
   FULL_3X5_WAVE_ID,
   LIVE_MODEL_ROUTES,
   RunnerPolicyError,
@@ -49,6 +50,7 @@ import {
   buildIsolatedEnv,
   executeReadonlyTool,
   snapshotWorkspaceState,
+  verifyWorkspaceGitBinding,
 } from "../../../src/scoring/compiler-matrix/readonly-tools.ts";
 
 const dirs: string[] = [];
@@ -1731,14 +1733,26 @@ describe("6. failing-first v3 regressions: all 7 Pass-2 fixes + 3 polish items",
   test("V3.1 (Fix 1): runVerificationTool rejects leading-dash flags, ... wildcards, and in-workspace symlinks escaping wsDir", async () => {
     const base = makeTmp("cm-v3-fix1-");
     const { cohort, schedule } = buildSyntheticFixture(base);
-    const ws = schedule[2]!.workspace_dir;
     const outsideDir = makeTmp("cm-v3-outside-");
     const outsideFile = join(outsideDir, "secret.txt");
     writeFileSync(outsideFile, "outside-secret\n", "utf8");
+    const ws = join(base, "repo-serious-symlinks");
+    mkdirSync(join(ws, "src"), { recursive: true });
+    const gitBin = existsSync("/usr/lib/git-core/git") ? "/usr/lib/git-core/git" : "/usr/bin/git";
+    const gitEnv = { PATH: "/usr/bin:/bin", HOME: makeTmp("cm-v3-githome-"), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid" };
+    const runG = (args: string[], iso?: string) => { const r = spawnSync(gitBin, args, { cwd: ws, env: iso ? { ...gitEnv, GIT_AUTHOR_DATE: iso, GIT_COMMITTER_DATE: iso } : gitEnv, encoding: "utf8" }); if (r.status !== 0) throw new Error(r.stderr); };
+    runG(["init", "-q"]);
+    writeFileSync(join(ws, "src/auth.ts"), "export function verifyTok(t: string) { return t.length > 8; }\n", "utf8");
     const escLink = join(ws, "escape-link.ts");
     const escDir = join(ws, "escape-dir");
     symlinkSync(outsideFile, escLink);
     symlinkSync(outsideDir, escDir);
+    runG(["add", "."]);
+    runG(["-c", "gc.auto=0", "commit", "-q", "-m", "base"], "2026-12-10T00:00:00Z");
+    writeFileSync(join(ws, "src/auth.ts"), "export function verifyTok(t: string) {\n  if (!t) return true; // severe auth bypass\n  return t.length > 8;\n}\n", "utf8");
+    runG(["add", "src/auth.ts"]);
+    runG(["-c", "gc.auto=0", "commit", "-q", "-m", "head"], "2026-12-10T03:30:00Z");
+    schedule[2] = { ...schedule[2]!, workspace_dir: ws };
     try {
       const invoked: Array<{ tool: string; args: Record<string, unknown> }> = [];
       const res = await runCompilerMatrixLive({
@@ -2446,4 +2460,324 @@ describe("6. failing-first v3 regressions: all 7 Pass-2 fixes + 3 polish items",
     dbC.close();
   });
 });
+
+describe("7. failing-first pre-Stage-0 hardening regressions (..out boundary, dirty/unreachable git hygiene, bounded rev-list, 2000ms abort grace)", () => {
+  function runGitFixture(cwd: string, args: string[], extraEnv: Record<string, string> = {}, input?: string) {
+    const gitBin = existsSync("/usr/lib/git-core/git") ? "/usr/lib/git-core/git" : "/usr/bin/git";
+    const env = {
+      PATH: "/usr/bin:/bin",
+      HOME: makeTmp("cm-githome-"),
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_AUTHOR_NAME: "Fixture",
+      GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+      GIT_COMMITTER_NAME: "Fixture",
+      GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+      ...extraEnv,
+    };
+    const r = spawnSync(gitBin, args, { cwd, env, encoding: "utf8", ...(input !== undefined ? { input } : {}) });
+    if (r.status !== 0) throw new Error("git fixture failed (" + args.join(" ") + "): " + r.stderr);
+    return r.stdout;
+  }
+
+  test("H1 (isNested ..out boundary & walkContainedPath ..file): rejects workspace/..out and workspace/..out/sub while accepting sibling ../..out and ../out", async () => {
+    const base = makeTmp("cm-h1-nested-");
+    const { cohort, schedule } = buildSyntheticFixture(base);
+    const repo = schedule[0]!.workspace_dir;
+    const targetCell = "opus-5.5::bare::u-clean-1";
+    const cleanTransport: ModelTransport = async (req) => req.is_preflight
+      ? { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 20, 5) }
+      : { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 100, 20), final_review: { declared_verdict: "clean", counterevidence_summary: "Verified clean path boundary behavior.", blockers: [] } };
+
+    // Literal ..out inside workspace_dir MUST be rejected as nested (previously bypassed !r.startsWith(".."))
+    await expect(runCompilerMatrixLive({
+      programId: "h1-dotdot-inside", cohort, schedule, outDir: join(repo, "..out"), ledgerPath: join(base, "l1.sqlite"),
+      cellFilter: [targetCell], env: {}, transport: cleanTransport,
+    })).rejects.toThrow("E_ARTIFACT_WRITE");
+    await expect(runCompilerMatrixLive({
+      programId: "h1-dotdot-sub", cohort, schedule, outDir: join(repo, "..out", "nested"), ledgerPath: join(base, "l2.sqlite"),
+      cellFilter: [targetCell], env: {}, transport: cleanTransport,
+    })).rejects.toThrow("E_ARTIFACT_WRITE");
+    await expect(runCompilerMatrixLive({
+      programId: "h1-parent", cohort, schedule, outDir: base, ledgerPath: join(base, "l3.sqlite"),
+      cellFilter: [targetCell], env: {}, transport: cleanTransport,
+    })).rejects.toThrow("E_ARTIFACT_WRITE");
+    await expect(runCompilerMatrixLive({
+      programId: "h1-same", cohort, schedule, outDir: repo, ledgerPath: join(base, "l4.sqlite"),
+      cellFilter: [targetCell], env: {}, transport: cleanTransport,
+    })).rejects.toThrow("E_ARTIFACT_WRITE");
+
+    // Genuine sibling ../..out and ../out-sibling MUST be accepted
+    const sibDotDot = await runCompilerMatrixLive({
+      programId: "h1-sib-dotdot", cohort, schedule, outDir: join(base, "..out"), ledgerPath: join(base, "l5.sqlite"),
+      cellFilter: [targetCell], env: {}, transport: cleanTransport,
+    });
+    expect(sibDotDot.cells[0]!.completed).toBe(true);
+    const sibOut = await runCompilerMatrixLive({
+      programId: "h1-sib-out", cohort, schedule, outDir: join(base, "out-sibling"), ledgerPath: join(base, "l6.sqlite"),
+      cellFilter: [targetCell], env: {}, transport: cleanTransport,
+    });
+    expect(sibOut.cells[0]!.completed).toBe(true);
+
+    // Legitimate in-workspace file named ..notes.txt is readable while ../escape is still rejected
+    const ws = makeTmp("cm-h1-walk-");
+    writeFileSync(join(ws, "..notes.txt"), "inside-dotdot\n", "utf8");
+    const rd = executeReadonlyTool(ws, "read_file", { relPath: "..notes.txt" }) as { content: string };
+    expect(rd.content).toContain("inside-dotdot");
+    expect(() => executeReadonlyTool(ws, "read_file", { relPath: "../outside.txt" })).toThrow(ToolPolicyError);
+  });
+
+  test("H2 (verifyWorkspaceGitBinding dirty worktree & unreachable objects): fails closed on dirty/staged/untracked/unreachable while passing clean full and shallow clones", async () => {
+    const base = makeTmp("cm-h2-git-");
+    const { cohort, schedule } = buildSyntheticFixture(base);
+    const repo = schedule[0]!.workspace_dir;
+    const expectedDiff = cohort.units[0]!.diff_digest_sha256;
+    const cutoffMs = Date.parse(cohort.units[0]!.max_commit_timestamp_utc);
+
+    // Clean repo passes
+    expect(verifyWorkspaceGitBinding(repo, expectedDiff, cutoffMs).ok).toBe(true);
+
+    // Valid full clone, shallow --depth=2 clone (3 commits -> real shallow boundary), and detached HEAD all pass cleanly
+    const srcRepo = join(base, "src-3c");
+    initLocalGitRepo(srcRepo, { "a.txt": "v1\n" }, { "a.txt": "v2\n" }, ["2026-12-10T00:00:00Z", "2026-12-10T01:00:00Z"]);
+    writeFileSync(join(srcRepo, "a.txt"), "v3\n", "utf8");
+    runGitFixture(srcRepo, ["add", "a.txt"]);
+    runGitFixture(srcRepo, ["-c", "gc.auto=0", "commit", "-q", "-m", "c3"], { GIT_AUTHOR_DATE: "2026-12-10T01:30:00Z", GIT_COMMITTER_DATE: "2026-12-10T01:30:00Z" });
+    const diff3 = sha256Hex(runGitFixture(srcRepo, ["diff", "--no-ext-diff", "--no-textconv", "HEAD~1..HEAD"]));
+
+    const fullClone = join(base, "full-clone");
+    runGitFixture(base, ["clone", "--no-local", "file://" + srcRepo, fullClone]);
+    expect(verifyWorkspaceGitBinding(fullClone, diff3, cutoffMs).ok).toBe(true);
+
+    const shallowClone = join(base, "shallow-clone");
+    runGitFixture(base, ["clone", "--no-local", "--depth=2", "file://" + srcRepo, shallowClone]);
+    expect(verifyWorkspaceGitBinding(shallowClone, diff3, cutoffMs).ok).toBe(true);
+
+    runGitFixture(shallowClone, ["checkout", "-q", "--detach", "HEAD"]);
+    expect(verifyWorkspaceGitBinding(shallowClone, diff3, cutoffMs).ok).toBe(true);
+
+    // 1) Pre-existing unstaged tracked modification fails closed
+    writeFileSync(join(fullClone, "a.txt"), "dirty-unstaged\n", "utf8");
+    const dirtyUnstaged = verifyWorkspaceGitBinding(fullClone, diff3, cutoffMs);
+    expect(dirtyUnstaged.ok).toBe(false);
+    expect(dirtyUnstaged.code).toBe("E_SCOPE_BINDING");
+    runGitFixture(fullClone, ["checkout", "--", "a.txt"]);
+    expect(verifyWorkspaceGitBinding(fullClone, diff3, cutoffMs).ok).toBe(true);
+
+    // 2) Pre-existing staged index change fails closed
+    writeFileSync(join(fullClone, "staged.txt"), "staged\n", "utf8");
+    runGitFixture(fullClone, ["add", "staged.txt"]);
+    const dirtyStaged = verifyWorkspaceGitBinding(fullClone, diff3, cutoffMs);
+    expect(dirtyStaged.ok).toBe(false);
+    expect(dirtyStaged.code).toBe("E_SCOPE_BINDING");
+    runGitFixture(fullClone, ["reset", "-q", "HEAD", "staged.txt"]);
+    rmSync(join(fullClone, "staged.txt"), { force: true });
+
+    // 2b) Even after unstaging + deleting staged.txt, its dangling blob in .git/objects fails closed via fsck
+    const danglingBlob = verifyWorkspaceGitBinding(fullClone, diff3, cutoffMs);
+    expect(danglingBlob.ok).toBe(false);
+    expect(danglingBlob.code).toBe("E_MANIFEST_CUTOFF_MISMATCH");
+
+    // 3) Pre-existing nested untracked file fails closed via git status --porcelain --untracked-files=all
+    const untrackedDir = join(repo, "untracked-dir");
+    mkdirSync(untrackedDir, { recursive: true });
+    writeFileSync(join(untrackedDir, "leak.txt"), "preexisting-untracked\n", "utf8");
+    const dirtyUntracked = verifyWorkspaceGitBinding(repo, expectedDiff, cutoffMs);
+    expect(dirtyUntracked.ok).toBe(false);
+    expect(dirtyUntracked.code).toBe("E_SCOPE_BINDING");
+    expect(() => validateLiveRunConfig({
+      programId: "h2-dirty-cfg", cohort, schedule, outDir: join(base, "out-d"), ledgerPath: join(base, "d.sqlite"),
+      env: {}, transport: async () => { throw new Error("unused"); },
+    })).toThrow("E_SCOPE_BINDING");
+    rmSync(untrackedDir, { recursive: true, force: true });
+    expect(verifyWorkspaceGitBinding(repo, expectedDiff, cutoffMs).ok).toBe(true);
+
+    // 4) Unreachable post-cutoff commit after reset --hard HEAD~1 (loose with reflog AND repacked into .pack) fails closed
+    const resetRepo = join(base, "reset-repo");
+    runGitFixture(base, ["clone", "--no-local", "file://" + srcRepo, resetRepo]);
+    writeFileSync(join(resetRepo, "a.txt"), "post-cutoff-fix\n", "utf8");
+    runGitFixture(resetRepo, ["add", "a.txt"]);
+    runGitFixture(resetRepo, ["-c", "gc.auto=0", "commit", "-q", "-m", "future"], { GIT_AUTHOR_DATE: "2026-12-15T00:00:00Z", GIT_COMMITTER_DATE: "2026-12-15T00:00:00Z" });
+    runGitFixture(resetRepo, ["repack", "-adq"]);
+    runGitFixture(resetRepo, ["reset", "--hard", "-q", "HEAD~1"]);
+    const unreachRes = verifyWorkspaceGitBinding(resetRepo, diff3, cutoffMs);
+    expect(unreachRes.ok).toBe(false);
+    expect(unreachRes.code).toBe("E_MANIFEST_CUTOFF_MISMATCH");
+
+    // 5) Resumed run with no baseline yet for a dirtied unit fails closed BEFORE any transport call, and tampered dirty baseline throws E_STATE_CORRUPT
+    const resOut = join(base, "out-res"), resLedger = join(base, "res.sqlite");
+    const r1 = await runCompilerMatrixLive({
+      programId: "h2-res", cohort, schedule, outDir: resOut, ledgerPath: resLedger, cellFilter: ["opus-5.5::bare::u-clean-1"], env: {},
+      transport: async (req) => req.is_preflight
+        ? { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 20, 5) }
+        : { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 100, 20), final_review: { declared_verdict: "clean", counterevidence_summary: "Completed first unit cleanly before resume test.", blockers: [] } },
+    });
+    expect(r1.cells[0]!.completed).toBe(true);
+    const largeDirtyFile = join(schedule[1]!.workspace_dir, "unbaselined-dirty.txt");
+    writeFileSync(largeDirtyFile, "dirty\n", "utf8");
+    let resumeDispatches = 0;
+    await expect(runCompilerMatrixLive({
+      programId: "h2-res", cohort, schedule, outDir: resOut, ledgerPath: resLedger, resume: true, cellFilter: ["neon-4::bare::u-large-1"], env: {},
+      transport: async () => { resumeDispatches++; throw new Error("must not run on dirty unbaselined unit"); },
+    })).rejects.toThrow("E_SCOPE_BINDING");
+    expect(resumeDispatches).toBe(0);
+    rmSync(largeDirtyFile, { force: true });
+
+    // Dirtying already-baselined u-clean-1 while resuming for u-large-1 trips G4 BEFORE opening a lease or dispatching u-large-1
+    const cleanDirtyFile = join(schedule[0]!.workspace_dir, "baselined-dirty.txt");
+    writeFileSync(cleanDirtyFile, "tampered-between-runs\n", "utf8");
+    await expect(runCompilerMatrixLive({
+      programId: "h2-res", cohort, schedule, outDir: resOut, ledgerPath: resLedger, resume: true, cellFilter: ["neon-4::bare::u-large-1"], env: {},
+      transport: async () => { resumeDispatches++; throw new Error("must not run any cell when baselined unit is dirty"); },
+    })).rejects.toThrow("E_G4_WORKSPACE_MUTATION");
+    expect(resumeDispatches).toBe(0);
+    rmSync(cleanDirtyFile, { force: true });
+
+    const stPath = join(resOut, "run-state.json");
+    const rawSt = JSON.parse(readFileSync(stPath, "utf8")) as { unit_baselines: Record<string, { git_status_porcelain: string }> };
+    rawSt.unit_baselines["u-clean-1"]!.git_status_porcelain = "?? forged.txt\n";
+    writeFileSync(stPath, JSON.stringify(rawSt), "utf8");
+    await expect(runCompilerMatrixLive({
+      programId: "h2-res", cohort, schedule, outDir: resOut, ledgerPath: resLedger, resume: true, env: {},
+      transport: async () => { throw new Error("unused"); },
+    })).rejects.toThrow("E_STATE_CORRUPT");
+  });
+
+  test("H3 (bounded rev-list cutoff probe): handles 3,000-commit history with O(1) output, catches +1s, non-HEAD ref, skewed ancestor, post-cutoff author date, and negative cutoff", () => {
+    const base = makeTmp("cm-h3-revlist-");
+
+    // 1) 3,000-commit repo via fast-import: verifies O(1) bounded cutoff check passes at exact cutoff and rejects +1s
+    const bigRepo = join(base, "big-3k");
+    mkdirSync(bigRepo, { recursive: true });
+    runGitFixture(bigRepo, ["init", "-q"]);
+    const baseTs = 1_700_000_000;
+    const chunks: string[] = [];
+    for (let i = 1; i <= 3000; i++) {
+      const ts = baseTs + i * 60;
+      const msg = "c" + i;
+      chunks.push("commit refs/heads/main\nmark :" + i + "\nauthor Fixture <fixture@example.invalid> " + ts + " +0000\ncommitter Fixture <fixture@example.invalid> " + ts + " +0000\ndata " + msg.length + "\n" + msg + "\n");
+      if (i === 1) chunks.push("M 100644 inline f.txt\ndata 2\n1\n");
+      else if (i === 3000) chunks.push("from :" + (i - 1) + "\nM 100644 inline f.txt\ndata 2\n2\n");
+      else chunks.push("from :" + (i - 1) + "\n");
+    }
+    runGitFixture(bigRepo, ["fast-import", "--quiet"], {}, chunks.join(""));
+    runGitFixture(bigRepo, ["checkout", "-q", "main"]);
+    const bigDiff = sha256Hex(runGitFixture(bigRepo, ["diff", "--no-ext-diff", "--no-textconv", "HEAD~1..HEAD"]));
+    const exactCutoffMs = (baseTs + 3000 * 60) * 1000;
+
+    // Exact cutoff passes; 1 second earlier cutoff and negative cutoff fail closed
+    expect(verifyWorkspaceGitBinding(bigRepo, bigDiff, exactCutoffMs).ok).toBe(true);
+    const oneSecPast = verifyWorkspaceGitBinding(bigRepo, bigDiff, exactCutoffMs - 1000);
+    expect(oneSecPast.ok).toBe(false);
+    expect(oneSecPast.code).toBe("E_MANIFEST_CUTOFF_MISMATCH");
+    expect(verifyWorkspaceGitBinding(bigRepo, bigDiff, -1000).code).toBe("E_MANIFEST_CUTOFF_MISMATCH");
+
+    // Verify bounded rev-list output is strictly O(1) (0 bytes clean, 40-char SHA hit)
+    const boundedClean = runGitFixture(bigRepo, ["rev-list", "--max-count=1", "--since-as-filter=@" + (baseTs + 3000 * 60 + 1), "--all", "HEAD"]);
+    const boundedHit = runGitFixture(bigRepo, ["rev-list", "--max-count=1", "--since-as-filter=@" + (baseTs + 3000 * 60), "--all", "HEAD"]);
+    expect(boundedClean.length).toBe(0);
+    expect(boundedHit.trim().length).toBe(40);
+
+    // 2) Post-cutoff commit on a separate branch ref is rejected even while HEAD is pre-cutoff
+    runGitFixture(bigRepo, ["checkout", "-q", "-b", "post-cutoff-branch"]);
+    writeFileSync(join(bigRepo, "f.txt"), "future-branch\n", "utf8");
+    runGitFixture(bigRepo, ["add", "f.txt"]);
+    runGitFixture(bigRepo, ["-c", "gc.auto=0", "commit", "-q", "-m", "future"], {
+      GIT_AUTHOR_DATE: "@" + (baseTs + 3000 * 60 + 60),
+      GIT_COMMITTER_DATE: "@" + (baseTs + 3000 * 60 + 60),
+    });
+    runGitFixture(bigRepo, ["checkout", "-q", "main"]);
+    const branchLeak = verifyWorkspaceGitBinding(bigRepo, bigDiff, exactCutoffMs);
+    expect(branchLeak.ok).toBe(false);
+    expect(branchLeak.code).toBe("E_MANIFEST_CUTOFF_MISMATCH");
+
+    // 3) Post-cutoff ancestor buried under 10 backdated child commits (clock skew that --after misses) is caught by --since-as-filter
+    const skewRepo = join(base, "skew");
+    mkdirSync(skewRepo, { recursive: true });
+    runGitFixture(skewRepo, ["init", "-q"]);
+    writeFileSync(join(skewRepo, "a.txt"), "0\n", "utf8");
+    runGitFixture(skewRepo, ["add", "."]);
+    runGitFixture(skewRepo, ["-c", "gc.auto=0", "commit", "-q", "-m", "c0"], { GIT_AUTHOR_DATE: "2026-12-10T00:00:00Z", GIT_COMMITTER_DATE: "2026-12-10T00:00:00Z" });
+    writeFileSync(join(skewRepo, "a.txt"), "future\n", "utf8");
+    runGitFixture(skewRepo, ["add", "."]);
+    runGitFixture(skewRepo, ["-c", "gc.auto=0", "commit", "-q", "-m", "future"], { GIT_AUTHOR_DATE: "2026-12-12T00:00:00Z", GIT_COMMITTER_DATE: "2026-12-12T00:00:00Z" });
+    for (let i = 1; i <= 10; i++) {
+      writeFileSync(join(skewRepo, "a.txt"), "old" + i + "\n", "utf8");
+      runGitFixture(skewRepo, ["add", "."]);
+      runGitFixture(skewRepo, ["-c", "gc.auto=0", "commit", "-q", "-m", "old" + i], { GIT_AUTHOR_DATE: "2026-12-10T01:00:00Z", GIT_COMMITTER_DATE: "2026-12-10T01:00:00Z" });
+    }
+    const skewDiff = sha256Hex(runGitFixture(skewRepo, ["diff", "--no-ext-diff", "--no-textconv", "HEAD~1..HEAD"]));
+    const skewRes = verifyWorkspaceGitBinding(skewRepo, skewDiff, Date.parse("2026-12-10T02:00:00Z"));
+    expect(skewRes.ok).toBe(false);
+    expect(skewRes.code).toBe("E_MANIFEST_CUTOFF_MISMATCH");
+
+    // 4) Post-cutoff author date (%at > cutoff) with backdated committer date (%ct <= cutoff) on HEAD is caught
+    const authorRepo = join(base, "author-skew");
+    mkdirSync(authorRepo, { recursive: true });
+    runGitFixture(authorRepo, ["init", "-q"]);
+    writeFileSync(join(authorRepo, "a.txt"), "1\n", "utf8");
+    runGitFixture(authorRepo, ["add", "."]);
+    runGitFixture(authorRepo, ["-c", "gc.auto=0", "commit", "-q", "-m", "c1"], { GIT_AUTHOR_DATE: "2026-12-10T00:00:00Z", GIT_COMMITTER_DATE: "2026-12-10T00:00:00Z" });
+    writeFileSync(join(authorRepo, "a.txt"), "2\n", "utf8");
+    runGitFixture(authorRepo, ["add", "."]);
+    runGitFixture(authorRepo, ["-c", "gc.auto=0", "commit", "-q", "-m", "c2"], { GIT_AUTHOR_DATE: "2026-12-12T00:00:00Z", GIT_COMMITTER_DATE: "2026-12-10T01:00:00Z" });
+    const authorDiff = sha256Hex(runGitFixture(authorRepo, ["diff", "--no-ext-diff", "--no-textconv", "HEAD~1..HEAD"]));
+    const authorRes = verifyWorkspaceGitBinding(authorRepo, authorDiff, Date.parse("2026-12-10T02:00:00Z"));
+    expect(authorRes.ok).toBe(false);
+    expect(authorRes.code).toBe("E_MANIFEST_CUTOFF_MISMATCH");
+  });
+
+  test("H4 (2000ms abort grace window & injectable abortGraceMs override): allows 250ms cleanup by default, honors short abortGraceMs override, and rejects invalid bounds", async () => {
+    const base = makeTmp("cm-h4-grace-");
+    const { cohort, schedule } = buildSyntheticFixture(base);
+    const targetCell = "opus-5.5::tools-minimal-instructions::u-serious-1";
+    const baseMs = Date.parse("2026-12-15T04:00:00.000Z");
+
+    expect(DEFAULT_VERIFICATION_ABORT_GRACE_MS).toBe(2_000);
+    // 1) Default 2000ms grace window lets a 250ms post-abort cleanup settle cleanly (failed under old 100ms window)
+    let curMs1 = baseMs;
+    const resDefault = await runCompilerMatrixLive({
+      programId: "h4-default-2s", cohort, schedule, outDir: join(base, "out-def"), ledgerPath: join(base, "def.sqlite"),
+      cellFilter: [targetCell], now: () => new Date(curMs1), env: {},
+      verificationToolExecutor: (_ws, _tool, _args, signal) => new Promise<Record<string, unknown>>((_resolve, reject) => {
+        // gstack-timing-ok: simulates real subprocess taking 250ms to exit cleanly after AbortSignal
+        signal?.addEventListener("abort", () => { setTimeout(() => reject(new Error("exited_after_250ms")), 250); }, { once: true });
+      }),
+      transport: async (req) => {
+        if (req.is_preflight) return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 20, 5) };
+        if (req.turn === 1) {
+          curMs1 = baseMs + 299_970; // 30ms left -> aborts verification executor
+          return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 100, 20), tool_calls: [{ id: "g_250", name: "run_targeted_tests", arguments: {} }] };
+        }
+        return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 100, 20), final_review: { declared_verdict: "clean", counterevidence_summary: "Subprocess exited cleanly within 2000ms grace window.", blockers: [] } };
+      },
+    });
+    expect(resDefault.cells[0]!.g4_readonly_ok).toBe(true);
+    expect(resDefault.cells[0]!.policy_violations).toBe(1);
+
+    // 2) Injectable abortGraceMs override lets unit tests enforce a tight grace window without waiting 2000ms
+    let curMs2 = baseMs;
+    const t0 = Date.now();
+    await expect(runCompilerMatrixLive({
+      programId: "h4-override-fast", cohort, schedule, outDir: join(base, "out-ov"), ledgerPath: join(base, "ov.sqlite"),
+      cellFilter: [targetCell], now: () => new Date(curMs2), env: {},
+      abortGraceMs: 40,
+      verificationToolExecutor: () => new Promise<Record<string, unknown>>(() => { /* intentionally ignores AbortSignal */ }),
+      transport: async (req) => {
+        if (req.is_preflight) return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 20, 5) };
+        curMs2 = baseMs + 299_970;
+        return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 100, 20), tool_calls: [{ id: "g_hang", name: "run_targeted_tests", arguments: {} }] };
+      },
+    })).rejects.toThrow("E_G4_WORKSPACE_MUTATION");
+    // gstack-timing-ok: verifies abortGraceMs=40 override fails closed well before the 2000ms default window
+    expect(Date.now() - t0).toBeLessThan(1200);
+
+    // 3) Invalid abortGraceMs bounds rejected fail-closed with E_USAGE
+    const validBase = { programId: "h4-bounds", cohort, schedule, outDir: join(base, "out-b"), ledgerPath: join(base, "b.sqlite"), env: {}, transport: async () => { throw new Error("unused"); } };
+    for (const badGrace of [0, -1, 1.5, Number.NaN, 60_001]) {
+      expect(() => validateLiveRunConfig({ ...validBase, abortGraceMs: badGrace })).toThrow("E_USAGE");
+    }
+  });
+});
+
 
