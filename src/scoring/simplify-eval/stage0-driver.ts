@@ -8,8 +8,8 @@ import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "nod
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   EXCLUDED_PRIOR_SUITE_SHA256S, FORBIDDEN_SUBJECT_MODEL_PATTERNS, FRONTIER_MODEL_ROUTES,
-  PAIRED_CONDITIONS, SHA256_HEX_RE, SIMPLIFY_CONTRACT_SHA256, SIMPLIFY_EVAL_CONTRACT,
-  SIMPLIFY_MODEL_SLOTS, SIMPLIFY_SCHEMA_VERSION, STAGE0_REQUIRED_LANGUAGES, TASK_STRATA,
+  PAIRED_CONDITIONS, REQUIRED_CANDIDATE_PROMPT_KEYS, SHA256_HEX_RE, SIMPLIFY_CONTRACT_SHA256,
+  SIMPLIFY_EVAL_CONTRACT, SIMPLIFY_MODEL_SLOTS, SIMPLIFY_SCHEMA_VERSION, STAGE0_REQUIRED_LANGUAGES, TASK_STRATA,
   auditFollowupBlinding, evaluateStage0Pilot, quoteSimplifyEvalFromPrices,
   validateCandidateManifest, verifyContractDigest,
   type CodeSizeComparison, type EvalLanguage, type Stage0Trial, type TaskStratum,
@@ -119,13 +119,25 @@ export function offlineVerifyStage0(opts: OfflineVerifyOptions) {
     if (isRecord(manifestRead.data)) {
       if (typeof manifestRead.data.candidate_id === "string") candidateId = manifestRead.data.candidate_id;
       if (typeof manifestRead.data.revision_sha256 === "string" && SHA256_HEX_RE.test(manifestRead.data.revision_sha256)) pinnedRev = manifestRead.data.revision_sha256;
-      if (isRecord(manifestRead.data.prompt_files) && isRecord(manifestRead.data.prompt_sha256s)) {
-        for (const [k, rel] of Object.entries(manifestRead.data.prompt_files)) {
-          if (typeof rel !== "string") { issues.push("PROMPT_FILE_INVALID:" + k); continue; }
-          const cached = mSums.rawFiles.get(rel);
-          const pf = cached ? { ok: true as const, sha256: sha256Bytes(cached) } : readRegularFileInside(absCand, rel);
-          if (!pf.ok) issues.push("PROMPT_FILE_" + pf.code);
-          else if (pf.sha256 !== manifestRead.data.prompt_sha256s[k]) issues.push("PROMPT_FILE_SHA_MISMATCH:" + k);
+      if (isRecord(manifestRead.data.prompt_sha256s)) {
+        const nonManifestShas = new Set(Object.entries(mSums.digests).filter(([rel]) => rel !== manifestRel).map(([, sha]) => sha));
+        const pfMap = manifestRead.data.prompt_files;
+        if (pfMap !== undefined && !isRecord(pfMap)) issues.push("PROMPT_FILES_INVALID");
+        else if (isRecord(pfMap)) {
+          for (const req of REQUIRED_CANDIDATE_PROMPT_KEYS) if (!Object.hasOwn(pfMap, req)) issues.push("PROMPT_FILE_MAPPING_MISSING:" + req);
+          for (const [k, rel] of Object.entries(pfMap)) {
+            if (typeof rel !== "string") { issues.push("PROMPT_FILE_INVALID:" + k); continue; }
+            if (!Object.hasOwn(mSums.digests, rel)) issues.push("PROMPT_FILE_UNCHECKSUMMED:" + k);
+            const cached = mSums.rawFiles.get(rel);
+            const pf = cached ? { ok: true as const, sha256: sha256Bytes(cached) } : readRegularFileInside(absCand, rel);
+            if (!pf.ok) issues.push("PROMPT_FILE_" + pf.code);
+            else if (pf.sha256 !== manifestRead.data.prompt_sha256s[k]) issues.push("PROMPT_FILE_SHA_MISMATCH:" + k);
+          }
+        } else {
+          for (const req of REQUIRED_CANDIDATE_PROMPT_KEYS) {
+            const want = manifestRead.data.prompt_sha256s[req];
+            if (typeof want !== "string" || !nonManifestShas.has(want)) issues.push("PROMPT_FILE_MISSING_IN_CHECKSUMS:" + req);
+          }
         }
       }
     }
@@ -154,7 +166,7 @@ export function offlineVerifyStage0(opts: OfflineVerifyOptions) {
           if (!tid || seenIds.has(tid)) issues.push(tag + "INVALID_OR_DUPLICATE_TASK_ID"); else seenIds.add(tid);
           if (typeof t.stratum !== "string" || !(TASK_STRATA as readonly string[]).includes(t.stratum)) issues.push(tag + "INVALID_STRATUM"); else seenStrata.add(t.stratum);
           if (typeof t.language !== "string" || !(STAGE0_REQUIRED_LANGUAGES as readonly string[]).includes(t.language)) issues.push(tag + "UNSUPPORTED_STAGE0_LANGUAGE"); else seenLangs.add(t.language);
-          if (t.contemporaneous_cutoff_ok === false) issues.push(tag + "CUTOFF_VIOLATION");
+          if (t.contemporaneous_cutoff_ok !== true) issues.push(tag + "CUTOFF_VIOLATION");
           if (typeof t.repo_cluster_id === "string") { if (seenClusters.has(t.repo_cluster_id)) issues.push(tag + "DUPLICATE_REPO_CLUSTER"); seenClusters.add(t.repo_cluster_id); }
           const blind = auditFollowupBlinding(t.followup_prompt_text, t.workspace_handoff_notes, candidateId);
           if (!blind.ok) issues.push(tag + "BLINDING_LEAK:" + blind.leaks.join(","));

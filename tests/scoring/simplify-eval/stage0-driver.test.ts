@@ -4,7 +4,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -208,6 +208,22 @@ describe("stage0-driver --offline-verify and --dry-run ($0 API)", () => {
     const rRust = offlineVerifyStage0({ corpusPath: rustStage0.corpusPath, candidateDir: rustStage0.candDir });
     expect(rRust.issues).toContain("CORPUS_TASK[1]:UNSUPPORTED_STAGE0_LANGUAGE");
     expect(rRust.issues).toContain("CORPUS_STAGE0_LANGUAGE_MISSING:go");
+
+    // Missing or non-boolean contemporaneous_cutoff_ok fails closed
+    const missingCutoff = makeSyntheticFixtures({ corpusMutate: (c) => { delete (c.tasks as Array<Record<string, unknown>>)[0]!.contemporaneous_cutoff_ok; } });
+    expect(offlineVerifyStage0({ corpusPath: missingCutoff.corpusPath, candidateDir: missingCutoff.candDir }).issues).toContain("CORPUS_TASK[0]:CUTOFF_VIOLATION");
+
+    // Incomplete prompt_files mapping or missing prompt files in SHA256SUMS fails closed; omitted prompt_files passes only when all 4 prompt digests exist in SHA256SUMS
+    const partialPromptMap = makeSyntheticFixtures({ manifestMutate: (m) => { delete (m.prompt_files as Record<string, string>).skeptic; } });
+    expect(offlineVerifyStage0({ corpusPath: partialPromptMap.corpusPath, candidateDir: partialPromptMap.candDir }).issues).toContain("PROMPT_FILE_MAPPING_MISSING:skeptic");
+
+    const noPromptMapOk = makeSyntheticFixtures({ manifestMutate: (m) => { delete m.prompt_files; } });
+    expect(offlineVerifyStage0({ corpusPath: noPromptMapOk.corpusPath, candidateDir: noPromptMapOk.candDir }).ok).toBe(true);
+
+    const noPromptFilesOnDisk = makeSyntheticFixtures({ manifestMutate: (m) => { delete m.prompt_files; } });
+    const mOnlyHash = sha256Text(readFileSync(join(noPromptFilesOnDisk.candDir, "candidate-manifest.json"), "utf8"));
+    writeFileSync(join(noPromptFilesOnDisk.candDir, "SHA256SUMS"), mOnlyHash + "  candidate-manifest.json\n", "utf8");
+    expect(offlineVerifyStage0({ corpusPath: noPromptFilesOnDisk.corpusPath, candidateDir: noPromptFilesOnDisk.candDir }).issues).toContain("PROMPT_FILE_MISSING_IN_CHECKSUMS:inventor");
   });
 });
 
