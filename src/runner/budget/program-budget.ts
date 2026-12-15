@@ -400,7 +400,7 @@ export function startProgramBudgetServer(opts: { ledger: ProgramBudgetLedger; au
       const isWorker = timingSafeEqual(gotHash, workerHash);
       const route = new URL(req.url).pathname;
       if (ADMIN_ROUTES.has(route) ? !isAdmin : !(isWorker || isAdmin)) return json(401, { ok: false, code: "E_APPROVAL_BYPASS", message: "DENIED: UNAUTHORIZED" }, false);
-      const handler = routes[route];
+      const handler = Object.hasOwn(routes, route) ? routes[route] : undefined;
       if (!handler) return json(404, { ok: false, code: "E_USAGE", message: "DENIED: UNKNOWN_ROUTE" });
       let b: Record<string, unknown>;
       try {
@@ -451,11 +451,11 @@ export class ProgramBudgetRemoteClient {
     this.bearerHeader = "Bearer " + assertNonEmpty(opts.authToken, "authToken");
     this.authority_id = assertNonEmpty(opts.expectedAuthorityId, "expectedAuthorityId");
   }
-  static async bootstrap(opts: { baseUrl: string; adminToken: string; auth: ProgramBudgetAuth; timeoutMs?: number }): Promise<{ client: ProgramBudgetRemoteClient; auth: ProgramBudgetAuth; authority_id: string }> {
+  static async bootstrap(opts: { baseUrl: string; adminToken: string; auth: ProgramBudgetAuth; timeoutMs?: number }): Promise<{ auth: ProgramBudgetAuth; authority_id: string }> {
     const cfg = parseCoordinatorUrl(opts.baseUrl, opts.timeoutMs);
     const admin = assertNonEmpty(opts.adminToken, "adminToken");
     const { authority_id, result } = await postCoordinator<ProgramBudgetAuth>(cfg.url, "Bearer " + admin, cfg.timeoutMs, "/bind", opts.auth, null);
-    return { client: new ProgramBudgetRemoteClient({ baseUrl: cfg.url, authToken: admin, expectedAuthorityId: authority_id, timeoutMs: cfg.timeoutMs }), auth: result, authority_id };
+    return { auth: result, authority_id };
   }
   private rpc<T>(route: string, body: object): Promise<T> {
     return postCoordinator<T>(this.baseUrl, this.bearerHeader, this.timeoutMs, route, body, this.authority_id).then((r) => r.result);

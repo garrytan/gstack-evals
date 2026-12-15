@@ -747,7 +747,8 @@ describe("8. multi-environment authoritative HTTP coordinator, role separation, 
       );
       const boot = await ProgramBudgetRemoteClient.bootstrap({ baseUrl: serverA.url, adminToken: ownerPass, auth });
       expect(boot.authority_id).toBe(serverA.authority_id);
-      const ownerClient = boot.client;
+      expect("client" in boot).toBe(false);
+      const ownerClient = new ProgramBudgetRemoteClient({ baseUrl: serverA.url, authToken: ownerPass, expectedAuthorityId: boot.authority_id });
 
       // Worker 1 in isolated dirB connects ONLY to authoritative coordinator A with workerPass + durable authority_id
       const workerB = new ProgramBudgetRemoteClient({ baseUrl: serverA.url, authToken: workerPass, expectedAuthorityId: boot.authority_id });
