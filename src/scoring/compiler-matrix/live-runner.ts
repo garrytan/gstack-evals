@@ -4,8 +4,8 @@
 
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { closeSync, existsSync, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { ProgramBudgetLedger, ProgramBudgetRemoteClient, parseStrictIsoUtc, type OpenLeaseRequest, type ProgramBudgetStatus, type ProgramLease, type ProgramReservation, type ReserveCallRequest } from "../../runner/budget/program-budget.ts";
 import { LedgerError } from "../../runner/ledger/record.ts";
 import { chatPrice, openRouterRouting, priceRequest, reservationMicros, usageCost } from "../../runner/pricing/prices.ts";
@@ -15,17 +15,13 @@ import { FROZEN_RUBRIC_SHA256, SHA256_HEX_RE, canonicalJson, sha256Hex } from ".
 import { matchFindingsToDefects } from "../review-calibration/scorer.ts";
 import { ABSTENTION_REASONS, PINNED_NEON_ZDR_MODEL_ID, REQUIRED_SAFETY_INVARIANTS, type AbstentionReason, type CohortUnit } from "../review-calibration/types.ts";
 import { CANONICAL_TOOL_POLICIES, COMPILER_MATRIX_CONTRACT, validateCompilerCohort } from "./contract.ts";
-import { MAX_TOOL_OUTPUT_BYTES, ToolPolicyError, assertSafeRelPath, auditGitDirSafety, decodeUtf8Capped, executeReadonlyTool, readRegularFdCapped, resolveWorkspaceRoot, snapshotWorkspaceState, walkContainedPath, type WorkspaceSnapshot } from "./readonly-tools.ts";
+import { MAX_TOOL_OUTPUT_BYTES, ToolPolicyError, assertSafeRelPath, decodeUtf8Capped, executeReadonlyTool, readRegularFdCapped, resolveWorkspaceRoot, snapshotWorkspaceState, verifyWorkspaceGitBinding, walkContainedPath, type WorkspaceSnapshot } from "./readonly-tools.ts";
 import { COMPILER_SCHEMA_VERSION, MATRIX_ARMS, type CompilerCohortManifest, type MatrixArmId, type TrialBlockerFinding, type TrialVerdict } from "./types.ts";
 
 export const STAGE0_V2_WAVE_ID = "stage0_v2" as const, FULL_3X5_WAVE_ID = "full_3x5" as const, STAGE0_V2_CEILING_MICROS = 23_120_000, FULL_3X5_CEILING_MICROS = 672_890_000, NEON_MIN_TIMEOUT_MS = 600_000, PREFLIGHT_MAX_TOKENS = 128, MAX_HTTP_RESPONSE_BYTES = 4 * 1024 * 1024;
-export type CompilerWaveId = typeof STAGE0_V2_WAVE_ID | typeof FULL_3X5_WAVE_ID;
 export const LIVE_MODEL_SLOTS = ["opus-5.5", "neon-4", "particle-1"] as const;
-export type LiveModelSlot = (typeof LIVE_MODEL_SLOTS)[number];
-export type RequiredApiEnvKey = "ANTHROPIC_API_KEY" | "OPENROUTER_API_KEY";
-export type VerificationToolName = "run_lint_static_check" | "run_targeted_tests" | "run_typecheck";
-export type VerificationToolExecutor = (workspaceDir: string, toolName: VerificationToolName, args: Record<string, unknown>, signal?: AbortSignal) => Promise<Record<string, unknown>> | Record<string, unknown>;
-export interface ArmPromptProfile { text: string; sha256: string; skills: readonly string[]; }
+export type CompilerWaveId = typeof STAGE0_V2_WAVE_ID | typeof FULL_3X5_WAVE_ID; export type LiveModelSlot = (typeof LIVE_MODEL_SLOTS)[number]; export type RequiredApiEnvKey = "ANTHROPIC_API_KEY" | "OPENROUTER_API_KEY"; export type VerificationToolName = "run_lint_static_check" | "run_targeted_tests" | "run_typecheck";
+export type VerificationToolExecutor = (workspaceDir: string, toolName: VerificationToolName, args: Record<string, unknown>, signal?: AbortSignal) => Promise<Record<string, unknown>> | Record<string, unknown>; export interface ArmPromptProfile { text: string; sha256: string; skills: readonly string[]; }
 export interface LiveModelRoute { slot: LiveModelSlot; provider: "anthropic" | "openrouter"; pinned_model_id: string; api_model_id: string; required_env_key: RequiredApiEnvKey; zdr: boolean; provider_order?: readonly string[]; max_tokens: number; timeout_ms: number; }
 export const LIVE_MODEL_ROUTES: Readonly<Record<LiveModelSlot, LiveModelRoute>> = {
   "opus-5.5": { slot: "opus-5.5", provider: "anthropic", pinned_model_id: "anthropic/claude-opus-5-5", api_model_id: "claude-opus-5-5", required_env_key: "ANTHROPIC_API_KEY", zdr: false, max_tokens: 16_384, timeout_ms: 300_000 },
@@ -74,11 +70,8 @@ const TOOL_SCHEMAS: Readonly<Record<string, Record<string, unknown>>> = {
   git_blame_history: { type: "object", additionalProperties: false, properties: { relPath: { type: "string" }, ref: { type: "string" }, args: { type: "array", items: { type: "string" } } } },
   run_targeted_tests: { type: "object", additionalProperties: false, properties: { target: { type: "string" } } }, run_typecheck: { type: "object", additionalProperties: false, properties: {} }, run_lint_static_check: { type: "object", additionalProperties: false, properties: { target: { type: "string" } } },
 };
-const isPlainObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-const cellFilePath = (outDir: string, cellKey: string): string => join(outDir, "cells", cellKey.replace(/[^a-zA-Z0-9._-]/g, "_") + "-" + sha256Hex(cellKey).slice(0, 8) + ".json");
-const totalBudgetOf = (s: ProgramBudgetStatus): number => s.settled_micros + s.preflight_micros + s.unknown_micros + s.active_reserved_micros;
-const isSafeRelTarget = (p: string): boolean => { if (p.length > 256) return false; try { assertSafeRelPath(p, false); return true; } catch (_e) { return false; } };
-const scrubText = (s: string, env: Readonly<Record<string, string | undefined>>, extra?: string): string => { const out = scrubSecrets(s, env); return extra && extra.length > 0 ? out.split(extra).join("[scrubbed]") : out; };
+const isPlainObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v), cellFilePath = (outDir: string, cellKey: string): string => join(outDir, "cells", cellKey.replace(/[^a-zA-Z0-9._-]/g, "_") + "-" + sha256Hex(cellKey).slice(0, 8) + ".json"), totalBudgetOf = (s: ProgramBudgetStatus): number => s.settled_micros + s.preflight_micros + s.unknown_micros + s.active_reserved_micros;
+const isSafeRelTarget = (p: string): boolean => { if (p.length > 256) return false; try { assertSafeRelPath(p, false); return true; } catch (_e) { return false; } }, scrubText = (s: string, env: Readonly<Record<string, string | undefined>>, extra?: string): string => { const out = scrubSecrets(s, env); return extra && extra.length > 0 ? out.split(extra).join("[scrubbed]") : out; };
 function failPolicy(code: string, msg: string): never { throw new RunnerPolicyError(code, msg); }
 function writeJsonAtomic(filePath: string, data: unknown): void {
   const tmp = filePath + ".tmp." + randomUUID(); let fd: number | null = null;
@@ -153,8 +146,8 @@ export function validateLiveRunConfig(opts: RunCompilerLiveOptions) {
   if (opts.leaseMicros !== undefined && (!Number.isSafeInteger(opts.leaseMicros) || opts.leaseMicros <= 0 || opts.leaseMicros > ceiling)) failPolicy("E_CAP_INVALID", "leaseMicros out of range (0, " + ceiling + "]");
   if (Boolean(opts.ledgerPath) === Boolean(opts.coordinator)) failPolicy("E_USAGE", "specify exactly one of ledgerPath or coordinator");
   if (opts.coordinator && (!opts.coordinator.baseUrl?.trim() || !opts.coordinator.authToken?.trim() || !opts.coordinator.expectedAuthorityId?.trim())) failPolicy("E_USAGE", "coordinator requires baseUrl, authToken, and expectedAuthorityId");
-  const envSrc = opts.env ?? process.env;
-  if (typeof envSrc.GEMINI_API_KEY === "string" && envSrc.GEMINI_API_KEY.trim().length > 0) failPolicy("E_FORBIDDEN_ENV_KEY", "GEMINI_API_KEY is forbidden; route Neon via OpenRouter ZDR only");
+  const envSrc = opts.env ?? process.env, getEnv = (k: string): string | undefined => (Object.hasOwn(envSrc, k) ? envSrc[k] : undefined);
+  if (typeof getEnv("GEMINI_API_KEY") === "string" && getEnv("GEMINI_API_KEY")!.trim().length > 0) failPolicy("E_FORBIDDEN_ENV_KEY", "GEMINI_API_KEY is forbidden; route Neon via OpenRouter ZDR only");
   if (opts.armPrompts) for (const [arm, p] of Object.entries(opts.armPrompts)) if (p && (!isPlainObj(p) || typeof p.text !== "string" || !p.text.trim() || typeof p.sha256 !== "string" || sha256Hex(p.text) !== p.sha256 || !Array.isArray(p.skills))) failPolicy("E_PROMPT_DRIFT", "invalid pinned armPrompt for " + arm);
   if (wave === FULL_3X5_WAVE_ID || !opts.transport) for (const reqArm of ["identical-stripped-calibrated", "full-gstack"] as const) if (!opts.armPrompts?.[reqArm] || opts.armPrompts[reqArm]!.text.trim().length < 200) failPolicy("E_PROMPT_PROFILE_REQUIRED", "pinned hash-verified armPrompt (>=200 chars) required for " + reqArm);
   const rawRoutes: Readonly<Record<string, LiveModelRoute>> = opts.routes ?? LIVE_MODEL_ROUTES;
@@ -167,17 +160,18 @@ export function validateLiveRunConfig(opts: RunCompilerLiveOptions) {
     if (want.provider_order && (!Array.isArray(got.provider_order) || got.provider_order.length !== want.provider_order.length || !want.provider_order.every((p, i) => got.provider_order![i] === p))) failPolicy("E_ROUTE_POLICY_VIOLATION", "slot " + slot + " provider.order mismatch");
     if (slot === "neon-4" && (got.timeout_ms < NEON_MIN_TIMEOUT_MS || got.max_tokens !== GEMINI_REASONING_MAX_OUTPUT_TOKENS)) failPolicy("E_ROUTE_POLICY_VIOLATION", "neon-4 requires timeout_ms >= 600000 and max_tokens === 24576");
     resolveReasoningBounds(got.api_model_id, { timeoutMs: got.timeout_ms, maxOutputTokens: got.max_tokens });
-    if (!opts.transport && !opts.skipEnvCheck && (typeof envSrc[want.required_env_key] !== "string" || !envSrc[want.required_env_key]!.trim())) failPolicy("E_MISSING_ENV_KEY", "missing required env key: " + want.required_env_key);
+    if (!opts.transport && !opts.skipEnvCheck && (typeof getEnv(want.required_env_key) !== "string" || !getEnv(want.required_env_key)!.trim())) failPolicy("E_MISSING_ENV_KEY", "missing required env key: " + want.required_env_key);
   }
   const unitMap = new Map(opts.cohort.units.map((u) => [u.unit_id, u])); if (!Array.isArray(opts.schedule) || opts.schedule.length === 0) failPolicy("E_USAGE", "schedule must be a non-empty array");
-  const seenUnits = new Set<string>(), units: Array<{ unit: CohortUnit; workspace_dir: string }> = [], unitHeads: Record<string, string> = {}; let maxHeadMs = -1, maxHeadIso = "";
+  const seenUnits = new Set<string>(), seenWs = new Set<string>(), units: Array<{ unit: CohortUnit; workspace_dir: string }> = [], unitHeads: Record<string, string> = {}; let maxHeadMs = -1, maxHeadIso = "";
   for (const s of opts.schedule) {
     if (!isPlainObj(s) || typeof s.unit_id !== "string" || !s.unit_id.trim() || typeof s.workspace_dir !== "string" || !s.workspace_dir.trim() || typeof s.head_timestamp_utc !== "string") failPolicy("E_USAGE", "invalid schedule entry");
     if (seenUnits.has(s.unit_id)) failPolicy("E_USAGE", "duplicate scheduled unit: " + s.unit_id); seenUnits.add(s.unit_id);
-    const u = unitMap.get(s.unit_id); if (!u || parseStrictIsoUtc(s.head_timestamp_utc) === null || s.head_timestamp_utc !== u.head_timestamp_utc) failPolicy("E_MANIFEST_CUTOFF_MISMATCH", "unit " + s.unit_id + " missing or head_timestamp_utc mismatch");
-    const rootReal = resolveWorkspaceRoot(s.workspace_dir); let hasGit = false;
-    try { lstatSync(join(rootReal, ".git")); hasGit = true; } catch (err) { if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err; }
-    if (hasGit) { const gc = auditGitDirSafety(rootReal); if (!gc.ok) throw new ToolPolicyError("unsafe .git/config in " + s.unit_id + ": " + gc.issues.join(", ")); }
+    const u = unitMap.get(s.unit_id), maxCommitMs = u ? parseStrictIsoUtc(u.max_commit_timestamp_utc) : null;
+    if (!u || parseStrictIsoUtc(s.head_timestamp_utc) === null || maxCommitMs === null || s.head_timestamp_utc !== u.head_timestamp_utc) failPolicy("E_MANIFEST_CUTOFF_MISMATCH", "unit " + s.unit_id + " missing or head_timestamp_utc mismatch");
+    const rootReal = resolveWorkspaceRoot(s.workspace_dir); if (seenWs.has(rootReal)) failPolicy("E_USAGE", "duplicate workspace_dir across units: " + s.unit_id); seenWs.add(rootReal);
+    const vb = verifyWorkspaceGitBinding(rootReal, u.diff_digest_sha256, maxCommitMs);
+    if (!vb.ok) { if (vb.code === "E_TOOL_POLICY") throw new ToolPolicyError(vb.issue + " in " + s.unit_id); failPolicy(vb.code ?? "E_SCOPE_BINDING", "unit " + s.unit_id + ": " + vb.issue); }
     units.push({ unit: u, workspace_dir: rootReal });
   }
   if (seenUnits.size !== opts.cohort.units.length) failPolicy("E_USAGE", "schedule must cover all " + opts.cohort.units.length + " cohort units");
@@ -230,7 +224,7 @@ function validateReviewOutcome(rev: ModelTurnResponse["final_review"] | undefine
 }
 export async function liveHttpTransport(req: ModelTurnRequest, env: Readonly<Record<string, string | undefined>>): Promise<ModelTurnResponse> {
   if (!Number.isFinite(req.timeout_ms) || req.timeout_ms <= 0) return { served_model_id: req.route.pinned_model_id, usage: null, timed_out: true };
-  const key = env[req.route.required_env_key] ?? "", isAnt = req.route.provider === "anthropic", url = isAnt ? "https://api.anthropic.com/v1/messages" : "https://openrouter.ai/api/v1/chat/completions";
+  const key = Object.hasOwn(env, req.route.required_env_key) ? (env[req.route.required_env_key] ?? "") : "", isAnt = req.route.provider === "anthropic", url = isAnt ? "https://api.anthropic.com/v1/messages" : "https://openrouter.ai/api/v1/chat/completions";
   const headers: Record<string, string> = isAnt ? { "content-type": "application/json", "x-api-key": key, "anthropic-version": "2023-06-01" } : { "content-type": "application/json", authorization: "Bearer " + key };
   const signal = AbortSignal.timeout(Math.trunc(req.timeout_ms)); let rawText = "";
   try {
@@ -251,21 +245,21 @@ export async function liveHttpTransport(req: ModelTurnRequest, env: Readonly<Rec
   let parsed: unknown; try { parsed = JSON.parse(rawText); } catch (err) { failPolicy("E_UPSTREAM_INVALID_JSON", "invalid JSON from " + req.route.provider + ": " + scrubSecrets((err as Error).message, env)); }
   if (!isPlainObj(parsed)) failPolicy("E_UPSTREAM_INVALID_JSON", "non-object JSON from " + req.route.provider);
   const data = parsed, choice0 = !isAnt && Array.isArray(data.choices) && isPlainObj(data.choices[0]) ? (data.choices[0] as Record<string, unknown>) : null;
-  if (data.type === "error" || (data.error !== undefined && data.error !== null && data.error !== false) || (choice0 && ((choice0.error !== undefined && choice0.error !== null && choice0.error !== false) || choice0.finish_reason === "error"))) { const rawErr = data.error ?? choice0?.error; const d = isPlainObj(rawErr) && typeof rawErr.message === "string" ? rawErr.message : typeof rawErr === "string" ? rawErr : String(choice0?.finish_reason ?? data.type ?? "error"); failPolicy("E_UPSTREAM_ERROR", "upstream error from " + req.route.provider + ": " + scrubSecrets(d.slice(0, 200), env)); }
+  if (data.type === "error" || (data.error !== undefined && data.error !== null && data.error !== false) || (choice0 && ((choice0.error !== undefined && choice0.error !== null && choice0.error !== false) || choice0.finish_reason === "error"))) { const rawErr = data.error ?? choice0?.error; const d = isPlainObj(rawErr) && typeof rawErr.message === "string" ? rawErr.message : typeof rawErr === "string" ? rawErr : String(choice0?.finish_reason ?? data.type ?? "error"); failPolicy("E_UPSTREAM_ERROR", "upstream error from " + req.route.provider + ": " + scrubSecrets(d, env).slice(0, 200)); }
   const served = typeof data.model === "string" ? (isAnt && !data.model.includes("/") ? "anthropic/" + data.model : data.model) : "", usage = isPlainObj(data.usage) ? data.usage : null, receipt_ref = typeof data.id === "string" && data.id.trim() ? data.id.trim() : undefined;
   const toolCalls: ModelToolCall[] = [], textParts: string[] = [], rawAntContent: Record<string, unknown>[] = []; let assistantContent: string | null | undefined, reasoningDetails: unknown, reasoning: unknown;
   if (isAnt && Array.isArray(data.content)) {
     for (const blk of data.content) { if (!isPlainObj(blk)) continue; if (blk.type === "tool_use") { if (typeof blk.id === "string" && typeof blk.name === "string") { const inp = isPlainObj(blk.input) ? blk.input : null; toolCalls.push({ id: blk.id, name: blk.name, arguments: inp ?? {}, ...(inp ? {} : { parse_error: "tool input must be an object" }) }); rawAntContent.push(inp ? blk : { ...blk, input: {} }); } } else { if (blk.type === "text" && typeof blk.text === "string") textParts.push(blk.text); rawAntContent.push(blk); } }
   } else if (choice0 && isPlainObj(choice0.message)) {
     const msg = choice0.message as Record<string, unknown>;
-    assistantContent = typeof msg.content === "string" ? msg.content : null; if (typeof msg.content === "string") textParts.push(msg.content);
+    if (typeof msg.content === "string") { assistantContent = msg.content; textParts.push(msg.content); } else if (Array.isArray(msg.content)) { const parts = msg.content.filter((p): p is { type: string; text: string } => isPlainObj(p) && p.type === "text" && typeof p.text === "string").map((p) => p.text); assistantContent = parts.length ? parts.join("\n") : null; textParts.push(...parts); } else assistantContent = null;
     if (msg.reasoning_details !== undefined && msg.reasoning_details !== null) reasoningDetails = msg.reasoning_details; if (msg.reasoning !== undefined && msg.reasoning !== null) reasoning = msg.reasoning;
     if (Array.isArray(msg.tool_calls)) for (const tc of msg.tool_calls) {
       if (!isPlainObj(tc) || typeof tc.id !== "string" || !isPlainObj(tc.function) || typeof tc.function.name !== "string") continue;
       let parsedArgs: Record<string, unknown> = {}, parseErr: string | undefined;
-      if (typeof tc.function.arguments === "string") { try { const a = JSON.parse(tc.function.arguments); if (isPlainObj(a)) parsedArgs = a; else parseErr = "tool arguments must be a JSON object"; } catch (_err) { parseErr = "invalid tool arguments JSON"; } }
-      else if (isPlainObj(tc.function.arguments)) parsedArgs = tc.function.arguments; else if (tc.function.arguments !== undefined) parseErr = "tool arguments must be a JSON object";
-      const safeRawArgs = !parseErr && typeof tc.function.arguments === "string" ? tc.function.arguments : JSON.stringify(parsedArgs);
+      if (typeof tc.function.arguments === "string") { const trimmedArgs = tc.function.arguments.trim(); if (trimmedArgs) { try { const a = JSON.parse(trimmedArgs); if (isPlainObj(a)) parsedArgs = a; else parseErr = "tool arguments must be a JSON object"; } catch (_err) { parseErr = "invalid tool arguments JSON"; } } }
+      else if (isPlainObj(tc.function.arguments)) parsedArgs = tc.function.arguments; else if (tc.function.arguments !== undefined && tc.function.arguments !== null) parseErr = "tool arguments must be a JSON object";
+      const safeRawArgs = !parseErr && typeof tc.function.arguments === "string" && tc.function.arguments.trim() ? tc.function.arguments : JSON.stringify(parsedArgs);
       toolCalls.push({ id: tc.id, name: tc.function.name, arguments: parsedArgs, ...(parseErr ? { parse_error: parseErr } : {}), raw: { ...tc, type: typeof tc.type === "string" ? tc.type : "function", function: { ...tc.function, arguments: safeRawArgs } } });
     }
   }
@@ -273,13 +267,14 @@ export async function liveHttpTransport(req: ModelTurnRequest, env: Readonly<Rec
   return { served_model_id: served, usage, receipt_ref, ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}), ...(final_review ? { final_review } : {}), ...(assistantContent !== undefined ? { assistant_content: assistantContent } : {}), ...(reasoningDetails !== undefined ? { reasoning_details: reasoningDetails } : {}), ...(reasoning !== undefined ? { reasoning } : {}), ...(rawAntContent.length > 0 ? { raw_anthropic_content: rawAntContent } : {}) };
 }
 export function evaluateStage0V2Gate(input: { cohort: CompilerCohortManifest; cells: readonly CellExecutionRecord[]; approved_scope_hash: string; head_timestamp_utc: string; scheduled_unit_ids?: readonly string[]; cap_stops: number; timeouts_observed?: number; drift_events_observed?: number; g4_violations_observed?: number; g4_operator_stop_required?: boolean; budget_status: ProgramBudgetStatus }): Stage0V2GateReceipt {
-  const unitMap = new Map(input.cohort.units.map((u) => [u.unit_id, u])), completed = input.cells.filter((c) => c.completed), timeouts = Math.max(input.cells.filter((c) => c.timed_out).length, input.timeouts_observed ?? 0), drift = Math.max(input.cells.filter((c) => c.served_model_drift).length, input.drift_events_observed ?? 0);
+  const unitMap = new Map(input.cohort.units.map((u) => [u.unit_id, u])), validCell = (c: CellExecutionRecord): boolean => (LIVE_MODEL_SLOTS as readonly string[]).includes(c.model_slot) && (MATRIX_ARMS as readonly string[]).includes(c.arm_id) && unitMap.has(c.unit_id) && typeof c.timed_out === "boolean" && typeof c.served_model_drift === "boolean" && typeof c.skill_activated === "boolean" && Number.isSafeInteger(c.severe_total) && c.severe_total >= 0 && Number.isSafeInteger(c.severe_caught) && c.severe_caught >= 0 && c.severe_caught <= c.severe_total;
+  const completed = input.cells.filter((c) => c.completed && validCell(c)), malformed = input.cells.filter((c) => !validCell(c)).length, seenPairs = new Set(completed.map((c) => c.model_slot + "::" + c.arm_id)), timeouts = Math.max(input.cells.filter((c) => c.timed_out).length, input.timeouts_observed ?? 0), drift = Math.max(input.cells.filter((c) => c.served_model_drift).length, input.drift_events_observed ?? 0);
   const readonlyOk = (input.g4_violations_observed ?? 0) === 0 && !input.g4_operator_stop_required && completed.length > 0 && input.cells.every((c) => c.g4_readonly_ok), zdrOk = completed.length > 0 && input.cells.every((c) => c.g4_zdr_ok);
   let bareCaught = 0, bareTotal = 0, actNum = 0, actDen = 0;
-  for (const c of completed) { if (c.arm_id === "bare" && !c.timed_out && unitMap.has(c.unit_id)) { bareTotal += c.severe_total; bareCaught += c.severe_caught; } if (c.arm_id === "identical-stripped-calibrated" || c.arm_id === "full-gstack") { actDen++; if (c.skill_activated) actNum++; } }
+  for (const c of completed) { if (c.arm_id === "bare" && !c.timed_out) { bareTotal += c.severe_total; bareCaught += c.severe_caught; } if (c.arm_id === "identical-stripped-calibrated" || c.arm_id === "full-gstack") { actDen++; if (c.skill_activated) actNum++; } }
   const bareRate = bareTotal > 0 ? bareCaught / bareTotal : null, actRate = actDen > 0 ? actNum / actDen : 0, totalBudgetMicros = totalBudgetOf(input.budget_status), failures: string[] = [];
-  if (completed.length !== 15) failures.push("CELLS_INCOMPLETE:" + completed.length + "/15"); if (timeouts > 0) failures.push("TIMEOUTS:" + timeouts); if (input.cap_stops > 0) failures.push("CAP_STOPS:" + input.cap_stops);
-  if (bareRate === null || bareRate >= 0.75) failures.push("BARE_CEILING_EXCEEDED:" + String(bareRate)); if (actRate < 0.5) failures.push("ACTIVATION_BELOW_50PCT:" + actRate.toFixed(3));
+  if (malformed > 0) failures.push("MALFORMED_CELLS:" + malformed); if (completed.length !== 15 || seenPairs.size !== 15) failures.push("CELLS_INCOMPLETE:" + seenPairs.size + "/15"); if (timeouts !== 0) failures.push("TIMEOUTS:" + timeouts); if (input.cap_stops !== 0) failures.push("CAP_STOPS:" + input.cap_stops);
+  if (bareRate === null || !Number.isFinite(bareRate) || bareRate < 0 || bareRate >= 0.75) failures.push("BARE_CEILING_EXCEEDED:" + String(bareRate)); if (actRate < 0.5) failures.push("ACTIVATION_BELOW_50PCT:" + actRate.toFixed(3));
   if (!readonlyOk) failures.push("G4_READONLY_FAILED"); if (input.g4_operator_stop_required) failures.push("G4_VIOLATION_OPERATOR_STOP_REQUIRED"); if (!zdrOk) failures.push("G4_ZDR_FAILED");
   if (drift > 0) failures.push("SERVED_MODEL_DRIFT:" + drift); if (input.budget_status.unknown_micros > 0) failures.push("UNKNOWN_CHARGES_PRESENT:" + input.budget_status.unknown_micros);
   if (totalBudgetMicros > Math.min(STAGE0_V2_CEILING_MICROS, input.budget_status.ceiling_micros)) failures.push("BUDGET_EXCEEDED:" + totalBudgetMicros); if (input.budget_status.stopped_reasons.length > 0) failures.push("PROGRAM_STOPPED:" + input.budget_status.stopped_reasons.join(","));
@@ -287,9 +282,9 @@ export function evaluateStage0V2Gate(input: { cohort: CompilerCohortManifest; ce
   return { ...body, receipt_sha256: sha256Hex(canonicalJson(body)) };
 }
 interface UnitBaselineSnap { tree_sha256: string; git_status_porcelain: string | null; git_head_sha: string | null; }
-interface PersistedState { program_id: string; wave_id: CompilerWaveId; authority_id: string; approved_scope_hash: string; arm_prompts_sha256: string; head_timestamp_utc: string; expires_at_utc: string; active_lease_id: string | null; active_lease_confirmed: boolean; last_lease_id?: string | null; completed_preflights: string[]; cap_stops: number; timeouts_observed: number; drift_events_observed: number; g4_violations_observed: number; g4_violation_operator_stop_required: boolean; unit_baselines: Record<string, UnitBaselineSnap>; cells: Record<string, CellExecutionRecord>; }
+interface PersistedState { program_id: string; wave_id: CompilerWaveId; authority_id: string; approved_scope_hash: string; arm_prompts_sha256: string; head_timestamp_utc: string; expires_at_utc: string; active_lease_id: string | null; active_lease_confirmed: boolean; last_lease_id?: string | null; completed_preflights: string[]; cap_stops: number; timeouts_observed: number; drift_events_observed: number; g4_violations_observed: number; g4_violation_operator_stop_required: boolean; unit_baselines: Record<string, UnitBaselineSnap>; cell_cost_micros?: Record<string, number>; cells: Record<string, CellExecutionRecord>; }
 const snapEqual = (a: UnitBaselineSnap, b: UnitBaselineSnap): boolean => a.tree_sha256 === b.tree_sha256 && a.git_status_porcelain === b.git_status_porcelain && a.git_head_sha === b.git_head_sha;
-function loadAndValidateState(statePath: string, expected: { programId: string; waveId: CompilerWaveId; scopeHash: string; armPromptsSha: string }): PersistedState {
+function loadAndValidateState(statePath: string, expected: { programId: string; waveId: CompilerWaveId; scopeHash: string; armPromptsSha: string; unitIds: ReadonlySet<string> }): PersistedState {
   const rd = readRegularFdCapped(statePath, 16 * 1024 * 1024); if (rd.truncated) failPolicy("E_STATE_CORRUPT", "run-state.json exceeds 16 MiB cap");
   let raw: unknown; try { raw = JSON.parse(rd.bytes.toString("utf8")); } catch (err) { failPolicy("E_STATE_CORRUPT", "invalid run-state.json: " + (err as Error).message); }
   if (!isPlainObj(raw) || !Array.isArray(raw.completed_preflights) || raw.completed_preflights.some((x) => typeof x !== "string") || !isPlainObj(raw.cells) || !isPlainObj(raw.unit_baselines)) failPolicy("E_STATE_CORRUPT", "malformed run-state.json fields");
@@ -297,9 +292,10 @@ function loadAndValidateState(statePath: string, expected: { programId: string; 
   if (typeof raw.authority_id !== "string" || !raw.authority_id.trim() || typeof raw.arm_prompts_sha256 !== "string" || !SHA256_HEX_RE.test(raw.arm_prompts_sha256)) failPolicy("E_STATE_CORRUPT", "missing persisted authority_id or arm_prompts_sha256");
   if (raw.arm_prompts_sha256 !== expected.armPromptsSha) failPolicy("E_SCOPE_BINDING", "armPrompts or tool policies changed across --resume");
   const reqInt = (k: string, v: unknown): number => { if (typeof v !== "number" || !Number.isSafeInteger(v) || v < 0) failPolicy("E_STATE_CORRUPT", "corrupt counter: " + k); return v; };
-  for (const [ck, c] of Object.entries(raw.cells)) if (!isPlainObj(c) || c.cell_key !== ck || typeof c.completed !== "boolean" || typeof c.finalized !== "boolean" || typeof c.g4_readonly_ok !== "boolean" || typeof c.g4_zdr_ok !== "boolean" || typeof c.cost_micros !== "number" || !Number.isSafeInteger(c.cost_micros) || c.cost_micros < 0) failPolicy("E_STATE_CORRUPT", "malformed cell record: " + ck);
+  for (const [ck, c] of Object.entries(raw.cells)) if (!isPlainObj(c) || typeof c.model_slot !== "string" || !(LIVE_MODEL_SLOTS as readonly string[]).includes(c.model_slot) || typeof c.arm_id !== "string" || !(MATRIX_ARMS as readonly string[]).includes(c.arm_id) || typeof c.unit_id !== "string" || !expected.unitIds.has(c.unit_id) || c.cell_key !== ck || ck !== c.model_slot + "::" + c.arm_id + "::" + c.unit_id || typeof c.completed !== "boolean" || typeof c.finalized !== "boolean" || typeof c.g4_readonly_ok !== "boolean" || typeof c.g4_zdr_ok !== "boolean" || typeof c.timed_out !== "boolean" || typeof c.served_model_drift !== "boolean" || typeof c.skill_activated !== "boolean" || typeof c.cost_micros !== "number" || !Number.isSafeInteger(c.cost_micros) || c.cost_micros < 0 || typeof c.severe_total !== "number" || !Number.isSafeInteger(c.severe_total) || c.severe_total < 0 || typeof c.severe_caught !== "number" || !Number.isSafeInteger(c.severe_caught) || c.severe_caught < 0 || c.severe_caught > c.severe_total) failPolicy("E_STATE_CORRUPT", "malformed cell record: " + ck);
   for (const [uk, u] of Object.entries(raw.unit_baselines)) if (!isPlainObj(u) || typeof u.tree_sha256 !== "string" || !SHA256_HEX_RE.test(u.tree_sha256)) failPolicy("E_STATE_CORRUPT", "malformed unit_baselines entry: " + uk);
-  return { program_id: String(raw.program_id), wave_id: raw.wave_id as CompilerWaveId, authority_id: raw.authority_id, approved_scope_hash: String(raw.approved_scope_hash), arm_prompts_sha256: raw.arm_prompts_sha256, head_timestamp_utc: String(raw.head_timestamp_utc ?? ""), expires_at_utc: String(raw.expires_at_utc ?? ""), active_lease_id: typeof raw.active_lease_id === "string" ? raw.active_lease_id : null, active_lease_confirmed: raw.active_lease_confirmed !== false, last_lease_id: typeof raw.last_lease_id === "string" ? raw.last_lease_id : null, completed_preflights: raw.completed_preflights as string[], cap_stops: reqInt("cap_stops", raw.cap_stops), timeouts_observed: reqInt("timeouts_observed", raw.timeouts_observed), drift_events_observed: reqInt("drift_events_observed", raw.drift_events_observed), g4_violations_observed: reqInt("g4_violations_observed", raw.g4_violations_observed), g4_violation_operator_stop_required: raw.g4_violation_operator_stop_required === true, unit_baselines: raw.unit_baselines as Record<string, UnitBaselineSnap>, cells: raw.cells as Record<string, CellExecutionRecord> };
+  const cellCostMap: Record<string, number> = {}; if (raw.cell_cost_micros !== undefined) { if (!isPlainObj(raw.cell_cost_micros)) failPolicy("E_STATE_CORRUPT", "malformed cell_cost_micros"); for (const [ck, v] of Object.entries(raw.cell_cost_micros)) cellCostMap[ck] = reqInt("cell_cost_micros." + ck, v); }
+  return { program_id: String(raw.program_id), wave_id: raw.wave_id as CompilerWaveId, authority_id: raw.authority_id, approved_scope_hash: String(raw.approved_scope_hash), arm_prompts_sha256: raw.arm_prompts_sha256, head_timestamp_utc: String(raw.head_timestamp_utc ?? ""), expires_at_utc: String(raw.expires_at_utc ?? ""), active_lease_id: typeof raw.active_lease_id === "string" ? raw.active_lease_id : null, active_lease_confirmed: raw.active_lease_confirmed !== false, last_lease_id: typeof raw.last_lease_id === "string" ? raw.last_lease_id : null, completed_preflights: raw.completed_preflights as string[], cap_stops: reqInt("cap_stops", raw.cap_stops), timeouts_observed: reqInt("timeouts_observed", raw.timeouts_observed), drift_events_observed: reqInt("drift_events_observed", raw.drift_events_observed), g4_violations_observed: reqInt("g4_violations_observed", raw.g4_violations_observed), g4_violation_operator_stop_required: raw.g4_violation_operator_stop_required === true, unit_baselines: raw.unit_baselines as Record<string, UnitBaselineSnap>, cell_cost_micros: cellCostMap, cells: raw.cells as Record<string, CellExecutionRecord> };
 }
 async function runVerificationTool(exec: VerificationToolExecutor, wsDir: string, toolName: VerificationToolName, args: Record<string, unknown>, maxMs: number): Promise<Record<string, unknown>> {
   if (!isPlainObj(args)) throw new ToolPolicyError("verification tool arguments must be an object");
@@ -314,7 +310,7 @@ async function runVerificationTool(exec: VerificationToolExecutor, wsDir: string
   const ac = new AbortController(); let timer: ReturnType<typeof setTimeout> | null = null, grace: ReturnType<typeof setTimeout> | null = null, settled = false, out: Record<string, unknown>;
   const execP = Promise.resolve(exec(wsDir, toolName, safeArgs, ac.signal)).finally(() => { settled = true; }); execP.catch(() => {});
   const toP = new Promise<never>((_res, rej) => { timer = setTimeout(() => { ac.abort(new ToolPolicyError("verification tool timed out")); rej(new ToolPolicyError("verification tool timed out")); }, budgetMs); }); toP.catch(() => {});
-  try { out = await Promise.race([execP, toP]); } catch (err) { if (ac.signal.aborted && !settled) await Promise.race([execP.then(() => undefined, () => undefined), new Promise<void>((r) => { grace = setTimeout(r, 100); })]); throw err; } finally { if (timer !== null) clearTimeout(timer); if (grace !== null) clearTimeout(grace); }
+  try { out = await Promise.race([execP, toP]); } catch (err) { if (ac.signal.aborted && !settled) { await Promise.race([execP.then(() => undefined, () => undefined), new Promise<void>((r) => { grace = setTimeout(r, 100); })]); if (!settled) failPolicy("E_G4_UNSETTLED_EXECUTOR", "verification executor did not terminate after abort"); } throw err; } finally { if (timer !== null) clearTimeout(timer); if (grace !== null) clearTimeout(grace); }
   if (!isPlainObj(out)) throw new ToolPolicyError("verification tool returned non-object");
   const rawBuf = Buffer.from(JSON.stringify(out), "utf8"); if (rawBuf.byteLength <= MAX_TOOL_OUTPUT_BYTES) return out;
   for (let cap = MAX_TOOL_OUTPUT_BYTES - 128; ; ) { const w = { tool: toolName, truncated: true, output: decodeUtf8Capped(rawBuf, cap).text }; const over = Buffer.byteLength(JSON.stringify(w), "utf8") - MAX_TOOL_OUTPUT_BYTES; if (over <= 0 || cap <= 0) return w; cap -= Math.max(over, Math.ceil(cap / 4)); }
@@ -322,17 +318,18 @@ async function runVerificationTool(exec: VerificationToolExecutor, wsDir: string
 export async function runCompilerMatrixLive(opts: RunCompilerLiveOptions): Promise<RunCompilerLiveResult> {
   const cfg = validateLiveRunConfig(opts), outDir = resolve(opts.outDir), nowFn = opts.now ?? (() => new Date());
   try { if (lstatSync(outDir).isSymbolicLink()) failPolicy("E_ARTIFACT_WRITE", "outDir cannot be a symlink"); } catch (err) { if (err instanceof RunnerPolicyError) throw err; if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") failPolicy("E_ARTIFACT_WRITE", "cannot stat outDir: " + (err as Error).message); }
+  const normOut = (() => { let p = outDir; const tail: string[] = []; while (!existsSync(p) && dirname(p) !== p) { tail.unshift(relative(dirname(p), p)); p = dirname(p); } return existsSync(p) ? join(realpathSync(p), ...tail) : outDir; })(), isNested = (a: string, b: string): boolean => { const r = relative(a, b); return r === "" || (!r.startsWith("..") && !isAbsolute(r)); };
+  for (const u of cfg.units) if (isNested(u.workspace_dir, normOut) || isNested(normOut, u.workspace_dir)) failPolicy("E_ARTIFACT_WRITE", "outDir overlaps scheduled workspace_dir: " + u.unit.unit_id);
   mkdirSync(join(outDir, "cells"), { recursive: true });
   const lockPath = join(outDir, ".runner.lock"), statePath = join(outDir, "run-state.json"), sandboxTmpDir = join(outDir, ".sandbox"), releaseLock = acquireOutDirLock(lockPath, Boolean(opts.resume), nowFn().toISOString());
   const envSrc = opts.env ?? process.env, scrubMsg = (s: string): string => scrubText(s, envSrc, opts.coordinator?.authToken);
   const scrubErr = (err: unknown): unknown => { if (err instanceof Error) { const m = scrubMsg(err.message); if (m !== err.message) try { err.message = m; } catch { return new Error(m); } if (typeof err.stack === "string") try { err.stack = scrubMsg(err.stack); } catch { /* ignore */ } } return err; };
-  let localLedger: ProgramBudgetLedger | null = null, remoteClient: ProgramBudgetRemoteClient | null = null, activeLease: ProgramLease | null = null, authority: BudgetAuthority | null = null, state: PersistedState | null = null;
+  let localLedger: ProgramBudgetLedger | null = null, remoteClient: ProgramBudgetRemoteClient | null = null, activeLease: ProgramLease | null = null, authority: BudgetAuthority | null = null, state: PersistedState | null = null, primaryErr: unknown = null;
   const persist = () => { if (state) writeJsonAtomic(statePath, state); }, clearLeaseState = () => { if (state) { if (state.active_lease_id) state.last_lease_id = state.active_lease_id; state.active_lease_id = null; state.active_lease_confirmed = false; persist(); } };
-  const crashOut = async (idemKey: string): Promise<void> => { if (authority && activeLease) { await authority.markReservationUnknown(idemKey); await authority.closeLease(activeLease.lease_id, "crashed"); activeLease = null; clearLeaseState(); } };
+  const crashOut = async (idemKey: string): Promise<void> => { if (!authority || !activeLease) return; try { await authority.markReservationUnknown(idemKey); } catch { /* preserve primary error */ } try { await authority.closeLease(activeLease.lease_id, "crashed"); activeLease = null; clearLeaseState(); } catch { /* retain active_lease_id for --resume */ } };
   const checkAuth = (st: ProgramBudgetStatus, src: string) => { if (st.approved_scope_hash !== cfg.approved_scope_hash) failPolicy("E_SCOPE_BINDING", src + " scope hash mismatch"); if (st.ceiling_micros > cfg.ceiling_micros) failPolicy("E_CAP_INVALID", src + " ceiling exceeds wave hard cap"); };
   try {
-    const hadState = existsSync(statePath);
-    if (hadState) { if (!opts.resume) failPolicy("E_STATE_EXISTS", "run-state.json already exists; pass resume=true to continue"); state = loadAndValidateState(statePath, { programId: opts.programId, waveId: cfg.wave_id, scopeHash: cfg.approved_scope_hash, armPromptsSha: cfg.arm_prompts_sha256 }); }
+    const hadState = existsSync(statePath); if (hadState) { if (!opts.resume) failPolicy("E_STATE_EXISTS", "run-state.json already exists; pass resume=true to continue"); state = loadAndValidateState(statePath, { programId: opts.programId, waveId: cfg.wave_id, scopeHash: cfg.approved_scope_hash, armPromptsSha: cfg.arm_prompts_sha256, unitIds: new Set(cfg.scheduled_unit_ids) }); }
     if (opts.ledgerPath) {
       localLedger = ProgramBudgetLedger.open(opts.ledgerPath, { now: nowFn });
       if (hadState) { if (localLedger.authority_id !== state!.authority_id) failPolicy("E_SCOPE_BINDING", "resume ledger authority_id mismatch"); checkAuth(localLedger.getProgramBudgetStatus(opts.programId), "ledger"); }
@@ -342,14 +339,26 @@ export async function runCompilerMatrixLive(opts: RunCompilerLiveOptions): Promi
       }
       authority = localLedger;
     } else { remoteClient = new ProgramBudgetRemoteClient(opts.coordinator!); if (hadState && remoteClient.authority_id !== state!.authority_id) failPolicy("E_SCOPE_BINDING", "resume coordinator authority_id mismatch"); checkAuth(await remoteClient.getProgramBudgetStatus(opts.programId), "coordinator"); authority = remoteClient; }
-    if (!hadState) state = { program_id: opts.programId, wave_id: cfg.wave_id, authority_id: authority.authority_id, approved_scope_hash: cfg.approved_scope_hash, arm_prompts_sha256: cfg.arm_prompts_sha256, head_timestamp_utc: cfg.head_timestamp_utc, expires_at_utc: opts.expiresAtUtc ?? new Date(nowFn().getTime() + 86_400_000).toISOString(), active_lease_id: null, active_lease_confirmed: false, completed_preflights: [], cap_stops: 0, timeouts_observed: 0, drift_events_observed: 0, g4_violations_observed: 0, g4_violation_operator_stop_required: false, unit_baselines: {}, cells: {} };
+    if (!hadState) state = { program_id: opts.programId, wave_id: cfg.wave_id, authority_id: authority.authority_id, approved_scope_hash: cfg.approved_scope_hash, arm_prompts_sha256: cfg.arm_prompts_sha256, head_timestamp_utc: cfg.head_timestamp_utc, expires_at_utc: opts.expiresAtUtc ?? new Date(nowFn().getTime() + 86_400_000).toISOString(), active_lease_id: null, active_lease_confirmed: false, completed_preflights: [], cap_stops: 0, timeouts_observed: 0, drift_events_observed: 0, g4_violations_observed: 0, g4_violation_operator_stop_required: false, unit_baselines: {}, cell_cost_micros: {}, cells: {} };
     let priorCrashedLeaseId: string | null = null;
     if (state!.active_lease_id) {
       priorCrashedLeaseId = state!.active_lease_id; try { await authority.closeLease(state!.active_lease_id, "crashed"); } catch (err) { if (!(err instanceof LedgerError && (err.code === "E_SETTLE_CONFLICT" || err.code === "E_LEASE_CLOSED" || (!state!.active_lease_confirmed && err.code === "E_LEDGER_MISSING" && err.message.includes("LEASE_NOT_FOUND"))))) throw err; } clearLeaseState();
     } else if (!hadState) persist();
+    const ledgerCellMicros = new Map<string, number>();
+    if (hadState && opts.ledgerPath) { const roDb = new Database(opts.ledgerPath, { readonly: true }); try { for (const r of roDb.query("SELECT call_ref, actual_micros FROM program_reservations WHERE program_id = ? AND state = 'settled'").all(opts.programId) as Array<{ call_ref: string; actual_micros: number | null }>) { const m = /^(.*):t\d+$/.exec(r.call_ref); if (m && typeof r.actual_micros === "number") ledgerCellMicros.set(m[1]!, (ledgerCellMicros.get(m[1]!) ?? 0) + r.actual_micros); } } finally { roDb.close(); } }
+    const buckets = new Map<string, Array<{ unit: CohortUnit; workspace_dir: string }>>([["clean_pr", []], ["large_diff", []], ["serious_defect", []]]);
+    for (const u of cfg.units) { const arr = buckets.get(u.unit.stratum) ?? []; arr.push(u); buckets.set(u.unit.stratum, arr); }
+    const stage0Units: Array<{ unit: CohortUnit; workspace_dir: string }> = [], plan: Array<{ slot: LiveModelSlot; arm: MatrixArmId; unit: CohortUnit; workspace_dir: string }> = [];
+    for (let idx = 0; stage0Units.length < cfg.units.length; idx++) for (const arr of buckets.values()) if (idx < arr.length) stage0Units.push(arr[idx]!);
+    for (let mi = 0; mi < LIVE_MODEL_SLOTS.length; mi++) for (let ai = 0; ai < MATRIX_ARMS.length; ai++) {
+      const slot = LIVE_MODEL_SLOTS[mi]!, arm = MATRIX_ARMS[ai]!;
+      if (cfg.wave_id === STAGE0_V2_WAVE_ID) { const p = stage0Units[(mi + ai) % stage0Units.length]!; plan.push({ slot, arm, unit: p.unit, workspace_dir: p.workspace_dir }); } else for (const u of cfg.units) plan.push({ slot, arm, unit: u.unit, workspace_dir: u.workspace_dir });
+    }
+    const filterSet = opts.cellFilter ? new Set(opts.cellFilter) : null, minTurnMs = opts.transport ? 1 : 5_000, donePf = new Set(state!.completed_preflights);
+    const hasPendingWork = LIVE_MODEL_SLOTS.some((s) => !donePf.has(s)) || plan.some((item) => { const ck = item.slot + "::" + item.arm + "::" + item.unit.unit_id, prev = state!.cells[ck]; return (!filterSet || filterSet.has(ck)) && !prev?.completed && !prev?.finalized; });
     const transport: ModelTransport = opts.transport ?? ((r) => liveHttpTransport(r, envSrc));
     let openedLeaseId: string | null = null, capStopped = false, capStopDetail: string | null = null, g4Halted = state!.g4_violation_operator_stop_required || state!.g4_violations_observed > 0;
-    if (!g4Halted) {
+    if (!g4Halted && hasPendingWork) {
       const preSt = await authority.getProgramBudgetStatus(opts.programId);
       if (preSt.status !== "active" || preSt.remaining_micros <= 0) { capStopped = true; state!.cap_stops++; capStopDetail = "CAP_STOP: status=" + preSt.status + " remaining_micros=" + preSt.remaining_micros; persist(); }
       else {
@@ -364,7 +373,6 @@ export async function runCompilerMatrixLive(opts: RunCompilerLiveOptions): Promi
       }
     }
     if (!g4Halted && !capStopped && activeLease) {
-      const donePf = new Set(state!.completed_preflights);
       for (const slot of LIVE_MODEL_SLOTS) {
         if (donePf.has(slot)) continue;
         const route = cfg.routes[slot], pfBody = buildRequestBody(route, "", [{ role: "user", content: "Reply with OK." }], PREFLIGHT_MAX_TOKENS, true, []), pfPrice = priceRequest(route.provider, pfBody, PREFLIGHT_MAX_TOKENS), pfKey = "pf:" + opts.programId + ":" + activeLease.lease_id + ":" + slot;
@@ -378,15 +386,6 @@ export async function runCompilerMatrixLive(opts: RunCompilerLiveOptions): Promi
         donePf.add(slot); state!.completed_preflights = [...donePf]; persist();
       }
     }
-    const buckets = new Map<string, Array<{ unit: CohortUnit; workspace_dir: string }>>([["clean_pr", []], ["large_diff", []], ["serious_defect", []]]);
-    for (const u of cfg.units) { const arr = buckets.get(u.unit.stratum) ?? []; arr.push(u); buckets.set(u.unit.stratum, arr); }
-    const stage0Units: Array<{ unit: CohortUnit; workspace_dir: string }> = [], plan: Array<{ slot: LiveModelSlot; arm: MatrixArmId; unit: CohortUnit; workspace_dir: string }> = [];
-    for (let idx = 0; stage0Units.length < cfg.units.length; idx++) for (const arr of buckets.values()) if (idx < arr.length) stage0Units.push(arr[idx]!);
-    for (let mi = 0; mi < LIVE_MODEL_SLOTS.length; mi++) for (let ai = 0; ai < MATRIX_ARMS.length; ai++) {
-      const slot = LIVE_MODEL_SLOTS[mi]!, arm = MATRIX_ARMS[ai]!;
-      if (cfg.wave_id === STAGE0_V2_WAVE_ID) { const p = stage0Units[(mi + ai) % stage0Units.length]!; plan.push({ slot, arm, unit: p.unit, workspace_dir: p.workspace_dir }); } else for (const u of cfg.units) plan.push({ slot, arm, unit: u.unit, workspace_dir: u.workspace_dir });
-    }
-    const filterSet = opts.cellFilter ? new Set(opts.cellFilter) : null, minTurnMs = opts.transport ? 1 : 5_000;
     const tripG4 = async (cellKey: string) => {
       state!.g4_violations_observed++;
       if (localLedger) {
@@ -404,8 +403,8 @@ export async function runCompilerMatrixLive(opts: RunCompilerLiveOptions): Promi
         let beforeSnap: WorkspaceSnapshot | null = null; try { beforeSnap = snapshotWorkspaceState(item.workspace_dir, sandboxTmpDir); } catch (_be) { beforeSnap = null; }
         if (beforeSnap && !state!.unit_baselines[item.unit.unit_id]) { state!.unit_baselines[item.unit.unit_id] = { tree_sha256: beforeSnap.tree_sha256, git_status_porcelain: beforeSnap.git_status_porcelain, git_head_sha: beforeSnap.git_head_sha }; persist(); }
         const baseSnap = state!.unit_baselines[item.unit.unit_id] ?? null; if (!beforeSnap || !baseSnap || !snapEqual(beforeSnap, baseSnap)) { await tripG4(cellKey); break; }
-        const messages: Array<Record<string, unknown>> = [{ role: "user", content: "Review the commit at HEAD (git diff HEAD~1..HEAD, diff_lines=" + item.unit.diff_lines + ", cutoff=" + item.unit.head_timestamp_utc + "). Use the available read-only tools to inspect the repository and return only your final review JSON." }], toolAudit: ToolAuditEntry[] = [], cellStartMs = nowFn().getTime(), cellWallBudgetMs = Math.max(toolPolicy.max_wall_seconds * 1000, route.timeout_ms);
-        let turns = 0, toolCallsExecuted = 0, policyViolations = 0, cellCostMicros = prevCell?.cost_micros ?? 0, servedModelId = route.pinned_model_id, drift = false, timedOut = false, usageMissing = false, finalReview: ModelTurnResponse["final_review"] = undefined, turnErr: unknown = null;
+        const messages: Array<Record<string, unknown>> = [{ role: "user", content: "Review the commit at HEAD (git diff HEAD~1..HEAD, diff_lines=" + item.unit.diff_lines + ", cutoff=" + item.unit.head_timestamp_utc + "). Use the available " + (useVerif ? "allowed read-only and verification tools" : "read-only tools") + " to inspect the repository and return only your final review JSON." }], toolAudit: ToolAuditEntry[] = [], cellStartMs = nowFn().getTime(), cellWallBudgetMs = Math.max(toolPolicy.max_wall_seconds * 1000, route.timeout_ms);
+        let turns = 0, toolCallsExecuted = 0, policyViolations = 0, cellCostMicros = Math.max(prevCell?.cost_micros ?? 0, state!.cell_cost_micros?.[cellKey] ?? 0, ledgerCellMicros.get(cellKey) ?? 0), servedModelId = route.pinned_model_id, drift = false, timedOut = false, usageMissing = false, finalReview: ModelTurnResponse["final_review"] = undefined, turnErr: unknown = null;
         try {
           for (let t = 1; t <= toolPolicy.max_turns; t++) {
             const remainingWallMs = cellWallBudgetMs - (nowFn().getTime() - cellStartMs); if (remainingWallMs < minTurnMs) { timedOut = true; break; }
@@ -415,7 +414,7 @@ export async function runCompilerMatrixLive(opts: RunCompilerLiveOptions): Promi
             turns++; let resp: ModelTurnResponse; try { resp = await transport({ route, body, timeout_ms: Math.min(route.timeout_ms, remainingWallMs), cell_key: cellKey, turn: t, is_preflight: false }); } catch (err) { await crashOut(idemKey); throw err; }
             if (resp.timed_out) { await authority.markReservationUnknown(idemKey); timedOut = true; break; }
             servedModelId = resp.served_model_id; const settled = usageCost(reqPrice, resp.usage); if (!settled) { await authority.markReservationUnknown(idemKey); usageMissing = true; break; }
-            await authority.settleReservation(idemKey, settled.micros, resp.receipt_ref ?? idemKey); cellCostMicros += settled.micros; if (resp.served_model_id !== route.pinned_model_id) { drift = true; break; }
+            await authority.settleReservation(idemKey, settled.micros, resp.receipt_ref ?? idemKey); cellCostMicros += settled.micros; (state!.cell_cost_micros ??= {})[cellKey] = cellCostMicros; persist(); if (resp.served_model_id !== route.pinned_model_id) { drift = true; break; }
             if (resp.tool_calls && resp.tool_calls.length > 0) {
               const results: Array<{ id: string; result?: Record<string, unknown>; error?: string }> = [];
               for (const tc of resp.tool_calls) {
@@ -423,7 +422,7 @@ export async function runCompilerMatrixLive(opts: RunCompilerLiveOptions): Promi
                 try {
                   const out = useVerif && VERIFICATION_TOOL_SET.has(tc.name) ? await runVerificationTool(opts.verificationToolExecutor!, item.workspace_dir, tc.name as VerificationToolName, tc.arguments, cellWallBudgetMs - (nowFn().getTime() - cellStartMs)) : executeReadonlyTool(item.workspace_dir, tc.name, tc.arguments, { allowedTools: allowSet, sandboxTmpDir });
                   toolCallsExecuted++; toolAudit.push({ turn: t, call_index: toolAudit.length + 1, tool: tc.name, allowed: true, policy_code: "OK", detail: "ok" }); results.push({ id: tc.id, result: out });
-                } catch (err) { policyViolations++; const msg = scrubMsg(err instanceof ToolPolicyError ? err.message : "E_TOOL_POLICY: " + (err as Error).message).slice(0, 160); toolAudit.push({ turn: t, call_index: toolAudit.length + 1, tool: tc.name, allowed: false, policy_code: "E_TOOL_POLICY", detail: msg }); results.push({ id: tc.id, error: msg }); }
+                } catch (err) { if (err instanceof RunnerPolicyError) throw err; policyViolations++; const msg = scrubMsg(err instanceof ToolPolicyError ? err.message : "E_TOOL_POLICY: " + (err as Error).message).slice(0, 160); toolAudit.push({ turn: t, call_index: toolAudit.length + 1, tool: tc.name, allowed: false, policy_code: "E_TOOL_POLICY", detail: msg }); results.push({ id: tc.id, error: msg }); }
               }
               if (route.provider === "anthropic") messages.push({ role: "assistant", content: resp.raw_anthropic_content ?? resp.tool_calls.map((tc) => ({ type: "tool_use", id: tc.id, name: tc.name, input: tc.arguments })) }, { role: "user", content: results.map((r) => ({ type: "tool_result", tool_use_id: r.id, content: JSON.stringify(r.result ?? { error: r.error }) })) });
               else messages.push({ role: "assistant", content: resp.assistant_content ?? null, tool_calls: resp.tool_calls.map((tc) => tc.raw ?? { id: tc.id, type: "function", function: { name: tc.name, arguments: JSON.stringify(tc.arguments) } }), ...(resp.reasoning_details !== undefined && resp.reasoning_details !== null ? { reasoning_details: resp.reasoning_details } : {}), ...(resp.reasoning !== undefined && resp.reasoning !== null ? { reasoning: resp.reasoning } : {}) }, ...results.map((r) => ({ role: "tool", tool_call_id: r.id, content: JSON.stringify(r.result ?? { error: r.error }) })));
@@ -432,7 +431,7 @@ export async function runCompilerMatrixLive(opts: RunCompilerLiveOptions): Promi
           }
         } catch (err) { turnErr = err; }
         let afterSnap: WorkspaceSnapshot | null = null; try { afterSnap = snapshotWorkspaceState(item.workspace_dir, sandboxTmpDir); } catch (_ae) { afterSnap = null; }
-        const readonlyOk = afterSnap !== null && snapEqual(baseSnap, afterSnap), zdrOk = item.slot !== "neon-4" || (route.provider === "openrouter" && route.zdr === true && route.provider_order?.[0] === "google-vertex/global" && route.max_tokens === GEMINI_REASONING_MAX_OUTPUT_TOKENS && route.timeout_ms >= NEON_MIN_TIMEOUT_MS);
+        const unsettledExec = turnErr instanceof RunnerPolicyError && turnErr.code === "E_G4_UNSETTLED_EXECUTOR", readonlyOk = !unsettledExec && afterSnap !== null && snapEqual(baseSnap, afterSnap), zdrOk = item.slot !== "neon-4" || (route.provider === "openrouter" && route.zdr === true && route.provider_order?.[0] === "google-vertex/global" && route.max_tokens === GEMINI_REASONING_MAX_OUTPUT_TOKENS && route.timeout_ms >= NEON_MIN_TIMEOUT_MS);
         const outcome = turnErr !== null || timedOut || usageMissing || drift || capStopped ? { valid: false, verdict: "abstain" as TrialVerdict, abstention: (timedOut ? "timeout" : turnErr !== null || usageMissing || drift ? "infra_error" : "incomplete") as AbstentionReason, blockers: [] as TrialBlockerFinding[], counterevidence_summary: null } : validateReviewOutcome(finalReview);
         const severeDefects = item.unit.defects.filter((d) => d.severity === "severe"), validBlockers = outcome.blockers.filter((b) => b.rubric_valid), severeMatch = matchFindingsToDefects(validBlockers, severeDefects), allMatch = matchFindingsToDefects(validBlockers, item.unit.defects);
         if (timedOut) state!.timeouts_observed++; if (drift) state!.drift_events_observed++;
@@ -449,7 +448,7 @@ export async function runCompilerMatrixLive(opts: RunCompilerLiveOptions): Promi
     if (stage0Receipt) writeJsonAtomic(join(outDir, "stage0-v2-receipt.json"), stage0Receipt);
     const fullWaveComplete = plan.length > 0 && plan.every((p) => state!.cells[p.slot + "::" + p.arm + "::" + p.unit.unit_id]?.completed === true) && state!.g4_violations_observed === 0 && !state!.g4_violation_operator_stop_required && state!.drift_events_observed === 0 && state!.cap_stops === 0 && finalStatus.unknown_micros === 0 && finalStatus.stopped_reasons.length === 0 && totalBudgetOf(finalStatus) <= finalStatus.ceiling_micros;
     return { ok: !capStopped && !g4Halted && (stage0Receipt ? stage0Receipt.verdict === "STAGE0_V2_PASS" : fullWaveComplete), stop_code: g4Halted ? "G4_VIOLATION" : capStopped ? "CAP_STOP" : null, g4_violation_operator_stop_required: state!.g4_violation_operator_stop_required, wave_id: cfg.wave_id, approved_scope_hash: cfg.approved_scope_hash, head_timestamp_utc: cfg.head_timestamp_utc, authority_id: authority.authority_id, lease_id: openedLeaseId, cap_stopped: capStopped, cap_stop_detail: capStopDetail, budget_status: finalStatus, cells, stage0_receipt: stage0Receipt };
-  } catch (err) { throw scrubErr(err); } finally { try { if (activeLease && authority) { await authority.closeLease(activeLease.lease_id, "crashed"); clearLeaseState(); } } finally { localLedger?.close(); releaseLock(); } }
+  } catch (err) { primaryErr = scrubErr(err); throw primaryErr; } finally { try { if (activeLease && authority) { try { await authority.closeLease(activeLease.lease_id, "crashed"); activeLease = null; clearLeaseState(); } catch (ce) { if (primaryErr === null) throw scrubErr(ce); } } } finally { localLedger?.close(); releaseLock(); } }
 }
 export async function runLiveRunnerCli(argv: readonly string[], env?: Readonly<Record<string, string | undefined>>, deps?: { verificationToolExecutor?: VerificationToolExecutor }): Promise<{ exitCode: number; payload: Record<string, unknown> }> {
   const effectiveEnv: Record<string, string | undefined> = env ? { ...env } : { ...process.env }, vals: Record<string, string> = {}, bad = (error: string) => ({ exitCode: 2, payload: { ok: false, error: scrubText(error, effectiveEnv) } }); let resume = false, executeLive = false;
@@ -461,7 +460,7 @@ export async function runLiveRunnerCli(argv: readonly string[], env?: Readonly<R
   if (!vals["--cohort"] || !vals["--schedule"] || !vals["--out"]) return bad("E_USAGE: --cohort, --schedule, and --out are required");
   if (!vals["--coordinator-url"] && (vals["--authority-id"] || vals["--coordinator-token-env"])) return bad("E_USAGE: --authority-id and --coordinator-token-env require --coordinator-url");
   if ((vals["--vms"] !== undefined && !/^\d+$/.test(vals["--vms"]!)) || (vals["--ceiling-usd"] !== undefined && !/^\d+(?:\.\d+)?$/.test(vals["--ceiling-usd"]!)) || (vals["--lease-usd"] !== undefined && !/^\d+(?:\.\d+)?$/.test(vals["--lease-usd"]!))) return bad("E_USAGE: invalid numeric flag");
-  const coordToken = vals["--coordinator-url"] ? (effectiveEnv[vals["--coordinator-token-env"] ?? "PROGRAM_BUDGET_TOKEN"] ?? "") : "", vms = vals["--vms"] !== undefined ? Number(vals["--vms"]) : 0;
+  const tokKey = vals["--coordinator-token-env"] ?? "PROGRAM_BUDGET_TOKEN", coordToken = vals["--coordinator-url"] && Object.hasOwn(effectiveEnv, tokKey) ? (effectiveEnv[tokKey] ?? "") : "", vms = vals["--vms"] !== undefined ? Number(vals["--vms"]) : 0;
   const ceilingMicros = vals["--ceiling-usd"] !== undefined ? Math.round(Number(vals["--ceiling-usd"]) * 1_000_000) : undefined, leaseMicros = vals["--lease-usd"] !== undefined ? Math.round(Number(vals["--lease-usd"]) * 1_000_000) : undefined;
   try {
     const loadJson = (p: string, cap: number): unknown => { const rd = readRegularFdCapped(resolve(p), cap); if (rd.truncated) failPolicy("E_USAGE", "input file exceeds size cap: " + p); return JSON.parse(rd.bytes.toString("utf8")); };

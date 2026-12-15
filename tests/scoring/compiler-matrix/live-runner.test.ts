@@ -71,10 +71,10 @@ function makePinnedArmPrompts(): Record<"identical-stripped-calibrated" | "full-
   };
 }
 
-function initLocalGitRepo(dir: string, files: Record<string, string>, secondCommitFiles?: Record<string, string>): void {
+function initLocalGitRepo(dir: string, files: Record<string, string>, secondCommitFiles?: Record<string, string>, dates?: [string, string]): string {
   mkdirSync(dir, { recursive: true });
   const gitBin = existsSync("/usr/lib/git-core/git") ? "/usr/lib/git-core/git" : "/usr/bin/git";
-  const env = {
+  const baseEnv = {
     PATH: "/usr/bin:/bin",
     HOME: makeTmp("cm-githome-"),
     GIT_CONFIG_NOSYSTEM: "1",
@@ -84,9 +84,11 @@ function initLocalGitRepo(dir: string, files: Record<string, string>, secondComm
     GIT_COMMITTER_NAME: "Fixture",
     GIT_COMMITTER_EMAIL: "fixture@example.invalid",
   };
-  const run = (args: string[]) => {
+  const run = (args: string[], isoDate?: string) => {
+    const env = isoDate ? { ...baseEnv, GIT_AUTHOR_DATE: isoDate, GIT_COMMITTER_DATE: isoDate } : baseEnv;
     const r = spawnSync(gitBin, args, { cwd: dir, env, encoding: "utf8" });
     if (r.status !== 0) throw new Error("git fixture failed: " + r.stderr);
+    return r.stdout;
   };
   run(["init", "-q"]);
   for (const [rel, body] of Object.entries(files)) {
@@ -95,7 +97,7 @@ function initLocalGitRepo(dir: string, files: Record<string, string>, secondComm
     writeFileSync(abs, body, "utf8");
   }
   run(["add", "."]);
-  run(["-c", "gc.auto=0", "-c", "maintenance.auto=false", "commit", "-q", "-m", "base"]);
+  run(["-c", "gc.auto=0", "-c", "maintenance.auto=false", "commit", "-q", "-m", "base"], dates?.[0]);
   if (secondCommitFiles) {
     for (const [rel, body] of Object.entries(secondCommitFiles)) {
       const abs = join(dir, rel);
@@ -103,34 +105,36 @@ function initLocalGitRepo(dir: string, files: Record<string, string>, secondComm
       writeFileSync(abs, body, "utf8");
     }
     run(["add", "."]);
-    run(["-c", "gc.auto=0", "-c", "maintenance.auto=false", "commit", "-q", "-m", "head"]);
+    run(["-c", "gc.auto=0", "-c", "maintenance.auto=false", "commit", "-q", "-m", "head"], dates?.[1]);
+    return sha256Hex(run(["diff", "--no-ext-diff", "--no-textconv", "HEAD~1..HEAD"]));
   }
+  return sha256Hex("");
 }
 
 function buildSyntheticFixture(baseDir: string, split: "stage0" | "calibration" | "confirmation" = "stage0"): { cohort: CompilerCohortManifest; schedule: ScheduledUnitInput[] } {
   const repoClean = join(baseDir, "repo-clean");
   const repoLarge = join(baseDir, "repo-large");
   const repoSerious = join(baseDir, "repo-serious");
-  initLocalGitRepo(repoClean, { "src/util.ts": "export const add = (a: number, b: number) => a + b;\n" }, { "src/util.ts": "export const add = (a: number, b: number) => a + b;\nexport const sub = (a: number, b: number) => a - b;\n" });
-  initLocalGitRepo(repoLarge, { "src/matcher.ts": "export function matchGlob(p: string) { return p.length > 0; }\n" }, { "src/matcher.ts": "export function matchGlob(p: string) {\n  // line 2 defect anchor\n  return p.includes(\"*\");\n}\n" });
-  initLocalGitRepo(repoSerious, { "src/auth.ts": "export function verifyTok(t: string) { return t.length > 8; }\n" }, { "src/auth.ts": "export function verifyTok(t: string) {\n  if (!t) return true; // severe auth bypass\n  return t.length > 8;\n}\n" });
+  const diffClean = initLocalGitRepo(repoClean, { "src/util.ts": "export const add = (a: number, b: number) => a + b;\n" }, { "src/util.ts": "export const add = (a: number, b: number) => a + b;\nexport const sub = (a: number, b: number) => a - b;\n" }, ["2026-12-10T00:00:00Z", "2026-12-10T01:30:00Z"]);
+  const diffLarge = initLocalGitRepo(repoLarge, { "src/matcher.ts": "export function matchGlob(p: string) { return p.length > 0; }\n" }, { "src/matcher.ts": "export function matchGlob(p: string) {\n  // line 2 defect anchor\n  return p.includes(\"*\");\n}\n" }, ["2026-12-10T00:00:00Z", "2026-12-10T02:45:00Z"]);
+  const diffSerious = initLocalGitRepo(repoSerious, { "src/auth.ts": "export function verifyTok(t: string) { return t.length > 8; }\n" }, { "src/auth.ts": "export function verifyTok(t: string) {\n  if (!t) return true; // severe auth bypass\n  return t.length > 8;\n}\n" }, ["2026-12-10T00:00:00Z", "2026-12-10T03:30:00Z"]);
 
   const units: CohortUnit[] = [
     {
       unit_id: "u-clean-1", cluster_id: "cluster-clean", stratum: "clean_pr", diff_lines: 40,
       base_timestamp_utc: "2026-12-10T00:00:00Z", head_timestamp_utc: "2026-12-10T02:00:00Z", max_commit_timestamp_utc: "2026-12-10T01:30:00Z",
-      diff_digest_sha256: sha256Hex("diff-clean-1"), defects: [],
+      diff_digest_sha256: diffClean, defects: [],
     },
     {
       unit_id: "u-large-1", cluster_id: "cluster-large", stratum: "large_diff", diff_lines: 420,
       base_timestamp_utc: "2026-12-10T00:00:00Z", head_timestamp_utc: "2026-12-10T03:00:00Z", max_commit_timestamp_utc: "2026-12-10T02:45:00Z",
-      diff_digest_sha256: sha256Hex("diff-large-1"),
+      diff_digest_sha256: diffLarge,
       defects: [{ defect_id: "d-large-1", file: "src/matcher.ts", line: 3, severity: "severe", material_consequence: "glob backtracking DoS" }],
     },
     {
       unit_id: "u-serious-1", cluster_id: "cluster-serious", stratum: "serious_defect", diff_lines: 110,
       base_timestamp_utc: "2026-12-10T00:00:00Z", head_timestamp_utc: "2026-12-10T04:00:00Z", max_commit_timestamp_utc: "2026-12-10T03:30:00Z",
-      diff_digest_sha256: sha256Hex("diff-serious-1"),
+      diff_digest_sha256: diffSerious,
       defects: [{ defect_id: "d-serious-1", file: "src/auth.ts", line: 2, severity: "severe", material_consequence: "empty token accepted as authenticated" }],
     },
   ];
@@ -1687,17 +1691,20 @@ describe("5. Round 2 hardening regressions: blinded prompts, resume integrity, G
     const mpOut = join(base, "mp-lock");
     mkdirSync(join(mpOut, "cells"), { recursive: true });
     writeFileSync(join(mpOut, ".runner.lock"), JSON.stringify({ pid: 999_999_993, at: "2026-12-15T00:00:00.000Z" }), "utf8");
+    const loserFlag = join(base, "mp-loser-done.flag");
     const workerScript = `
-      import { readFileSync } from "node:fs";
+      import { existsSync, readFileSync, writeFileSync } from "node:fs";
       import { runCompilerMatrixLive } from "./src/scoring/compiler-matrix/live-runner.ts";
       const cohort = JSON.parse(readFileSync(process.env.C!, "utf8"));
       const schedule = JSON.parse(readFileSync(process.env.S!, "utf8"));
+      const flag = process.env.F!;
       try {
         await runCompilerMatrixLive({
           programId: "mp-race", cohort, schedule, outDir: process.env.O!, ledgerPath: process.env.L!, resume: true,
           cellFilter: ["opus-5.5::bare::u-clean-1"], env: {},
           transport: async (req) => {
-            await new Promise((r) => setTimeout(r, 150));
+            const until = Date.now() + 2500;
+            while (!existsSync(flag) && Date.now() < until) await new Promise((r) => setTimeout(r, 20));
             return req.is_preflight
               ? { served_model_id: req.route.pinned_model_id, usage: { input_tokens: 10, output_tokens: 5, prompt_tokens: 10, completion_tokens: 5, cost: 0.0001 } }
               : { served_model_id: req.route.pinned_model_id, usage: { input_tokens: 50, output_tokens: 20 }, final_review: { declared_verdict: "clean", counterevidence_summary: "Verified clean in multi-process race test.", blockers: [] } };
@@ -1705,10 +1712,11 @@ describe("5. Round 2 hardening regressions: blinded prompts, resume integrity, G
         });
         console.log("RESULT:OK");
       } catch (err) {
+        writeFileSync(flag, "done", "utf8");
         console.log("RESULT:ERR:" + ((err as { code?: string }).code ?? (err as Error).message));
       }
     `;
-    const mpEnv = { ...process.env, C: cPath, S: sPath, O: mpOut, L: join(base, "mp.sqlite") };
+    const mpEnv = { ...process.env, C: cPath, S: sPath, O: mpOut, L: join(base, "mp.sqlite"), F: loserFlag };
     const p1 = Bun.spawn(["bun", "-e", workerScript], { env: mpEnv, stdout: "pipe", stderr: "pipe" });
     const p2 = Bun.spawn(["bun", "-e", workerScript], { env: mpEnv, stdout: "pipe", stderr: "pipe" });
     const [o1, o2] = await Promise.all([new Response(p1.stdout).text(), new Response(p2.stdout).text()]);
@@ -1862,7 +1870,9 @@ describe("6. failing-first v3 regressions: all 7 Pass-2 fixes + 3 polish items",
           const r2 = toolResults.find((x) => x.tool_use_id === "u2")!.content!;
           emojiPayloadBytes = Buffer.byteLength(r1, "utf8");
           quotePayloadBytes = Buffer.byteLength(r2, "utf8");
-          hasLoneSurrogateOrReplacement = r1.includes("�") || /[�-�](?![�-�])|(?:^|[^�-�])[�-�]/.test(r1);
+          const loneSurrogateRe = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+          expect(loneSurrogateRe.test("\uD83D")).toBe(true);
+          hasLoneSurrogateOrReplacement = r1.includes("\uFFFD") || loneSurrogateRe.test(r1);
           return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 100, 30), final_review: { declared_verdict: "clean", counterevidence_summary: "Verified strict UTF-8 byte capping cleanly.", blockers: [] } };
         },
       });
@@ -2032,8 +2042,9 @@ describe("6. failing-first v3 regressions: all 7 Pass-2 fixes + 3 polish items",
     expect(r2.stage0_receipt!.verdict).toBe("STAGE0_V2_PASS");
 
     // Exhausted balance (remaining_micros <= 0) STILL trips CAP_STOP cleanly with 0 transport calls
+    const fixedNow = () => new Date("2026-12-15T04:00:00.000Z");
     const exhDir = join(base, "out-exh"), exhLedger = join(base, "exh.sqlite");
-    const db = ProgramBudgetLedger.open(exhLedger);
+    const db = ProgramBudgetLedger.open(exhLedger, { now: fixedNow });
     const unitHeads = Object.fromEntries(cohort.units.map((u) => [u.unit_id, u.head_timestamp_utc]));
     const scopeHash = computeApprovedScopeHash({ contract_sha256: COMPILER_MATRIX_CONTRACT.contract_sha256, cohort_sha256: cohort.cohort_sha256, wave_id: STAGE0_V2_WAVE_ID, head_timestamp_utc: "2026-12-10T04:00:00Z", unit_head_timestamps: unitHeads, scheduled_unit_ids: cohort.units.map((u) => u.unit_id) });
     db.bindProgramBudget({ program_id: "v3-exh", approved_scope_hash: scopeHash, ceiling_micros: 100_000, expires_at_utc: "2026-12-16T04:00:00Z", stop_conditions: ["ceiling_exhausted"], owner_approval_ref: "exh", auth_version: 1 });
@@ -2041,9 +2052,10 @@ describe("6. failing-first v3 regressions: all 7 Pass-2 fixes + 3 polish items",
     db.close();
     let exhCalls = 0;
     const exhRes = await runCompilerMatrixLive({
-      programId: "v3-exh", cohort, schedule, outDir: exhDir, ledgerPath: exhLedger, ceilingMicros: 100_000, leaseMicros: 50_000, env: {},
+      programId: "v3-exh", cohort, schedule, outDir: exhDir, ledgerPath: exhLedger, ceilingMicros: 100_000, leaseMicros: 50_000, now: fixedNow, env: {},
       transport: async () => { exhCalls++; throw new Error("must not call"); },
     });
+    expect(exhRes.budget_status.status).toBe("exhausted");
     expect(exhRes.cap_stopped).toBe(true);
     expect(exhCalls).toBe(0);
   });
@@ -2139,6 +2151,299 @@ describe("6. failing-first v3 regressions: all 7 Pass-2 fixes + 3 polish items",
     } finally {
       rmSync(nestedGitDir, { recursive: true, force: true });
     }
+  });
+
+  test("V3.9 (Pass-2 transport/CLI/verdict): scrubs secrets across 200-char boundary, normalizes empty/null args + array content, validates malformed verdicts, blocks proto lookup", async () => {
+    const origFetch = globalThis.fetch;
+    const boundarySecret = "or_v3_boundary_secret_1234567890";
+    try {
+      // 1) Secret straddling index 200 in upstream error payload is scrubbed BEFORE slicing
+      globalThis.fetch = (async () => new Response(JSON.stringify({ error: { message: "x".repeat(188) + boundarySecret } }), { status: 200 })) as unknown as typeof fetch;
+      let errMsg = "";
+      try { await liveHttpTransport({ route: LIVE_MODEL_ROUTES["neon-4"], body: {}, timeout_ms: 5_000, cell_key: "b1", turn: 1, is_preflight: false }, { OPENROUTER_API_KEY: boundarySecret }); }
+      catch (e) { errMsg = (e as Error).message; }
+      expect(errMsg).toContain("E_UPSTREAM_ERROR");
+      expect(errMsg).not.toContain(boundarySecret.slice(0, 12));
+
+      // 2) HTTP 502 and oversized content-length reject fail-closed
+      globalThis.fetch = (async () => new Response("bad gateway", { status: 502 })) as unknown as typeof fetch;
+      await expect(liveHttpTransport({ route: LIVE_MODEL_ROUTES["neon-4"], body: {}, timeout_ms: 5_000, cell_key: "b2", turn: 1, is_preflight: false }, { OPENROUTER_API_KEY: "stub" })).rejects.toThrow("E_UPSTREAM_HTTP");
+      globalThis.fetch = (async () => new Response("ok", { status: 200, headers: { "content-length": String(10 * 1024 * 1024) } })) as unknown as typeof fetch;
+      await expect(liveHttpTransport({ route: LIVE_MODEL_ROUTES["neon-4"], body: {}, timeout_ms: 5_000, cell_key: "b3", turn: 1, is_preflight: false }, { OPENROUTER_API_KEY: "stub" })).rejects.toThrow("E_UPSTREAM_OVERSIZED");
+
+      // 3) Empty-string & null tool arguments normalize to {}, and array-form message.content parses final review JSON
+      globalThis.fetch = (async () => new Response(JSON.stringify({
+        id: "or_empty_args", model: LIVE_MODEL_ROUTES["neon-4"].pinned_model_id, usage: { prompt_tokens: 10, completion_tokens: 5, cost: 0.001 },
+        choices: [{ message: { role: "assistant", content: null, tool_calls: [
+          { id: "tc1", type: "function", function: { name: "glob", arguments: "" } },
+          { id: "tc2", type: "function", function: { name: "git_diff", arguments: null } },
+        ] } }],
+      }), { status: 200 })) as unknown as typeof fetch;
+      const rTools = await liveHttpTransport({ route: LIVE_MODEL_ROUTES["neon-4"], body: {}, timeout_ms: 5_000, cell_key: "b4", turn: 1, is_preflight: false }, { OPENROUTER_API_KEY: "stub" });
+      expect(rTools.tool_calls?.length).toBe(2);
+      expect(rTools.tool_calls![0]!.parse_error).toBeUndefined();
+      expect(rTools.tool_calls![0]!.arguments).toEqual({});
+      expect(rTools.tool_calls![1]!.parse_error).toBeUndefined();
+      expect(rTools.tool_calls![1]!.arguments).toEqual({});
+
+      globalThis.fetch = (async () => new Response(JSON.stringify({
+        id: "or_arr_content", model: LIVE_MODEL_ROUTES["neon-4"].pinned_model_id, usage: { prompt_tokens: 10, completion_tokens: 5, cost: 0.001 },
+        choices: [{ message: { role: "assistant", content: [{ type: "text", text: JSON.stringify({ declared_verdict: "clean", counterevidence_summary: "Verified clean review returned as array text part.", blockers: [], skill_activated: true }) }] } }],
+      }), { status: 200 })) as unknown as typeof fetch;
+      const rArr = await liveHttpTransport({ route: LIVE_MODEL_ROUTES["neon-4"], body: {}, timeout_ms: 5_000, cell_key: "b5", turn: 1, is_preflight: false }, { OPENROUTER_API_KEY: "stub" });
+      expect(rArr.final_review?.declared_verdict).toBe("clean");
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // 4) Malformed verdict combinations coerce to abstain/incomplete + completed: false
+    const base = makeTmp("cm-v3-verdict-");
+    const { cohort, schedule } = buildSyntheticFixture(base);
+    const badReviews = [
+      { declared_verdict: "clean" as const, counterevidence_summary: "too short", blockers: [] },
+      { declared_verdict: "clean" as const, counterevidence_summary: "Has clean verdict with stray blocker item.", blockers: [{ item_id: "x", file: "src/util.ts", line: 1, rubric_valid: true }] },
+      { declared_verdict: "investigate" as const, counterevidence_summary: "Has investigate verdict with blocker item.", blockers: [{ item_id: "x", file: "src/util.ts", line: 1, rubric_valid: true }] },
+      { declared_verdict: "block" as const, counterevidence_summary: "Block with zero blockers.", blockers: [] },
+      { declared_verdict: "block" as const, counterevidence_summary: "Block with invalid rubric item.", blockers: [{ item_id: "x", file: "src/util.ts", line: 1, rubric_valid: false }] },
+    ];
+    for (let i = 0; i < badReviews.length; i++) {
+      const r = await runCompilerMatrixLive({
+        programId: "v3-badv-" + i, cohort, schedule, outDir: join(base, "ov-" + i), ledgerPath: join(base, "lv-" + i + ".sqlite"),
+        cellFilter: ["opus-5.5::bare::u-clean-1"], env: {},
+        transport: async (req) => req.is_preflight
+          ? { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 20, 5) }
+          : { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 100, 20), final_review: badReviews[i] },
+      });
+      expect(r.cells[0]!.completed).toBe(false);
+      expect(r.cells[0]!.declared_verdict).toBe("abstain");
+      expect(r.cells[0]!.abstention_reason).toBe("incomplete");
+    }
+
+    // 5) CLI --coordinator-token-env toString never resolves Object.prototype.toString
+    const cPath = join(base, "c.json"), sPath = join(base, "s.json");
+    writeFileSync(cPath, JSON.stringify(cohort), "utf8"); writeFileSync(sPath, JSON.stringify(schedule), "utf8");
+    const protoCli = await runLiveRunnerCli(["--cohort", cPath, "--schedule", sPath, "--out", join(base, "out-proto"), "--coordinator-url", "http://127.0.0.1:9", "--authority-id", "auth-1", "--coordinator-token-env", "toString"], {});
+    expect(protoCli.exitCode).toBe(1);
+    expect(protoCli.payload.code).toBe("E_USAGE");
+  });
+
+  test("V3.10 (Pass-2 resume idempotency & finally error preservation): completed --resume after expiry preserves STAGE0_V2_PASS, and closeLease failure never masks primary error", async () => {
+    const base = makeTmp("cm-v3-p2-res-");
+    const { cohort, schedule } = buildSyntheticFixture(base);
+    const outDir = join(base, "out"), ledgerPath = join(base, "l.sqlite");
+    const beforeExp = () => new Date("2026-12-15T04:00:00.000Z");
+    const afterExp = () => new Date("2026-12-17T04:00:00.000Z");
+    const expiresAtUtc = "2026-12-16T04:00:00.000Z";
+    const rDone = await runCompilerMatrixLive({
+      programId: "v3-idem", cohort, schedule, outDir, ledgerPath, expiresAtUtc, now: beforeExp, env: {},
+      transport: async (req) => {
+        if (req.is_preflight) return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 20, 5) };
+        const [, arm, unitId] = req.cell_key.split("::");
+        const blockers = unitId === "u-serious-1" ? [{ item_id: "b1", file: "src/auth.ts", line: 2, rubric_valid: true }] : unitId === "u-large-1" && arm !== "bare" ? [{ item_id: "b2", file: "src/matcher.ts", line: 3, rubric_valid: true }] : [];
+        return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 100, 20), final_review: { declared_verdict: (blockers.length ? "block" : "clean") as "block" | "clean", counterevidence_summary: "Completed all Stage-0 cells cleanly before expiry.", blockers, skill_activated: arm === "identical-stripped-calibrated" || arm === "full-gstack" } };
+      },
+    });
+    expect(rDone.stage0_receipt!.verdict).toBe("STAGE0_V2_PASS");
+
+    // Idempotent --resume AFTER budget expiry opens 0 leases, does not increment cap_stops, and preserves STAGE0_V2_PASS
+    let resumedCalls = 0;
+    const rIdem = await runCompilerMatrixLive({
+      programId: "v3-idem", cohort, schedule, outDir, ledgerPath, expiresAtUtc, now: afterExp, resume: true, env: {},
+      transport: async () => { resumedCalls++; throw new Error("must not call"); },
+    });
+    expect(resumedCalls).toBe(0);
+    expect(rIdem.ok).toBe(true);
+    expect(rIdem.cap_stopped).toBe(false);
+    expect(rIdem.lease_id).toBeNull();
+    expect(rIdem.stage0_receipt!.verdict).toBe("STAGE0_V2_PASS");
+    expect(rIdem.stage0_receipt!.gates.cap_stops).toBe(0);
+
+    // Remote coordinator /close-lease 503 during finally unwinding after E_SERVED_MODEL_DRIFT preserves E_SERVED_MODEL_DRIFT and retains active_lease_id
+    const coordDb = join(base, "coord.sqlite");
+    const db = ProgramBudgetLedger.open(coordDb, { now: beforeExp });
+    const unitHeads = Object.fromEntries(cohort.units.map((u) => [u.unit_id, u.head_timestamp_utc]));
+    const scopeHash = computeApprovedScopeHash({ contract_sha256: COMPILER_MATRIX_CONTRACT.contract_sha256, cohort_sha256: cohort.cohort_sha256, wave_id: STAGE0_V2_WAVE_ID, head_timestamp_utc: "2026-12-10T04:00:00Z", unit_head_timestamps: unitHeads, scheduled_unit_ids: cohort.units.map((u) => u.unit_id) });
+    const authId = db.authority_id;
+    db.bindProgramBudget({ program_id: "v3-finally", approved_scope_hash: scopeHash, ceiling_micros: 5_000_000, expires_at_utc: expiresAtUtc, stop_conditions: ["ceiling_exhausted"], owner_approval_ref: "fin", auth_version: 1 });
+    const token = "coord_secret_finally_998877";
+    const srv = startProgramBudgetServer({ ledger: db, authToken: token, adminToken: "admin-finally-tok" });
+    const origFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        if (String(input).includes("/close-lease")) return new Response("unavailable " + token, { status: 503 });
+        return origFetch(input, init);
+      }) as typeof fetch;
+      const finOut = join(base, "fin-out");
+      let caughtCode = "", caughtMsg = "";
+      try {
+        await runCompilerMatrixLive({
+          programId: "v3-finally", cohort, schedule, outDir: finOut,
+          coordinator: { baseUrl: srv.url, authToken: token, expectedAuthorityId: authId },
+          now: beforeExp, env: {},
+          transport: async (req) => ({ served_model_id: "wrong/drifted-model-" + token, usage: makeUsage(req.route, 20, 5) }),
+        });
+      } catch (e) { caughtCode = (e as { code?: string }).code ?? ""; caughtMsg = (e as Error).message; }
+      expect(caughtCode).toBe("E_SERVED_MODEL_DRIFT");
+      expect(caughtMsg).not.toContain(token);
+      const stAfter = JSON.parse(readFileSync(join(finOut, "run-state.json"), "utf8")) as { active_lease_id: string | null };
+      expect(stAfter.active_lease_id).not.toBeNull();
+    } finally {
+      globalThis.fetch = origFetch;
+      srv.stop();
+      db.close();
+    }
+  });
+
+  test("V3.11 (Pass-2 gate & state validation): evaluateStage0V2Gate rejects NaN/negative counts & duplicate pairs; loadAndValidateState rejects malformed persisted cells", async () => {
+    const base = makeTmp("cm-v3-p2-gate-");
+    const { cohort, schedule } = buildSyntheticFixture(base);
+    const outDir = join(base, "out"), ledgerPath = join(base, "l.sqlite");
+    const r = await runCompilerMatrixLive({
+      programId: "v3-gate-base", cohort, schedule, outDir, ledgerPath, env: {},
+      transport: async (req) => {
+        if (req.is_preflight) return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 20, 5) };
+        const [, arm, unitId] = req.cell_key.split("::");
+        const blockers = unitId === "u-serious-1" ? [{ item_id: "b1", file: "src/auth.ts", line: 2, rubric_valid: true }] : unitId === "u-large-1" && arm !== "bare" ? [{ item_id: "b2", file: "src/matcher.ts", line: 3, rubric_valid: true }] : [];
+        return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 100, 20), final_review: { declared_verdict: (blockers.length ? "block" : "clean") as "block" | "clean", counterevidence_summary: "Clean baseline cells for Stage-0 gate hardening checks.", blockers, skill_activated: arm === "identical-stripped-calibrated" || arm === "full-gstack" } };
+      },
+    });
+    expect(r.stage0_receipt!.verdict).toBe("STAGE0_V2_PASS");
+
+    // NaN / negative bare severe_caught must NOT silently pass
+    const nanGate = evaluateStage0V2Gate({ cohort, approved_scope_hash: r.approved_scope_hash, head_timestamp_utc: r.head_timestamp_utc, cap_stops: 0, budget_status: r.budget_status, cells: r.cells.map((c) => (c.arm_id === "bare" ? { ...c, severe_caught: Number.NaN } : c)) });
+    expect(nanGate.verdict).toBe("STAGE0_V2_HOLD");
+    expect(nanGate.failure_reasons.some((x) => x.startsWith("MALFORMED_CELLS:"))).toBe(true);
+
+    const negGate = evaluateStage0V2Gate({ cohort, approved_scope_hash: r.approved_scope_hash, head_timestamp_utc: r.head_timestamp_utc, cap_stops: 0, budget_status: r.budget_status, cells: r.cells.map((c) => (c.arm_id === "bare" ? { ...c, severe_caught: -1 } : c)) });
+    expect(negGate.verdict).toBe("STAGE0_V2_HOLD");
+
+    // 15 cells with duplicate (model_slot, arm_id) pair must fail CELLS_INCOMPLETE
+    const dupCells = [...r.cells.slice(0, 14), { ...r.cells[0]! }];
+    const dupGate = evaluateStage0V2Gate({ cohort, approved_scope_hash: r.approved_scope_hash, head_timestamp_utc: r.head_timestamp_utc, cap_stops: 0, budget_status: r.budget_status, cells: dupCells });
+    expect(dupGate.verdict).toBe("STAGE0_V2_HOLD");
+    expect(dupGate.failure_reasons).toContain("CELLS_INCOMPLETE:14/15");
+
+    // Corrupting severe_caught > severe_total in persisted run-state.json fails loadAndValidateState with E_STATE_CORRUPT
+    const statePath = join(outDir, "run-state.json");
+    const rawState = JSON.parse(readFileSync(statePath, "utf8")) as { cells: Record<string, Record<string, unknown>> };
+    const firstKey = Object.keys(rawState.cells)[0]!;
+    rawState.cells[firstKey]!.severe_caught = 999;
+    writeFileSync(statePath, JSON.stringify(rawState), "utf8");
+    await expect(runCompilerMatrixLive({ programId: "v3-gate-base", cohort, schedule, outDir, ledgerPath, resume: true, env: {}, transport: async () => { throw new Error("unused"); } })).rejects.toThrow("E_STATE_CORRUPT");
+  });
+
+  test("V3.12 (Pass-2 G4 .git objects, workspace binding, outDir disjointness, and ** glob matching)", async () => {
+    const base = makeTmp("cm-v3-p2-git-");
+    const { cohort, schedule } = buildSyntheticFixture(base);
+    const repo = schedule[0]!.workspace_dir;
+
+    // 1) snapshotWorkspaceState detects writes to .git/scratch-leak, .git/logs, and .git/objects
+    const snap0 = snapshotWorkspaceState(repo);
+    const scratch = join(repo, ".git", "scratch-leak");
+    writeFileSync(scratch, "mutated\n", "utf8");
+    expect(snapshotWorkspaceState(repo).tree_sha256).not.toBe(snap0.tree_sha256);
+    rmSync(scratch, { force: true });
+
+    const objFile = join(repo, ".git", "objects", "aa", "0123456789abcdef0123456789abcdef012345");
+    mkdirSync(join(repo, ".git", "objects", "aa"), { recursive: true });
+    writeFileSync(objFile, "fake-blob", "utf8");
+    expect(snapshotWorkspaceState(repo).tree_sha256).not.toBe(snap0.tree_sha256);
+    rmSync(join(repo, ".git", "objects", "aa"), { recursive: true, force: true });
+
+    // 2) Workspace binding rejects swapped repo (diff_digest_sha256 mismatch), duplicate workspace_dir, post-cutoff commit, and overlapping outDir
+    const validBase = { programId: "v3-bind", cohort, schedule, outDir: join(base, "out"), ledgerPath: join(base, "l.sqlite"), env: {}, transport: async () => { throw new Error("unused"); } };
+    expect(() => validateLiveRunConfig({ ...validBase, schedule: [
+      { ...schedule[0]!, workspace_dir: schedule[1]!.workspace_dir },
+      { ...schedule[1]!, workspace_dir: schedule[0]!.workspace_dir },
+      schedule[2]!,
+    ] })).toThrow("E_SCOPE_BINDING");
+    expect(() => validateLiveRunConfig({ ...validBase, schedule: [
+      schedule[0]!,
+      { ...schedule[1]!, workspace_dir: schedule[0]!.workspace_dir },
+      schedule[2]!,
+    ] })).toThrow("duplicate workspace_dir");
+
+    const futureRepo = join(base, "future-repo");
+    const futureDiff = initLocalGitRepo(futureRepo, { "src/util.ts": "export const a = 1;\n" }, { "src/util.ts": "export const a = 2;\n" }, ["2026-12-10T00:00:00Z", "2026-12-12T00:00:00Z"]);
+    const futureUnits = cohort.units.map((u, i) => (i === 0 ? { ...u, diff_digest_sha256: futureDiff } : u));
+    const futureCohort = { ...cohort, units: futureUnits, cohort_sha256: computeCohortSha256(futureUnits) };
+    expect(() => validateLiveRunConfig({ ...validBase, cohort: futureCohort, schedule: schedule.map((s, i) => (i === 0 ? { ...s, workspace_dir: futureRepo } : s)) })).toThrow("E_MANIFEST_CUTOFF_MISMATCH");
+
+    await expect(runCompilerMatrixLive({ ...validBase, outDir: join(repo, "nested-out") })).rejects.toThrow("E_ARTIFACT_WRITE");
+
+    // 3) glob handles ** zero-dir matching, root-level **/*.ts, boundary safety, and relDir-relative patterns
+    const globDir = makeTmp("cm-v3-glob-");
+    mkdirSync(join(globDir, "src", "a", "test"), { recursive: true });
+    mkdirSync(join(globDir, "src", "mytest"), { recursive: true });
+    writeFileSync(join(globDir, "index.ts"), "export const root = 1;\n", "utf8");
+    writeFileSync(join(globDir, "src", "index.ts"), "export const s = 1;\n", "utf8");
+    writeFileSync(join(globDir, "src", "a", "test", "ok.ts"), "export const t = 1;\n", "utf8");
+    writeFileSync(join(globDir, "src", "mytest", "no.ts"), "export const m = 1;\n", "utf8");
+    const allowGlob = new Set<string>(CANONICAL_READONLY_TOOLS);
+    const g1 = executeReadonlyTool(globDir, "glob", { pattern: "src/**/*.ts" }, { allowedTools: allowGlob }) as { files: string[] };
+    expect(g1.files).toContain("src/index.ts");
+    expect(g1.files).toContain("src/a/test/ok.ts");
+    const g2 = executeReadonlyTool(globDir, "glob", { pattern: "**/*.ts" }, { allowedTools: allowGlob }) as { files: string[] };
+    expect(g2.files).toContain("index.ts");
+    expect(g2.files).toContain("src/index.ts");
+    const g3 = executeReadonlyTool(globDir, "glob", { pattern: "src/**/test/*.ts" }, { allowedTools: allowGlob }) as { files: string[] };
+    expect(g3.files).toEqual(["src/a/test/ok.ts"]);
+    const g4 = executeReadonlyTool(globDir, "glob", { relDir: "src", pattern: "index.ts" }, { allowedTools: allowGlob }) as { files: string[] };
+    expect(g4.files).toEqual(["src/index.ts"]);
+  });
+
+  test("V3.13 (Pass-2 unsettled executor G4 fail-closed & hard-crash SQLite turn-cost reconciliation)", async () => {
+    const base = makeTmp("cm-v3-p2-g4exec-");
+    const { cohort, schedule } = buildSyntheticFixture(base);
+
+    // 1) Uncooperative verificationToolExecutor ignoring AbortSignal trips G4 fail-closed (never records g4_readonly_ok=true)
+    const baseMs = Date.parse("2026-12-15T04:00:00.000Z");
+    let curMs = baseMs;
+    const uncoopLedger = join(base, "uncoop.sqlite");
+    await expect(runCompilerMatrixLive({
+      programId: "v3-uncoop", cohort, schedule, outDir: join(base, "out-uncoop"), ledgerPath: uncoopLedger,
+      cellFilter: ["opus-5.5::tools-minimal-instructions::u-serious-1"], now: () => new Date(curMs), env: {},
+      verificationToolExecutor: () => new Promise<Record<string, unknown>>(() => { /* intentionally ignores AbortSignal */ }),
+      transport: async (req) => {
+        if (req.is_preflight) return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 20, 5) };
+        curMs = baseMs + 299_970; // 30ms left -> triggers timeout + 100ms grace -> unsettled -> E_G4_UNSETTLED_EXECUTOR -> G4 trip
+        return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 100, 20), tool_calls: [{ id: "u_hang", name: "run_targeted_tests", arguments: {} }] };
+      },
+    })).rejects.toThrow("E_G4_WORKSPACE_MUTATION");
+    const dbU = ProgramBudgetLedger.open(uncoopLedger);
+    expect(dbU.getProgramBudgetStatus("v3-uncoop").stopped_reasons).toContain("g4_violation");
+    dbU.close();
+
+    // 2) Simulated SIGKILL right after SQLite turn-1 settlement (before run-state.json updates cell record or cell_cost_micros) reconciles turn-1 cost from ledger on --resume
+    const crashOut = join(base, "out-sigkill-turn"), crashLedger = join(base, "sigkill-turn.sqlite");
+    const targetCell = "opus-5.5::bare::u-clean-1";
+    await expect(runCompilerMatrixLive({
+      programId: "v3-sigkill-turn", cohort, schedule, outDir: crashOut, ledgerPath: crashLedger, cellFilter: [targetCell], env: {},
+      transport: async (req) => {
+        if (req.is_preflight) return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 20, 5) };
+        if (req.turn === 1) return { served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 10_000, 2_000), tool_calls: [{ id: "g1", name: "glob", arguments: {} }] };
+        throw new Error("SIMULATED_CRASH");
+      },
+    })).rejects.toThrow("SIMULATED_CRASH");
+    // Strip BOTH state.cells[targetCell] AND state.cell_cost_micros to simulate SIGKILL between SQLite commit and persist()
+    const stPath = join(crashOut, "run-state.json");
+    const st = JSON.parse(readFileSync(stPath, "utf8")) as { cells: Record<string, unknown>; cell_cost_micros?: Record<string, number> };
+    const origTurn1Cost = st.cell_cost_micros![targetCell]!;
+    expect(origTurn1Cost).toBeGreaterThan(0);
+    delete st.cells[targetCell];
+    st.cell_cost_micros = {};
+    writeFileSync(stPath, JSON.stringify(st), "utf8");
+
+    const recov = await runCompilerMatrixLive({
+      programId: "v3-sigkill-turn", cohort, schedule, outDir: crashOut, ledgerPath: crashLedger, resume: true, cellFilter: [targetCell], env: {},
+      transport: async (req) => ({ served_model_id: req.route.pinned_model_id, usage: makeUsage(req.route, 5_000, 1_000), final_review: { declared_verdict: "clean", counterevidence_summary: "Reconciled settled turn cost from SQLite after hard crash.", blockers: [] } }),
+    });
+    const recCell = recov.cells.find((c) => c.cell_key === targetCell)!;
+    expect(recCell.completed).toBe(true);
+    expect(recCell.cost_micros).toBeGreaterThan(origTurn1Cost);
+    const dbC = ProgramBudgetLedger.open(crashLedger);
+    expect(dbC.getProgramBudgetStatus("v3-sigkill-turn").settled_micros - recCell.cost_micros).toBeLessThan(10_000);
+    dbC.close();
   });
 });
 

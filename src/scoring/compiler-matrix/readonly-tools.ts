@@ -7,13 +7,9 @@ import { createHash } from "node:crypto";
 import { closeSync, constants as fsC, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 
-export const READONLY_TOOL_NAMES = ["git_readonly", "list_files", "read_file", "search_text"] as const, CANONICAL_READONLY_TOOLS = ["git_diff", "glob", "grep", "read_file"] as const;
-export const ALL_READONLY_TOOL_NAMES = ["git_blame_history", "git_diff", "git_readonly", "glob", "grep", "list_files", "read_file", "search_text"] as const;
-export type ReadonlyToolName = (typeof ALL_READONLY_TOOL_NAMES)[number];
-export const ALLOWED_GIT_OPS = ["blame", "diff", "log", "rev-parse", "show", "status"] as const;
-export type AllowedGitOp = (typeof ALLOWED_GIT_OPS)[number];
-export const MAX_FILE_READ_BYTES = 512 * 1024, MAX_TOOL_OUTPUT_BYTES = 64 * 1024, MAX_SEARCH_BYTES = 4 * 1024 * 1024, MAX_SEARCH_FILES = 500, MAX_LIST_ENTRIES = 500, MAX_WALK_ENTRIES = 10_000;
-export const MAX_LINES_PER_READ = 400, MAX_GIT_SPAWN_BYTES = 8 * 1024 * 1024, MAX_GIT_SCAN_ENTRIES = 1024, MAX_GIT_SCAN_DEPTH = 8, MAX_GIT_OBJECT_DIRS = 300, MAX_GIT_OBJECT_BLOBS = 50_000;
+export const READONLY_TOOL_NAMES = ["git_readonly", "list_files", "read_file", "search_text"] as const, CANONICAL_READONLY_TOOLS = ["git_diff", "glob", "grep", "read_file"] as const, ALL_READONLY_TOOL_NAMES = ["git_blame_history", "git_diff", "git_readonly", "glob", "grep", "list_files", "read_file", "search_text"] as const, ALLOWED_GIT_OPS = ["blame", "diff", "log", "rev-parse", "show", "status"] as const;
+export type ReadonlyToolName = (typeof ALL_READONLY_TOOL_NAMES)[number]; export type AllowedGitOp = (typeof ALLOWED_GIT_OPS)[number];
+export const MAX_FILE_READ_BYTES = 512 * 1024, MAX_TOOL_OUTPUT_BYTES = 64 * 1024, MAX_SEARCH_BYTES = 4 * 1024 * 1024, MAX_SEARCH_FILES = 500, MAX_LIST_ENTRIES = 500, MAX_WALK_ENTRIES = 10_000, MAX_LINES_PER_READ = 400, MAX_GIT_SPAWN_BYTES = 8 * 1024 * 1024, MAX_GIT_SCAN_ENTRIES = 1024, MAX_GIT_SCAN_DEPTH = 8, MAX_GIT_OBJECT_DIRS = 300, MAX_GIT_OBJECT_BLOBS = 50_000;
 export class ToolPolicyError extends Error { readonly code = "E_TOOL_POLICY" as const; constructor(message: string) { super("E_TOOL_POLICY: " + message); this.name = "ToolPolicyError"; } }
 export interface WorkspaceSnapshot { root_real: string; tree_sha256: string; file_count: number; git_status_porcelain: string | null; git_head_sha: string | null; }
 const CTRL_RE = /[\x00-\x1f\x7f]/, SAFE_REF_RE = /^(?:HEAD(?:~\d{1,3})?|[0-9a-fA-F]{7,40})$/, SAFE_RANGE_RE = /^(?:HEAD(?:~\d{1,3})?|[0-9a-fA-F]{7,40})\.{2,3}(?:HEAD(?:~\d{1,3})?|[0-9a-fA-F]{7,40})$/, SAFE_COUNT_RE = /^(?:[1-9]\d?|[12]\d{2})$/;
@@ -21,11 +17,8 @@ const GIT_SAFE_PREFIX = ["--no-optional-locks", "--no-replace-objects", "-c", "c
 const FORBIDDEN_GIT_FILES = ["commondir", "config.worktree", "gitdir", "objects/info/alternates", "info/attributes"] as const;
 const ALLOWED_GIT_CONFIG: Readonly<Record<string, ReadonlySet<string>>> = { core: new Set(["repositoryformatversion", "filemode", "bare", "logallrefupdates", "ignorecase", "precomposeunicode", "symlinks", "autocrlf", "eol", "safecrlf", "quotepath", "untrackedcache"]), branch: new Set(["remote", "merge"]), remote: new Set(["url", "fetch"]), user: new Set(["name", "email"]), init: new Set(["defaultbranch"]) };
 const ALLOWED_GIT_FLAGS: Readonly<Record<AllowedGitOp, ReadonlySet<string>>> = { blame: new Set(["--line-porcelain"]), diff: new Set(["--stat", "--name-only", "--unified=3"]), show: new Set(["--stat", "--name-only", "--unified=3"]), status: new Set(["--porcelain", "--short"]), log: new Set(["--stat", "--name-only", "--oneline"]), "rev-parse": new Set() };
-const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-const isIntIn = (v: unknown, lo: number, hi: number): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= lo && v <= hi;
-const normPosix = (p: string): string => p.split("\\").join("/");
-const sortEntries = <T extends { name: string }>(a: T[]): T[] => a.sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0));
-const resolveGitBin = (): string => (existsSync("/usr/lib/git-core/git") ? "/usr/lib/git-core/git" : existsSync("/usr/bin/git") ? "/usr/bin/git" : "git");
+const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v), isIntIn = (v: unknown, lo: number, hi: number): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= lo && v <= hi, normPosix = (p: string): string => p.split("\\").join("/");
+const sortEntries = <T extends { name: string }>(a: T[]): T[] => a.sort((x, y) => (x.name < y.name ? -1 : x.name > y.name ? 1 : 0)), resolveGitBin = (): string => (existsSync("/usr/lib/git-core/git") ? "/usr/lib/git-core/git" : existsSync("/usr/bin/git") ? "/usr/bin/git" : "git");
 export function decodeUtf8Capped(buf: Buffer, maxBytes: number): { text: string; truncated: boolean } {
   const cap = Math.max(0, Math.trunc(maxBytes)); if (buf.byteLength <= cap) return { text: buf.toString("utf8"), truncated: false };
   let end = cap; while (end > 0 && (buf[end]! & 0xc0) === 0x80) end--;
@@ -61,25 +54,17 @@ export function walkContainedPath(rootReal: string, relPath: unknown, kind: "fil
   return cur;
 }
 function withRegularFd<T>(absPath: string, fn: (fd: number) => T): T {
-  let fd: number;
-  try { fd = openSync(absPath, fsC.O_RDONLY | (fsC.O_NOFOLLOW ?? 0) | (fsC.O_NONBLOCK ?? 0)); } catch (err) { throw new ToolPolicyError("cannot open regular file safely: " + (err as Error).message); }
+  let fd: number; try { fd = openSync(absPath, fsC.O_RDONLY | (fsC.O_NOFOLLOW ?? 0) | (fsC.O_NONBLOCK ?? 0)); } catch (err) { throw new ToolPolicyError("cannot open regular file safely: " + (err as Error).message); }
   try { if (!fstatSync(fd).isFile()) throw new ToolPolicyError("non-regular file descriptor rejected"); return fn(fd); } finally { closeSync(fd); }
 }
 export function readRegularFdCapped(absPath: string, maxBytes: number): { bytes: Buffer; truncated: boolean } {
   return withRegularFd(absPath, (fd) => {
     const cap = maxBytes + 1, chunks: Buffer[] = [], scratch = Buffer.allocUnsafe(Math.min(65_536, cap)); let total = 0;
     while (total < cap) { const n = readSync(fd, scratch, 0, Math.min(scratch.length, cap - total), null); if (n <= 0) break; chunks.push(Buffer.from(scratch.subarray(0, n))); total += n; }
-    const merged = Buffer.concat(chunks, total);
-    return merged.byteLength > maxBytes ? { bytes: merged.subarray(0, maxBytes), truncated: true } : { bytes: merged, truncated: false };
+    const merged = Buffer.concat(chunks, total); return merged.byteLength > maxBytes ? { bytes: merged.subarray(0, maxBytes), truncated: true } : { bytes: merged, truncated: false };
   });
 }
-function hashRegularFd(absPath: string): string {
-  return withRegularFd(absPath, (fd) => {
-    const h = createHash("sha256"), buf = Buffer.allocUnsafe(65_536);
-    for (;;) { const n = readSync(fd, buf, 0, buf.length, null); if (n <= 0) break; h.update(buf.subarray(0, n)); }
-    return h.digest("hex");
-  });
-}
+const hashRegularFd = (absPath: string): string => withRegularFd(absPath, (fd) => { const h = createHash("sha256"), buf = Buffer.allocUnsafe(65_536); for (;;) { const n = readSync(fd, buf, 0, buf.length, null); if (n <= 0) break; h.update(buf.subarray(0, n)); } return h.digest("hex"); });
 export function auditGitDirSafety(workspaceRoot: string): { ok: boolean; issues: string[] } {
   const issues: string[] = []; let rootReal: string;
   try { rootReal = resolveWorkspaceRoot(workspaceRoot); } catch (err) { return { ok: false, issues: [(err as Error).message] }; }
@@ -211,21 +196,37 @@ export function snapshotWorkspaceState(workspaceRoot: string, sandboxTmpDir?: st
   if (hasGit) {
     const audit = auditGitDirSafety(rootReal); if (!audit.ok) throw new ToolPolicyError("unsafe .git/config rejected: " + audit.issues.join(", "));
     const hashGit = (rel: string): void => {
-      const full = join(gitDir, rel); let st: ReturnType<typeof lstatSync>;
-      try { st = lstatSync(full); } catch (err) { if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return; throw err; }
+      const full = rel ? join(gitDir, rel) : gitDir, st = lstatSync(full);
       if (st.isFile()) hash.update("GF:" + rel + ":" + st.size + ":" + hashRegularFd(full) + "\0");
-      else if (st.isDirectory()) { hash.update("GD:" + rel + "\0"); for (const ent of sortEntries(readdirSync(full, { withFileTypes: true }))) hashGit(rel + "/" + ent.name); }
+      else if (st.isDirectory()) { hash.update("GD:" + rel + "\0"); for (const ent of sortEntries(readdirSync(full, { withFileTypes: true }))) hashGit(rel ? rel + "/" + ent.name : ent.name); }
+      else hash.update("GO:" + rel + ":" + st.mode + "\0");
     };
-    for (const gp of ["HEAD", "config", "index", "packed-refs", "info", "refs", "hooks"]) hashGit(gp);
+    hashGit("");
   }
   return { root_real: rootReal, tree_sha256: hash.digest("hex"), file_count: fileCount, git_status_porcelain: hasGit ? runGitReadonly(rootReal, "status", ["--porcelain"], sandboxTmpDir, MAX_GIT_SPAWN_BYTES).output : null, git_head_sha: hasGit ? runGitReadonly(rootReal, "rev-parse", ["HEAD"], sandboxTmpDir, 1024).output.trim() : null };
 }
+export function verifyWorkspaceGitBinding(workspaceRoot: string, expectedDiffSha256: string, maxCommitUtcMs: number, sandboxTmpDir?: string): { ok: boolean; code?: "E_TOOL_POLICY" | "E_SCOPE_BINDING" | "E_MANIFEST_CUTOFF_MISMATCH"; issue?: string } {
+  const rootReal = resolveWorkspaceRoot(workspaceRoot), gitDir = join(rootReal, ".git"), audit = auditGitDirSafety(rootReal);
+  if (!audit.ok) return { ok: false, code: "E_TOOL_POLICY", issue: "unsafe .git/config: " + audit.issues.join(", ") };
+  const run = (argv: string[]) => spawnSync(resolveGitBin(), ["--git-dir=" + gitDir, "--work-tree=" + rootReal, ...GIT_SAFE_PREFIX, ...argv], { cwd: rootReal, env: buildIsolatedEnv(sandboxTmpDir, gitDir), shell: false, timeout: 15_000, maxBuffer: MAX_GIT_SPAWN_BYTES, encoding: "buffer" });
+  const diff = run(["diff", "--no-ext-diff", "--no-textconv", "HEAD~1..HEAD"]);
+  if (diff.error || diff.status !== 0 || !Buffer.isBuffer(diff.stdout)) return { ok: false, code: "E_SCOPE_BINDING", issue: "cannot compute HEAD~1..HEAD diff" };
+  if (createHash("sha256").update(diff.stdout).digest("hex") !== expectedDiffSha256.toLowerCase()) return { ok: false, code: "E_SCOPE_BINDING", issue: "workspace HEAD~1..HEAD diff_digest_sha256 mismatch" };
+  if (!Number.isFinite(maxCommitUtcMs)) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "invalid cutoff timestamp" };
+  const log = run(["rev-list", "--all", "HEAD", "--format=%at %ct"]); if (log.error || log.status !== 0 || !Buffer.isBuffer(log.stdout)) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "cannot inspect commit history" };
+  const maxSec = Math.floor(maxCommitUtcMs / 1000);
+  for (const ln of log.stdout.toString("utf8").split(/\r?\n/)) { if (!ln || ln.startsWith("commit ")) continue; for (const tok of ln.trim().split(/\s+/)) if (!/^\d+$/.test(tok) || Number(tok) > maxSec) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "commit timestamp exceeds cutoff (" + tok + " > " + maxSec + ")" }; }
+  return { ok: true };
+}
 function matchSimpleGlob(path: string, glob: string): boolean {
   if (glob.length === 0 || glob.length > 128 || CTRL_RE.test(glob)) throw new ToolPolicyError("invalid glob pattern");
-  if (!glob.includes("*")) return path === glob;
-  const parts = glob.split("*").filter((p) => p.length > 0); let pos = 0;
-  for (let i = 0; i < parts.length; i++) { const idx = path.indexOf(parts[i]!, pos); if (idx === -1 || (i === 0 && !glob.startsWith("*") && idx !== 0)) return false; pos = idx + parts[i]!.length; }
-  return parts.length === 0 || glob.endsWith("*") || path.endsWith(parts[parts.length - 1]!);
+  const g = glob.replace(/^(?:\*\*\/)+/, "*").replace(/\/(?:\*\*\/)+/g, "/**/");
+  if (g.split("/**/").length > 5) throw new ToolPolicyError("too many **/ segments in glob");
+  const i = g.indexOf("/**/"); if (i !== -1) return matchSimpleGlob(path, g.slice(0, i) + "/" + g.slice(i + 4)) || matchSimpleGlob(path, g.slice(0, i) + "/*/" + g.slice(i + 4));
+  if (!g.includes("*")) return path === g;
+  const parts = g.split("*").filter((p) => p.length > 0); let pos = 0;
+  for (let k = 0; k < parts.length; k++) { const idx = path.indexOf(parts[k]!, pos); if (idx === -1 || (k === 0 && !g.startsWith("*") && idx !== 0)) return false; pos = idx + parts[k]!.length; }
+  return parts.length === 0 || g.endsWith("*") || path.endsWith(parts[parts.length - 1]!);
 }
 export function executeReadonlyTool(workspaceRoot: string, toolName: string, args: unknown, opts: { allowedTools?: ReadonlySet<string>; sandboxTmpDir?: string; now?: () => number } = {}): Record<string, unknown> {
   const allow = opts.allowedTools ?? new Set<string>(READONLY_TOOL_NAMES);
@@ -237,7 +238,8 @@ export function executeReadonlyTool(workspaceRoot: string, toolName: string, arg
     if (!isIntIn(maxEntries, 1, MAX_LIST_ENTRIES)) throw new ToolPolicyError("invalid maxEntries");
     if (args.pattern !== undefined && typeof args.pattern !== "string") throw new ToolPolicyError("invalid glob pattern");
     if (pat) matchSimpleGlob("", pat);
-    const listed = collectRegularFiles(rootReal, walkContainedPath(rootReal, relDir, "dir"), maxEntries, pat ? (f) => matchSimpleGlob(f, pat) : undefined, typeof relDir === "string" && relDir.split("/").includes("node_modules"));
+    const startDir = walkContainedPath(rootReal, relDir, "dir"), relPre = startDir === rootReal ? "" : normPosix(relative(rootReal, startDir)) + "/";
+    const listed = collectRegularFiles(rootReal, startDir, maxEntries, pat ? (f) => matchSimpleGlob(f, pat) || (relPre !== "" && f.startsWith(relPre) && matchSimpleGlob(f.slice(relPre.length), pat)) : undefined, typeof relDir === "string" && relDir.split("/").includes("node_modules"));
     return { tool: toolName, files: listed.files, truncated: listed.truncated };
   }
   if (toolName === "read_file") {
