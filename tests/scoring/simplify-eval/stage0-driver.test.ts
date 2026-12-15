@@ -341,10 +341,17 @@ describe("live-execution guards, spend reservation cap, and CLI parsing", () => 
     expect(badDry.payload.issues).toContain("UBICLOUD_VM_FORBIDDEN");
     expect(badDry.payload.issues).toContain("MAX_USD_INVALID_OR_EXCEEDS_CEILING");
 
-    const guarded = runStage0DriverCli(["--execute-stage0", "--corpus", fx.corpusPath, "--candidate", fx.candDir, "--max-usd", "20.91"], validEnv());
+    const missingPinAndBudget = runStage0DriverCli(["--execute-stage0", "--corpus", fx.corpusPath, "--candidate", fx.candDir, "--max-usd", "20.91"], validEnv());
+    expect(missingPinAndBudget.exitCode).toBe(1);
+    expect(missingPinAndBudget.payload.api_spend_usd).toBe(0);
+    expect(missingPinAndBudget.payload.ubicloud_vms).toBe(0);
+    expect(missingPinAndBudget.payload.issues).toContain("EXPECTED_REVISION_REQUIRED");
+    expect(missingPinAndBudget.payload.issues).toContain("BUDGET_AUTHORITY_REQUIRED");
+
+    const guarded = runStage0DriverCli(["--execute-stage0", "--corpus", fx.corpusPath, "--candidate", fx.candDir, "--expected-revision", fx.revision_sha256, "--max-usd", "20.91", "--budget-db", join(fx.root, "budget.sqlite")], validEnv());
     expect(guarded.exitCode).toBe(1);
     expect(guarded.payload.api_spend_usd).toBe(0);
     expect(guarded.payload.ubicloud_vms).toBe(0);
-    expect(guarded.payload.issues).toContain("LIVE_EXECUTOR_NOT_ATTACHED");
+    expect(guarded.payload.issues).toContain("ASYNC_EXECUTOR_REQUIRED");
   });
 });
