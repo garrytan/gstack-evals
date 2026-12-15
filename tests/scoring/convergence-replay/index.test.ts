@@ -402,4 +402,56 @@ describe("convergence replay evaluator", () => {
     expect(telemetry.shadow_decision.decision).toBe("converged_zero_blockers");
     expect(telemetry.shadow_decision.can_ship).toBe(true);
   });
+
+  test("Scenario 15: sticky fatal locks, null trajectory safety, positive PR ids, accounting conservation, and full negative-path guards", () => {
+    const r1 = snap({ round_index: 1, pr_number: 500, decision_timestamp_utc: "2026-12-01T10:00:00Z", open_substantive_count: 3, open_high: 2, open_medium: 1, closures_since_prev: 0, max_severity: "high", cumulative_cost_usd: 10, cumulative_elapsed_hours: 1.0 });
+    const r2BadPr501 = snap({ round_index: 1, pr_number: 501, attempt_index: 1, decision_timestamp_utc: "2026-12-01T11:00:00Z", cumulative_cost_usd: 15, cumulative_elapsed_hours: 1.5 });
+    const r1RedesignSuperseding501 = snap({ round_index: 1, pr_number: 502, attempt_index: 2, supersedes_pr: 501, material_redesign_declared: true, inherited_reproducers_present: true, decision_timestamp_utc: "2026-12-01T12:00:00Z", open_substantive_count: 0, open_medium: 0, max_severity: "none", cumulative_cost_usd: 20, cumulative_elapsed_hours: 2.0 });
+
+    // Sticky fatal lock: redesign cannot clear lineage rollback_triggered or supersede a rejected PR
+    const fatalTrace = evaluateObjectiveTrajectory([r1, r2BadPr501, r1RedesignSuperseding501], "convergence_r3_r4");
+    expect(fatalTrace.terminal_decision.can_ship).toBe(false);
+    expect(fatalTrace.terminal_decision.rollback_triggered).toBe(true);
+    expect(fatalTrace.terminal_decision.decision).toBe("stop_lineage_violation");
+
+    // Null / malformed elements in trajectory fail closed without throwing TypeError
+    expect(evaluateObjectiveTrajectory([null as unknown as DecisionSnapshot], "convergence_r3_r4").terminal_decision.decision).toBe("stop_evidence_incomplete");
+    expect(evaluateObjectiveTrajectory([r1, null as unknown as DecisionSnapshot, r2BadPr501], "convergence_r3_r4").terminal_decision.decision).toBe("stop_evidence_incomplete");
+
+    // Cumulative metrics dropping to null/undefined or decreasing fail closed
+    expect(evaluateRoundDecision(snap({ pr_number: 500, cumulative_cost_usd: null, cumulative_elapsed_hours: 1.5 }), r1, "convergence_r3_r4").stop_reasons).toContain("non_monotonic_cumulative_metrics");
+    expect(evaluateRoundDecision(snap({ pr_number: 500, cumulative_cost_usd: 12, cumulative_elapsed_hours: null }), r1, "convergence_r3_r4").stop_reasons).toContain("non_monotonic_cumulative_metrics");
+    expect(evaluateRoundDecision(snap({ pr_number: 500, cumulative_cost_usd: 12, cumulative_elapsed_hours: 0.5 }), r1, "convergence_r3_r4").stop_reasons).toContain("non_monotonic_cumulative_metrics");
+
+    // adaptHistoricalSnapshot preserves non-numeric minutes and requires boolean reopened_or_new_severe_regression
+    expect(evaluateRoundDecision(adaptHistoricalSnapshot({ ...hist(), elapsed_minutes_so_far: "bad" as unknown as number }), null, "convergence_r3_r4").decision).toBe("stop_evidence_incomplete");
+    expect(evaluateRoundDecision(adaptHistoricalSnapshot({ ...hist(), reopened_or_new_severe_regression: undefined as unknown as boolean }), null, "convergence_r3_r4").decision).toBe("stop_evidence_incomplete");
+
+    // undefined / 0 / negative supersedes_pr fails lineage on attempt_index > 1
+    expect(evaluateRoundDecision(snap({ round_index: 1, attempt_index: 2, supersedes_pr: undefined as unknown as number, material_redesign_declared: true, inherited_reproducers_present: true }), null, "convergence_r3_r4").decision).toBe("stop_lineage_violation");
+    expect(evaluateRoundDecision(snap({ round_index: 1, attempt_index: 2, supersedes_pr: 0, material_redesign_declared: true, inherited_reproducers_present: true }), null, "convergence_r3_r4").decision).toBe("stop_lineage_violation");
+
+    // Accounting conservation invariant: eventual_safe_land === provisional + mature even when observation_hours is null
+    const conservation = summarizeOutcomeAccounting([
+      { objective_id: "c1", first_attempt_clean_land: true, eventual_safe_land: true, post_merge_escape_or_revert: false, post_merge_observation_hours: null },
+      { objective_id: "c2", first_attempt_clean_land: true, eventual_safe_land: true, post_merge_escape_or_revert: false, post_merge_observation_hours: 10 },
+      { objective_id: "c3", first_attempt_clean_land: true, eventual_safe_land: true, post_merge_escape_or_revert: false, post_merge_observation_hours: 80 },
+    ]);
+    expect(conservation.eventual_safe_land).toBe(conservation.provisional_landed_under_72h + conservation.mature_landed_ge_72h);
+    expect(conservation.eventual_safe_land + conservation.unlanded).toBe(conservation.n_total);
+
+    // Additional negative-path guards: Set hindsight, prevSnapshot hindsight, depth>16 hindsight, future auth timestamp, calendar overflow, zero-blocker drift/reopen, high-to-high stall, counter_reset_without_redesign, and all rollback triggers
+    expect(evaluateRoundDecision({ ...snap({ pr_number: 500 }), tags: new Set(["post_merge_revert"]) } as unknown as DecisionSnapshot, r1, "convergence_r3_r4").decision).toBe("stop_anti_hindsight_violation");
+    expect(evaluateRoundDecision(snap({ pr_number: 500 }), { ...r1, hidden_outcome: "x" } as unknown as DecisionSnapshot, "convergence_r3_r4").decision).toBe("stop_anti_hindsight_violation");
+    let deep: Record<string, unknown> = { ok: true };
+    for (let i = 0; i < 20; i++) deep = { nested: deep };
+    expect(evaluateRoundDecision({ ...snap({ pr_number: 500 }), deep } as unknown as DecisionSnapshot, r1, "convergence_r3_r4").decision).toBe("stop_anti_hindsight_violation");
+    expect(evaluateRoundDecision(snap({ pr_number: 500, decision_timestamp_utc: "2026-02-31T12:00:00Z" }), r1, "convergence_r3_r4").decision).toBe("stop_anti_hindsight_violation");
+    const r2 = snap({ round_index: 2, pr_number: 500, decision_timestamp_utc: "2026-12-01T11:00:00Z", open_substantive_count: 2, open_high: 1, open_medium: 1, closures_since_prev: 1, max_severity: "high", cumulative_cost_usd: 15, cumulative_elapsed_hours: 1.5 });
+    expect(evaluateRoundDecision(r2, r1, "convergence_r3_r4").stop_reasons).toContain("severity_not_falling");
+    expect(evaluateRoundDecision(snap({ round_index: 3, pr_number: 500, decision_timestamp_utc: "2026-12-01T12:00:00Z", cumulative_cost_usd: 20, cumulative_elapsed_hours: 2.0, captain_r4_authorization: { authorized: true, captain_id: "c", rationale: "r", authorized_for_round: 4, within_existing_authority: true, target_head_sha: "abcdef1234567890", authorized_at_utc: "2026-12-01T13:00:00Z" } }), r2, "convergence_r3_r4").decision).toBe("stop_anti_hindsight_violation");
+    expect(evaluateRoundDecision(snap({ pr_number: 500, open_substantive_count: 0, open_medium: 0, max_severity: "none", reopened_closed_count: 1, scope_drift_detected: true }), r1, "convergence_r3_r4").stop_reasons).toEqual(["material_scope_drift", "resolved_defect_recurred"]);
+    expect(evaluateRoundDecision(snap({ pr_number: 500, counter_reset_without_redesign: true }), r1, "convergence_r3_r4").rollback_triggered).toBe(true);
+    expect(evaluateProspectiveRollback({ r3_r4_post_merge_escapes: 1, r3_r4_post_merge_reverts: 0, merges_with_unresolved_blocker: 1, counter_reset_bypasses: 1, n_evaluated_objectives: 1, cost_ratio_vs_baseline: null, elapsed_ratio_vs_baseline: null }).triggers).toEqual(["r3_r4_post_merge_defect_escape", "merge_with_unresolved_verified_blocker", "counter_reset_lineage_bypass"]);
+  });
 });

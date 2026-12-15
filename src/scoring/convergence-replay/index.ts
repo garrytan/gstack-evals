@@ -104,37 +104,44 @@ export const FORBIDDEN_HINDSIGHT_KEYS = new Set<string>([
 
 const SEVERITY_RANK: Record<SeverityLevel, number> = { none: 0, low: 1, medium: 2, high: 3, critical: 4 };
 const MAX_HARD_ROUNDS = 4;
-const ISO_TS_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+const ISO_TS_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const STOP_PROTOS = new Set<object | null>([null, Object.prototype, Array.prototype, Map.prototype, Set.prototype]);
-
-const parseIsoTs = (v: unknown): number => (typeof v === "string" && ISO_TS_RE.test(v) ? Date.parse(v) : Number.NaN);
+const FATAL_DECISIONS = new Set<DecisionAction>([
+  "stop_anti_hindsight_violation", "stop_retroactive_unlock_forbidden", "stop_lineage_violation",
+  "stop_rollback_active", "stop_objective_cost_ceiling", "stop_objective_elapsed_ceiling", "stop_evidence_incomplete",
+]);
 const isNonNegInt = (n: unknown): n is number => typeof n === "number" && Number.isInteger(n) && n >= 0;
+const isPosInt = (n: unknown): n is number => typeof n === "number" && Number.isInteger(n) && n >= 1;
 const isBadOptNonNeg = (v: unknown): boolean => v !== undefined && v !== null && (typeof v !== "number" || !Number.isFinite(v) || v < 0);
+const parseIsoTs = (v: unknown): number => {
+  if (typeof v !== "string") return Number.NaN;
+  const m = ISO_TS_RE.exec(v);
+  if (!m) return Number.NaN;
+  const [yr, mo, dy, hr, mn, sc] = m.slice(1).map(Number) as [number, number, number, number, number, number];
+  const check = new Date(Date.UTC(yr, mo - 1, dy));
+  if (mo < 1 || mo > 12 || hr > 23 || mn > 59 || sc > 59 || check.getUTCFullYear() !== yr || check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== dy) return Number.NaN;
+  return Date.parse(v);
+};
 const getEffectiveElapsedHours = (s: DecisionSnapshot): number | null => {
-  const vals = [s.cumulative_wall_clock_hours, s.cumulative_elapsed_hours, s.cumulative_active_execution_hours]
-    .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+  const vals = [s.cumulative_wall_clock_hours, s.cumulative_elapsed_hours, s.cumulative_active_execution_hours].filter((v): v is number => typeof v === "number" && Number.isFinite(v));
   return vals.length > 0 ? Math.max(...vals) : null;
 };
+const isFatal = (d: EvaluatorDecision): boolean => d.rollback_triggered || FATAL_DECISIONS.has(d.decision);
 
 function hasForbiddenHindsightKey(value: unknown, depth = 0, seen = new WeakSet<object>()): boolean {
   if (depth > 16) return true;
   if (value === null || typeof value !== "object" || seen.has(value)) return false;
   seen.add(value);
-  if (value instanceof Map) {
-    for (const [k, v] of value.entries()) {
-      if ((typeof k === "string" && FORBIDDEN_HINDSIGHT_KEYS.has(k)) || hasForbiddenHindsightKey(k, depth + 1, seen) || hasForbiddenHindsightKey(v, depth + 1, seen)) return true;
+  try {
+    if (value instanceof Map) {
+      for (const [k, v] of value.entries()) if ((typeof k === "string" && FORBIDDEN_HINDSIGHT_KEYS.has(k)) || hasForbiddenHindsightKey(k, depth + 1, seen) || hasForbiddenHindsightKey(v, depth + 1, seen)) return true;
+    } else if (value instanceof Set) {
+      for (const v of value.values()) if ((typeof v === "string" && FORBIDDEN_HINDSIGHT_KEYS.has(v)) || hasForbiddenHindsightKey(v, depth + 1, seen)) return true;
     }
-  } else if (value instanceof Set) {
-    for (const v of value.values()) if ((typeof v === "string" && FORBIDDEN_HINDSIGHT_KEYS.has(v)) || hasForbiddenHindsightKey(v, depth + 1, seen)) return true;
-  }
-  for (let cur: object | null = value; cur && !STOP_PROTOS.has(cur); cur = Object.getPrototypeOf(cur)) {
-    for (const k of Object.getOwnPropertyNames(cur)) {
-      if (FORBIDDEN_HINDSIGHT_KEYS.has(k)) return true;
-      let child: unknown;
-      try { child = (value as Record<string, unknown>)[k]; } catch { return true; }
-      if (hasForbiddenHindsightKey(child, depth + 1, seen)) return true;
+    for (let cur: object | null = value; cur && !STOP_PROTOS.has(cur); cur = Object.getPrototypeOf(cur)) {
+      for (const k of Object.getOwnPropertyNames(cur)) if (FORBIDDEN_HINDSIGHT_KEYS.has(k) || hasForbiddenHindsightKey((value as Record<string, unknown>)[k], depth + 1, seen)) return true;
     }
-  }
+  } catch { return true; }
   return false;
 }
 
@@ -143,8 +150,8 @@ function hasInvalidSnapshotMetrics(s: DecisionSnapshot): boolean {
   const counts = [s.open_substantive_count, s.open_critical, s.open_high, s.open_medium, s.open_low,
     s.cosmetic_only_findings, s.closures_since_prev, s.new_substantive_since_prev,
     s.reopened_closed_count, s.severe_regression_count, s.missing_evidence_blockers];
-  if (!isNonNegInt(s.round_index) || s.round_index < 1 || !isNonNegInt(s.attempt_index) || s.attempt_index < 1) return true;
-  if (counts.some((n) => !isNonNegInt(n)) || typeof s.scope_drift_detected !== "boolean" || typeof s.stale_revision !== "boolean") return true;
+  if (!isPosInt(s.round_index) || !isPosInt(s.attempt_index) || counts.some((n) => !isNonNegInt(n))) return true;
+  if (typeof s.scope_drift_detected !== "boolean" || typeof s.stale_revision !== "boolean") return true;
   if (s.open_critical + s.open_high + s.open_medium + s.open_low !== s.open_substantive_count) return true;
   const maxSev: SeverityLevel = s.open_critical > 0 ? "critical" : s.open_high > 0 ? "high" : s.open_medium > 0 ? "medium" : s.open_low > 0 ? "low" : "none";
   if (s.max_severity !== maxSev) return true;
@@ -175,11 +182,14 @@ export function adaptHistoricalSnapshot(raw: HistoricalDecisionSnapshot): Decisi
   if (!raw || typeof raw !== "object") return { round_index: 0 } as unknown as DecisionSnapshot;
   if (hasForbiddenHindsightKey(raw)) return { ...(raw as unknown as DecisionSnapshot), hidden_outcome: true } as unknown as DecisionSnapshot;
   const sc = raw.severity_counts;
-  if (!sc || typeof sc !== "object") return { round_index: 0, decision_timestamp_utc: raw.decision_timestamp_utc } as unknown as DecisionSnapshot;
+  if (!sc || typeof sc !== "object" || typeof raw.reopened_or_new_severe_regression !== "boolean") {
+    return { round_index: 0, decision_timestamp_utc: raw.decision_timestamp_utc, head_sha: raw.head_sha, verified_head_sha: raw.verified_head_sha, stale_revision: raw.stale_revision } as unknown as DecisionSnapshot;
+  }
   const low = sc.low ?? Math.max(0, raw.substantive_findings_deduped - sc.critical - sc.high - sc.medium);
   const maxSev: SeverityLevel = sc.critical > 0 ? "critical" : sc.high > 0 ? "high" : sc.medium > 0 ? "medium" : low > 0 ? "low" : "none";
-  const wallHours = typeof raw.elapsed_minutes_so_far === "number" ? raw.elapsed_minutes_so_far / 60 : null;
-  const activeHours = typeof raw.active_execution_minutes_so_far === "number" ? raw.active_execution_minutes_so_far / 60 : null;
+  const toOptHrs = (v: unknown): number | null => (v === undefined || v === null ? null : typeof v === "number" ? v / 60 : Number.NaN);
+  const toOptNum = (v: unknown): number | null => (v === undefined || v === null ? null : typeof v === "number" ? v : Number.NaN);
+  const wallHours = toOptHrs(raw.elapsed_minutes_so_far), activeHours = toOptHrs(raw.active_execution_minutes_so_far);
   return {
     round_index: raw.round_index, pr_number: raw.pr_number, attempt_index: raw.attempt_index,
     decision_timestamp_utc: raw.decision_timestamp_utc, head_sha: raw.head_sha, verified_head_sha: raw.verified_head_sha,
@@ -193,7 +203,7 @@ export function adaptHistoricalSnapshot(raw: HistoricalDecisionSnapshot): Decisi
     counter_reset_without_redesign: raw.counter_reset_without_redesign ?? false, prior_stop_locked: raw.prior_stop_locked,
     captain_r4_authorization: typeof raw.captain_r4_rationale === "string" && raw.captain_r4_rationale.trim()
       ? { authorized: true, captain_id: "Captain", rationale: raw.captain_r4_rationale, authorized_for_round: 4, within_existing_authority: raw.within_existing_authority === true, target_head_sha: raw.head_sha } : null,
-    ship_gates: raw.ship_gates, cumulative_cost_usd: raw.cumulative_cost_usd_so_far ?? null,
+    ship_gates: raw.ship_gates, cumulative_cost_usd: toOptNum(raw.cumulative_cost_usd_so_far),
     cumulative_elapsed_hours: wallHours, cumulative_wall_clock_hours: wallHours,
     cumulative_active_execution_hours: activeHours, round_evidence_precision: raw.round_evidence_precision,
   };
@@ -230,11 +240,9 @@ export function evaluateRoundDecision(
   if (hasForbiddenHindsightKey(snapshot) || hasForbiddenHindsightKey(prevSnapshot)) return stop("stop_anti_hindsight_violation", "architecturally_blocked", ["anti_hindsight_violation"]);
   const { cfg, valid: guardrailsValid } = sanitizeGuardrails(guardrailsInput);
   if (!guardrailsValid) return stop("stop_evidence_incomplete", "architecturally_blocked", ["invalid_guardrails"]);
-  if (!snapshot || typeof snapshot !== "object") return stop("stop_evidence_incomplete", "churning", ["inconsistent_finding_counts"]);
+  if (!snapshot || typeof snapshot !== "object" || (prevSnapshot !== null && typeof prevSnapshot !== "object")) return stop("stop_evidence_incomplete", "churning", ["inconsistent_finding_counts"]);
   const pilotActive = policy === "convergence_r3_r4" && cfg.pilot_enabled;
-
-  const decisionMs = parseIsoTs(snapshot.decision_timestamp_utc);
-  const prevMs = prevSnapshot ? parseIsoTs(prevSnapshot.decision_timestamp_utc) : decisionMs;
+  const decisionMs = parseIsoTs(snapshot.decision_timestamp_utc), prevMs = prevSnapshot ? parseIsoTs(prevSnapshot.decision_timestamp_utc) : decisionMs;
   const authMs = snapshot.captain_r4_authorization?.authorized_at_utc !== undefined ? parseIsoTs(snapshot.captain_r4_authorization.authorized_at_utc) : decisionMs;
   if (Number.isNaN(decisionMs) || Number.isNaN(prevMs) || prevMs > decisionMs || Number.isNaN(authMs) || authMs > decisionMs) return stop("stop_anti_hindsight_violation", "architecturally_blocked", ["anti_hindsight_violation"]);
   if (snapshot.prior_stop_locked === true || prevSnapshot?.prior_stop_locked === true) return stop("stop_retroactive_unlock_forbidden", "architecturally_blocked", ["prior_stop_locked"]);
@@ -243,7 +251,7 @@ export function evaluateRoundDecision(
   let counterReset = snapshot.counter_reset_without_redesign === true;
   if (counterReset) lineage.push("counter_reset_detected");
   if (snapshot.attempt_index > 1) {
-    if (snapshot.supersedes_pr === null || snapshot.supersedes_pr === snapshot.pr_number) lineage.push("missing_supersedes_lineage");
+    if (!isPosInt(snapshot.supersedes_pr) || snapshot.supersedes_pr === snapshot.pr_number) lineage.push("missing_supersedes_lineage");
     if (snapshot.material_redesign_declared !== true) lineage.push("missing_material_redesign");
     if (snapshot.inherited_reproducers_present !== true) lineage.push("missing_inherited_reproducers");
   }
@@ -259,8 +267,9 @@ export function evaluateRoundDecision(
   const curElapsed = getEffectiveElapsedHours(snapshot);
   if (prevSnapshot) {
     const prevElapsed = getEffectiveElapsedHours(prevSnapshot);
-    if ((typeof prevSnapshot.cumulative_cost_usd === "number" && typeof snapshot.cumulative_cost_usd === "number" && snapshot.cumulative_cost_usd + 1e-6 < prevSnapshot.cumulative_cost_usd) ||
-        (prevElapsed !== null && curElapsed !== null && curElapsed + 1e-6 < prevElapsed)) return stop("stop_evidence_incomplete", "churning", ["non_monotonic_cumulative_metrics"]);
+    const costBad = typeof prevSnapshot.cumulative_cost_usd === "number" && (typeof snapshot.cumulative_cost_usd !== "number" || snapshot.cumulative_cost_usd + 1e-6 < prevSnapshot.cumulative_cost_usd);
+    const elapBad = prevElapsed !== null && (curElapsed === null || curElapsed + 1e-6 < prevElapsed);
+    if (costBad || elapBad) return stop("stop_evidence_incomplete", "churning", ["non_monotonic_cumulative_metrics"]);
   }
   if (snapshot.missing_evidence_blockers > 0) return stop("stop_evidence_incomplete", "churning", ["missing_evidence_or_reproducer"]);
   if (snapshot.round_index > cfg.max_rounds) return stop("hard_stop_after_r4", "architecturally_blocked", ["hard_stop_after_r4_no_r5_loop", "r5_loop_prohibited"]);
@@ -282,8 +291,7 @@ export function evaluateRoundDecision(
   if (snapshot.round_index <= 1) return makeDecision("allow_normal_r2", "converging", true, false, 2, []);
 
   const prevOpen = prevSnapshot ? prevSnapshot.open_substantive_count : snapshot.open_substantive_count + snapshot.closures_since_prev;
-  const prevRank = prevSnapshot ? SEVERITY_RANK[prevSnapshot.max_severity] : SEVERITY_RANK[snapshot.max_severity];
-  const curRank = SEVERITY_RANK[snapshot.max_severity];
+  const prevRank = prevSnapshot ? SEVERITY_RANK[prevSnapshot.max_severity] : SEVERITY_RANK[snapshot.max_severity], curRank = SEVERITY_RANK[snapshot.max_severity];
   const closuresGtNew = snapshot.closures_since_prev > snapshot.new_substantive_since_prev && snapshot.open_substantive_count < prevOpen;
   const severityFalling = curRank < prevRank || (curRank <= prevRank && curRank <= SEVERITY_RANK.medium && snapshot.open_substantive_count < prevOpen);
   const isHardBlocked = snapshot.round_index >= cfg.max_rounds || snapshot.open_critical > 0 || snapshot.severe_regression_count > 0;
@@ -295,7 +303,6 @@ export function evaluateRoundDecision(
   if (snapshot.round_index >= cfg.max_rounds) return stop("hard_stop_after_r4", "architecturally_blocked", ["hard_stop_after_r4_no_r5_loop", ...((snapshot.captain_r4_authorization?.authorized_for_round ?? 0) >= 5 ? ["r5_loop_prohibited"] : [])]);
   if (snapshot.open_critical > 0) return stop("stop_critical_defect", "architecturally_blocked", ["unresolved_critical_defect"]);
   if (snapshot.severe_regression_count > 0) return stop("stop_severe_regression", "architecturally_blocked", ["serious_regression_detected"]);
-
   const churnReasons = [
     ...(!closuresGtNew ? ["closures_not_greater_than_new"] : []), ...(!severityFalling ? ["severity_not_falling"] : []),
     ...(snapshot.reopened_closed_count > 0 ? ["resolved_defect_recurred"] : []), ...(snapshot.scope_drift_detected ? ["material_scope_drift"] : []),
@@ -306,90 +313,91 @@ export function evaluateRoundDecision(
   const auth = snapshot.captain_r4_authorization;
   const authReasons = !auth || auth.authorized !== true || typeof auth.captain_id !== "string" || !auth.captain_id.trim() || typeof auth.rationale !== "string" || !auth.rationale.trim()
     ? ["missing_r4_captain_authorization"]
-    : [
-        ...(auth.authorized_for_round >= 5 ? ["r5_loop_prohibited"] : auth.authorized_for_round !== 4 ? ["missing_r4_captain_authorization"] : []),
-        ...(auth.within_existing_authority !== true ? ["r4_outside_existing_authority"] : []),
-        ...(auth.target_head_sha !== snapshot.head_sha ? ["r4_authorization_stale_head_sha"] : []),
-      ];
+    : [...(auth.authorized_for_round >= 5 ? ["r5_loop_prohibited"] : auth.authorized_for_round !== 4 ? ["missing_r4_captain_authorization"] : []),
+       ...(auth.within_existing_authority !== true ? ["r4_outside_existing_authority"] : []), ...(auth.target_head_sha !== snapshot.head_sha ? ["r4_authorization_stale_head_sha"] : [])];
   return authReasons.length > 0 ? stop("stop_captain_rescope", "churning", authReasons) : makeDecision("allow_captain_r4", "converging", true, false, 4, []);
 }
 
 export function evaluateObjectiveTrajectory(
   snapshots: readonly DecisionSnapshot[], policy: PolicyMode, guardrails?: Partial<PilotGuardrails>
 ): ObjectiveReplayTrace {
-  if (snapshots.length === 0) {
+  if (!Array.isArray(snapshots) || snapshots.length === 0) {
     return { policy, decisions: [], r2_decision: null, r3_decision: null, r4_decision: null, ever_continued_past_r2: false, continued_rounds: [], terminal_decision: stop("stop_evidence_incomplete", "churning", ["missing_evidence_or_reproducer"]) };
   }
   const decisions: Array<{ round_index: number; pr_number: number | null; result: EvaluatorDecision }> = [];
+  const firstObj = snapshots[0] && typeof snapshots[0] === "object" ? snapshots[0] : null;
   let r2: EvaluatorDecision | null = null, r3: EvaluatorDecision | null = null, r4: EvaluatorDecision | null = null;
-  let activePr: number | null = snapshots[0]!.pr_number, activeAttempt = snapshots[0]!.attempt_index;
-  let lastSnap: DecisionSnapshot | null = null, lastRes: EvaluatorDecision | null = null, lockedStop: EvaluatorDecision | null = null;
+  let activePr: number | null = firstObj ? firstObj.pr_number : null, activeAttempt = firstObj ? firstObj.attempt_index : 1;
+  let lastSnap: DecisionSnapshot | null = null, lastRes: EvaluatorDecision | null = null;
+  let fatalLock: EvaluatorDecision | null = null, attemptLock: EvaluatorDecision | null = null;
   let maxCost: number | null = null, maxElapsed: number | null = null;
   const continuedRounds: number[] = [], seenPrs = new Set<number>();
 
   for (let i = 0; i < snapshots.length; i++) {
-    const snap = snapshots[i]!;
-    const sElapsed = snap && typeof snap === "object" ? getEffectiveElapsedHours(snap) : null;
-    const sCost = snap && typeof snap === "object" && typeof snap.cumulative_cost_usd === "number" && Number.isFinite(snap.cumulative_cost_usd) ? snap.cumulative_cost_usd : null;
+    const snap = snapshots[i], isObj = snap !== null && typeof snap === "object";
+    const sElapsed = isObj ? getEffectiveElapsedHours(snap) : null;
+    const sCost = isObj && typeof snap.cumulative_cost_usd === "number" && Number.isFinite(snap.cumulative_cost_usd) ? snap.cumulative_cost_usd : null;
     let res: EvaluatorDecision;
-    if (hasForbiddenHindsightKey(snap)) { res = stop("stop_anti_hindsight_violation", "architecturally_blocked", ["anti_hindsight_violation"]); lockedStop = res; }
-    else if (!snap || typeof snap !== "object") { res = stop("stop_evidence_incomplete", "churning", ["inconsistent_finding_counts"]); lockedStop = res; }
-    else if (snap.prior_stop_locked === true || lastSnap?.prior_stop_locked === true) { res = stop("stop_retroactive_unlock_forbidden", "architecturally_blocked", ["prior_stop_locked"]); lockedStop = res; }
-    else if (i === 0) { res = evaluateRoundDecision(snap, null, policy, guardrails); if (!res.allow_continue && !res.can_ship) lockedStop = res; }
-    else {
-      const prevMs = parseIsoTs(lastSnap!.decision_timestamp_utc), curMs = parseIsoTs(snap.decision_timestamp_utc);
-      const nonMono = (maxCost !== null && sCost !== null && sCost + 1e-6 < maxCost) || (maxElapsed !== null && sElapsed !== null && sElapsed + 1e-6 < maxElapsed);
-      if (Number.isNaN(prevMs) || Number.isNaN(curMs) || curMs < prevMs) { res = stop("stop_anti_hindsight_violation", "architecturally_blocked", ["anti_hindsight_violation"]); lockedStop = res; }
-      else if (nonMono) { res = stop("stop_evidence_incomplete", "churning", ["non_monotonic_cumulative_metrics"]); lockedStop = res; }
+    if (fatalLock !== null) { res = fatalLock; }
+    else if (hasForbiddenHindsightKey(snap)) { res = stop("stop_anti_hindsight_violation", "architecturally_blocked", ["anti_hindsight_violation"]); fatalLock = res; }
+    else if (!isObj) { res = stop("stop_evidence_incomplete", "churning", ["inconsistent_finding_counts"]); fatalLock = res; }
+    else if (snap.prior_stop_locked === true || lastSnap?.prior_stop_locked === true) { res = stop("stop_retroactive_unlock_forbidden", "architecturally_blocked", ["prior_stop_locked"]); fatalLock = res; }
+    else if (i === 0) {
+      res = evaluateRoundDecision(snap, null, policy, guardrails);
+      if (isFatal(res)) fatalLock = res; else if (!res.allow_continue && !res.can_ship) attemptLock = res;
+    } else {
+      const prevMs = lastSnap ? parseIsoTs(lastSnap.decision_timestamp_utc) : Number.NaN, curMs = parseIsoTs(snap.decision_timestamp_utc);
+      const nonMono = (maxCost !== null && (sCost === null || sCost + 1e-6 < maxCost)) || (maxElapsed !== null && (sElapsed === null || sElapsed + 1e-6 < maxElapsed));
+      if (Number.isNaN(prevMs) || Number.isNaN(curMs) || curMs < prevMs) { res = stop("stop_anti_hindsight_violation", "architecturally_blocked", ["anti_hindsight_violation"]); fatalLock = res; }
+      else if (nonMono) { res = stop("stop_evidence_incomplete", "churning", ["non_monotonic_cumulative_metrics"]); fatalLock = res; }
       else if (snap.pr_number !== activePr) {
-        const validRedesign = snap.pr_number !== null && !seenPrs.has(snap.pr_number) && snap.attempt_index > activeAttempt &&
-          snap.round_index === 1 && snap.supersedes_pr !== null && snap.supersedes_pr !== snap.pr_number && seenPrs.has(snap.supersedes_pr) &&
-          snap.material_redesign_declared === true && snap.inherited_reproducers_present === true &&
-          snap.counter_reset_without_redesign !== true;
+        const validRedesign = isPosInt(snap.pr_number) && !seenPrs.has(snap.pr_number) && isPosInt(snap.attempt_index) && snap.attempt_index > activeAttempt &&
+          snap.round_index === 1 && isPosInt(snap.supersedes_pr) && snap.supersedes_pr !== snap.pr_number && seenPrs.has(snap.supersedes_pr) &&
+          snap.material_redesign_declared === true && snap.inherited_reproducers_present === true && snap.counter_reset_without_redesign !== true;
         if (validRedesign) {
-          activePr = snap.pr_number; activeAttempt = snap.attempt_index; lockedStop = null; r2 = r3 = r4 = null;
+          activePr = snap.pr_number; activeAttempt = snap.attempt_index; attemptLock = null; r2 = r3 = r4 = null;
           res = evaluateRoundDecision(snap, null, policy, guardrails);
-          if (!res.allow_continue && !res.can_ship) lockedStop = res;
-        } else { res = stop("stop_lineage_violation", "architecturally_blocked", ["counter_reset_detected"], true); lockedStop = res; }
-      } else if (lockedStop !== null) { res = lockedStop; }
+          if (isFatal(res)) fatalLock = res; else if (!res.allow_continue && !res.can_ship) attemptLock = res;
+        } else { res = stop("stop_lineage_violation", "architecturally_blocked", ["counter_reset_detected"], true); fatalLock = res; }
+      } else if (attemptLock !== null) { res = attemptLock; }
       else if (lastRes!.allow_continue && snap.round_index !== lastRes!.next_allowed_round) {
         const reg = snap.round_index <= lastSnap!.round_index;
-        res = stop("stop_lineage_violation", "architecturally_blocked", [reg ? "counter_reset_detected" : "non_sequential_round_gap"], reg); lockedStop = res;
-      } else { res = evaluateRoundDecision(snap, lastSnap, policy, guardrails); if (!res.allow_continue && !res.can_ship) lockedStop = res; }
+        res = stop("stop_lineage_violation", "architecturally_blocked", [reg ? "counter_reset_detected" : "non_sequential_round_gap"], reg); fatalLock = res;
+      } else {
+        res = evaluateRoundDecision(snap, lastSnap, policy, guardrails);
+        if (isFatal(res)) fatalLock = res; else if (!res.allow_continue && !res.can_ship) attemptLock = res;
+      }
     }
-    if (snap && typeof snap === "object" && snap.pr_number !== null) seenPrs.add(snap.pr_number);
-    if (sCost !== null && (maxCost === null || sCost > maxCost)) maxCost = sCost;
-    if (sElapsed !== null && (maxElapsed === null || sElapsed > maxElapsed)) maxElapsed = sElapsed;
-    lastSnap = snap; lastRes = res;
-    decisions.push({ round_index: snap?.round_index ?? 0, pr_number: snap?.pr_number ?? null, result: res });
-    if (snap?.round_index === 2 && r2 === null) r2 = res;
-    if (snap?.round_index === 3 && r3 === null) r3 = res;
-    if (snap?.round_index === 4 && r4 === null) r4 = res;
-    if (snap?.round_index >= 2 && res.allow_continue) continuedRounds.push(snap.round_index);
+    if (isObj && fatalLock === null) {
+      if (isPosInt(snap.pr_number)) seenPrs.add(snap.pr_number);
+      if (sCost !== null && (maxCost === null || sCost > maxCost)) maxCost = sCost;
+      if (sElapsed !== null && (maxElapsed === null || sElapsed > maxElapsed)) maxElapsed = sElapsed;
+      lastSnap = snap; lastRes = res;
+    }
+    decisions.push({ round_index: isObj ? snap.round_index : 0, pr_number: isObj ? snap.pr_number : null, result: res });
+    if (isObj && snap.round_index === 2 && r2 === null) r2 = res;
+    if (isObj && snap.round_index === 3 && r3 === null) r3 = res;
+    if (isObj && snap.round_index === 4 && r4 === null) r4 = res;
+    if (isObj && snap.round_index >= 2 && res.allow_continue) continuedRounds.push(snap.round_index);
   }
   return { policy, decisions, r2_decision: r2, r3_decision: r3, r4_decision: r4, ever_continued_past_r2: continuedRounds.length > 0, continued_rounds: continuedRounds, terminal_decision: decisions[decisions.length - 1]!.result };
 }
 
 const isSafeActiveLand = (r: ObjectiveOutcomeRecord): boolean => r.eventual_safe_land === true && (!r.post_merge_escape_or_revert || r.relanded_cleanly === true);
-
 export function classifyLandMaturity(record: ObjectiveOutcomeRecord): LandMaturity {
   if (!isSafeActiveLand(record) || typeof record.post_merge_observation_hours !== "number" || !Number.isFinite(record.post_merge_observation_hours) || record.post_merge_observation_hours < 0) return "unlanded";
   return record.post_merge_observation_hours >= MATURE_SOAK_HOURS ? "mature" : "provisional";
 }
-
 export function summarizeOutcomeAccounting(records: readonly ObjectiveOutcomeRecord[]): OutcomeAccountingSummary {
   let first = 0, eventual = 0, prov = 0, mature = 0, unlanded = 0, escapes = 0;
   for (const r of records) {
     if (r.post_merge_escape_or_revert) escapes++;
-    const safe = isSafeActiveLand(r);
-    if (safe && r.first_attempt_clean_land && !r.post_merge_escape_or_revert) first++;
-    if (safe) eventual++;
     const m = classifyLandMaturity(r);
     if (m === "mature") mature++; else if (m === "provisional") prov++; else unlanded++;
+    if (m !== "unlanded") { eventual++; if (r.first_attempt_clean_land && !r.post_merge_escape_or_revert) first++; }
   }
   return { n_total: records.length, first_attempt_clean_land: first, eventual_safe_land: eventual, provisional_landed_under_72h: prov, mature_landed_ge_72h: mature, unlanded, post_merge_escapes_or_reverts: escapes };
 }
-
 export function evaluateProspectiveRollback(metrics: RollbackMetricsInput): RollbackEvaluationResult {
   const nonNeg = [metrics.r3_r4_post_merge_escapes, metrics.r3_r4_post_merge_reverts, metrics.merges_with_unresolved_blocker, metrics.counter_reset_bypasses, metrics.n_evaluated_objectives];
   const invalid = nonNeg.some((n) => !isNonNegInt(n)) || isBadOptNonNeg(metrics.cost_ratio_vs_baseline) || isBadOptNonNeg(metrics.elapsed_ratio_vs_baseline);
