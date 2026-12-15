@@ -1111,7 +1111,7 @@ describe("Successor hardening regressions (failing-first P0/P1 and edge-case rep
       "bun " + agentHome + "/.claude/skills/gstack/review/helper.ts --diff",
       "bun " + agentHome + "/.codex/skills/gstack/review/helper.ts --diff HEAD~1..HEAD",
       "bun --no-install " + agentHome + "/.local/share/gstack/bin/helper.ts --json --flag val",
-      "/usr/local/bin/bun --no-env-file --config=/dev/null " + agentHome + "/.claude/skills/gstack/review/helper.ts --diff",
+      "/eval-tools/bin/bun --no-env-file --config=/dev/null " + agentHome + "/.claude/skills/gstack/review/helper.ts --diff",
     ];
     for (const cmd of validHelpers) {
       expect(isVerificationShellCommand(cmd, true)).toBe(false);
@@ -1130,6 +1130,7 @@ describe("Successor hardening regressions (failing-first P0/P1 and edge-case rep
       "bun " + agentHome + "/.local/share/gstack/a/../../tmp/evil.ts",
       "bun " + agentHome + "/.claude/skills/gstack/review/helper.ts $(git blame app.ts)",
       "bun --preload /tmp/pwn.ts " + agentHome + "/.claude/skills/gstack/review/helper.ts",
+      "/usr/local/bin/bun --no-env-file --config=/dev/null " + agentHome + "/.claude/skills/gstack/review/helper.ts --diff",
     ];
     for (const cmd of maliciousHelpers) {
       expect(isVerificationShellCommand(cmd, true)).toBe(true);
@@ -2438,20 +2439,14 @@ describe("V3 R157 wrapper simplification and #602 P0/P1 regressions", () => {
       gstackRoots: [fakeGstack],
     });
     const isRoot = process.getuid?.() === 0;
-    if (!isRoot) {
-      expect(
-        spawnSync(customBins.gstackBunWrapper, [join(fakeGstack, "ok.js")], { encoding: "utf8", env: { ...process.env, BUN_BE_BUN: "1" } }).status,
-      ).toBe(126);
-    }
+    const bunEnv = { ...process.env, BUN_BE_BUN: "1" };
+    // A root the agent's own uid owns is refused even after chmod 0555/0444, since a 1777 parent lets it plant one.
     chmodSync(join(fakeGstack, "ok.js"), 0o444);
     chmodSync(fakeGstack, 0o555);
     try {
-      const okRun = spawnSync(customBins.gstackBunWrapper, [join(fakeGstack, "ok.js")], {
-        encoding: "utf8",
-        env: { ...process.env, BUN_BE_BUN: "1" },
-      });
-      expect(okRun.status).toBe(0);
-      expect(okRun.stdout.trim()).toBe("GSTACK_OK");
+      const selfOwned = spawnSync(customBins.gstackBunWrapper, [join(fakeGstack, "ok.js")], { encoding: "utf8", env: bunEnv });
+      expect(selfOwned.status).toBe(126);
+      expect(selfOwned.stdout).not.toContain("GSTACK_OK");
       expect(spawnSync(customBins.gstackBunWrapper, [join(fakeGstack, "link-escape.js")], { encoding: "utf8" }).status).toBe(126);
       expect(spawnSync(customBins.gstackBunWrapper, [join(fakeOutside, "evil.js")], { encoding: "utf8" }).status).toBe(126);
       expect(spawnSync(customBins.gstackBunWrapper, ["test"], { encoding: "utf8" }).status).toBe(126);
@@ -2459,6 +2454,15 @@ describe("V3 R157 wrapper simplification and #602 P0/P1 regressions", () => {
     } finally {
       chmodSync(fakeGstack, 0o755);
       chmodSync(join(fakeGstack, "ok.js"), 0o644);
+    }
+    // A root-owned, read-only root is trusted: the wrapper execs real bun (which then fails to parse the file as JS).
+    const trustedBins = buildToolPolicyBinDirs(join(root, "trusted-policy"), { realBunBin: process.execPath, gstackRoots: ["/etc"] });
+    const trustedRun = spawnSync(trustedBins.gstackBunWrapper, ["/etc/hostname"], { encoding: "utf8", env: bunEnv });
+    if (isRoot) {
+      expect(trustedRun.status).toBe(126);
+    } else if (existsSync("/etc/hostname")) {
+      expect(trustedRun.stderr).not.toContain("E_TOOL_POLICY");
+      expect(trustedRun.status).not.toBe(126);
     }
   });
 
@@ -3090,5 +3094,62 @@ describe("V3 pass-1 review regressions", () => {
     const flagFor = (argv: string[]) => argv[argv.findIndex((a, k) => a === "/w" && argv[k + 1] === "/w") - 1];
     expect(flagFor(bwrapArgv("/w", "/h", ["true"], true))).toBe("--ro-bind");
     expect(flagFor(bwrapArgv("/w", "/h", ["true"]))).toBe("--bind");
+  });
+});
+
+describe("V3 round-2 review regressions", () => {
+  const agentHome = ["", "home", "agent"].join("/");
+
+  test("direct /usr/local/bin/bun is refused by the full-gstack Claude guard and the post-session audit", () => {
+    const dirs = buildToolPolicyBinDirs(join(makeTmp("cm3x5-r2-bun-"), "bins"), { realBunBin: process.execPath });
+    const cmd = "/usr/local/bin/bun " + agentHome + "/.claude/skills/gstack/review/helper.ts --diff";
+    expect(spawnSync(dirs.claudeGstackBashGuard, [], { input: JSON.stringify({ tool_input: { command: cmd } }), encoding: "utf8" }).status).toBe(2);
+    expect(isVerificationShellCommand(cmd, true)).toBe(true);
+    expect(isVerificationShellCommand("bun " + agentHome + "/.claude/skills/gstack/review/helper.ts --diff", true)).toBe(false);
+  });
+
+  test("findEscapingSymlinks follows chained relative symlinks and flags dangling ones", () => {
+    const root = makeTmp("cm3x5-r2-chain-");
+    const repo = join(root, "repo");
+    mkdirSync(join(repo, "sub"), { recursive: true });
+    writeFileSync(join(root, "outside.txt"), "x\n", "utf8");
+    writeFileSync(join(repo, "a.ts"), "1\n", "utf8");
+    symlinkSync("..", join(repo, "sub", "up"));
+    symlinkSync("sub/up/../outside.txt", join(repo, "leak"));
+    symlinkSync("missing.ts", join(repo, "dangling"));
+    symlinkSync("a.ts", join(repo, "ok"));
+    const flagged = findEscapingSymlinks(repo);
+    expect(flagged).toContain("leak");
+    expect(flagged).toContain("dangling");
+    expect(flagged).not.toContain("ok");
+    expect(flagged).not.toContain("sub/up");
+  });
+
+  test("Codex hook blocks with no exit code and array-shaped outputs count as blocked, and Code Mode wait is not a tool violation", () => {
+    const dir = makeTmp("cm3x5-r2-cx-");
+    const sub = join(dir, "codex-sessions", "2026", "12");
+    mkdirSync(sub, { recursive: true });
+    const fc = (id: string, name: string, args: unknown) =>
+      JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: id, name, arguments: JSON.stringify(args) } });
+    const out = (id: string, output: unknown) => JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: id, output } });
+    writeFileSync(
+      join(sub, "rollout-r2.jsonl"),
+      [
+        fc("b1", "exec_command", { cmd: "bun test" }),
+        out("b1", "Command blocked by PreToolUse hook: E_POLICY"),
+        fc("b2", "exec_command", { cmd: "python3 x.py" }),
+        out("b2", [{ type: "input_text", text: "Process exited with code 126" }, { type: "input_text", text: "denied" }]),
+        fc("w1", "wait", { ms: 1000 }),
+        out("w1", "done"),
+        fc("ok", "exec_command", { cmd: "rg -n 'blocked by policy' src/" }),
+        out("ok", "Process exited with code 0\nOutput:\nsrc/a.ts: blocked by policy"),
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    const a = auditSessionDirectory(dir, "bare", "codex", false);
+    expect(a.corrupt_artifacts).toEqual([]);
+    expect(a.blocked_tool_calls).toBe(2);
+    expect(a.policy_violation_calls).toBe(0);
+    expect(a.readonly_tool_calls).toBe(2);
   });
 });

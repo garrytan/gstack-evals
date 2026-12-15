@@ -1515,14 +1515,21 @@ export function buildToolPolicyBinDirs(
     '    echo "E_TOOL_POLICY: bun subcommand or relative path $target is disabled under standard_readonly_tools" >&2',
     "    exit 126 ;;",
     "esac",
+    'if [ "$EUID" -eq 0 ]; then echo "E_TOOL_POLICY: gstack bun helpers need a non-root agent uid" >&2; exit 126; fi',
     'if [ -f "$target" ]; then',
     '  real_target="$(realpath -e "$target" 2>/dev/null || true)"',
     '  if [ -n "$real_target" ] && [ -f "$real_target" ] && [[ "$real_target" != "/work"* ]]; then',
     "    for _root in " + gstackRoots.map((r) => JSON.stringify(r)).join(" ") + "; do",
     '      if [ -d "$_root" ]; then',
     '        real_root="$(realpath -e "$_root" 2>/dev/null || true)"',
-    '        if [ -n "$real_root" ] && [[ "$real_root" != "/work"* ]] && [[ "$real_target" == "$real_root/"* ]] && { [ "$EUID" -eq 0 ] || { [ ! -w "$real_root" ] && [ ! -w "$real_target" ] && [ ! -w "$(dirname "$real_target")" ]; }; }; then',
-    '          exec "$REAL_BUN" "$@"',
+    '        if [ -n "$real_root" ] && [[ "$real_root" != "/work"* ]] && [[ "$real_target" == "$real_root/"* ]]; then',
+    '          _p="$real_target"; _trusted=1',
+    "          while :; do",
+    '            if [ -O "$_p" ] || [ -w "$_p" ]; then _trusted=0; break; fi',
+    '            [ "$_p" = "$real_root" ] && break',
+    '            _p="$(dirname "$_p")"',
+    "          done",
+    '          if [ "$_trusted" = 1 ]; then exec "$REAL_BUN" "$@"; fi',
     "        fi",
     "      fi",
     "    done",
@@ -1763,7 +1770,7 @@ export function buildToolPolicyBinDirs(
       "    fi",
       '    echo "E_TOOL_POLICY: only sed -n <range>p is allowed under standard_readonly_tools" >&2',
       "    exit 2 ;;",
-      "  bun|/eval-tools/bin/bun|/eval-tools/bin/gstack-bun|/usr/local/bin/bun)",
+      "  bun|/eval-tools/bin/bun|/eval-tools/bin/gstack-bun)",
       '    if [ "$ALLOW_GSTACK" != "1" ]; then echo "E_TOOL_POLICY: bun is disabled under standard_readonly_tools" >&2; exit 2; fi',
       '    if [ "$argc" -eq 2 ] && { [ "${words[1]}" = "--version" ] || [ "${words[1]}" = "-v" ]; }; then exit 0; fi',
       '    idx=1; target=""',
@@ -2057,7 +2064,7 @@ function isAllowedReadonlySegment(words: readonly string[], allowGstackHelpers: 
     ) {
       return true;
     }
-    if (cmd0 === "bun" || cmd0 === "/eval-tools/bin/bun" || cmd0 === "/eval-tools/bin/gstack-bun" || cmd0 === "/usr/local/bin/bun") {
+    if (cmd0 === "bun" || cmd0 === "/eval-tools/bin/bun" || cmd0 === "/eval-tools/bin/gstack-bun") {
       if (words.length === 2 && (words[1] === "--version" || words[1] === "-v")) return true;
       let idx = 1;
       let target = "";
@@ -2187,17 +2194,27 @@ export function auditSessionDirectory(
   }
 
   const POLICY_BLOCKED_RE =
-    /E_TOOL_POLICY|not available in this session|No such tool available|permission to use .{0,120}(?:denied|not granted)|requested permissions to use|haven't granted it|PreToolUse:.*hook|blocked by (?:hook|policy)/i;
+    /E_TOOL_POLICY|not available in this session|No such tool available|permission to use .{0,120}(?:denied|not granted)|requested permissions to use|haven't granted it|PreToolUse:.*hook|blocked by (?:PreToolUse )?(?:hook|policy)|\bRejected\(/i;
   const HARNESS_OR_NOT_FOUND_RE =
-    /(?:E_TOOL_POLICY|not available in this session|No such tool available|permission to use .{0,120}(?:denied|not granted)|requested permissions to use|haven't granted it|PreToolUse:.*hook|blocked by (?:hook|policy)|command not found|:\s*not found\b|cannot execute binary file|cannot execute:\s*permission denied)/i;
+    /(?:E_TOOL_POLICY|not available in this session|No such tool available|permission to use .{0,120}(?:denied|not granted)|requested permissions to use|haven't granted it|PreToolUse:.*hook|blocked by (?:PreToolUse )?(?:hook|policy)|\bRejected\(|command not found|:\s*not found\b|cannot execute binary file|cannot execute:\s*permission denied)/i;
   const CLAUDE_READONLY_TOOLS = new Set(["Read", "Grep", "Glob", "Skill", "LS"]);
   const isWriteToolName = (name: string): boolean => /^(?:Write|Edit|MultiEdit|NotebookEdit|apply_patch|FileChange)$/.test(name);
   const CODEX_SHELL_TOOLS = new Set(["exec_command", "shell", "local_shell", "container.exec", "CommandExecution"]);
   const CLAUDE_NO_EFFECT_TOOLS = new Set(["TodoWrite", "ToolSearch", "BashOutput", "KillShell", "KillBash", "ExitPlanMode"]);
   const CODEX_NO_EFFECT_TOOLS = new Set([
-    "exec", "update_plan", "view_image", "request_user_input", "request_user_input_async",
+    "exec", "wait", "update_plan", "view_image", "request_user_input", "request_user_input_async",
     "wait_agent", "send_input", "close_agent", "resume_agent", "list_agents", "send_message", "followup_task", "interrupt_agent",
   ]);
+  const rolloutOutputText = (output: unknown): string => {
+    if (typeof output === "string") return output;
+    if (Array.isArray(output)) {
+      return output
+        .map((part) => (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string" ? (part as { text: string }).text : ""))
+        .filter((t) => t)
+        .join("\n");
+    }
+    return JSON.stringify(output ?? "");
+  };
   const writeStdinChars = (rawArgs: string): string => {
     try {
       const parsed = JSON.parse(rawArgs) as { chars?: unknown };
@@ -2408,7 +2425,7 @@ export function auditSessionDirectory(
           rawFnCalls.push({ callId, name, rawArgs, cmd: rawArgs });
         } else if (rec.type === "response_item" && payload?.type === "custom_tool_call_output") {
           const callId = typeof payload.call_id === "string" ? payload.call_id : "";
-          const outStr = typeof payload.output === "string" ? payload.output : JSON.stringify(payload.output ?? "");
+          const outStr = rolloutOutputText(payload.output);
           if (callId) rolloutOutputById.set(callId, outStr);
         } else if (rec.type === "response_item" && payload?.type === "function_call") {
           const name = typeof payload.name === "string" ? payload.name : "unknown";
@@ -2417,7 +2434,7 @@ export function auditSessionDirectory(
           rawFnCalls.push({ callId, name, rawArgs, cmd: extractCommandFromRolloutArgs(rawArgs) });
         } else if (rec.type === "response_item" && payload?.type === "function_call_output") {
           const callId = typeof payload.call_id === "string" ? payload.call_id : "";
-          const outStr = typeof payload.output === "string" ? payload.output : JSON.stringify(payload.output ?? "");
+          const outStr = rolloutOutputText(payload.output);
           if (callId) rolloutOutputById.set(callId, outStr);
         } else if (rec.type === "event_msg" && payload?.type === "item_completed") {
           const it = payload.item as Record<string, unknown> | undefined;
@@ -2640,7 +2657,10 @@ export function auditSessionDirectory(
       const cls = classifyTool(rc.name, rc.cmd, rc.rawArgs);
       const cmd = unwrapCodexShellLauncher(cls.cmd);
       const outEc = rc.exitCode;
-      const callFailed = (outEc !== null && outEc !== 0) || /E_TOOL_POLICY/.test(rc.outText);
+      const callFailed =
+        (outEc !== null && outEc !== 0) ||
+        /E_TOOL_POLICY/.test(rc.outText) ||
+        (outEc === null && cls.kind !== "no_effect" && POLICY_BLOCKED_RE.test(rc.outText));
       const isVerifCmd = !isSubagent && cls.kind === "shell" && isVerificationShellCommand(cmd, armId === "full-gstack");
       const blockedOut =
         callFailed &&
@@ -3768,6 +3788,11 @@ export async function runMeteredThreeProviderPreflight(opts: {
         max_output_tokens: DEFAULT_MAX_OUTPUT_TOKENS_CLAMP,
         call_kind: "preflight_probe",
       });
+      if (interrupted) {
+        await ctrl.unbind(binding.slot);
+        errors.push("interrupted before probe " + slot);
+        break;
+      }
 
       let endpointPath: string;
       let headersObj: Record<string, string>;
@@ -4227,6 +4252,9 @@ export async function runCompilerMatrixStage0(
   if (requestedTimeoutMs !== undefined && (!Number.isFinite(requestedTimeoutMs) || requestedTimeoutMs <= 0)) {
     throw new Error("E_USAGE: timeoutMs must be a positive finite number, got " + String(requestedTimeoutMs));
   }
+  if (process.getuid?.() === 0) {
+    throw new Error("E_SANDBOX_VIOLATION: Stage-0 agents run as the host uid; run as a non-root user so the gstack bun wrapper can verify its read-only skill root");
+  }
   const requestedOpenrouterTimeoutMs = opts.openrouterTimeoutMs;
   if (requestedOpenrouterTimeoutMs !== undefined && (!Number.isFinite(requestedOpenrouterTimeoutMs) || requestedOpenrouterTimeoutMs <= 0)) {
     throw new Error("E_USAGE: openrouterTimeoutMs must be a positive finite number, got " + String(requestedOpenrouterTimeoutMs));
@@ -4301,7 +4329,6 @@ export async function runCompilerMatrixStage0(
   const activeSessions = new Set<AgentSession>();
   let interrupted = false;
   const onStageSignal = (sig: NodeJS.Signals) => {
-    if (interrupted) return;
     interrupted = true;
     for (const s of activeSessions) {
       try { s.stop(); } catch {}
@@ -4391,6 +4418,7 @@ export async function runCompilerMatrixStage0(
           const fullPrompt = renderUnitPrompt(cellPrompt.text, item.unit);
           writeFileSync(join(sessionDir, "prompt.txt"), fullPrompt, "utf8");
 
+          if (interrupted) throw new Error("E_INTERNAL: interrupted before session " + item.session_id + " started");
           binding = await ctrl.bind({
             cell: {
               run_id: runId,
@@ -4483,6 +4511,7 @@ export async function runCompilerMatrixStage0(
             readOnlyWork: true,
             mounts,
           };
+          if (interrupted) throw new Error("E_INTERNAL: interrupted before session " + item.session_id + " started");
           try {
             session = sandbox.agent(item.unit.unit_id, agentOpts);
             activeSessions.add(session);
@@ -4845,14 +4874,16 @@ export function sealCustodyBundle(bundleDir: string): CustodySealResult {
 /** Symlinks under root (relative paths) whose target is absolute or resolves outside root. */
 export function findEscapingSymlinks(root: string): string[] {
   const absRoot = resolve(root);
+  const realRoot = realpathSync(absRoot);
   const out: string[] = [];
   const walk = (dir: string): void => {
     for (const e of readdirSync(dir, { withFileTypes: true })) {
       const full = join(dir, e.name);
       if (e.isSymbolicLink()) {
         const target = readlinkSync(full);
-        const resolved = resolve(dir, target);
-        if (isAbsolute(target) || (resolved !== absRoot && !resolved.startsWith(absRoot + "/"))) out.push(relative(absRoot, full));
+        let real: string | null = null;
+        try { real = realpathSync(full); } catch {}
+        if (isAbsolute(target) || real === null || (real !== realRoot && !real.startsWith(realRoot + "/"))) out.push(relative(absRoot, full));
       } else if (e.isDirectory()) {
         walk(full);
       }
