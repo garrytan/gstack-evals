@@ -3141,4 +3141,220 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     expect(() => parseSafeTestCommand("go", "go test -count=1 -run A -run B ./...")).toThrow("UNSAFE_TEST_COMMAND");
     expect(() => parseSafeTestCommand("go", "go test -count=1 -run=TestA;rm ./...")).toThrow("UNSAFE_TEST_COMMAND");
   });
+
+  test("Round-2 fix 1 (Capy HIGH): backslash filenames cannot escape worktree via list_files or search_text", () => {
+    const parent = makeTemp("simplify-s0-r2-bslash-");
+    const outsideSentinel = join(parent, "outside-secret.txt");
+    writeFileSync(outsideSentinel, "OUTSIDE_WORKTREE_CANARY_991\n", "utf8");
+    const wt = join(parent, "wt");
+    mkdirSync(join(wt, "src"), { recursive: true });
+    writeFileSync(join(wt, "src/ok.ts"), "export const ok = 1;\n", "utf8");
+    writeFileSync(join(wt, "..\\outside-secret.txt"), "harmless literal backslash file\n", "utf8");
+    const outsideDir = join(parent, "extdir");
+    mkdirSync(outsideDir, { recursive: true });
+    writeFileSync(join(outsideDir, "leaked.txt"), "SYMLINK_ESCAPE_CANARY_992\n", "utf8");
+    symlinkSync(outsideDir, join(wt, "extlink"));
+    writeFileSync(join(wt, "extlink\\leaked.txt"), "harmless literal symlink-name file\n", "utf8");
+
+    const ctx: WorkspaceToolContext = {
+      wtDir: wt, wtReal: realpathSync(wt), lang: "typescript", existArgv: ["bun", "test"],
+      goCacheDir: SHARED_GOCACHE, testTimeoutMs: 45_000, editable: false, enforceNarrow: true,
+      hiddenTestPaths: new Set(), editedFiles: new Set(),
+    };
+    const ls = executeWorkspaceTool(ctx, "list_files", {});
+    expect(ls.error).toBeUndefined();
+    expect(ls.result?.files).toEqual(["src/ok.ts"]);
+    const s1 = executeWorkspaceTool(ctx, "search_text", { query: "OUTSIDE_WORKTREE_CANARY_991" });
+    expect(s1.error).toBeUndefined();
+    expect(s1.result?.matches).toEqual([]);
+    const s2 = executeWorkspaceTool(ctx, "search_text", { query: "SYMLINK_ESCAPE_CANARY_992" });
+    expect(s2.error).toBeUndefined();
+    expect(s2.result?.matches).toEqual([]);
+  });
+
+  test("Round-2 fix 2 (Capy MEDIUM): upfront and followup wall seconds include run_tests and pre-skeptic minTest execution time", async () => {
+    const fx = makeMiniStage0Suite();
+    const delayTestPath = join(fx.tsRepo, "tests/delay.test.ts");
+    writeFileSync(delayTestPath, 'import { test, expect } from "bun:test";\ntest("sleep", async () => { await Bun.sleep(300); expect(1).toBe(1); });\n', "utf8");
+    const gh = makeTemp("simplify-s0-r2-wallgh-");
+    const gEnv = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: gh, GIT_AUTHOR_NAME: "T", GIT_AUTHOR_EMAIL: "t@e", GIT_COMMITTER_NAME: "T", GIT_COMMITTER_EMAIL: "t@e" };
+    spawnSync("git", ["add", "tests/delay.test.ts"], { cwd: fx.tsRepo, env: gEnv });
+    spawnSync("git", ["commit", "-q", "-m", "add slow test"], { cwd: fx.tsRepo, env: gEnv });
+    const newSha = spawnSync("git", ["rev-parse", "HEAD"], { cwd: fx.tsRepo, encoding: "utf8", env: gEnv }).stdout.trim();
+    const corpusObj = JSON.parse(readFileSync(fx.corpusPath, "utf8")) as { tasks: Array<Record<string, unknown>> };
+    corpusObj.tasks[0]!.base_commit_sha = newSha;
+    const updatedCorpus = JSON.stringify(corpusObj, null, 2) + "\n";
+    writeFileSync(fx.corpusPath, updatedCorpus, "utf8");
+    writeFileSync(join(fx.corpusDir, "STAGE0_SHA256SUMS"), `${sha256Text(updatedCorpus)}  stage0-corpus.json\n`, "utf8");
+
+    const res = await runStage0Executor({
+      corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+      maxUsd: 20.91, programId: "r2-wall-time", budgetDbPath: join(fx.root, "r2-wall.sqlite"),
+      budgetOpenOptions: { now: fixedNow }, now: fixedNow, goCacheDir: SHARED_GOCACHE, env: validEnv(),
+      transport: {
+        async send(req) {
+          const routed = req.slot === "neon-zdr" ? "Google Vertex" : req.slot === "particle-1" ? "Particle AI" : undefined;
+          const usage = makeUsage(req);
+          if (req.phase === "preflight") return { text: "OK", usage, ...(routed ? { routed_provider: routed } : {}) };
+          if (req.taskId !== "syn-ts-real") throw new Error("STOP_AFTER_WALL");
+          if (req.conditionId === "untouched-original") {
+            if (req.turn === 1) return { text: "run", tool_calls: [tc("w-fu-rt", "run_tests", {})], usage };
+            return { text: "done", tool_calls: [tc("w-fu-fin", "finish", { action: "no_edit", summary: "ok" })], usage };
+          }
+          if (req.conditionId === "direct-prompt") {
+            if (req.phase === "upfront") {
+              if (req.turn === 1) return { text: "run", tool_calls: [tc("w-up-rt", "run_tests", {})], usage };
+              return { text: "done", tool_calls: [tc("w-up-fin", "finish", { action: "no_edit", summary: "ok" })], usage };
+            }
+            return { text: "done", tool_calls: [tc("w-dp-fu", "finish", { action: "no_edit", summary: "ok" })], usage };
+          }
+          if (req.conditionId === "simplify-3-role" && req.phase === "upfront") {
+            if (req.role === "inventor") return { text: "inv", tool_calls: [tc("w-3i", "finish", { action: "edit", summary: "plan" })], usage };
+            if (req.role === "minimalist") return { text: "min", tool_calls: [tc("w-3m-e", "edit_file", { path: "src/calc.ts", old_string: ORIG_TS_CALC, new_string: SIMPLIFIED_TS_CALC }), tc("w-3m-f", "finish", { action: "edit", summary: "ed" })], usage };
+            return { text: "skep", tool_calls: [tc("w-3s", "finish", { action: "approve", summary: "ok" })], usage };
+          }
+          return { text: "ok", tool_calls: [tc("w-def", "finish", { action: "no_edit", summary: "ok" })], usage };
+        },
+      },
+    });
+    const tUntouched = res.trials.find((t) => t.condition_id === "untouched-original")!;
+    expect(tUntouched.followup_wall_seconds).toBeGreaterThanOrEqual(0.25);
+    const tDirect = res.trials.find((t) => t.condition_id === "direct-prompt")!;
+    expect(tDirect.upfront_wall_seconds).toBeGreaterThanOrEqual(0.25);
+    const tThree = res.trials.find((t) => t.condition_id === "simplify-3-role")!;
+    expect(tThree.upfront_wall_seconds).toBeGreaterThanOrEqual(0.25);
+  }, 60_000);
+
+  test("Round-2 fix 3 (adversarial-native#1): hitMaxCalls grants exactly one grace turn to call finish, then stops if still unfinished", async () => {
+    const fx = makeMiniStage0Suite();
+    let graceSawWarning = false;
+    let stubbornTurns = 0;
+    const res = await runStage0Executor({
+      corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+      maxUsd: 20.91, programId: "r2-hitmaxcalls", budgetDbPath: join(fx.root, "r2-hmc.sqlite"),
+      budgetOpenOptions: { now: fixedNow }, now: fixedNow, goCacheDir: SHARED_GOCACHE, env: validEnv(),
+      transport: {
+        async send(req) {
+          const routed = req.slot === "neon-zdr" ? "Google Vertex" : req.slot === "particle-1" ? "Particle AI" : undefined;
+          const usage = makeUsage(req);
+          if (req.phase === "preflight") return { text: "OK", usage, ...(routed ? { routed_provider: routed } : {}) };
+          if (req.taskId !== "syn-ts-real") throw new Error("STOP_AFTER_HMC");
+          if (req.phase === "followup") return { text: "done", tool_calls: [tc("hmc-fu", "finish", { action: "no_edit", summary: "ok" })], usage };
+          if (req.conditionId === "direct-prompt") {
+            if (req.turn === 1) {
+              const burst = Array.from({ length: 65 }, (_, i) => tc("hmc-b-" + i, "list_files", {}));
+              return { text: "burst", tool_calls: burst, usage };
+            }
+            if (JSON.stringify(req.body).includes("tool call budget exhausted; call finish")) graceSawWarning = true;
+            return { text: "grace finish", tool_calls: [tc("hmc-fin", "finish", { action: "no_edit", summary: "recovered" })], usage };
+          }
+          if (req.conditionId === "strongest-existing-gstack") {
+            stubbornTurns = Math.max(stubbornTurns, req.turn ?? 0);
+            if (req.turn === 1) {
+              const burst = Array.from({ length: 65 }, (_, i) => tc("hmc-s-" + i, "list_files", {}));
+              return { text: "burst", tool_calls: burst, usage };
+            }
+            return { text: "still calling", tool_calls: [tc("hmc-s2", "list_files", {})], usage };
+          }
+          return { text: "ok", tool_calls: [tc("hmc-def", "finish", { action: req.role === "skeptic" ? "approve" : "no_edit", summary: "ok" })], usage };
+        },
+      },
+    });
+    expect(graceSawWarning).toBe(true);
+    const tDirect = res.trials.find((t) => t.condition_id === "direct-prompt")!;
+    expect(tDirect.upfront_outcome).toBe("clean_no_edit");
+    expect(tDirect.skill_activated).toBe(false);
+    const tStubborn = res.trials.find((t) => t.condition_id === "strongest-existing-gstack")!;
+    expect(tStubborn.upfront_outcome).toBe("timeout");
+    expect(stubbornTurns).toBe(2);
+  }, 60_000);
+
+  test("Round-2 fixes 4-9: hunk-aware captureWorktreeDiff, Bearer JSONL scrub, malformed Anthropic tool_use, Neon 300s timeout, atomic batchOverNarrow, and empty tool-stop truncation", async () => {
+    // Fix 4 (specialist-batched#3): captureWorktreeDiff audits added lines starting with '++ ' inside diff hunks
+    const hunkRepo = makeTemp("simplify-s0-r2-hunk-");
+    initGitRepo(hunkRepo, { "src/app.ts": "export const a = 1;\n" });
+    writeFileSync(join(hunkRepo, "src/app.ts"), "export const a = 1;\n++ gstack-simplify marker\n", "utf8");
+    const hgh = makeTemp("simplify-s0-r2-hgh-");
+    const capHunk = captureWorktreeDiff(hunkRepo, hgh, new Set(), new Set());
+    expect(capHunk.ok).toBe(true);
+    expect(capHunk.auditText).toContain("++ gstack-simplify marker");
+
+    // Fix 5 (red-team#2) + Fix 9 (specialist-batched#2): malformed Anthropic tool_use dropped & empty tool stop sets truncated=true
+    const origFetch = globalThis.fetch;
+    try {
+      const mockTransport = createLiveModelTransport(validEnv());
+      globalThis.fetch = (async () => new Response(JSON.stringify({
+        id: "msg_r2_1", model: "claude-opus-5-5-20261101", stop_reason: "tool_use",
+        usage: { input_tokens: 10, output_tokens: 5 },
+        content: [{ type: "tool_use", name: "list_files", input: {} }, { type: "tool_use", id: "tu_ok", name: "list_files", input: {} }],
+      }), { status: 200, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+      const rMix = await mockTransport.send({ slot: "opus-5-5", provider: "anthropic", model: "claude-opus-5-5-20261101", route: "/v1/messages", phase: "upfront", body: {}, timeoutMs: 5000 });
+      expect(rMix.tool_calls?.map((x) => x.id)).toEqual(["tu_ok"]);
+      expect(rMix.raw_anthropic_content?.filter((b) => b.type === "tool_use")).toHaveLength(1);
+
+      globalThis.fetch = (async () => new Response(JSON.stringify({
+        id: "msg_r2_2", model: "claude-opus-5-5-20261101", stop_reason: "tool_use",
+        usage: { input_tokens: 10, output_tokens: 5 },
+        content: [{ type: "tool_use", name: "list_files", input: {} }],
+      }), { status: 200, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+      const rAntEmpty = await mockTransport.send({ slot: "opus-5-5", provider: "anthropic", model: "claude-opus-5-5-20261101", route: "/v1/messages", phase: "upfront", body: {}, timeoutMs: 5000 });
+      expect(rAntEmpty.truncated).toBe(true);
+      expect(rAntEmpty.tool_calls).toBeUndefined();
+
+      globalThis.fetch = (async () => new Response(JSON.stringify({
+        id: "or_r2_3", model: "google/gemini-4-neon-20261118", provider: "Google Vertex",
+        usage: { prompt_tokens: 10, completion_tokens: 5 },
+        choices: [{ finish_reason: "tool_calls", message: { role: "assistant", content: "", tool_calls: [] } }],
+      }), { status: 200, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
+      const rOrEmpty = await mockTransport.send({ slot: "neon-zdr", provider: "openrouter", model: "google/gemini-4-neon-20261118", route: "/v1/chat/completions", phase: "upfront", body: {}, timeoutMs: 5000 });
+      expect(rOrEmpty.truncated).toBe(true);
+      expect(rOrEmpty.tool_calls).toBeUndefined();
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // Fix 6 (red-team#1), Fix 7 (red-team#3), Fix 8 (specialist-batched#1)
+    const fx = makeMiniStage0Suite();
+    const outDir = join(fx.root, "r2-misc-out");
+    const seenTimeouts = new Map<string, number>();
+    const res = await runStage0Executor({
+      corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+      maxUsd: 20.91, programId: "r2-misc-fixes", budgetDbPath: join(fx.root, "r2-misc.sqlite"), outputDir: outDir,
+      budgetOpenOptions: { now: fixedNow }, now: fixedNow, goCacheDir: SHARED_GOCACHE, env: validEnv(),
+      transport: {
+        async send(req) {
+          seenTimeouts.set(req.slot, req.timeoutMs);
+          const routed = req.slot === "neon-zdr" ? "Google Vertex" : req.slot === "particle-1" ? "Particle AI" : undefined;
+          const usage = makeUsage(req);
+          if (req.phase === "preflight") return { text: "OK", usage, ...(routed ? { routed_provider: routed } : {}) };
+          if (req.taskId !== "syn-ts-real") throw new Error("STOP_AFTER_MISC");
+          if (req.phase === "followup") return { text: 'Note: "Authorization: Bearer dummy_unit_tok_98765"', tool_calls: [tc("m-fu", "finish", { action: "no_edit", summary: "ok" })], usage };
+          if (req.conditionId === "direct-prompt") {
+            const batch13 = Array.from({ length: 13 }, (_, i) => tc("m-c-" + i, "create_file", { path: "src/gen_" + i + ".ts", content: "export const v = " + i + ";\n" }));
+            if (req.turn === 1) return { text: "wide batch", tool_calls: batch13, usage };
+            return { text: "done", tool_calls: [tc("m-cf", "finish", { action: "no_edit", summary: "ok" })], usage };
+          }
+          return { text: "ok", tool_calls: [tc("m-def", "finish", { action: req.role === "skeptic" ? "approve" : "no_edit", summary: "ok" })], usage };
+        },
+      },
+    });
+    expect(seenTimeouts.get("neon-zdr")).toBe(300_000);
+    expect(seenTimeouts.get("opus-5-5")).toBe(120_000);
+    expect(seenTimeouts.get("particle-1")).toBe(120_000);
+
+    const tDirect = res.trials.find((t) => t.condition_id === "direct-prompt")!;
+    expect(tDirect.files_changed).toBe(0);
+    expect(tDirect.mode_safety_violations).toBeGreaterThanOrEqual(13);
+
+    const cellDirs = readdirSync(join(outDir, "cells"));
+    const untouchedDir = cellDirs.find((d) => d.includes("untouched-original"));
+    expect(untouchedDir).toBeDefined();
+    const txPath = join(outDir, "cells", untouchedDir!, "transcript.jsonl");
+    const txLines = readFileSync(txPath, "utf8").trim().split("\n");
+    expect(txLines.length).toBeGreaterThan(0);
+    for (const line of txLines) {
+      const parsed = JSON.parse(line) as { text?: string };
+      if (parsed.text) expect(parsed.text).toContain("Bearer [REDACTED]");
+    }
+  }, 60_000);
 });
