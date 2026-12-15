@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { ReasonCode } from "../../../src/errors/codes.ts";
 import {
   ProgramBudgetLedger,
   ProgramBudgetRemoteClient,
@@ -11,7 +12,6 @@ import {
   startProgramBudgetServer,
   type ProgramBudgetAuth,
 } from "../../../src/runner/budget/program-budget.ts";
-import type { ReasonCode } from "../../../src/errors/codes.ts";
 import { LocalLedger } from "../../../src/runner/ledger/local.ts";
 import { LedgerError } from "../../../src/runner/ledger/record.ts";
 
@@ -81,8 +81,6 @@ describe("1. historical $24.39 restart-authority regression", () => {
     const auth = makeAuth();
     ledger.bindProgramBudget(auth);
 
-    // Run 1 opens lease 1, settles $10.398529, leaves 2 unresolved calls ($1.527080 + $1.437810 = $2.964890),
-    // records $0.002568 external preflights, then crashes.
     const lease1 = ledger.openLease({
       program_id: auth.program_id,
       lease_id: "lease-run-1",
@@ -91,6 +89,7 @@ describe("1. historical $24.39 restart-authority regression", () => {
       requested_micros: 24_390_000,
     });
     expect(lease1.lease_micros).toBe(24_390_000);
+    expect(lease1.approved_scope_hash).toBe(SCOPE_A);
 
     ledger.reserveCall({
       program_id: auth.program_id,
@@ -246,7 +245,6 @@ try {
     const winner = r1.ok ? r1 : r2;
     expect(loser.code).toBe("CAP_STOP");
 
-    // Now race two parallel processes reserving $5.00 each on the winning $8.00 lease
     const reserveScript = join(dir, "reserve-worker.ts");
     writeFileSync(
       reserveScript,
@@ -292,35 +290,30 @@ describe("3. multi-crash, replacement-worker, and extra-arm chain", () => {
     ledger.bindProgramBudget(auth);
     ledger.recordPreflight(auth.program_id, "pf-chain-0", 100_000, "initial probe");
 
-    // Crash 1: settle 1_500_000, leave 1_000_000 unknown
     ledger.openLease({ program_id: auth.program_id, lease_id: "l-1", worker_id: "w-1", approved_scope_hash: SCOPE_A, requested_micros: 4_000_000 });
     ledger.reserveCall({ program_id: auth.program_id, lease_id: "l-1", idempotency_key: "c1-ok", call_ref: "arm-1/t1", max_micros: 2_000_000 });
     ledger.settleReservation("c1-ok", 1_500_000);
     ledger.reserveCall({ program_id: auth.program_id, lease_id: "l-1", idempotency_key: "c1-unk", call_ref: "arm-1/t2", max_micros: 1_000_000 });
     expect(ledger.crashLease("l-1").unknown_transitioned).toBe(1);
 
-    // Crash 2: settle 2_000_000, leave 1_200_000 unknown
     ledger.openLease({ program_id: auth.program_id, lease_id: "l-2", worker_id: "w-2", approved_scope_hash: SCOPE_A, requested_micros: 5_000_000 });
     ledger.reserveCall({ program_id: auth.program_id, lease_id: "l-2", idempotency_key: "c2-ok", call_ref: "arm-2/t1", max_micros: 2_500_000 });
     ledger.settleReservation("c2-ok", 2_000_000);
     ledger.reserveCall({ program_id: auth.program_id, lease_id: "l-2", idempotency_key: "c2-unk", call_ref: "arm-2/t2", max_micros: 1_200_000 });
     expect(ledger.crashLease("l-2").unknown_transitioned).toBe(1);
 
-    // Crash 3: extra arm joins; settle 1_800_000, leave 900_000 unknown
     ledger.openLease({ program_id: auth.program_id, lease_id: "l-3-extra-arm", worker_id: "w-3", approved_scope_hash: SCOPE_A, requested_micros: 3_500_000 });
     ledger.reserveCall({ program_id: auth.program_id, lease_id: "l-3-extra-arm", idempotency_key: "c3-ok", call_ref: "arm-extra/t1", max_micros: 2_000_000 });
     ledger.settleReservation("c3-ok", 1_800_000);
     ledger.reserveCall({ program_id: auth.program_id, lease_id: "l-3-extra-arm", idempotency_key: "c3-unk", call_ref: "arm-extra/t2", max_micros: 900_000 });
     expect(ledger.crashLease("l-3-extra-arm").unknown_transitioned).toBe(1);
 
-    // Remaining: 10_000_000 - (5_300_000 settled + 3_100_000 unknown + 100_000 preflight) = 1_500_000
     const s3 = ledger.getProgramBudgetStatus(auth.program_id);
     expect(s3.settled_micros).toBe(5_300_000);
     expect(s3.unknown_micros).toBe(3_100_000);
     expect(s3.preflight_micros).toBe(100_000);
     expect(s3.remaining_micros).toBe(1_500_000);
 
-    // Replacement worker 4 cannot exceed 1_500_000 even by 1 microdollar
     expectDenied(
       () => ledger.openLease({ program_id: auth.program_id, lease_id: "l-4-over", worker_id: "w-4", approved_scope_hash: SCOPE_A, requested_micros: 1_500_001 }),
       /DENIED: CEILING_EXCEEDED/,
@@ -334,7 +327,7 @@ describe("3. multi-crash, replacement-worker, and extra-arm chain", () => {
   });
 });
 
-describe("4. duplicate settlement and preflight idempotency", () => {
+describe("4. duplicate settlement, preflight idempotency, and complete state-machine matrices", () => {
   test("exact replays are byte-identical no-ops and conflicting duplicates fail closed", () => {
     const dir = makeDir("pbudget-t4-");
     const ledger = ProgramBudgetLedger.open(join(dir, "idemp.sqlite"), { now: () => new Date(BASE_NOW) });
@@ -354,9 +347,8 @@ describe("4. duplicate settlement and preflight idempotency", () => {
     const settled1 = ledger.settleReservation("k-1", 650_000, "rcpt-1");
     const snapBefore = JSON.stringify(ledger.getProgramBudgetStatus(auth.program_id));
     const settled2 = ledger.settleReservation("k-1", 650_000, "rcpt-1");
-    const snapAfter = JSON.stringify(ledger.getProgramBudgetStatus(auth.program_id));
     expect(settled2).toEqual(settled1);
-    expect(snapAfter).toBe(snapBefore);
+    expect(JSON.stringify(ledger.getProgramBudgetStatus(auth.program_id))).toBe(snapBefore);
 
     expectDenied(() => ledger.settleReservation("k-1", 650_001, "rcpt-1"), /DENIED: SETTLE_CONFLICT/, "E_SETTLE_CONFLICT");
     expectDenied(() => ledger.settleReservation("k-1", 650_000, "rcpt-2"), /DENIED: SETTLE_CONFLICT/, "E_SETTLE_CONFLICT");
@@ -370,6 +362,56 @@ describe("4. duplicate settlement and preflight idempotency", () => {
 
     expectDenied(() => ledger.recordPreflight(auth.program_id, "pf-1", 12_346, "probe-a"), /DENIED: PREFLIGHT_CONFLICT/, "E_SETTLE_CONFLICT");
     expectDenied(() => ledger.recordPreflight(auth.program_id, "pf-1", 12_345, "probe-b"), /DENIED: PREFLIGHT_CONFLICT/, "E_SETTLE_CONFLICT");
+    ledger.close();
+  });
+
+  test("covers all program_leases (open/closed/crashed x close/crash) and program_reservations (reserved/unknown/settled x settle/mark_unknown/reconcile) state transitions", () => {
+    const dir = makeDir("pbudget-matrix-");
+    const ledger = ProgramBudgetLedger.open(join(dir, "matrix.sqlite"), { now: () => new Date(BASE_NOW) });
+    const auth = makeAuth({ program_id: "matrix-prog", ceiling_micros: 10 * DOLLAR });
+    ledger.bindProgramBudget(auth);
+
+    // program_leases: open x close, closed x close (idempotent), closed x crash (conflict)
+    ledger.openLease({ program_id: auth.program_id, lease_id: "ml-1", worker_id: "w-1", approved_scope_hash: SCOPE_A, requested_micros: 4 * DOLLAR });
+    ledger.reserveCall({ program_id: auth.program_id, lease_id: "ml-1", idempotency_key: "mk-1", call_ref: "c1", max_micros: 1_000_000 });
+    const closed1 = ledger.closeLease("ml-1", "closed");
+    expect(closed1.lease.state).toBe("closed");
+    expect(closed1.lease.closed_at_utc).not.toBeNull();
+    expect(closed1.lease.headroom_micros).toBe(0);
+    expect(closed1.unknown_transitioned).toBe(1);
+    const closedReplay = ledger.closeLease("ml-1", "closed");
+    expect(closedReplay.lease.state).toBe("closed");
+    expect(closedReplay.unknown_transitioned).toBe(0);
+    expectDenied(() => ledger.crashLease("ml-1"), /DENIED: LEASE_STATE_CONFLICT/, "E_SETTLE_CONFLICT");
+
+    // program_leases: open x crash, crashed x crash (idempotent), crashed x close (conflict)
+    ledger.openLease({ program_id: auth.program_id, lease_id: "ml-2", worker_id: "w-2", approved_scope_hash: SCOPE_A, requested_micros: 2 * DOLLAR });
+    const crashed1 = ledger.crashLease("ml-2");
+    expect(crashed1.lease.state).toBe("crashed");
+    const crashedReplay = ledger.crashLease("ml-2");
+    expect(crashedReplay.lease.state).toBe("crashed");
+    expect(crashedReplay.unknown_transitioned).toBe(0);
+    expectDenied(() => ledger.closeLease("ml-2", "closed"), /DENIED: LEASE_STATE_CONFLICT/, "E_SETTLE_CONFLICT");
+
+    // program_reservations: reserved x reconcile (conflict), reserved x mark_unknown, unknown x mark_unknown (idempotent), settled x mark_unknown (conflict)
+    ledger.openLease({ program_id: auth.program_id, lease_id: "ml-3", worker_id: "w-3", approved_scope_hash: SCOPE_A, requested_micros: 4 * DOLLAR });
+    const rActive = ledger.reserveCall({ program_id: auth.program_id, lease_id: "ml-3", idempotency_key: "mk-act", call_ref: "c2", max_micros: 1_000_000 });
+    expectDenied(() => ledger.reconcileUnknownReservation(rActive.reservation_id, 500_000, "rcpt-early"), /DENIED: RESERVATION_STILL_ACTIVE/, "E_SETTLE_CONFLICT");
+    expect(ledger.getProgramBudgetStatus(auth.program_id).active_reserved_micros).toBe(1_000_000);
+
+    const marked1 = ledger.markReservationUnknown("mk-act");
+    expect(marked1.state).toBe("unknown");
+    expect(marked1.actual_micros).toBeNull();
+    const stAfterMark = ledger.getProgramBudgetStatus(auth.program_id);
+    expect(stAfterMark.active_reserved_micros).toBe(0);
+    expect(stAfterMark.unknown_micros).toBe(2_000_000);
+    const marked2 = ledger.markReservationUnknown("mk-act");
+    expect(marked2).toEqual(marked1);
+
+    ledger.reserveCall({ program_id: auth.program_id, lease_id: "ml-3", idempotency_key: "mk-set", call_ref: "c3", max_micros: 500_000 });
+    ledger.settleReservation("mk-set", 400_000, "rcpt-set");
+    expectDenied(() => ledger.markReservationUnknown("mk-set"), /DENIED: SETTLE_CONFLICT/, "E_SETTLE_CONFLICT");
+    expect(ledger.getProgramBudgetStatus(auth.program_id).settled_micros).toBe(400_000);
     ledger.close();
   });
 });
@@ -387,7 +429,6 @@ describe("5. late settlement reconciliation of unknown reservations", () => {
     ledger.crashLease("l-1");
 
     expect(ledger.getProgramBudgetStatus(auth.program_id).remaining_micros).toBe(2_200_000);
-    // Normal settleReservation refuses unknown rows; must use reconcileUnknownReservation with receipt
     expectDenied(() => ledger.settleReservation("k-unk", 1_250_000), /DENIED: RESERVATION_UNKNOWN_USE_RECONCILE/, "E_SETTLE_CONFLICT");
 
     const rec = ledger.reconcileUnknownReservation(unk.reservation_id, 1_250_000, "provider-receipt-101");
@@ -395,7 +436,6 @@ describe("5. late settlement reconciliation of unknown reservations", () => {
     expect(rec.status.settled_micros).toBe(2_050_000);
     expect(rec.status.unknown_micros).toBe(0);
     expect(rec.status.remaining_micros).toBe(2_950_000);
-    // Idempotent replay of exact reconcile succeeds; conflicting amount fails closed
     expect(ledger.reconcileUnknownReservation(unk.reservation_id, 1_250_000, "provider-receipt-101").status.remaining_micros).toBe(2_950_000);
     expectDenied(() => ledger.reconcileUnknownReservation(unk.reservation_id, 1_250_001, "provider-receipt-101"), /DENIED: RECONCILE_CONFLICT/, "E_SETTLE_CONFLICT");
     ledger.close();
@@ -419,7 +459,6 @@ describe("5. late settlement reconciliation of unknown reservations", () => {
     ledger.crashLease("ls-1");
     ledger.tripStopCondition(authStop.program_id, "stage0_hold", "operator halted");
 
-    // Advance clock past expiry
     now = new Date("2026-12-15T03:00:00.000Z");
     const recExp = ledger.reconcileUnknownReservation(unkExp.reservation_id, 500_000, "rcpt-late-exp");
     expect(recExp.status.settled_micros).toBe(500_000);
@@ -458,7 +497,6 @@ describe("5. late settlement reconciliation of unknown reservations", () => {
     ledger.crashLease("lo-1");
     expect(ledger.getProgramBudgetStatus(auth.program_id).remaining_micros).toBe(200_000);
 
-    // Settles at 1_500_000 (> max 1_000_000): absorbs 500_000 overrun, remaining becomes -300_000, trips halt immediately
     const rec = ledger.reconcileUnknownReservation(unk.reservation_id, 1_500_000, "rcpt-overrun-1");
     expect(rec.status.settled_micros).toBe(3_300_000);
     expect(rec.status.unknown_micros).toBe(0);
@@ -471,7 +509,6 @@ describe("5. late settlement reconciliation of unknown reservations", () => {
       "CAP_STOP",
     );
 
-    // Also test overrun breaching an active sibling lease allocation: halts sibling call dispatch immediately
     const authSib = makeAuth({ program_id: "rec-sibling-overrun", ceiling_micros: 5_000_000 });
     ledger.bindProgramBudget(authSib);
     ledger.openLease({ program_id: authSib.program_id, lease_id: "lsib-1", worker_id: "w-1", approved_scope_hash: SCOPE_A, requested_micros: 1_000_000 });
@@ -490,14 +527,13 @@ describe("5. late settlement reconciliation of unknown reservations", () => {
   });
 });
 
-describe("6. expiry, scope drift, stop-condition trip, and ambiguous/corrupt state fail closed", () => {
-  test("strict ISO validation, expiry, scope drift, stop conditions, and corrupt SQLite states grant 0 leases or calls", () => {
+describe("6. expiry, scope drift, stop-condition trip, reserve/amend guards, and corrupt state fail closed", () => {
+  test("strict ISO validation, expiry, scope drift (incl. stale open lease revocation), ceiling-reduction/preflight-overrun guards, and corrupt SQLite states grant 0 leases or calls", () => {
     expect(parseStrictIsoUtc("2026-02-30T00:00:00Z")).toBeNull();
     expect(parseStrictIsoUtc("2026-12-15")).toBeNull();
     expect(parseStrictIsoUtc("2026-12-15T01:00:00.000Z")).not.toBeNull();
 
     const dir = makeDir("pbudget-t6-");
-    // Remote/FUSE mount refused
     expectDenied(
       () => ProgramBudgetLedger.open(join(dir, "remote.sqlite"), { mounts: [{ point: "/", type: "fuse.drive" }] }),
       /SQLite locking does not hold/,
@@ -510,6 +546,11 @@ describe("6. expiry, scope drift, stop-condition trip, and ambiguous/corrupt sta
     const auth = makeAuth({ program_id: "guards-prog", ceiling_micros: 5_000_000, expires_at_utc: "2026-12-15T02:00:00.000Z" });
     ledger.bindProgramBudget(auth);
 
+    // Open a lease under SCOPE_A before amendment
+    ledger.openLease({ program_id: auth.program_id, lease_id: "l-scope-a", worker_id: "w-a", approved_scope_hash: SCOPE_A, requested_micros: 2_000_000 });
+    ledger.reserveCall({ program_id: auth.program_id, lease_id: "l-scope-a", idempotency_key: "ka-1", call_ref: "c1", max_micros: 1_000_000 });
+    ledger.settleReservation("ka-1", 1_000_000);
+
     // Scope drift / stop_condition removal / expiry extension without amendProgramBudget fail closed
     expectDenied(() => ledger.bindProgramBudget({ ...auth, approved_scope_hash: SCOPE_B }), /DENIED: SCOPE_OR_CEILING_CHANGED/, "E_ITEM_BOUND");
     expectDenied(() => ledger.bindProgramBudget({ ...auth, expires_at_utc: "2026-12-17T02:00:00.000Z" }), /DENIED: SCOPE_OR_CEILING_CHANGED/, "E_ITEM_BOUND");
@@ -520,21 +561,62 @@ describe("6. expiry, scope drift, stop-condition trip, and ambiguous/corrupt sta
       "E_ITEM_BOUND",
     );
 
-    // Explicit amendProgramBudget with strictly newer owner_approval_ref + auth_version works
+    // Ceiling reduction below committed (1_000_000) fails closed with E_CAP_TOO_LOW
+    expectDenied(
+      () => ledger.amendProgramBudget({ ...auth, ceiling_micros: 999_999, auth_version: 2, owner_approval_ref: "approval-ref-low" }),
+      /DENIED: CEILING_BELOW_COMMITTED/,
+      "E_CAP_TOO_LOW",
+    );
+
+    // Explicit amendProgramBudget to SCOPE_B immediately revokes stale open lease l-scope-a even when approved_scope_hash is omitted on reserveCall
     const amended = ledger.amendProgramBudget({ ...auth, approved_scope_hash: SCOPE_B, ceiling_micros: 6_000_000, auth_version: 2, owner_approval_ref: "approval-ref-v2" });
     expect(amended.ceiling_micros).toBe(6_000_000);
-    // Old scope hash now rejected
+    expectDenied(
+      () => ledger.reserveCall({ program_id: auth.program_id, lease_id: "l-scope-a", idempotency_key: "ka-stale", call_ref: "c-stale", max_micros: 100_000 }),
+      /DENIED: SCOPE_OR_CEILING_CHANGED/,
+      "E_ITEM_BOUND",
+    );
     expectDenied(
       () => ledger.openLease({ program_id: auth.program_id, lease_id: "l-old-scope", worker_id: "w-1", approved_scope_hash: SCOPE_A, requested_micros: 1_000_000 }),
       /DENIED: SCOPE_OR_CEILING_CHANGED/,
       "E_ITEM_BOUND",
     );
+    ledger.closeLease("l-scope-a", "closed");
 
-    // Open lease with valid amended scope, then advance past expiry -> reserveCall and new openLease both fail closed
-    ledger.openLease({ program_id: auth.program_id, lease_id: "l-ok", worker_id: "w-1", approved_scope_hash: SCOPE_B, requested_micros: 2_000_000 });
-    now = new Date("2026-12-15T02:00:00.000Z"); // exact boundary is expired
+    // Reserve negative guards: missing lease, closed lease, and unspent program exhaustion inside open lease
     expectDenied(
-      () => ledger.reserveCall({ program_id: auth.program_id, lease_id: "l-ok", idempotency_key: "k-exp", call_ref: "c1", max_micros: 100_000, approved_scope_hash: SCOPE_B }),
+      () => ledger.reserveCall({ program_id: auth.program_id, lease_id: "no-such-lease", idempotency_key: "k-miss", call_ref: "c", max_micros: 100_000 }),
+      /DENIED: LEASE_NOT_FOUND/,
+      "E_LEDGER_MISSING",
+    );
+    expectDenied(
+      () => ledger.reserveCall({ program_id: auth.program_id, lease_id: "l-scope-a", idempotency_key: "k-closed", call_ref: "c", max_micros: 100_000 }),
+      /DENIED: SCOPE_OR_CEILING_CHANGED/,
+      "E_ITEM_BOUND",
+    );
+
+    ledger.openLease({ program_id: auth.program_id, lease_id: "l-ok", worker_id: "w-1", approved_scope_hash: SCOPE_B, requested_micros: 5_000_000 });
+    ledger.recordPreflight(auth.program_id, "pf-squeeze", 4_500_000, "external probe squeezing unspent");
+    // Unspent is now 6M - (1M settled + 4.5M preflight) = 500k; lease headroom is 5M, but call for 600k fails on program ceiling
+    expectDenied(
+      () => ledger.reserveCall({ program_id: auth.program_id, lease_id: "l-ok", idempotency_key: "k-unspent", call_ref: "c", max_micros: 600_000 }),
+      /DENIED: CEILING_EXCEEDED/,
+      "CAP_STOP",
+    );
+
+    // Closed lease under current scope refuses reserveCall with E_LEASE_CLOSED
+    ledger.closeLease("l-ok", "closed");
+    expectDenied(
+      () => ledger.reserveCall({ program_id: auth.program_id, lease_id: "l-ok", idempotency_key: "k-closed-b", call_ref: "c", max_micros: 100_000 }),
+      /DENIED: LEASE_CLOSED/,
+      "E_LEASE_CLOSED",
+    );
+
+    // Expiry exact boundary blocks openLease and reserveCall
+    ledger.openLease({ program_id: auth.program_id, lease_id: "l-exp-check", worker_id: "w-1", approved_scope_hash: SCOPE_B, requested_micros: 400_000 });
+    now = new Date("2026-12-15T02:00:00.000Z");
+    expectDenied(
+      () => ledger.reserveCall({ program_id: auth.program_id, lease_id: "l-exp-check", idempotency_key: "k-exp", call_ref: "c1", max_micros: 100_000, approved_scope_hash: SCOPE_B }),
       /DENIED: PROGRAM_EXPIRED/,
       "E_LEASE_CLOSED",
     );
@@ -544,23 +626,34 @@ describe("6. expiry, scope drift, stop-condition trip, and ambiguous/corrupt sta
       "E_LEASE_CLOSED",
     );
 
-    // Reset clock before expiry and trip stop condition -> fails closed
+    // Preflight pushing spend past ceiling trips preflight_ceiling_exceeded automatically
     now = new Date(BASE_NOW);
+    const authPf = makeAuth({ program_id: "pf-over-prog", ceiling_micros: 1_000_000 });
+    ledger.bindProgramBudget(authPf);
+    ledger.recordPreflight(authPf.program_id, "pf-overrun", 1_000_001, "overrun probe");
+    const pfSt = ledger.getProgramBudgetStatus(authPf.program_id);
+    expect(pfSt.status).toBe("stopped");
+    expect(pfSt.stopped_reasons).toContain("preflight_ceiling_exceeded");
+    expectDenied(
+      () => ledger.openLease({ program_id: authPf.program_id, lease_id: "l-pf", worker_id: "w-1", approved_scope_hash: SCOPE_A, requested_micros: 1 }),
+      /DENIED: STOP_CONDITION_TRIPPED/,
+      "CAP_STOP",
+    );
+
+    // Manual stop condition trip blocks dispatch
     ledger.tripStopCondition(auth.program_id, "stage0_hold", "manual halt");
     expectDenied(
-      () => ledger.reserveCall({ program_id: auth.program_id, lease_id: "l-ok", idempotency_key: "k-stop", call_ref: "c2", max_micros: 100_000 }),
+      () => ledger.reserveCall({ program_id: auth.program_id, lease_id: "l-exp-check", idempotency_key: "k-stop", call_ref: "c2", max_micros: 100_000 }),
       /DENIED: STOP_CONDITION_TRIPPED/,
       "CAP_STOP",
     );
     ledger.close();
 
-    // Ambiguous/corrupt state checks:
-    // (1) Binary-corrupted SQLite file
+    // Corrupt SQLite states fail closed: (1) binary garbage, (2) active reservation on crashed lease, (3) dropped table
     const badBytesPath = join(dir, "corrupt-bytes.sqlite");
     writeFileSync(badBytesPath, "not-a-sqlite-database-at-all");
     expectDenied(() => ProgramBudgetLedger.open(badBytesPath), /DENIED: CORRUPT_OR_AMBIGUOUS_STATE/, "E_LEDGER_RECORD");
 
-    // (2) Tampered active reservation on crashed lease
     const tamperPath = join(dir, "tamper.sqlite");
     const tl = ProgramBudgetLedger.open(tamperPath, { now: () => new Date(BASE_NOW) });
     tl.bindProgramBudget(makeAuth({ program_id: "tamper-prog" }));
@@ -578,7 +671,6 @@ describe("6. expiry, scope drift, stop-condition trip, and ambiguous/corrupt sta
     );
     tl2.close();
 
-    // (3) Dropped required table (e.g. program_stops tampered out) refuses to open instead of recreating
     const dropPath = join(dir, "dropped.sqlite");
     const dl = ProgramBudgetLedger.open(dropPath, { now: () => new Date(BASE_NOW) });
     dl.bindProgramBudget(makeAuth({ program_id: "drop-prog" }));
@@ -617,52 +709,67 @@ describe("7. zero-interference and rollback verification", () => {
     local.close();
 
     const hashBefore = createHash("sha256").update(readFileSync(localPath)).digest("hex");
-    // Opening an existing LocalLedger DB as a ProgramBudgetLedger fails closed and leaves bytes untouched
     expectDenied(() => ProgramBudgetLedger.open(localPath), /DENIED: CORRUPT_OR_AMBIGUOUS_STATE/, "E_LEDGER_RECORD");
-    const hashAfter = createHash("sha256").update(readFileSync(localPath)).digest("hex");
-    expect(hashAfter).toBe(hashBefore);
+    expect(createHash("sha256").update(readFileSync(localPath)).digest("hex")).toBe(hashBefore);
 
-    // Existing runner ledger files have zero dependency on program-budget.ts (clean single-module rollback)
     const ledgerDir = join(ROOT, "src/runner/ledger");
     for (const file of readdirSync(ledgerDir)) {
       if (!file.endsWith(".ts")) continue;
-      const body = readFileSync(join(ledgerDir, file), "utf8");
-      expect(body).not.toContain("program-budget");
+      expect(readFileSync(join(ledgerDir, file), "utf8")).not.toContain("program-budget");
     }
     expect(readFileSync(join(ROOT, "src/runner/spend.ts"), "utf8")).not.toContain("program-budget");
   });
 });
 
-describe("8. multi-environment authoritative HTTP coordinator, concurrent race, and split-brain refusal", () => {
-  test("enforces $24.39 -> $11.024013 across isolated worker dirs, concurrent HTTP race, and fails closed on local fallback or authority mismatch", async () => {
+describe("8. multi-environment authoritative HTTP coordinator, role separation, concurrent race, and split-brain refusal", () => {
+  test("enforces $24.39 -> $11.024013 across isolated worker dirs, worker/admin token separation, mandatory authority pinning, and protocol fail-closed guards", async () => {
     const dirA = makeDir("pbudget-coord-A-");
     const dirB = makeDir("pbudget-worker-B-");
     const dirC = makeDir("pbudget-worker-C-");
     const dirD = makeDir("pbudget-worker-D-");
-    const coordPass = "coord-test-pass-01";
+    const workerPass = "coord-worker-pass-01";
+    const ownerPass = "coord-owner-pass-02";
 
     const ledgerA = ProgramBudgetLedger.open(join(dirA, "authoritative.sqlite"), { now: () => new Date(BASE_NOW) });
-    const serverA = startProgramBudgetServer({ ledger: ledgerA, authToken: coordPass });
+    // Reject identical worker and admin tokens at startup
+    expectDenied(() => startProgramBudgetServer({ ledger: ledgerA, authToken: workerPass, adminToken: workerPass }), /adminToken must differ/, "E_USAGE");
+
+    const serverA = startProgramBudgetServer({ ledger: ledgerA, authToken: workerPass, adminToken: ownerPass });
 
     try {
       const auth = makeAuth();
 
-      // Worker 1 in isolated dirB connects ONLY to authoritative coordinator A
-      const workerB = new ProgramBudgetRemoteClient({ baseUrl: serverA.url, authToken: coordPass, expectedAuthorityId: serverA.authority_id });
-      await workerB.bindProgramBudget(auth);
+      // Explicit owner bootstrap returns durable authority_id; direct worker construction requires expectedAuthorityId
+      expectDenied(
+        () => new ProgramBudgetRemoteClient({ baseUrl: serverA.url, authToken: workerPass, expectedAuthorityId: "" }),
+        /expectedAuthorityId must be a non-empty trimmed string/,
+        "E_USAGE",
+      );
+      const boot = await ProgramBudgetRemoteClient.bootstrap({ baseUrl: serverA.url, adminToken: ownerPass, auth });
+      expect(boot.authority_id).toBe(serverA.authority_id);
+      const ownerClient = boot.client;
+
+      // Worker 1 in isolated dirB connects ONLY to authoritative coordinator A with workerPass + durable authority_id
+      const workerB = new ProgramBudgetRemoteClient({ baseUrl: serverA.url, authToken: workerPass, expectedAuthorityId: boot.authority_id });
+      // Worker token cannot call owner-only routes (/bind, /amend, /reconcile-unknown, /trip-stop)
+      await expectDeniedAsync(() => workerB.bindProgramBudget({ ...auth, ceiling_micros: 26_000_000 }), /DENIED: UNAUTHORIZED/, "E_APPROVAL_BYPASS");
+      await expectDeniedAsync(() => workerB.amendProgramBudget({ ...auth, ceiling_micros: 26_000_000, auth_version: 2, owner_approval_ref: "self-approve" }), /DENIED: UNAUTHORIZED/, "E_APPROVAL_BYPASS");
+      await expectDeniedAsync(() => workerB.tripStopCondition(auth.program_id, "stage0_hold", "worker attempt"), /DENIED: UNAUTHORIZED/, "E_APPROVAL_BYPASS");
+
       await workerB.authorizeLease({ program_id: auth.program_id, lease_id: "http-l1", worker_id: "worker-dirB", approved_scope_hash: SCOPE_A, requested_micros: 24_390_000 });
       await workerB.reserveCall({ program_id: auth.program_id, lease_id: "http-l1", idempotency_key: "hb-settled", call_ref: "dirB/batch", max_micros: 12_000_000, approved_scope_hash: SCOPE_A });
       await workerB.settleReservation("hb-settled", 10_398_529, "rcpt-dirB");
-      await workerB.reserveCall({ program_id: auth.program_id, lease_id: "http-l1", idempotency_key: "hb-u1", call_ref: "dirB/u1", max_micros: 1_527_080 });
+      const hbU1 = await workerB.reserveCall({ program_id: auth.program_id, lease_id: "http-l1", idempotency_key: "hb-u1", call_ref: "dirB/u1", max_micros: 1_527_080 });
       await workerB.reserveCall({ program_id: auth.program_id, lease_id: "http-l1", idempotency_key: "hb-u2", call_ref: "dirB/u2", max_micros: 1_437_810 });
       await workerB.recordPreflight(auth.program_id, "hb-pf", 2_568, "dirB preflight");
       const crashedB = await workerB.crashLease("http-l1");
       expect(crashedB.unknown_transitioned).toBe(2);
       expect(existsSync(join(dirB, "program.sqlite"))).toBe(false);
+      await expectDeniedAsync(() => workerB.reconcileUnknownReservation(hbU1.reservation_id, 0, "forged"), /DENIED: UNAUTHORIZED/, "E_APPROVAL_BYPASS");
 
       // Worker 2 restarts in brand-new isolated dirC pointing to SAME coordinator A
-      const workerC = new ProgramBudgetRemoteClient({ baseUrl: serverA.url, authToken: coordPass, expectedAuthorityId: serverA.authority_id });
-      await expectDeniedAsync(() => workerC.bindProgramBudget({ ...auth, ceiling_micros: 26_000_000 }), /DENIED: SCOPE_OR_CEILING_CHANGED/, "E_ITEM_BOUND");
+      const workerC = new ProgramBudgetRemoteClient({ baseUrl: serverA.url, authToken: workerPass, expectedAuthorityId: boot.authority_id });
+      await expectDeniedAsync(() => ownerClient.bindProgramBudget({ ...auth, ceiling_micros: 26_000_000 }), /DENIED: SCOPE_OR_CEILING_CHANGED/, "E_ITEM_BOUND");
       await expectDeniedAsync(
         () => workerC.authorizeLease({ program_id: auth.program_id, lease_id: "http-l2-over1", worker_id: "worker-dirC", approved_scope_hash: SCOPE_A, requested_micros: 11_024_014 }),
         /DENIED: CEILING_EXCEEDED/,
@@ -670,7 +777,7 @@ describe("8. multi-environment authoritative HTTP coordinator, concurrent race, 
       );
 
       // Worker 2 (dirC) and Worker 3 (dirD) race concurrently over HTTP for $8.00 each against $11.024013 remaining
-      const workerD = new ProgramBudgetRemoteClient({ baseUrl: serverA.url, authToken: coordPass, expectedAuthorityId: serverA.authority_id });
+      const workerD = new ProgramBudgetRemoteClient({ baseUrl: serverA.url, authToken: workerPass, expectedAuthorityId: boot.authority_id });
       const [resC, resD] = await Promise.allSettled([
         workerC.authorizeLease({ program_id: auth.program_id, lease_id: "http-race-C", worker_id: "worker-dirC", approved_scope_hash: SCOPE_A, requested_micros: 8_000_000 }),
         workerD.authorizeLease({ program_id: auth.program_id, lease_id: "http-race-D", worker_id: "worker-dirD", approved_scope_hash: SCOPE_A, requested_micros: 8_000_000 }),
@@ -681,7 +788,6 @@ describe("8. multi-environment authoritative HTTP coordinator, concurrent race, 
       expect(losses).toHaveLength(1);
       expect((losses[0]!.reason as LedgerError).code).toBe("CAP_STOP");
 
-      // Exact remainder $3.024013 can be claimed; $3.024014 refused -> combined across dirB + dirC + dirD == $24.390000
       await expectDeniedAsync(
         () => workerD.authorizeLease({ program_id: auth.program_id, lease_id: "http-rem-over", worker_id: "worker-dirD", approved_scope_hash: SCOPE_A, requested_micros: 3_024_014 }),
         /DENIED: CEILING_EXCEEDED/,
@@ -692,8 +798,19 @@ describe("8. multi-environment authoritative HTTP coordinator, concurrent race, 
       expect(finalStatus.remaining_micros).toBe(0);
       expect(finalStatus.settled_micros + finalStatus.active_reserved_micros + finalStatus.unknown_micros + finalStatus.preflight_micros + finalStatus.open_lease_headroom_micros).toBe(24_390_000);
 
-      // Wrong bearer token refused with 401
-      const badAuthClient = new ProgramBudgetRemoteClient({ baseUrl: serverA.url, authToken: "wrong-pass" });
+      // Owner client exercises /reconcile-unknown, /amend, /trip-stop; worker exercises /mark-unknown and /close-lease
+      const recOwner = await ownerClient.reconcileUnknownReservation(hbU1.reservation_id, 1_500_000, "owner-receipt-1");
+      expect(recOwner.status.remaining_micros).toBe(27_080);
+      await workerD.reserveCall({ program_id: auth.program_id, lease_id: "http-rem-exact", idempotency_key: "hd-1", call_ref: "dirD/c1", max_micros: 100_000 });
+      expect((await workerD.markReservationUnknown("hd-1")).state).toBe("unknown");
+      expect((await workerD.closeLease("http-rem-exact", "closed")).lease.state).toBe("closed");
+
+      // Protocol guards: 405 GET, 401 missing/wrong auth, 404 unknown route, 400 array JSON
+      expect((await fetch(serverA.url + "/status", { method: "GET" })).status).toBe(405);
+      expect((await fetch(serverA.url + "/status", { method: "POST", body: "{}" })).status).toBe(401);
+      expect((await fetch(serverA.url + "/nope", { method: "POST", headers: { authorization: "Bearer " + workerPass }, body: "{}" })).status).toBe(404);
+      expect((await fetch(serverA.url + "/status", { method: "POST", headers: { authorization: "Bearer " + workerPass }, body: "[]" })).status).toBe(400);
+      const badAuthClient = new ProgramBudgetRemoteClient({ baseUrl: serverA.url, authToken: "wrong-pass", expectedAuthorityId: boot.authority_id });
       await expectDeniedAsync(() => badAuthClient.getProgramBudgetStatus(auth.program_id), /DENIED: UNAUTHORIZED/, "E_APPROVAL_BYPASS");
 
       // Local SQLite fallback in dirC forbidden when requireRemoteCoordinator is true (creates NO local DB)
@@ -705,15 +822,33 @@ describe("8. multi-environment authoritative HTTP coordinator, concurrent race, 
       );
       expect(existsSync(forbiddenLocalPath)).toBe(false);
 
-      // Split-brain secondary coordinator with different SQLite DB fails closed on authority_id mismatch
+      // Server without adminToken default-denies admin routes; replacement DB fails closed on authority_id mismatch
       const ledgerRogue = ProgramBudgetLedger.open(join(dirC, "rogue.sqlite"), { now: () => new Date(BASE_NOW) });
-      const serverRogue = startProgramBudgetServer({ ledger: ledgerRogue, authToken: coordPass });
+      const serverRogue = startProgramBudgetServer({ ledger: ledgerRogue, authToken: workerPass });
       try {
-        const pinnedClient = new ProgramBudgetRemoteClient({ baseUrl: serverRogue.url, authToken: coordPass, expectedAuthorityId: serverA.authority_id });
-        await expectDeniedAsync(() => pinnedClient.bindProgramBudget(auth), /DENIED: AUTHORITY_MISMATCH/, "E_LEDGER_RECORD");
+        expect((await fetch(serverRogue.url + "/bind", { method: "POST", headers: { authorization: "Bearer " + workerPass }, body: JSON.stringify(auth) })).status).toBe(401);
+        const pinnedClient = new ProgramBudgetRemoteClient({ baseUrl: serverRogue.url, authToken: workerPass, expectedAuthorityId: boot.authority_id });
+        await expectDeniedAsync(() => pinnedClient.getProgramBudgetStatus(auth.program_id), /DENIED: AUTHORITY_MISMATCH/, "E_LEDGER_RECORD");
       } finally {
         serverRogue.stop();
         ledgerRogue.close();
+      }
+
+      // Malformed remote responses (JSON null and prototype code name 'toString') fail closed with LedgerError
+      const badJsonSrv = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(req) {
+          if (new URL(req.url).pathname === "/status") return new Response("null", { status: 200, headers: { "content-type": "application/json" } });
+          return new Response(JSON.stringify({ ok: false, authority_id: boot.authority_id, code: "toString", message: "bad code" }), { status: 409, headers: { "content-type": "application/json" } });
+        },
+      });
+      try {
+        const badClient = new ProgramBudgetRemoteClient({ baseUrl: `http://127.0.0.1:${badJsonSrv.port}`, authToken: workerPass, expectedAuthorityId: boot.authority_id });
+        await expectDeniedAsync(() => badClient.getProgramBudgetStatus(auth.program_id), /non-object JSON/, "E_LEDGER_UNAVAILABLE");
+        await expectDeniedAsync(() => badClient.closeLease("x"), /bad code/, "E_LEDGER_UNAVAILABLE");
+      } finally {
+        badJsonSrv.stop(true);
       }
     } finally {
       serverA.stop();
@@ -721,7 +856,7 @@ describe("8. multi-environment authoritative HTTP coordinator, concurrent race, 
     }
 
     // Unreachable coordinator after stop fails closed with $0 spent
-    const deadClient = new ProgramBudgetRemoteClient({ baseUrl: serverA.url, authToken: coordPass, expectedAuthorityId: serverA.authority_id, timeoutMs: 2000 });
+    const deadClient = new ProgramBudgetRemoteClient({ baseUrl: serverA.url, authToken: workerPass, expectedAuthorityId: serverA.authority_id, timeoutMs: 2000 });
     await expectDeniedAsync(
       () => deadClient.authorizeLease({ program_id: "wave0-restart-authorization-regression", lease_id: "l-dead", worker_id: "w-dead", approved_scope_hash: SCOPE_A, requested_micros: 100_000 }),
       /DENIED: COORDINATOR_UNREACHABLE/,
