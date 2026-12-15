@@ -2711,7 +2711,7 @@ describe("7. failing-first pre-Stage-0 hardening regressions (..out boundary, di
     expect(skewRes.ok).toBe(false);
     expect(skewRes.code).toBe("E_MANIFEST_CUTOFF_MISMATCH");
 
-    // 4) Post-cutoff author date (%at > cutoff) with backdated committer date (%ct <= cutoff) on HEAD is caught
+    // 4) Post-cutoff author date (%at > cutoff) with backdated committer date (%ct <= cutoff) on HEAD, HEAD~2 ancestor, and non-HEAD branch are ALL caught
     const authorRepo = join(base, "author-skew");
     mkdirSync(authorRepo, { recursive: true });
     runGitFixture(authorRepo, ["init", "-q"]);
@@ -2725,6 +2725,38 @@ describe("7. failing-first pre-Stage-0 hardening regressions (..out boundary, di
     const authorRes = verifyWorkspaceGitBinding(authorRepo, authorDiff, Date.parse("2026-12-10T02:00:00Z"));
     expect(authorRes.ok).toBe(false);
     expect(authorRes.code).toBe("E_MANIFEST_CUTOFF_MISMATCH");
+
+    // 4b) Post-cutoff author date buried at HEAD~2 (with pre-cutoff HEAD and HEAD~1) is caught
+    writeFileSync(join(authorRepo, "a.txt"), "3\n", "utf8");
+    runGitFixture(authorRepo, ["add", "."]);
+    runGitFixture(authorRepo, ["-c", "gc.auto=0", "commit", "-q", "-m", "c3"], { GIT_AUTHOR_DATE: "2026-12-10T01:10:00Z", GIT_COMMITTER_DATE: "2026-12-10T01:10:00Z" });
+    writeFileSync(join(authorRepo, "a.txt"), "4\n", "utf8");
+    runGitFixture(authorRepo, ["add", "."]);
+    runGitFixture(authorRepo, ["-c", "gc.auto=0", "commit", "-q", "-m", "c4"], { GIT_AUTHOR_DATE: "2026-12-10T01:20:00Z", GIT_COMMITTER_DATE: "2026-12-10T01:20:00Z" });
+    const authorAncDiff = sha256Hex(runGitFixture(authorRepo, ["diff", "--no-ext-diff", "--no-textconv", "HEAD~1..HEAD"]));
+    const authorAncRes = verifyWorkspaceGitBinding(authorRepo, authorAncDiff, Date.parse("2026-12-10T02:00:00Z"));
+    expect(authorAncRes.ok).toBe(false);
+    expect(authorAncRes.code).toBe("E_MANIFEST_CUTOFF_MISMATCH");
+
+    // 4c) Post-cutoff author date on a non-HEAD branch (pre-cutoff committer dates everywhere) is caught
+    const branchAuthorRepo = join(base, "branch-author-skew");
+    mkdirSync(branchAuthorRepo, { recursive: true });
+    runGitFixture(branchAuthorRepo, ["init", "-q"]);
+    writeFileSync(join(branchAuthorRepo, "a.txt"), "1\n", "utf8");
+    runGitFixture(branchAuthorRepo, ["add", "."]);
+    runGitFixture(branchAuthorRepo, ["-c", "gc.auto=0", "commit", "-q", "-m", "c1"], { GIT_AUTHOR_DATE: "2026-12-10T00:00:00Z", GIT_COMMITTER_DATE: "2026-12-10T00:00:00Z" });
+    writeFileSync(join(branchAuthorRepo, "a.txt"), "2\n", "utf8");
+    runGitFixture(branchAuthorRepo, ["add", "."]);
+    runGitFixture(branchAuthorRepo, ["-c", "gc.auto=0", "commit", "-q", "-m", "c2"], { GIT_AUTHOR_DATE: "2026-12-10T01:00:00Z", GIT_COMMITTER_DATE: "2026-12-10T01:00:00Z" });
+    const brDiff = sha256Hex(runGitFixture(branchAuthorRepo, ["diff", "--no-ext-diff", "--no-textconv", "HEAD~1..HEAD"]));
+    runGitFixture(branchAuthorRepo, ["checkout", "-q", "-b", "side-author-leak"]);
+    writeFileSync(join(branchAuthorRepo, "a.txt"), "side\n", "utf8");
+    runGitFixture(branchAuthorRepo, ["add", "."]);
+    runGitFixture(branchAuthorRepo, ["-c", "gc.auto=0", "commit", "-q", "-m", "side"], { GIT_AUTHOR_DATE: "2026-12-12T00:00:00Z", GIT_COMMITTER_DATE: "2026-12-10T01:30:00Z" });
+    runGitFixture(branchAuthorRepo, ["checkout", "-q", "-"]);
+    const brAuthorRes = verifyWorkspaceGitBinding(branchAuthorRepo, brDiff, Date.parse("2026-12-10T02:00:00Z"));
+    expect(brAuthorRes.ok).toBe(false);
+    expect(brAuthorRes.code).toBe("E_MANIFEST_CUTOFF_MISMATCH");
   });
 
   test("H4 (2000ms abort grace window & injectable abortGraceMs override): allows 250ms cleanup by default, honors short abortGraceMs override, and rejects invalid bounds", async () => {

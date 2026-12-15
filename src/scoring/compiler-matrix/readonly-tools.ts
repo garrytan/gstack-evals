@@ -3,8 +3,9 @@
 // Zero shell spawning, zero arbitrary CLI execution, and literal-only substring search (no JS regex).
 
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { closeSync, constants as fsC, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
+import { closeSync, constants as fsC, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, readSync, realpathSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export const READONLY_TOOL_NAMES = ["git_readonly", "list_files", "read_file", "search_text"] as const, CANONICAL_READONLY_TOOLS = ["git_diff", "glob", "grep", "read_file"] as const, ALL_READONLY_TOOL_NAMES = ["git_blame_history", "git_diff", "git_readonly", "glob", "grep", "list_files", "read_file", "search_text"] as const, ALLOWED_GIT_OPS = ["blame", "diff", "log", "rev-parse", "show", "status"] as const;
@@ -208,7 +209,8 @@ export function snapshotWorkspaceState(workspaceRoot: string, sandboxTmpDir?: st
 export function verifyWorkspaceGitBinding(workspaceRoot: string, expectedDiffSha256: string, maxCommitUtcMs: number, sandboxTmpDir?: string, allowDirtyWorktree = false): { ok: boolean; code?: "E_TOOL_POLICY" | "E_SCOPE_BINDING" | "E_MANIFEST_CUTOFF_MISMATCH"; issue?: string; dirty?: boolean } {
   const rootReal = resolveWorkspaceRoot(workspaceRoot), gitDir = join(rootReal, ".git"), audit = auditGitDirSafety(rootReal);
   if (!audit.ok) return { ok: false, code: "E_TOOL_POLICY", issue: "unsafe .git/config: " + audit.issues.join(", ") };
-  const run = (argv: string[]) => spawnSync(resolveGitBin(), ["--git-dir=" + gitDir, "--work-tree=" + rootReal, ...GIT_SAFE_PREFIX, ...argv], { cwd: rootReal, env: buildIsolatedEnv(sandboxTmpDir, gitDir), shell: false, timeout: 15_000, maxBuffer: MAX_GIT_SPAWN_BYTES, encoding: "buffer" });
+  const gitBase = ["--git-dir=" + gitDir, "--work-tree=" + rootReal, ...GIT_SAFE_PREFIX], env = buildIsolatedEnv(sandboxTmpDir, gitDir);
+  const run = (argv: string[]) => spawnSync(resolveGitBin(), [...gitBase, ...argv], { cwd: rootReal, env, shell: false, timeout: 15_000, maxBuffer: MAX_GIT_SPAWN_BYTES, encoding: "buffer" });
   const st = run(["status", "--porcelain", "--untracked-files=all"]);
   if (st.error || st.status !== 0 || !Buffer.isBuffer(st.stdout)) return { ok: false, code: "E_SCOPE_BINDING", issue: "cannot inspect workspace git status" };
   const dirty = st.stdout.byteLength > 0;
@@ -221,11 +223,16 @@ export function verifyWorkspaceGitBinding(workspaceRoot: string, expectedDiffSha
   const after = run(["rev-list", "--max-count=1", "--since-as-filter=@" + (maxSec + 1), "--all", "HEAD"]);
   if (after.error || after.status !== 0 || !Buffer.isBuffer(after.stdout)) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "cannot inspect commit history" };
   if (after.stdout.toString("utf8").trim().length > 0) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "commit timestamp exceeds cutoff" };
-  const headTs = run(["rev-list", "--max-count=2", "--format=%at %ct", "HEAD"]);
-  if (headTs.error || headTs.status !== 0 || !Buffer.isBuffer(headTs.stdout)) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "cannot inspect HEAD commit timestamps" };
-  let tsChecked = 0;
-  for (const ln of headTs.stdout.toString("utf8").split(/\r?\n/)) { if (!ln || ln.startsWith("commit ")) continue; tsChecked++; const toks = ln.trim().split(/\s+/); if (toks.length !== 2 || toks.some((tok) => !/^\d+$/.test(tok) || Number(tok) > maxSec)) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "commit timestamp exceeds cutoff" }; }
-  if (tsChecked < 2) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "missing HEAD commit timestamps" };
+  const tsDir = sandboxTmpDir ?? tmpdir(), tsFile = join(tsDir, ".revlist-" + randomUUID()); let tsFd: number | null = null;
+  try {
+    mkdirSync(tsDir, { recursive: true }); tsFd = openSync(tsFile, "wx+", 0o600);
+    const allTs = spawnSync(resolveGitBin(), [...gitBase, "rev-list", "--no-commit-header", "--format=%at %ct", "--all", "HEAD"], { cwd: rootReal, env, shell: false, timeout: 15_000, stdio: ["ignore", tsFd, "ignore"] });
+    if (allTs.error || allTs.status !== 0) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "cannot inspect commit timestamps" };
+    const buf = Buffer.allocUnsafe(65_536); let pos = 0, carry = "", tsChecked = 0;
+    const badLine = (ln: string): boolean => { if (!ln) return false; tsChecked++; const toks = ln.trim().split(/\s+/); return toks.length !== 2 || toks.some((tok) => !/^\d+$/.test(tok) || Number(tok) > maxSec); };
+    for (;;) { const n = readSync(tsFd, buf, 0, buf.length, pos); if (n <= 0) break; pos += n; const lines = (carry + buf.subarray(0, n).toString("utf8")).split(/\r?\n/); carry = lines.pop() ?? ""; for (const ln of lines) if (badLine(ln)) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "commit timestamp exceeds cutoff" }; }
+    if (badLine(carry) || tsChecked < 2) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: tsChecked < 2 ? "missing commit timestamps" : "commit timestamp exceeds cutoff" };
+  } catch { return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "cannot inspect commit timestamps" }; } finally { if (tsFd !== null) try { closeSync(tsFd); } catch { /* ignore */ } try { rmSync(tsFile, { force: true }); } catch { /* ignore */ } }
   const fsck = run(["fsck", "--no-progress", "--no-reflogs", "--unreachable", "--connectivity-only"]);
   if (fsck.error || fsck.status !== 0 || !Buffer.isBuffer(fsck.stdout)) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "cannot inspect git object reachability" };
   if (fsck.stdout.toString("utf8").trim().length > 0) return { ok: false, code: "E_MANIFEST_CUTOFF_MISMATCH", issue: "unreachable git objects present" };
