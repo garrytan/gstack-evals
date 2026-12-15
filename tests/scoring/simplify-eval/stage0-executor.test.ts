@@ -3519,6 +3519,31 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     expect(seenOverride.get("neon-zdr")).toBe(45_000);
     expect(seenOverride.get("opus-5-5")).toBe(45_000);
     expect(seenOverride.get("particle-1")).toBe(45_000);
+
+    // Regression (p1/red-team#1): createLiveModelTransport disables Bun's default 300s idle timeout via timeout: false so AbortSignal.timeout(600_000) governs the full 600s deadline
+    const origFetch = globalThis.fetch;
+    let capturedInit: (RequestInit & { timeout?: unknown }) | undefined;
+    try {
+      globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+        capturedInit = init as RequestInit & { timeout?: unknown };
+        return new Response(JSON.stringify({
+          id: "or-timeout-init",
+          model: "google/gemini-4-neon",
+          provider: "Google Vertex",
+          choices: [{ message: { role: "assistant", content: "OK" }, finish_reason: "stop" }],
+          usage: { prompt_tokens: 10, completion_tokens: 2 },
+        }), { status: 200, headers: { "content-type": "application/json" } });
+      }) as unknown as typeof fetch;
+      const live = createLiveModelTransport(validEnv());
+      await live.send({
+        slot: "neon-zdr", provider: "openrouter", model: "google/gemini-4-neon-20261118",
+        route: "/v1/chat/completions", phase: "upfront", body: {}, timeoutMs: 600_000,
+      });
+      expect(capturedInit?.timeout).toBe(false);
+      expect(capturedInit?.signal).toBeInstanceOf(AbortSignal);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 
   test("Stage-0 preflight hotfix (P1 final-turn nudge): appends valid final-turn finish nudge on Anthropic and OpenRouter without breaking tool history or hitMaxCalls grace", async () => {
