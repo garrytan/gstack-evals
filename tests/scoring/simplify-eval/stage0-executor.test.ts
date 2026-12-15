@@ -1610,6 +1610,18 @@ describe("Stage-0 executor security, parser, resume-order, and preflight-namespa
         (c.tasks as Array<Record<string, unknown>>)[0]!.hidden_invariant_test = { rel_path: "tests/inv.test.ts", content: invFail, sha256: sha256Text(invFail) };
       },
     });
+    // Base repo file mentioning "gstack" must NOT falsely trigger upfront blinding leak on untouched-original
+    writeFileSync(join(fxInt.tsRepo, "README.md"), "Docs mentioning gstack baseline.\n", "utf8");
+    const bHome = makeTemp("simplify-s0-baseg-home-");
+    const bEnv = { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: bHome, GIT_AUTHOR_NAME: "T", GIT_AUTHOR_EMAIL: "t@e", GIT_COMMITTER_NAME: "T", GIT_COMMITTER_EMAIL: "t@e" };
+    spawnSync("git", ["add", "README.md"], { cwd: fxInt.tsRepo, env: bEnv });
+    spawnSync("git", ["commit", "-q", "-m", "base readme"], { cwd: fxInt.tsRepo, env: bEnv });
+    const bHead = spawnSync("git", ["rev-parse", "HEAD"], { cwd: fxInt.tsRepo, encoding: "utf8", env: bEnv }).stdout.trim();
+    const intCorp = JSON.parse(readFileSync(fxInt.corpusPath, "utf8")) as { tasks: Array<Record<string, unknown>> };
+    intCorp.tasks[0]!.base_commit_sha = bHead;
+    const intCorpText = JSON.stringify(intCorp, null, 2) + "\n";
+    writeFileSync(fxInt.corpusPath, intCorpText, "utf8");
+    writeFileSync(join(fxInt.corpusDir, "STAGE0_SHA256SUMS"), sha256Text(intCorpText) + "  stage0-corpus.json\n", "utf8");
     let leakedFollowupDispatched = false;
     const intTransport: ModelTransport = {
       async send(req) {
@@ -1642,6 +1654,9 @@ describe("Stage-0 executor security, parser, resume-order, and preflight-namespa
       maxUsd: 20.91, programId: "v3-integrity", budgetDbPath: join(fxInt.root, "int.sqlite"),
       goCacheDir: SHARED_GOCACHE, env: validEnv(), transport: intTransport,
     });
+    const trUntouched = resInt.trials.find((t) => t.condition_id === "untouched-original")!;
+    expect(trUntouched.followup_infra_error).toBe(false);
+    expect(trUntouched.mode_safety_violations).toBe(0);
     const trDirect = resInt.trials.find((t) => t.condition_id === "direct-prompt")!;
     expect(trDirect.existing_tests_passed).toBe(false);
     expect(trDirect.followup_passed).toBe(false);
