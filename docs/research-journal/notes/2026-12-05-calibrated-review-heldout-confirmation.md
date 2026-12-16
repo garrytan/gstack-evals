@@ -45,4 +45,4 @@ Test cross-model and cross-repository `/review` generalization (Opus 5.5, GPT-6.
 
 ## Disclosures
 
-`gstack` is Garry Tan's own project. Garry Tan runs Y Combinator.
+`gstack` is Garry Tan's own project. Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a former president of Y Combinator. Garry Tan runs Y Combinator.

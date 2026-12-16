@@ -5,7 +5,7 @@
 | **Date** | 2026-12-02 |
 | **Research Question** | Does adding a default-on bug-discipline hook (`core10-h124`) to bare `gstack` Core-10 improve clean bug-fix pass rate and diff discipline on held-out multi-language bugs? |
 | **Exact Model(s) & Version(s)** | `anthropic/claude-opus-5-5` (exact backend snapshot unrecorded; single model tested) |
-| **Harness & Version(s)** | Claude Code (exact minor version recorded in converted report) + `gstack@f1f0a08be9bb` (`core10-h124` with default-on hook) vs bare `gstack@b304bc8cf54b` (`core10-main`) vs plain no-gstack (`none`) |
+| **Harness & Version(s)** | Claude Code `2.1.325` + `gstack@f1f0a08be9bb` (`core10-h124` with default-on hook) vs bare `gstack@b304bc8cf54b` (`core10-main`) vs plain no-gstack (`none`) |
 | **Effect Attribution** | **Harness / Hook negative effect.** Holding Opus 5.5 fixed, the hook triggered on `98.3%` of tasks, shrank non-test patches by `23.0%`, and raised test-file additions, yet lowered clean bug-fix pass rate below both bare Core-10 and plain Opus. |
 | **Status / Corrections** | **DROP HOOK (DELETE; ship bare `core10-main` only).** Verified full nine-section report: [docs/reports/2026-12-02-core10-h124-bugfix-confirmation.md](../../reports/2026-12-02-core10-h124-bugfix-confirmation.md) ([PR #591](https://github.com/garrytan/gstack-evals/pull/591), [`36689434`](https://github.com/garrytan/gstack-evals/commit/3668943455a6f4377b297aa0d879abd3ac83a3b8)). Immutable primary bundle: [core10-h124 results](../../../wiki/board/2026-12-02-core10-h124-bugfix-confirmation-results/README.md) ([PR #519](https://github.com/garrytan/gstack-evals/pull/519), [`072f8f40`](https://github.com/garrytan/gstack-evals/commit/072f8f40fcb88a6980d2ec55bc278adc221a39cd)). |
 
@@ -43,4 +43,4 @@ Monitor bare `core10-main` against future releases through Weekly Stable cohorts
 
 ## Disclosures
 
-`gstack` is Garry Tan's own project. Garry Tan runs Y Combinator.
+`gstack` is Garry Tan's own project.

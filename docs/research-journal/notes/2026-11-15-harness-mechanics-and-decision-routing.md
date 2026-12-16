@@ -32,7 +32,7 @@ Four separate harness-mechanic intuitions met empirical reality in mid-November.
 
 - **Destructive guard replay is exploratory and TB2-heavy:** `931/951` (`98%`) destructive commands came from container sysadmin tasks, not ordinary repository edits.
 - **Ask-replay labels were model-judged:** Two model labelers agreed on `302/346` moments without human ground-truth audit (covered by [PR #452](https://github.com/garrytan/gstack-evals/pull/452)).
-- **Cross-harness comparisons live in sibling repo:** Fixed-model comparisons of Pi, Codex, Claude Code, OpenClaw, Hermes, and QM live in [garrytan/g-harness-evals](https://github.com/garrytan/g-harness-evals/blob/main/docs/research-journal/README.md).
+- **Cross-harness comparisons live in sibling repo:** Fixed-model comparisons across agent harnesses live in [garrytan/g-harness-evals](https://github.com/garrytan/g-harness-evals/blob/main/docs/research-journal/README.md).
 
 ## Pinned evidence & reproduction
 
@@ -48,4 +48,4 @@ Keep deterministic guards and lightweight command hooks; evaluate multi-session 
 
 ## Disclosures
 
-`gstack`, `gbrain`, and the private game repository referenced in exploratory decision-routing replays are Garry Tan's own projects. Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle (maker of `particle-1`). OpenAI began through YC Research, which was started by Sam Altman, a former president of Y Combinator. Garry Tan runs Y Combinator.
+`gstack` is Garry Tan's own project. `gbrain` is Garry Tan's own project. The private game repository is also Garry Tan's own project. Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle, which makes `particle-1`. Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a former president of Y Combinator. Garry Tan runs Y Combinator.
