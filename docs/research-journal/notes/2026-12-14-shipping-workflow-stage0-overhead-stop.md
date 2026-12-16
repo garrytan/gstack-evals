@@ -26,7 +26,7 @@ We expected multi-step shipping tasks (three-way merge conflicts, larger reposit
 
 ## Limitations, counterexamples & nulls
 
-- **Matched outcomes are not statistical equivalence:** At `N = 12` saturated calibration tasks, the paired Newcombe 95% CI on v2 (`4/4` vs `4/4`) spans `[-0.4899, +0.4899]`, and `0/12` missed defects still carries a `24.25%` Wilson 95% upper bound.
+- **Matched outcomes are not statistical equivalence:** At `N = 12` saturated calibration tasks, the paired Newcombe 95% CI on v2 (`4/4` vs `4/4`) spans `[-0.4899, +0.4899]`, and the prospective amendment's noninferiority table shows that even `0/12` missed defects in a 12-defect sample would still carry a `24.25%` Wilson 95% upper bound (Stage-0 itself had at most `8` defective tasks across v1, v2, and adjudicated v3).
 - **v1 blinding leak:** Stratum v1 leaked task labels through `.git/origin.git/config`, `.git/FETCH_HEAD`, and container `cwd`; v2 and v3 fixed blinding.
 - **v3 had zero clean controls:** Proves no clean-branch false-block rate on real OSS repos.
 - **Single model and single version:** Untested on Opus 5.5, Gemini 4 Neon, or `gstack v1.111.3.0+`.

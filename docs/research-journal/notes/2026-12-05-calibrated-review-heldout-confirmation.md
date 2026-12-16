@@ -29,7 +29,7 @@ Two days before this win, the `#5002` `/review` redesign had missed the blocking
 
 - **Home-field repository:** All `30` held-out PRs came from `garrytan/gstack`; cross-repository generalization is unverified here.
 - **Deterministic proximity matching, not human semantic verification:** `+/-25L` path/severity matching can credit incidental same-region findings or mark valid unfiled issues as false blockers.
-- **Single-model calibration does not transfer:** Running the same `679b8829215f` skill on GPT-6.3 Astra seven days later failed catastrophically on false blockers ([2026-12-12 note](2026-12-12-astra63-coding-and-active-review.md)).
+- **Single-model calibration does not transfer:** Running active `gstack /review` on GPT-6.3 Astra seven days later (at `gstack@735065bcd832` in Codex CLI, explicitly not verified commit-identical to `679b8829215f`) failed on false blockers (`5.27` vs `1.20/PR`; [2026-12-12 note](2026-12-12-astra63-coding-and-active-review.md)).
 - **Independent non-author report conversion pending:** Queued as Tier 1 in [docs/findings-index.md](../../findings-index.md).
 
 ## Pinned evidence & reproduction
