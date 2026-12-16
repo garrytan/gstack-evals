@@ -5,6 +5,12 @@
 - **We learned that better recall can come with more false alarms.** Calibrated `/review` caught a blocker at 50% or better precision on 10/30 sealed PRs versus 0/30 for two-pass plain Opus, but flagged 0.63 false blockers per PR. Active review on GPT-6.3 Astra flagged 5.27 per PR in an incomplete comparison. You should check severity calibration on each model before letting it block a change.
 - **We learned that an easy test can measure overhead but tell us little about quality.** Plain Astra matched the v1.111.1.0 shipping workflow on 12/12 calibration tasks. You should test harder cases before inferring a benefit or ruling one out.
 
+## Research Journal
+
+Browse the dedicated [Public Research Journal](docs/research-journal/README.md) by [date](docs/research-journal/README.md#browse-by-date), [exact model and version](docs/research-journal/README.md#browse-by-exact-model-and-version), [harness and version](docs/research-journal/README.md#browse-by-harness-and-version), and [research question](docs/research-journal/README.md#browse-by-research-question), with one canonical dated note per research arc, explicit corrections linked beside originals, and a complete public inventory with gaps noted. For versioned commit-permalink metadata and report conversion status, see the [Findings Index](docs/findings-index.md).
+
+**Sibling harness-evals repository:** Fixed-model comparisons across agent harnesses (Claude Code, Codex, Pi, OpenClaw, Hermes, QM) live in [garrytan/g-harness-evals Research Journal](https://github.com/garrytan/g-harness-evals#research-journal) ([Journal Hub](https://github.com/garrytan/g-harness-evals/blob/main/docs/research-journal/README.md), [Versioned Reports Index](https://github.com/garrytan/g-harness-evals/blob/main/docs/reports-index.md)).
+
 ## Results at a glance
 
 Each study links to its frozen record. Differences are in percentage points (pp), with 95% intervals in brackets. In the two recent review studies, recall counts a known blocker only if at least half the blocking findings on that PR match the grading key.
@@ -56,7 +62,7 @@ Keyless checks: `bun run wiki:check`, `bun run errors:check`, `bun run prices:ch
 
 ## Documentation and citation
 
-- **Research:** [Findings index](docs/findings-index.md), [report template](docs/report-template.md), [earlier scorecards](docs/all-results.md), [reading this repo](docs/reading-this-repo.md), [why this repo is open](https://github.com/garrytan/gstack-evals/blob/6f24b9b2f5d125ad78b54bafe1bb95af14c538b9/wiki/board/2026-11-09-geva-422-why-this-repo-is-open.md), [exploratory replays](https://github.com/garrytan/gstack-evals/blob/6f24b9b2f5d125ad78b54bafe1bb95af14c538b9/wiki/research/2026-11-09-geva-421-jev-decision-routing/README.md).
+- **Research:** [Research journal](docs/research-journal/README.md), [findings index](docs/findings-index.md), [report template](docs/report-template.md), [earlier scorecards](docs/all-results.md), [reading this repo](docs/reading-this-repo.md), [why this repo is open](https://github.com/garrytan/gstack-evals/blob/6f24b9b2f5d125ad78b54bafe1bb95af14c538b9/wiki/board/2026-11-09-geva-422-why-this-repo-is-open.md), [exploratory replays](https://github.com/garrytan/gstack-evals/blob/6f24b9b2f5d125ad78b54bafe1bb95af14c538b9/wiki/research/2026-11-09-geva-421-jev-decision-routing/README.md).
 - **Citation:** Use [CITATION.cff](CITATION.cff) for the project and cite the study's pinned record for a particular estimate.
 - **Harness:** [Quickstart](docs/quickstart.md), [skill checks](docs/skill-eval.md), [rig](docs/rig.md), [budget ledger](docs/budget-ledger.md), [adapters](docs/adapters.md), [stacks](docs/stacks.md), [errors](docs/errors.md).
 - **Policies:** [Contributing](CONTRIBUTING.md), [security](SECURITY.md), [MIT license](LICENSE), [notices](NOTICE.md).
