@@ -1,6 +1,6 @@
 # Practitioner Quickstart
 
-This guide covers local setup, keyless verification, CLI usage, repository layout, and paid evaluation prerequisites for `garrytan/gstack-evals`. For the research framing, headline empirical results, and publication standard, start at the [README](../README.md) and [Findings Index](findings-index.md).
+This guide covers local setup, keyless verification, CLI usage, repository layout, and paid evaluation prerequisites for `garrytan/gstack-evals`. For the research framing, headline empirical results, and publication standard, start at the [README](../README.md), [Public Research Journal](research-journal/README.md), and [Findings Index](findings-index.md).
 
 ## Prerequisites
 
@@ -63,6 +63,7 @@ Notes on checks:
 |---|---|
 | [README.md](../README.md) | Research-first overview and headline empirical results |
 | [CITATION.cff](../CITATION.cff) | Machine-readable CFF 1.2.0 citation metadata |
+| [docs/research-journal/README.md](research-journal/README.md) | Dedicated public research journal browseable by date, model/version, harness/version, and research question |
 | [docs/findings-index.md](findings-index.md) | Versioned findings catalog with commit/tag permalinks and backfill inventory |
 | [docs/report-template.md](report-template.md) | Nine-section research report and product-disposition standard for published empirical studies |
 | [docs/reports/](reports/) | Researcher-facing converted study reports with offline reproduction records |

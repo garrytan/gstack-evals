@@ -1,5 +1,7 @@
 # All results
 
+> For dated synthesis notes browseable by date, exact model version, harness version, and research question, see the [Public Research Journal](research-journal/README.md); for versioned commit-permalink metadata, see the [Findings Index](findings-index.md).
+
 This page lists every gstack-evals result, including the ones still waiting for their independent checks. It also gives the full notes behind the README's scorecard, how a result is made and what the words in the posts mean. The [README](../README.md) shows the checked results as a scorecard.
 
 ## How a result is made
