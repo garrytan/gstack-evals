@@ -79,15 +79,39 @@ const ISOLATED_GIT_ENV_BASE: Record<string, string> = {
   GIT_TERMINAL_PROMPT: "0",
 };
 
+const HARDENED_GIT_CONFIG_ARGS = [
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "diff.external=",
+  "-c",
+  "core.pager=cat",
+] as const;
+
+function buildMinimalSubprocessEnv(extraEnv?: Record<string, string>): Record<string, string> {
+  const env: Record<string, string> = {
+    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+    ...ISOLATED_GIT_ENV_BASE,
+  };
+  for (const key of ["HOME", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TZ", "SYSTEMROOT"] as const) {
+    const val = process.env[key];
+    if (val !== undefined) env[key] = val;
+  }
+  if (extraEnv) Object.assign(env, extraEnv);
+  return env;
+}
+
 function gitRun(
   cwd: string,
   args: string[],
   extraEnv?: Record<string, string>,
 ): { status: number; stdout: string; stderr: string } {
-  const r = spawnSync("git", ["-C", cwd, ...args], {
+  const r = spawnSync("git", ["-C", cwd, ...HARDENED_GIT_CONFIG_ARGS, ...args], {
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
-    env: { ...process.env, ...ISOLATED_GIT_ENV_BASE, ...(extraEnv ?? {}) },
+    env: buildMinimalSubprocessEnv(extraEnv),
   });
   return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
 }
@@ -685,18 +709,17 @@ export function materializeIsolatedPreTaskWorktree(options: {
 
   const archiveTar = options.outDir + ".archive.tar";
   try {
-    const arch = spawnSync(
-      "git",
-      ["-C", options.sourceRepoDir, "archive", "--output=" + archiveTar, cleanSha],
-      { encoding: "utf8", env: { ...process.env, ...ISOLATED_GIT_ENV_BASE } },
-    );
+    const arch = gitRun(options.sourceRepoDir, ["archive", "--output=" + archiveTar, cleanSha]);
     if (arch.status !== 0) {
       throw new PatchEvalError(
         "E_PATCH_EVAL_LEAKAGE",
-        "git archive failed for " + cleanSha + ": " + (arch.stderr ?? ""),
+        "git archive failed for " + cleanSha + ": " + arch.stderr,
       );
     }
-    const untar = spawnSync("tar", ["-xf", archiveTar, "-C", options.outDir], { encoding: "utf8" });
+    const untar = spawnSync("tar", ["-xf", archiveTar, "-C", options.outDir], {
+      encoding: "utf8",
+      env: buildMinimalSubprocessEnv(),
+    });
     if (untar.status !== 0) {
       throw new PatchEvalError(
         "E_PATCH_EVAL_LEAKAGE",
@@ -707,9 +730,7 @@ export function materializeIsolatedPreTaskWorktree(options: {
     rmSync(archiveTar, { force: true });
   }
 
-  const dateEnv = {
-    ...process.env,
-    ...ISOLATED_GIT_ENV_BASE,
+  const dateExtraEnv = {
     GIT_AUTHOR_DATE: options.pretaskCutoffUtc,
     GIT_COMMITTER_DATE: options.pretaskCutoffUtc,
     GIT_AUTHOR_NAME: "eval-sandbox",
@@ -718,10 +739,7 @@ export function materializeIsolatedPreTaskWorktree(options: {
     GIT_COMMITTER_EMAIL: "eval-sandbox@example.invalid",
   };
   const runInit = (args: string[]) => {
-    const r = spawnSync("git", ["-C", options.outDir, "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], {
-      encoding: "utf8",
-      env: dateEnv,
-    });
+    const r = gitRun(options.outDir, ["-c", "commit.gpgsign=false", ...args], dateExtraEnv);
     if (r.status !== 0) {
       throw new PatchEvalError("E_PATCH_EVAL_LEAKAGE", "git " + args.join(" ") + " failed: " + r.stderr);
     }
@@ -738,10 +756,7 @@ export function materializeIsolatedPreTaskWorktree(options: {
     const patchFile = join(options.outDir, ".__starting_patch.tmp.diff");
     writeFileSync(patchFile, options.startingPatchDiff, "utf8");
     try {
-      const apply = spawnSync("git", ["-C", options.outDir, "apply", "--whitespace=nowarn", patchFile], {
-        encoding: "utf8",
-        env: { ...process.env, ...ISOLATED_GIT_ENV_BASE },
-      });
+      const apply = gitRun(options.outDir, ["apply", "--whitespace=nowarn", patchFile]);
       if (apply.status !== 0) {
         throw new PatchEvalError(
           "E_PATCH_EVAL_MISMATCH",
@@ -807,7 +822,7 @@ export function captureWorktreePatch(worktreeDir: string, isolatedBaseHead?: str
       );
     }
   }
-  const diff = gitRun(worktreeDir, ["diff", "--binary", "--no-ext-diff", "-M", baseCommit, "--", ".", ":!node_modules"]);
+  const diff = gitRun(worktreeDir, ["diff", "--binary", "--no-ext-diff", "--no-textconv", "-M", baseCommit, "--", ".", ":!node_modules"]);
   if (diff.status !== 0) {
     throw new PatchEvalError(
       "E_PATCH_EVAL_MISMATCH",

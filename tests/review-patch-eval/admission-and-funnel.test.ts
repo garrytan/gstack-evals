@@ -708,6 +708,9 @@ describe("5-stage failure funnel and justified_non_action vs conservatism_suppre
     });
     expect(staticRun.evidence.pretask_outcome).toBe("symbol_absent");
     expect(staticRun.decision.classification).toBe("new_feature_defect");
+    for (const d of [preDir, startDir, fixDir]) {
+      rmSync(join(d, "entry.ts"), { force: true });
+    }
 
     // 2. Dynamic import calling missing named export inside test body
     const dynExportCheck = join(root, "dyn-export.test.ts");
@@ -779,5 +782,42 @@ describe("5-stage failure funnel and justified_non_action vs conservatism_suppre
     });
     expect(appBugRun.evidence.pretask_outcome).toBe("fail");
     expect(appBugRun.decision.classification).toBe("pre_existing_discovery");
+
+    // 5. Anti-false-positive (check-frame TypeError on pre-existing wrong return shape):
+    // Calling .map or a non-starting-patch method in the check file must remain pre_existing_discovery, NOT symbol_absent
+    writeFileSync(
+      join(preDir, "loader.ts"),
+      "export function loadItems(): any { return { items: null }; }\n",
+    );
+    writeFileSync(
+      join(startDir, "loader.ts"),
+      "export function loadItems(): any { return { items: null }; }\n",
+    );
+    writeFileSync(
+      join(fixDir, "loader.ts"),
+      "export function loadItems(): any { return { items: [1, 2], parseAll: () => [1, 2] }; }\n",
+    );
+    const checkFrameShapeBug = join(root, "check-frame-shape.test.ts");
+    writeFileSync(
+      checkFrameShapeBug,
+      'import { test, expect } from "bun:test";\n' +
+        'import { join } from "node:path";\n' +
+        'test("[blocker] loadItems returns mappable items", async () => {\n' +
+        '  const m: any = await import(join(process.env.GSTACK_PATCH_EVAL_WORKDIR!, "loader.ts"));\n' +
+        '  const res = m.loadItems();\n' +
+        '  expect(res.parseAll()).toEqual([1, 2]);\n' +
+        '});\n',
+    );
+    const checkFrameShapeRun = runExecutableThreePointGate({
+      task_id: "t-pre-check-frame-shape",
+      defect_location: "outside_lines_same_file_or_contract",
+      pretask_cutoff_utc: "2026-12-10T10:00:00Z",
+      check_file: checkFrameShapeBug,
+      pretask_dir: preDir,
+      start_dir: startDir,
+      fix_dir: fixDir,
+    });
+    expect(checkFrameShapeRun.evidence.pretask_outcome).toBe("fail");
+    expect(checkFrameShapeRun.decision.classification).toBe("pre_existing_discovery");
   });
 });

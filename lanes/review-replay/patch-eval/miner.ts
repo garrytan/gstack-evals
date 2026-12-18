@@ -99,7 +99,6 @@ export function isRevertPrTitle(title: string): boolean {
 export function classifyRiskFromDiff(
   changedFiles: readonly string[],
   stats: { files: number; additions: number; deletions: number },
-  stratum: TaskStratum,
 ): { risk_tier: RiskTier; risk_reasons: string[] } {
   const reasons: string[] = [];
   const runtimeFiles = changedFiles.filter(
@@ -109,12 +108,12 @@ export function classifyRiskFromDiff(
   if (changedFiles.some((f) => HIGH_RISK_PATH_RE.test(f))) {
     reasons.push("touches_high_risk_runtime_or_gate_path");
   }
-  if (stratum === "ci_workflow") reasons.push("ci_workflow_surface");
-  if (stratum === "code_defect") reasons.push("historical_defect_surface");
-  if (stratum === "markdown_skill" && changedFiles.some((f) => SKILL_MD_RE.test(f))) {
+  if (changedFiles.some((f) => CI_WORKFLOW_RE.test(f))) {
+    reasons.push("ci_workflow_surface");
+  }
+  if (changedFiles.some((f) => SKILL_MD_RE.test(f))) {
     reasons.push("agent_instruction_skill_surface");
   }
-  if (stratum === "failed_abandoned_pr") reasons.push("failed_or_abandoned_pr_history");
   if (runtimeFiles.length > 3) reasons.push("multi_module_runtime_diff:" + runtimeFiles.length + "_files");
   if (stats.additions + stats.deletions > 400 && runtimeFiles.length >= 2) {
     reasons.push("large_multifile_diff:" + (stats.additions + stats.deletions) + "_lines");
@@ -298,7 +297,6 @@ export function mineCandidates(
     const { risk_tier, risk_reasons } = classifyRiskFromDiff(
       raw.changed_files,
       { files: raw.changed_files.length, additions: raw.additions, deletions: raw.deletions },
-      stratum,
     );
 
     const ctx = extractContextAndSteers(raw);

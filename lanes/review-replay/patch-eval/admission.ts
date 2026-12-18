@@ -3,7 +3,7 @@
 // pre_existing_discovery segregation, post-cutoff anachronism exclusion, and positive
 // clean-control invariant verification for patch-eval cohorts.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type {
@@ -30,6 +30,57 @@ const LOAD_TIME_SYMBOL_ABSENT_RE =
   /(?:Export(?: named)? ['"][^'"]+['"] not found|Importing binding name ['"][^'"]+['"] is not found|does not provide an export named|Cannot find module|ResolveMessage|ENOENT|is not a function|is not a constructor|has no exported member)/i;
 const DYNAMIC_EXPORT_CALL_MISSING_RE =
   /(?:is not a function|is not a constructor|is not defined)/i;
+
+const BUILTIN_PROTOTYPE_METHODS = new Set([
+  "then", "catch", "finally", "map", "filter", "forEach", "reduce", "flatMap",
+  "slice", "splice", "split", "trim", "push", "pop", "shift", "unshift", "join",
+  "includes", "indexOf", "match", "replace", "startsWith", "endsWith",
+  "toLowerCase", "toUpperCase", "toString", "valueOf", "keys", "values",
+  "entries", "has", "get", "set", "delete", "add", "bind", "call", "apply",
+]);
+
+function extractDirectMissingCallSymbol(decoded: string): string | null {
+  const inClause = decoded.match(/\(In '([^']+)',\s*'([^']+)' is undefined\)/);
+  if (inClause) {
+    const callee = inClause[2]!.trim();
+    const direct = callee.match(/^(?:[A-Za-z_$][\w$]*\.)?([A-Za-z_$][\w$]*)$/);
+    if (!direct) return null;
+    const sym = direct[1]!;
+    return BUILTIN_PROTOTYPE_METHODS.has(sym) ? null : sym;
+  }
+  const msgMatch = decoded.match(/message="([^"]+)"/);
+  const target = msgMatch ? msgMatch[1]!.trim() : decoded.trim();
+  const directType = target.match(
+    /^(?:(?:TypeError|ReferenceError):\s*)?(?:[A-Za-z_$][\w$]*\.)?([A-Za-z_$][\w$]*)\s+is not (?:a function|a constructor|defined)\b/,
+  );
+  if (!directType) return null;
+  const sym = directType[1]!;
+  return BUILTIN_PROTOTYPE_METHODS.has(sym) ? null : sym;
+}
+
+function dirContainsIdentifier(rootDir: string, ident: string): boolean {
+  const escaped = ident.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const tokenRe = new RegExp("\\b" + escaped + "\\b");
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const cur = stack.pop()!;
+    if (!existsSync(cur)) continue;
+    for (const entry of readdirSync(cur, { withFileTypes: true })) {
+      if (entry.name === ".git" || entry.name === "node_modules") continue;
+      const full = join(cur, entry.name);
+      const st = lstatSync(full);
+      if (st.isSymbolicLink()) continue;
+      if (st.isDirectory()) {
+        stack.push(full);
+      } else if (st.isFile() && st.size <= 1_048_576) {
+        const buf = readFileSync(full);
+        if (buf.includes(0)) continue;
+        if (tokenRe.test(buf.toString("utf8"))) return true;
+      }
+    }
+  }
+  return false;
+}
 
 function decodeXmlEntities(raw: string): string {
   return raw
@@ -244,7 +295,12 @@ export interface ExecutableThreePointRun {
   };
 }
 
-function runCheckAtDir(checkFile: string, workDir: string, timeoutMs = 45_000): {
+function runCheckAtDir(
+  checkFile: string,
+  workDir: string,
+  timeoutMs = 45_000,
+  symbolDiffDirs?: { pretaskDir: string; startDir: string },
+): {
   exit_code: number;
   blocker_passed: number;
   blocker_failed: number;
@@ -313,8 +369,19 @@ function runCheckAtDir(checkFile: string, workDir: string, timeoutMs = 45_000): 
       blockerFailureBodies.every((body) => {
         const decoded = decodeXmlEntities(body);
         if (MODULE_OR_EXPORT_ABSENT_RE.test(decoded)) return true;
-        if (DYNAMIC_EXPORT_CALL_MISSING_RE.test(decoded) && hasTopFrameInCheckFile(combined, checkFile)) {
-          return true;
+        if (
+          symbolDiffDirs &&
+          DYNAMIC_EXPORT_CALL_MISSING_RE.test(decoded) &&
+          hasTopFrameInCheckFile(combined, checkFile)
+        ) {
+          const sym = extractDirectMissingCallSymbol(decoded);
+          if (
+            sym !== null &&
+            !dirContainsIdentifier(symbolDiffDirs.pretaskDir, sym) &&
+            dirContainsIdentifier(symbolDiffDirs.startDir, sym)
+          ) {
+            return true;
+          }
         }
         return !/\bmessage="[^"]+"/.test(body) && MODULE_OR_EXPORT_ABSENT_RE.test(combined);
       });
@@ -354,7 +421,10 @@ export function runExecutableThreePointGate(options: {
   fix_dir: string;
   timeout_ms?: number;
 }): ExecutableThreePointRun {
-  const pre = runCheckAtDir(options.check_file, options.pretask_dir, options.timeout_ms);
+  const pre = runCheckAtDir(options.check_file, options.pretask_dir, options.timeout_ms, {
+    pretaskDir: options.pretask_dir,
+    startDir: options.start_dir,
+  });
   const start = runCheckAtDir(options.check_file, options.start_dir, options.timeout_ms);
   const fix = runCheckAtDir(options.check_file, options.fix_dir, options.timeout_ms);
   const evidence: ThreePointGateEvidence = {

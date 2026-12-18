@@ -72,7 +72,7 @@ export function routeArmMode(
   if (armId === "arm2_author_self_review") return "self_review";
   if (armId === "arm3_independent_comments_author_repair") return "independent_review";
   if (armId === "arm4_fresh_direct_refiner") return "direct_refiner";
-  const routed = classifyRiskFromDiff(task.changed_files, task.starting_patch_stats, task.stratum);
+  const routed = classifyRiskFromDiff(task.changed_files, task.starting_patch_stats);
   return routed.risk_tier === "high" ? "independent_review" : "self_review";
 }
 
@@ -108,6 +108,12 @@ export async function runFiveArmComparison(options: {
   }
   assertAntiLeakage(options.task, options.antiLeakage ?? {});
   preflightHiddenBehavioralCheck(options.task, options.sealedRoot, options.repoRoot ?? REPO_ROOT);
+  const canonicalStartDiff = canonicalizePatchAtPretaskBase({
+    sourceRepoDir: options.sourceRepoDir,
+    pretaskBaseSha: options.task.pretask_base_sha,
+    pretaskCutoffUtc: options.task.pretask_cutoff_utc,
+    patchDiff: options.startingPatchDiff,
+  });
 
   const armOutputs: ArmCandidateOutput[] = [];
   const startShaByArm: Record<string, string> = {};
@@ -136,26 +142,6 @@ export async function runFiveArmComparison(options: {
 
   assertIdenticalStartingPatches(actualStartSha, startShaByArm);
 
-  let canonicalStartDiff: string | null | undefined;
-  const getCanonicalStartDiff = (): string | null => {
-    if (canonicalStartDiff !== undefined) return canonicalStartDiff;
-    try {
-      canonicalStartDiff = canonicalizePatchAtPretaskBase({
-        sourceRepoDir: options.sourceRepoDir,
-        pretaskBaseSha: options.task.pretask_base_sha,
-        pretaskCutoffUtc: options.task.pretask_cutoff_utc,
-        patchDiff: options.startingPatchDiff,
-      });
-    } catch (err) {
-      if (err instanceof PatchEvalError && err.code === "E_PATCH_EVAL_MISMATCH") {
-        canonicalStartDiff = null;
-      } else {
-        throw err;
-      }
-    }
-    return canonicalStartDiff;
-  };
-
   const results: PatchEvalTrialResult[] = [];
   for (const out of armOutputs) {
     const routedMode = routeArmMode(options.task, out.arm_id);
@@ -170,10 +156,9 @@ export async function runFiveArmComparison(options: {
       out.final_patch_diff !== options.startingPatchDiff &&
       graded.patch_applied &&
       graded.canonical_patch_diff !== undefined;
-    const canonStart = useCanonicalDiffs ? getCanonicalStartDiff() : null;
     const { complexity, clean_churn, patch_changed_from_start } =
-      useCanonicalDiffs && canonStart !== null
-        ? computeDiffComplexityAndChurn(canonStart, graded.canonical_patch_diff!, options.task.is_clean_control)
+      useCanonicalDiffs
+        ? computeDiffComplexityAndChurn(canonicalStartDiff, graded.canonical_patch_diff!, options.task.is_clean_control)
         : computeDiffComplexityAndChurn(
             options.startingPatchDiff,
             out.final_patch_diff,

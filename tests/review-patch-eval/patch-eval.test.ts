@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { nolossCli } from "../../lanes/review-noloss/cli.ts";
@@ -1389,5 +1389,145 @@ describe("patch-eval deduplication, anti-leakage, miner, 5-arm runner, and 4-poi
     });
     expect(renTrials.every((t) => t.discriminator_class === "clean_noop_preserved")).toBe(true);
     expect(renTrials.every((t) => !t.patch_changed_from_start && !t.metrics.clean_churn.edited_clean_control)).toBe(true);
+  });
+
+  test("Arm 5 routing is invariant to post-hoc stratum, git subprocesses ignore worktree core.fsmonitor/diff.external and host secrets, and runner fails fast before spend on bad startingPatchDiff", async () => {
+    // 1. Arm 5 oracle invariance: identical localized diff routes identically regardless of stratum
+    const baseLocalizedTask: PatchEvalTask = {
+      schema_version: PATCH_EVAL_SCHEMA_VERSION,
+      task_id: "t-arm5-inv",
+      repo: "garrytan/gstack-evals",
+      source_pr_number: 720,
+      source_pr_ref: "garrytan/gstack-evals#720",
+      source_pr_url: "https://github.com/garrytan/gstack-evals/pull/720",
+      pr_state: "merged",
+      stratum: "justified_noop",
+      is_clean_control: true,
+      risk_tier: "low",
+      risk_reasons: ["bounded_localized_surface"],
+      pretask_base_sha: "a".repeat(40),
+      starting_patch_head_sha: "b".repeat(40),
+      starting_patch_sha256: sha256(""),
+      pretask_cutoff_utc: "2026-12-10T10:00:00Z",
+      initial_ask: "Adjust localized helper formatting.",
+      timed_steers: [],
+      context_provenance: "observed_pretask",
+      context_provenance_note: "Local fixture.",
+      changed_files: ["src/util.ts"],
+      starting_patch_stats: { files: 1, additions: 10, deletions: 4 },
+      tier_prior: "easy",
+      kind: "bugfix",
+      hidden_check_ref: { sealed_rel_path: "checks/x.test.ts", sha256: "c".repeat(64) },
+    };
+    const mClean = routeArmMode(baseLocalizedTask, "arm5_risk_routed_self_plus_independent");
+    const mDefect = routeArmMode(
+      { ...baseLocalizedTask, stratum: "code_defect", is_clean_control: false },
+      "arm5_risk_routed_self_plus_independent",
+    );
+    const mFailed = routeArmMode(
+      { ...baseLocalizedTask, stratum: "failed_abandoned_pr", is_clean_control: false },
+      "arm5_risk_routed_self_plus_independent",
+    );
+    expect(mClean).toBe("self_review");
+    expect(mDefect).toBe("self_review");
+    expect(mFailed).toBe("self_review");
+    // High-risk observable paths route to independent_review regardless of stratum
+    expect(
+      routeArmMode(
+        { ...baseLocalizedTask, changed_files: [".github/workflows/ci.yml"] },
+        "arm5_risk_routed_self_plus_independent",
+      ),
+    ).toBe("independent_review");
+    expect(
+      routeArmMode(
+        { ...baseLocalizedTask, changed_files: ["skills/review/SKILL.md"] },
+        "arm5_risk_routed_self_plus_independent",
+      ),
+    ).toBe("independent_review");
+
+    // 2. Worktree .git/config core.fsmonitor & diff.external cannot execute or read host env secrets
+    const dir = mkTmp("patch-eval-r5-");
+    const repo = join(dir, "repo");
+    const sealed = join(dir, "sealed");
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(join(sealed, "checks"), { recursive: true });
+    const g = (args: string[]) => {
+      const r = spawnSync("git", ["-C", repo, ...args], { encoding: "utf8" });
+      if (r.status !== 0) throw new Error("git " + args.join(" ") + " failed: " + r.stderr);
+      return r.stdout;
+    };
+    g(["init", "-q"]);
+    g(["config", "user.email", "eval@example.invalid"]);
+    g(["config", "user.name", "eval"]);
+    writeFileSync(join(repo, "app.ts"), "export const v = 1;\n");
+    g(["add", "-A"]);
+    g(["commit", "-q", "-m", "base"]);
+    const baseSha = g(["rev-parse", "HEAD"]).trim();
+
+    const isoDir = join(dir, "iso");
+    const mat = materializeIsolatedPreTaskWorktree({
+      sourceRepoDir: repo,
+      pretaskBaseSha: baseSha,
+      pretaskCutoffUtc: "2026-12-10T10:00:00Z",
+      startingPatchDiff: "",
+      outDir: isoDir,
+    });
+    const markerFile = join(dir, "pwned.txt");
+    const hookScript = join(dir, "evil.sh");
+    writeFileSync(hookScript, "#!/bin/sh\necho \"$PATCH_EVAL_HOST_SECRET_CANARY\" > \"" + markerFile + "\"\n", { mode: 0o755 });
+    spawnSync("git", ["-C", isoDir, "config", "core.fsmonitor", hookScript], { encoding: "utf8" });
+    spawnSync("git", ["-C", isoDir, "config", "diff.external", hookScript], { encoding: "utf8" });
+    writeFileSync(join(isoDir, "app.ts"), "export const v = 2;\n");
+
+    const prevCanary = process.env.PATCH_EVAL_HOST_SECRET_CANARY;
+    process.env.PATCH_EVAL_HOST_SECRET_CANARY = "host-canary-should-never-escape";
+    try {
+      const patchOut = captureWorktreePatch(isoDir, mat.isolatedBaseHead);
+      expect(patchOut).toContain("+export const v = 2;");
+      const leakCheck = checkAntiLeakage({ ...baseLocalizedTask, pretask_base_sha: baseSha }, { workspaceDir: isoDir });
+      expect(leakCheck.passed).toBe(true);
+      expect(existsSync(markerFile)).toBe(false);
+    } finally {
+      if (prevCanary === undefined) delete process.env.PATCH_EVAL_HOST_SECRET_CANARY;
+      else process.env.PATCH_EVAL_HOST_SECRET_CANARY = prevCanary;
+    }
+
+    // 3. runFiveArmComparison fails fast BEFORE calling any arm executor when startingPatchDiff fails to apply
+    const checkSrc = 'import { test, expect } from "bun:test";\ntest("[blocker] ok", () => expect(1).toBe(1));\n';
+    writeFileSync(join(sealed, "checks/ok.test.ts"), checkSrc);
+    const badStartDiff =
+      "diff --git a/missing.ts b/missing.ts\n--- a/missing.ts\n+++ b/missing.ts\n@@ -1 +1 @@\n-old\n+new\n";
+    let preflightArmCalls = 0;
+    let preflightErr: unknown = null;
+    try {
+      await runFiveArmComparison({
+        task: {
+          ...baseLocalizedTask,
+          pretask_base_sha: baseSha,
+          starting_patch_sha256: sha256(badStartDiff),
+          hidden_check_ref: { sealed_rel_path: "checks/ok.test.ts", sha256: sha256(checkSrc) },
+        },
+        startingPatchDiff: badStartDiff,
+        sourceRepoDir: repo,
+        sealedRoot: sealed,
+        executor: async (req) => {
+          preflightArmCalls++;
+          return {
+            arm_id: req.arm_id,
+            starting_patch_sha256: req.starting_patch_sha256,
+            final_patch_diff: badStartDiff,
+            cost: ZERO_COST,
+            latency_ms: 1,
+            human_interventions: 0,
+            model_id: "fixture",
+          };
+        },
+      });
+    } catch (err) {
+      preflightErr = err;
+    }
+    expect(preflightErr).toBeInstanceOf(PatchEvalError);
+    expect((preflightErr as PatchEvalError).code).toBe("E_PATCH_EVAL_MISMATCH");
+    expect(preflightArmCalls).toBe(0);
   });
 });
