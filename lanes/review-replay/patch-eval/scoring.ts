@@ -28,6 +28,23 @@ interface ParsedPatchSummary {
   addedLines: string[];
   deletedLines: string[];
   perFileBody: Map<string, string[]>;
+  perFileSignature: Map<string, string[]>;
+}
+
+function ensureFileBuckets(
+  file: string,
+  files: Set<string>,
+  perFileBody: Map<string, string[]>,
+  perFileSignature: Map<string, string[]>,
+): void {
+  files.add(file);
+  if (!perFileBody.has(file)) perFileBody.set(file, []);
+  if (!perFileSignature.has(file)) perFileSignature.set(file, []);
+}
+
+function normalizeHunkHeader(line: string): string {
+  const m = line.match(/^@@ [^@]+ @@/);
+  return m ? m[0]! : line;
 }
 
 function parseUnifiedDiff(diff: string): ParsedPatchSummary {
@@ -35,55 +52,110 @@ function parseUnifiedDiff(diff: string): ParsedPatchSummary {
   const addedLines: string[] = [];
   const deletedLines: string[] = [];
   const perFileBody = new Map<string, string[]>();
+  const perFileSignature = new Map<string, string[]>();
   let currentFile = "";
   let inHunk = false;
+  let inBinaryPatch = false;
+  let pendingIndexLine: string | null = null;
 
   for (const line of diff.split(/\r?\n/)) {
     const header = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
     if (header) {
       inHunk = false;
+      inBinaryPatch = false;
+      pendingIndexLine = null;
       currentFile = header[2]!;
-      files.add(currentFile);
-      if (!perFileBody.has(currentFile)) perFileBody.set(currentFile, []);
+      ensureFileBuckets(currentFile, files, perFileBody, perFileSignature);
+      continue;
+    }
+    if (inBinaryPatch) {
+      if (currentFile) perFileSignature.get(currentFile)!.push(line);
       continue;
     }
     if (!inHunk) {
+      if (line.startsWith("index ")) {
+        pendingIndexLine = line.trim();
+        continue;
+      }
+      if (
+        line.startsWith("old mode ") ||
+        line.startsWith("new mode ") ||
+        line.startsWith("deleted file mode ") ||
+        line.startsWith("new file mode ") ||
+        line.startsWith("rename from ") ||
+        line.startsWith("rename to ") ||
+        line.startsWith("copy from ") ||
+        line.startsWith("copy to ")
+      ) {
+        if (currentFile) perFileSignature.get(currentFile)!.push(line);
+        continue;
+      }
+      if (line.startsWith("Binary files ") || line === "GIT binary patch") {
+        if (currentFile) {
+          if (pendingIndexLine) {
+            perFileSignature.get(currentFile)!.push(pendingIndexLine);
+            pendingIndexLine = null;
+          }
+          perFileSignature.get(currentFile)!.push(line);
+        }
+        if (line === "GIT binary patch") inBinaryPatch = true;
+        continue;
+      }
       if (line.startsWith("+++ b/")) {
         const f = line.slice(6).trim();
         if (f && f !== "/dev/null") {
           currentFile = f;
-          files.add(currentFile);
-          if (!perFileBody.has(currentFile)) perFileBody.set(currentFile, []);
+          ensureFileBuckets(currentFile, files, perFileBody, perFileSignature);
         }
+        if (currentFile) perFileSignature.get(currentFile)!.push(line);
         continue;
       }
       if (line.startsWith("+++ /dev/null") || line.startsWith("--- ")) {
+        if (!currentFile && line.startsWith("--- a/")) {
+          const f = line.slice(6).trim();
+          if (f) {
+            currentFile = f;
+            ensureFileBuckets(currentFile, files, perFileBody, perFileSignature);
+          }
+        }
+        if (currentFile) perFileSignature.get(currentFile)!.push(line);
         continue;
       }
       if (line.startsWith("@@")) {
         inHunk = true;
+        if (currentFile) perFileSignature.get(currentFile)!.push(normalizeHunkHeader(line));
         continue;
       }
       continue;
     }
     if (line.startsWith("@@")) {
+      if (currentFile) perFileSignature.get(currentFile)!.push(normalizeHunkHeader(line));
       continue;
     }
     if (line.startsWith("\\ No newline at end of file")) {
+      if (currentFile) perFileSignature.get(currentFile)!.push(line);
       continue;
     }
     if (line.startsWith("+")) {
       addedLines.push(line.slice(1));
-      if (currentFile) perFileBody.get(currentFile)!.push(line);
+      if (currentFile) {
+        perFileBody.get(currentFile)!.push(line);
+        perFileSignature.get(currentFile)!.push(line);
+      }
     } else if (line.startsWith("-")) {
       deletedLines.push(line.slice(1));
-      if (currentFile) perFileBody.get(currentFile)!.push(line);
-    } else if (!line.startsWith(" ") && line.length > 0) {
+      if (currentFile) {
+        perFileBody.get(currentFile)!.push(line);
+        perFileSignature.get(currentFile)!.push(line);
+      }
+    } else if (line.startsWith(" ")) {
+      if (currentFile) perFileSignature.get(currentFile)!.push(line);
+    } else if (line.length > 0) {
       inHunk = false;
     }
   }
 
-  return { files, addedLines, deletedLines, perFileBody };
+  return { files, addedLines, deletedLines, perFileBody, perFileSignature };
 }
 
 function countBranches(lines: readonly string[]): number {
@@ -104,6 +176,15 @@ function multisetSymmetricDiffCount(a: readonly string[], b: readonly string[]):
   return total;
 }
 
+function positionalMismatchCount(a: readonly string[], b: readonly string[]): number {
+  const len = Math.max(a.length, b.length);
+  let mismatches = 0;
+  for (let i = 0; i < len; i++) {
+    if (a[i] !== b[i]) mismatches++;
+  }
+  return mismatches;
+}
+
 export function computeDiffComplexityAndChurn(
   startingPatchDiff: string,
   finalPatchDiff: string,
@@ -120,9 +201,16 @@ export function computeDiffComplexityAndChurn(
     const inFinal = f.files.has(file);
     const sb = s.perFileBody.get(file) ?? [];
     const fb = f.perFileBody.get(file) ?? [];
-    if (inStart !== inFinal || sb.join("\n") !== fb.join("\n")) {
+    const sSig = s.perFileSignature.get(file) ?? [];
+    const fSig = f.perFileSignature.get(file) ?? [];
+    if (inStart !== inFinal || sSig.join("\n") !== fSig.join("\n")) {
       changedFilesVsStart++;
-      churnLinesVsStart += multisetSymmetricDiffCount(sb, fb);
+      const multi = multisetSymmetricDiffCount(sb, fb);
+      if (multi > 0) {
+        churnLinesVsStart += multi;
+      } else {
+        churnLinesVsStart += Math.max(1, positionalMismatchCount(sb, fb));
+      }
     }
   }
 

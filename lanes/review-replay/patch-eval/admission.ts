@@ -227,35 +227,40 @@ function runCheckAtDir(checkFile: string, workDir: string, timeoutMs = 45_000): 
     const caseRe = /<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g;
     let bp = 0;
     let bf = 0;
-    let bSkipped = 0;
+    let anySkipped = 0;
+    let otherFailed = 0;
+    let totalCases = 0;
     let m: RegExpExecArray | null;
     while ((m = caseRe.exec(xml)) !== null) {
+      totalCases++;
       const attrs = m[1] ?? "";
       const body = m[2] ?? "";
       const nameMatch = attrs.match(/\bname="([^"]*)"/);
       const name = nameMatch ? nameMatch[1]! : "";
+      if (/<skipped\b/i.test(body)) {
+        anySkipped++;
+        continue;
+      }
+      const failed = /<(?:failure|error)\b/i.test(body);
       if (name.includes("[blocker]")) {
-        if (/<skipped\b/i.test(body)) {
-          bSkipped++;
-        } else if (/<(?:failure|error)\b/i.test(body)) {
-          bf++;
-        } else {
-          bp++;
-        }
+        if (failed) bf++;
+        else bp++;
+      } else if (failed) {
+        otherFailed++;
       }
     }
     const exitCode = r.status ?? 1;
     const combined = (r.stdout ?? "") + "\n" + (r.stderr ?? "");
     const symbolMissing =
-      bp + bf + bSkipped === 0 &&
+      totalCases === 0 &&
       /(?:Cannot find module|ENOENT|is not a function|has no exported member)/i.test(combined);
     let outcome: ThreePointOutcome;
     if (symbolMissing) {
       outcome = "symbol_absent";
-    } else if (bSkipped > 0) {
-      // Skipped blocker checks never prove pass or reproduction
+    } else if (anySkipped > 0) {
+      // Skipped blocker or invariant checks never prove pass or reproduction (aligned with scoring.ts)
       outcome = "not_applicable";
-    } else if (exitCode === 0 && bf === 0 && bp > 0) {
+    } else if (exitCode === 0 && bf === 0 && otherFailed === 0 && bp > 0) {
       outcome = "pass";
     } else if (bf > 0) {
       outcome = "fail";

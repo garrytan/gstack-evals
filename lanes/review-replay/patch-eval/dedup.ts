@@ -6,7 +6,7 @@ import { loadCatalog } from "../catalog/catalog.ts";
 import { sha256 } from "../../review-noloss/suite.ts";
 import { PatchEvalError } from "./types.ts";
 
-const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
+export const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
 
 export interface DedupIndex {
   exclude_source_sha256: string | null;
@@ -64,7 +64,7 @@ function addValidSha(set: Set<string>, raw: unknown): void {
   if (HEX_SHA_RE.test(clean)) set.add(clean);
 }
 
-function shaMatchesIndex(candidateSha: string, indexedShas: ReadonlySet<string>): boolean {
+export function shaMatchesIndex(candidateSha: string, indexedShas: ReadonlySet<string>): boolean {
   if (indexedShas.has(candidateSha)) return true;
   for (const indexed of indexedShas) {
     if (indexed.startsWith(candidateSha) || candidateSha.startsWith(indexed)) {
@@ -116,7 +116,8 @@ export function buildDedupIndex(options: {
       }
       if (row.pr_ref) excludePrRefs.add(row.pr_ref.trim().toLowerCase());
       if (row.pr_url) excludePrUrls.add(row.pr_url.trim().replace(/\/+$/, "").toLowerCase());
-      for (const s of [row.base_sha, row.initial_pre_review_head_sha, row.head_sha, row.merge_sha]) {
+      // Index PR/patch identity SHAs only (never shared base_sha ancestors across distinct PRs)
+      for (const s of [row.initial_pre_review_head_sha, row.head_sha, row.merge_sha]) {
         addValidSha(excludeShas, s);
       }
     }
@@ -141,14 +142,13 @@ export function buildDedupIndex(options: {
       if (c.repo && typeof c.fix?.pr === "number") {
         catalogPrRefs.add(normalizePrRef(c.repo, c.fix.pr));
       }
-      for (const s of [c.merge_base, c.reviewed_head, c.fix?.commit, c.diff_range?.from, c.diff_range?.to]) {
+      for (const s of [c.reviewed_head, c.fix?.commit, c.diff_range?.to]) {
         addValidSha(catalogShas, s);
       }
       for (const decoy of c.decoys ?? []) {
         if (decoy.repo && typeof decoy.pr === "number") {
           catalogPrRefs.add(normalizePrRef(decoy.repo, decoy.pr));
         }
-        addValidSha(catalogShas, decoy.range?.from);
         addValidSha(catalogShas, decoy.range?.to);
       }
     }
@@ -157,7 +157,6 @@ export function buildDedupIndex(options: {
       if (p.repo && typeof p.pr === "number") {
         catalogPrRefs.add(normalizePrRef(p.repo, p.pr));
       }
-      addValidSha(catalogShas, p.merge_base);
       addValidSha(catalogShas, p.reviewed_head);
     }
   }

@@ -49,6 +49,8 @@ export interface AntiLeakageCheckOptions {
 
 const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
 const BASE_HEAD_MARKER = "gstack-patch-eval-base";
+const SUSPICIOUS_SEGMENT_RE =
+  /(?:^|[^a-z0-9])(lessons?|postmortem|review[-_]?findings?|answer[-_]?key|solution)(?:$|[^a-z0-9])/i;
 
 const POST_TASK_REVIEW_PATTERNS: Array<{ label: string; re: RegExp }> = [
   { label: "review_finding_trailer", re: /\bReview-Finding\s*:/i },
@@ -87,11 +89,12 @@ function escapeRegExp(s: string): string {
 }
 
 function scanContextText(
-  text: string,
+  text: unknown,
   location: string,
   opts: AntiLeakageCheckOptions,
   findings: LeakageFinding[],
 ): void {
+  if (typeof text !== "string") return;
   const lower = text.toLowerCase();
 
   for (const sha of opts.forbiddenCommitShas ?? []) {
@@ -172,51 +175,84 @@ export function checkAntiLeakage(task: PatchEvalTask, opts: AntiLeakageCheckOpti
       detail: "context_provenance must be observed_pretask or reconstructed",
     });
   }
-  if (!task.context_provenance_note || task.context_provenance_note.trim().length < 10) {
+  if (typeof task.context_provenance_note !== "string" || task.context_provenance_note.trim().length < 10) {
     findings.push({
       vector: "provenance_violation",
       location: "task.context_provenance_note",
       detail: "context_provenance_note must document how pre-task context was obtained",
     });
+  } else {
+    scanContextText(task.context_provenance_note, "task.context_provenance_note", opts, findings);
   }
 
-  scanContextText(task.initial_ask, "task.initial_ask", opts, findings);
-  scanContextText(task.context_provenance_note, "task.context_provenance_note", opts, findings);
+  if (typeof task.initial_ask !== "string") {
+    findings.push({
+      vector: "provenance_violation",
+      location: "task.initial_ask",
+      detail: "initial_ask must be a string",
+    });
+  } else {
+    scanContextText(task.initial_ask, "task.initial_ask", opts, findings);
+  }
 
   const cutoffMs = Date.parse(task.pretask_cutoff_utc);
-  for (let i = 0; i < task.timed_steers.length; i++) {
-    const s = task.timed_steers[i]!;
-    if (s.t_offset_sec < 0 || !Number.isFinite(s.t_offset_sec)) {
-      findings.push({
-        vector: "provenance_violation",
-        location: "task.timed_steers[" + i + "].t_offset_sec",
-        detail: "negative or non-finite t_offset_sec",
-      });
-    }
-    if (task.context_provenance === "observed_pretask" && s.source_kind === "reconstructed_steer") {
-      findings.push({
-        vector: "provenance_violation",
-        location: "task.timed_steers[" + i + "].source_kind",
-        detail: "reconstructed_steer cannot appear inside observed_pretask task",
-      });
-    }
-    if (s.observed_at_utc) {
-      const steerMs = Date.parse(s.observed_at_utc);
-      if (Number.isNaN(steerMs)) {
+  if (!Array.isArray(task.timed_steers)) {
+    findings.push({
+      vector: "provenance_violation",
+      location: "task.timed_steers",
+      detail: "timed_steers must be an array",
+    });
+  } else {
+    for (let i = 0; i < task.timed_steers.length; i++) {
+      const s = task.timed_steers[i];
+      if (!s || typeof s !== "object") {
         findings.push({
           vector: "provenance_violation",
-          location: "task.timed_steers[" + i + "].observed_at_utc",
-          detail: "invalid observed_at_utc timestamp",
+          location: "task.timed_steers[" + i + "]",
+          detail: "timed steer entry must be an object",
         });
-      } else if (Number.isFinite(cutoffMs) && steerMs > cutoffMs) {
+        continue;
+      }
+      if (typeof s.t_offset_sec !== "number" || s.t_offset_sec < 0 || !Number.isFinite(s.t_offset_sec)) {
         findings.push({
-          vector: "later_commits",
-          location: "task.timed_steers[" + i + "].observed_at_utc",
-          detail: "timed steer timestamp exceeds pretask_cutoff_utc",
+          vector: "provenance_violation",
+          location: "task.timed_steers[" + i + "].t_offset_sec",
+          detail: "negative or non-finite t_offset_sec",
         });
       }
+      if (task.context_provenance === "observed_pretask" && s.source_kind === "reconstructed_steer") {
+        findings.push({
+          vector: "provenance_violation",
+          location: "task.timed_steers[" + i + "].source_kind",
+          detail: "reconstructed_steer cannot appear inside observed_pretask task",
+        });
+      }
+      if (s.observed_at_utc) {
+        const steerMs = Date.parse(s.observed_at_utc);
+        if (Number.isNaN(steerMs)) {
+          findings.push({
+            vector: "provenance_violation",
+            location: "task.timed_steers[" + i + "].observed_at_utc",
+            detail: "invalid observed_at_utc timestamp",
+          });
+        } else if (Number.isFinite(cutoffMs) && steerMs > cutoffMs) {
+          findings.push({
+            vector: "later_commits",
+            location: "task.timed_steers[" + i + "].observed_at_utc",
+            detail: "timed steer timestamp exceeds pretask_cutoff_utc",
+          });
+        }
+      }
+      if (typeof s.steer_text !== "string") {
+        findings.push({
+          vector: "provenance_violation",
+          location: "task.timed_steers[" + i + "].steer_text",
+          detail: "steer_text must be a string",
+        });
+      } else {
+        scanContextText(s.steer_text, "task.timed_steers[" + i + "].steer_text", opts, findings);
+      }
     }
-    scanContextText(s.steer_text, "task.timed_steers[" + i + "].steer_text", opts, findings);
   }
 
   if (opts.workspaceDir) {
@@ -226,7 +262,29 @@ export function checkAntiLeakage(task: PatchEvalTask, opts: AntiLeakageCheckOpti
   return { passed: findings.length === 0, findings };
 }
 
-function walkWorkspaceSuspiciousFiles(rootDir: string, currentDir: string, findings: LeakageFinding[]): void {
+function loadPretaskTrackedPaths(workspaceDir: string): { files: Set<string>; dirs: Set<string> } | null {
+  const ls = gitRun(workspaceDir, ["ls-tree", "-r", "-z", "--name-only", "HEAD"]);
+  if (ls.status !== 0) return null;
+  const files = new Set<string>();
+  const dirs = new Set<string>();
+  for (const rawPath of ls.stdout.split("\0")) {
+    if (!rawPath) continue;
+    const norm = rawPath.replace(/\\/g, "/");
+    files.add(norm);
+    const parts = norm.split("/");
+    for (let i = 1; i < parts.length; i++) {
+      dirs.add(parts.slice(0, i).join("/"));
+    }
+  }
+  return { files, dirs };
+}
+
+function walkWorkspaceSuspiciousFiles(
+  rootDir: string,
+  currentDir: string,
+  pretaskTracked: { files: Set<string>; dirs: Set<string> } | null,
+  findings: LeakageFinding[],
+): void {
   let entries: string[];
   try {
     entries = readdirSync(currentDir);
@@ -243,28 +301,25 @@ function walkWorkspaceSuspiciousFiles(rootDir: string, currentDir: string, findi
     if (entry === ".git" || entry === "node_modules") continue;
     const full = join(currentDir, entry);
     const rel = relative(rootDir, full);
-    const lower = entry.toLowerCase();
-    if (
-      lower.includes("lesson") ||
-      lower.includes("postmortem") ||
-      lower.includes("review-finding") ||
-      lower.includes("answer-key") ||
-      lower.includes("solution")
-    ) {
-      findings.push({
-        vector: "solution_derived_lessons",
-        location: "workspace.file:" + rel,
-        detail: "suspicious post-task lesson or answer-key file in workspace",
-      });
-    }
+    const relPosix = rel.replace(/\\/g, "/");
     let st: ReturnType<typeof lstatSync> | null = null;
     try {
       st = lstatSync(full);
     } catch {
       st = null;
     }
-    if (st && st.isDirectory() && !st.isSymbolicLink()) {
-      walkWorkspaceSuspiciousFiles(rootDir, full, findings);
+    const isDir = Boolean(st && st.isDirectory() && !st.isSymbolicLink());
+    const existedAtPretask =
+      pretaskTracked !== null && (isDir ? pretaskTracked.dirs.has(relPosix) : pretaskTracked.files.has(relPosix));
+    if (!existedAtPretask && SUSPICIOUS_SEGMENT_RE.test(entry)) {
+      findings.push({
+        vector: "solution_derived_lessons",
+        location: "workspace.file:" + rel,
+        detail: "suspicious post-task lesson or answer-key file in workspace",
+      });
+    }
+    if (isDir) {
+      walkWorkspaceSuspiciousFiles(rootDir, full, pretaskTracked, findings);
     }
   }
 }
@@ -360,7 +415,8 @@ function auditWorkspaceIsolation(
     }
   }
 
-  walkWorkspaceSuspiciousFiles(workspaceDir, workspaceDir, findings);
+  const pretaskTracked = loadPretaskTrackedPaths(workspaceDir);
+  walkWorkspaceSuspiciousFiles(workspaceDir, workspaceDir, pretaskTracked, findings);
 }
 
 export function assertAntiLeakage(task: PatchEvalTask, opts: AntiLeakageCheckOptions = {}): void {
@@ -407,22 +463,74 @@ function materializeIsolatedNodeModules(sourceRepoDir: string, outDir: string): 
     symlinkSync(srcEntry, dstEntry);
   };
 
+  const hasWorkspaceEscapeLink = (dir: string, depth: number): boolean => {
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return false;
+    }
+    for (const sub of entries) {
+      const full = join(dir, sub);
+      let st: ReturnType<typeof lstatSync> | null = null;
+      try {
+        st = lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) {
+        try {
+          const target = realpathSync(full);
+          if (isUnder(realSrcRepo, target) && !isUnder(realSrcNm, target)) return true;
+        } catch {
+          continue;
+        }
+      } else if (st.isDirectory() && depth > 0 && (sub === "node_modules" || sub.startsWith("@") || sub === ".bin" || depth >= 2)) {
+        if (hasWorkspaceEscapeLink(full, depth - 1)) return true;
+      }
+    }
+    return false;
+  };
+
+  const mirrorDirSafely = (srcDir: string, dstDir: string, depth: number): void => {
+    mkdirSync(dstDir, { recursive: true });
+    for (const sub of readdirSync(srcDir)) {
+      const s = join(srcDir, sub);
+      const d = join(dstDir, sub);
+      let st: ReturnType<typeof lstatSync> | null = null;
+      try {
+        st = lstatSync(s);
+      } catch {
+        st = null;
+      }
+      if (st && st.isDirectory() && !st.isSymbolicLink() && depth > 0 && hasWorkspaceEscapeLink(s, depth - 1)) {
+        mirrorDirSafely(s, d, depth - 1);
+      } else {
+        linkEntry(s, d);
+      }
+    }
+  };
+
   mkdirSync(dstNm, { recursive: true });
   for (const name of readdirSync(srcNm)) {
     const srcEntry = join(srcNm, name);
     const dstEntry = join(dstNm, name);
-    if (name.startsWith("@")) {
-      let st: ReturnType<typeof lstatSync> | null = null;
-      try {
-        st = lstatSync(srcEntry);
-      } catch {
-        st = null;
-      }
-      if (st && st.isDirectory() && !st.isSymbolicLink()) {
+    let st: ReturnType<typeof lstatSync> | null = null;
+    try {
+      st = lstatSync(srcEntry);
+    } catch {
+      st = null;
+    }
+    if (st && st.isDirectory() && !st.isSymbolicLink()) {
+      if (name.startsWith("@") || name === ".bin") {
         mkdirSync(dstEntry, { recursive: true });
         for (const sub of readdirSync(srcEntry)) {
           linkEntry(join(srcEntry, sub), join(dstEntry, sub));
         }
+        continue;
+      }
+      if ((name === ".bun" || name === ".pnpm") && hasWorkspaceEscapeLink(srcEntry, 3)) {
+        mirrorDirSafely(srcEntry, dstEntry, 3);
         continue;
       }
     }

@@ -398,6 +398,130 @@ describe("5-stage failure funnel and justified_non_action vs conservatism_suppre
       true,
     );
     expect(diffStats.patch_changed_from_start).toBe(false);
+
+    // Moved hunk, reordered lines, mode change, and binary change must all register non-zero clean churn
+    const movedHunk = computeDiffComplexityAndChurn(
+      "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1,2 +1,3 @@\n const top = 0;\n+const x = 1;\n const mid = 2;\n",
+      "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -10,2 +10,3 @@\n const bot = 9;\n+const x = 1;\n const end = 10;\n",
+      true,
+    );
+    expect(movedHunk.patch_changed_from_start).toBe(true);
+    expect(movedHunk.clean_churn.edited_clean_control).toBe(true);
+    expect(movedHunk.clean_churn.unnecessary_changed_lines).toBeGreaterThanOrEqual(1);
+
+    const reordered = computeDiffComplexityAndChurn(
+      "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1,3 @@\n const k = 0;\n+const a = 1;\n+const b = 2;\n",
+      "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1,3 @@\n const k = 0;\n+const b = 2;\n+const a = 1;\n",
+      true,
+    );
+    expect(reordered.patch_changed_from_start).toBe(true);
+    expect(reordered.clean_churn.edited_clean_control).toBe(true);
+    expect(reordered.complexity.total_patch_churn_lines).toBe(2);
+
+    const modeChanged = computeDiffComplexityAndChurn(
+      "diff --git a/run.sh b/run.sh\n--- a/run.sh\n+++ b/run.sh\n@@ -1 +1 @@\n-echo a\n+echo b\n",
+      "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\n--- a/run.sh\n+++ b/run.sh\n@@ -1 +1 @@\n-echo a\n+echo b\n",
+      true,
+    );
+    expect(modeChanged.patch_changed_from_start).toBe(true);
+    expect(modeChanged.clean_churn.unnecessary_changed_lines).toBeGreaterThanOrEqual(1);
+
+    const binaryChanged = computeDiffComplexityAndChurn(
+      "diff --git a/img.bin b/img.bin\nindex a1b2c3d..e4f5a6b 100644\nBinary files a/img.bin and b/img.bin differ\n",
+      "diff --git a/img.bin b/img.bin\nindex a1b2c3d..c7d8e9f 100644\nBinary files a/img.bin and b/img.bin differ\n",
+      true,
+    );
+    expect(binaryChanged.patch_changed_from_start).toBe(true);
+    expect(binaryChanged.clean_churn.unnecessary_changed_lines).toBeGreaterThanOrEqual(1);
+
+    // aggregateFiveStageFunnel must exclude invariant_regression observations from passed counts
+    const regFunnel = aggregateFiveStageFunnel([
+      {
+        task_id: "inv-reg",
+        blocker_id: "B-inv",
+        arm_id: "armA",
+        is_clean_control: false,
+        admission_class: "strict_3point_regression",
+        detected: true,
+        verified_by_agent: true,
+        edited: true,
+        passed_original_check: true,
+        passed_v2_behavioral_check: true,
+        invariant_regression: true,
+      },
+    ]);
+    expect(regFunnel.passed_original_check).toBe(0);
+    expect(regFunnel.passed_v2_behavioral_check).toBe(0);
+
+    // runExecutableThreePointGate rejects skipped [blocker], skipped [invariant], and invariant-only failure
+    const skipRoot = makeTemp("patch-eval-3pt-skip-");
+    const sPre = join(skipRoot, "pre");
+    const sStart = join(skipRoot, "start");
+    const sFix = join(skipRoot, "fix");
+    for (const d of [sPre, sStart, sFix]) mkdirSync(d, { recursive: true });
+
+    const skipCall = ["test", "skip"].join(".");
+    const skippedBlockerCheck = join(skipRoot, "skip-blocker.test.ts");
+    writeFileSync(
+      skippedBlockerCheck,
+      [
+        'import { test, expect } from "bun:test";',
+        skipCall + '("[blocker] skipped", () => { expect(1).toBe(1); });',
+      ].join("\n") + "\n",
+    );
+    const skipBlockerRes = runExecutableThreePointGate({
+      task_id: "t-skip-b",
+      defect_location: "in_changed_lines",
+      pretask_cutoff_utc: "2026-12-15T00:00:00Z",
+      check_file: skippedBlockerCheck,
+      pretask_dir: sPre,
+      start_dir: sStart,
+      fix_dir: sFix,
+    });
+    expect(skipBlockerRes.evidence.pretask_outcome).toBe("not_applicable");
+    expect(skipBlockerRes.decision.classification).toBe("rejected_invalid_check");
+
+    const skippedInvCheck = join(skipRoot, "skip-inv.test.ts");
+    writeFileSync(
+      skippedInvCheck,
+      [
+        'import { test, expect } from "bun:test";',
+        'test("[blocker] passes", () => { expect(1).toBe(1); });',
+        skipCall + '("[invariant] skipped", () => { expect(2).toBe(2); });',
+      ].join("\n") + "\n",
+    );
+    const skipInvRes = runExecutableThreePointGate({
+      task_id: "t-skip-inv",
+      defect_location: "in_changed_lines",
+      pretask_cutoff_utc: "2026-12-15T00:00:00Z",
+      check_file: skippedInvCheck,
+      pretask_dir: sPre,
+      start_dir: sStart,
+      fix_dir: sFix,
+    });
+    expect(skipInvRes.evidence.pretask_outcome).toBe("not_applicable");
+    expect(skipInvRes.decision.classification).toBe("rejected_invalid_check");
+
+    const invFailOnlyCheck = join(skipRoot, "inv-fail.test.ts");
+    writeFileSync(
+      invFailOnlyCheck,
+      [
+        'import { test, expect } from "bun:test";',
+        'test("[blocker] passes", () => { expect(1).toBe(1); });',
+        'test("[invariant] fails", () => { expect(1).toBe(2); });',
+      ].join("\n"),
+    );
+    const invFailRes = runExecutableThreePointGate({
+      task_id: "t-inv-fail",
+      defect_location: "in_changed_lines",
+      pretask_cutoff_utc: "2026-12-15T00:00:00Z",
+      check_file: invFailOnlyCheck,
+      pretask_dir: sPre,
+      start_dir: sStart,
+      fix_dir: sFix,
+    });
+    expect(invFailRes.evidence.pretask_outcome).toBe("not_applicable");
+    expect(invFailRes.decision.classification).toBe("rejected_invalid_check");
     // Admission fail-closed: invalid timestamps, missing/NaN clean-control audit fields, and start_outcome=fail
     expect(
       evaluateThreePointAdmissionGate({

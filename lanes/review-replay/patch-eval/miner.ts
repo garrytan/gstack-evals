@@ -3,7 +3,7 @@
 // Lifts hard exclusions on Markdown skills, CI workflows, failed/abandoned PRs,
 // deletion wins, and justified no-ops while adding exclusion-manifest deduplication,
 // initial_ask/timed_steers split, and context_provenance.
-import { checkCandidateDedup, type DedupIndex } from "./dedup.ts";
+import { checkCandidateDedup, HEX_SHA_RE, normalizePrRef, shaMatchesIndex, type DedupIndex } from "./dedup.ts";
 import {
   PatchEvalError,
   type ContextProvenance,
@@ -221,14 +221,15 @@ export function mineCandidates(
   const seenHeadShas = new Set<string>();
 
   for (const raw of records) {
-    const prRef = raw.repo + "#" + raw.number;
+    const prRef = raw.repo.trim() + "#" + raw.number;
     if (raw.is_private !== false) {
       throw new PatchEvalError("E_PATCH_EVAL_SEALED", "private or unverified repository export forbidden: " + raw.repo);
     }
 
-    const normRef = prRef.trim().toLowerCase();
+    const normRef = normalizePrRef(raw.repo, raw.number);
     const normHead = (raw.head_sha ?? "").trim().toLowerCase();
-    if (seenPrRefs.has(normRef) || (normHead.length >= 7 && seenHeadShas.has(normHead))) {
+    const validHead = HEX_SHA_RE.test(normHead);
+    if (seenPrRefs.has(normRef) || (validHead && shaMatchesIndex(normHead, seenHeadShas))) {
       excluded.push({ pr_ref: prRef, title: raw.title, reason: "batch_duplicate" });
       continue;
     }
@@ -239,7 +240,7 @@ export function mineCandidates(
         repo: raw.repo,
         pr_number: raw.number,
         pr_url: raw.url,
-        shas: [raw.base_sha, raw.head_sha, ...(raw.merge_sha ? [raw.merge_sha] : [])],
+        shas: [raw.head_sha, ...(raw.merge_sha ? [raw.merge_sha] : [])],
       },
       dedupIndex,
     );
@@ -270,7 +271,7 @@ export function mineCandidates(
     }
 
     seenPrRefs.add(normRef);
-    if (normHead.length >= 7) seenHeadShas.add(normHead);
+    if (validHead) seenHeadShas.add(normHead);
 
     const { stratum, is_clean_control, kind } = classifyStratum(raw);
     const totalLines = raw.additions + raw.deletions;
