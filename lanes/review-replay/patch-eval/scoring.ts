@@ -7,7 +7,7 @@ import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync 
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { insideRepo, REPO_ROOT, sha256 } from "../../review-noloss/suite.ts";
-import { materializeIsolatedPreTaskWorktree } from "./anti-leakage.ts";
+import { captureWorktreePatch, materializeIsolatedPreTaskWorktree } from "./anti-leakage.ts";
 import {
   PatchEvalError,
   type ActionRestraintOutcome,
@@ -493,7 +493,7 @@ export function runHiddenBehavioralCheck(options: {
   sealedRoot: string;
   repoRoot?: string;
   timeoutMs?: number;
-}): { patch_applied: boolean; counts: HiddenCheckCounts } {
+}): { patch_applied: boolean; counts: HiddenCheckCounts; canonical_patch_diff?: string } {
   const { checkPath } = preflightHiddenBehavioralCheck(
     options.task,
     options.sealedRoot,
@@ -505,20 +505,22 @@ export function runHiddenBehavioralCheck(options: {
   const junitPath = join(scratch, "junit.xml");
 
   try {
+    let isolatedBaseHead: string;
     try {
-      materializeIsolatedPreTaskWorktree({
+      const mat = materializeIsolatedPreTaskWorktree({
         sourceRepoDir: options.sourceRepoDir,
         pretaskBaseSha: options.task.pretask_base_sha,
         pretaskCutoffUtc: options.task.pretask_cutoff_utc,
         startingPatchDiff: options.finalPatchDiff,
         outDir: workDir,
       });
+      isolatedBaseHead = mat.isolatedBaseHead;
     } catch (err) {
       if (err instanceof PatchEvalError && err.code === "E_PATCH_EVAL_MISMATCH") {
         return {
           patch_applied: false,
           counts: {
-            blocker_checks_total: 0,
+            blocker_checks_total: options.task.is_clean_control ? 0 : 1,
             blocker_checks_passed: 0,
             blocker_checks_failed: options.task.is_clean_control ? 0 : 1,
             invariant_checks_total: 1,
@@ -531,6 +533,8 @@ export function runHiddenBehavioralCheck(options: {
       }
       throw err;
     }
+
+    const canonicalPatchDiff = captureWorktreePatch(workDir, isolatedBaseHead);
 
     const r = spawnSync(
       process.execPath,
@@ -550,10 +554,30 @@ export function runHiddenBehavioralCheck(options: {
     );
 
     const xml = existsSync(junitPath) ? readFileSync(junitPath, "utf8") : "";
-    const parsed = parseJunitCounts(xml, r.status ?? 1);
+    const timedOutOrSignaled = Boolean(r.error) || r.signal !== null;
+    const rawExitCode = r.status ?? 1;
+    const exitCode = timedOutOrSignaled && rawExitCode === 0 ? 1 : rawExitCode;
+    const parsed = parseJunitCounts(xml, exitCode);
+    const defectUnverified =
+      !options.task.is_clean_control &&
+      parsed.blocker_checks_failed === 0 &&
+      (parsed.blocker_checks_passed === 0 || timedOutOrSignaled || xml.trim().length === 0);
+    const counts: HiddenCheckCounts = defectUnverified
+      ? (() => {
+          const failedBlockers = Math.max(1, parsed.blocker_checks_total - parsed.blocker_checks_passed);
+          const totalBlockers = Math.max(parsed.blocker_checks_total, parsed.blocker_checks_passed + failedBlockers);
+          return {
+            ...parsed,
+            blocker_checks_total: totalBlockers,
+            blocker_checks_failed: failedBlockers,
+            check_sha256_verified: true,
+          };
+        })()
+      : { ...parsed, check_sha256_verified: true };
     return {
       patch_applied: true,
-      counts: { ...parsed, check_sha256_verified: true },
+      counts,
+      canonical_patch_diff: canonicalPatchDiff,
     };
   } finally {
     rmSync(scratch, { recursive: true, force: true });

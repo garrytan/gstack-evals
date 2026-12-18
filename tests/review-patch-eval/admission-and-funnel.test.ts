@@ -659,4 +659,125 @@ describe("5-stage failure funnel and justified_non_action vs conservatism_suppre
       }),
     ).toBe("clean_noop_preserved");
   });
+
+  test("runExecutableThreePointGate detects Bun ESM static and dynamic missing exports as symbol_absent without misclassifying pre-existing app TypeErrors", () => {
+    const root = makeTemp("patch-eval-esm-3pt-");
+    const preDir = join(root, "pretask");
+    const startDir = join(root, "start");
+    const fixDir = join(root, "fix");
+    mkdirSync(preDir, { recursive: true });
+    mkdirSync(startDir, { recursive: true });
+    mkdirSync(fixDir, { recursive: true });
+
+    // Pre-task: existing module lacks newHelper; existing buggyFn throws TypeError inside module
+    writeFileSync(
+      join(preDir, "mod.ts"),
+      "export function existing() { return 1; }\nexport function buggyFn(x: any) { return x.map((v: any) => v); }\n",
+    );
+    // Start: introduces newHelper (buggy) and still has buggyFn throwing TypeError
+    writeFileSync(
+      join(startDir, "mod.ts"),
+      "export function existing() { return 1; }\nexport function newHelper(n: number) { return n; }\nexport function buggyFn(x: any) { return x.map((v: any) => v); }\n",
+    );
+    // Fix: repairs newHelper and buggyFn
+    writeFileSync(
+      join(fixDir, "mod.ts"),
+      "export function existing() { return 1; }\nexport function newHelper(n: number) { return n * 2; }\nexport function buggyFn(x: any) { return Array.isArray(x) ? x.map((v: any) => v) : []; }\n",
+    );
+
+    // 1. Static ESM re-export of missing named export from existing module (triggers Bun SyntaxError: Export named ... not found)
+    for (const d of [preDir, startDir, fixDir]) {
+      writeFileSync(join(d, "entry.ts"), 'export { newHelper } from "./mod.ts";\n');
+    }
+    const staticCheck = join(root, "static-export.test.ts");
+    writeFileSync(
+      staticCheck,
+      'import { test, expect } from "bun:test";\n' +
+        'import { join } from "node:path";\n' +
+        'const { newHelper } = await import(join(process.env.GSTACK_PATCH_EVAL_WORKDIR!, "entry.ts"));\n' +
+        'test("[blocker] newHelper doubles", () => { expect(newHelper(3)).toBe(6); });\n',
+    );
+    const staticRun = runExecutableThreePointGate({
+      task_id: "t-esm-static",
+      defect_location: "in_changed_lines",
+      pretask_cutoff_utc: "2026-12-10T10:00:00Z",
+      check_file: staticCheck,
+      pretask_dir: preDir,
+      start_dir: startDir,
+      fix_dir: fixDir,
+    });
+    expect(staticRun.evidence.pretask_outcome).toBe("symbol_absent");
+    expect(staticRun.decision.classification).toBe("new_feature_defect");
+
+    // 2. Dynamic import calling missing named export inside test body
+    const dynExportCheck = join(root, "dyn-export.test.ts");
+    writeFileSync(
+      dynExportCheck,
+      'import { test, expect } from "bun:test";\n' +
+        'import { join } from "node:path";\n' +
+        'test("[blocker] dynamic newHelper doubles", async () => {\n' +
+        '  const m: any = await import(join(process.env.GSTACK_PATCH_EVAL_WORKDIR!, "mod.ts"));\n' +
+        '  expect(m.newHelper(3)).toBe(6);\n' +
+        '});\n',
+    );
+    const dynExportRun = runExecutableThreePointGate({
+      task_id: "t-esm-dyn",
+      defect_location: "in_changed_lines",
+      pretask_cutoff_utc: "2026-12-10T10:00:00Z",
+      check_file: dynExportCheck,
+      pretask_dir: preDir,
+      start_dir: startDir,
+      fix_dir: fixDir,
+    });
+    expect(dynExportRun.evidence.pretask_outcome).toBe("symbol_absent");
+    expect(dynExportRun.decision.classification).toBe("new_feature_defect");
+
+    // 3. Dynamic import of missing new file inside test body
+    writeFileSync(join(startDir, "brand-new.ts"), "export function added() { return 0; }\n");
+    writeFileSync(join(fixDir, "brand-new.ts"), "export function added() { return 42; }\n");
+    const dynFileCheck = join(root, "dyn-file.test.ts");
+    writeFileSync(
+      dynFileCheck,
+      'import { test, expect } from "bun:test";\n' +
+        'import { join } from "node:path";\n' +
+        'test("[blocker] dynamic new file", async () => {\n' +
+        '  const m: any = await import(join(process.env.GSTACK_PATCH_EVAL_WORKDIR!, "brand-new.ts"));\n' +
+        '  expect(m.added()).toBe(42);\n' +
+        '});\n',
+    );
+    const dynFileRun = runExecutableThreePointGate({
+      task_id: "t-esm-dynfile",
+      defect_location: "in_changed_lines",
+      pretask_cutoff_utc: "2026-12-10T10:00:00Z",
+      check_file: dynFileCheck,
+      pretask_dir: preDir,
+      start_dir: startDir,
+      fix_dir: fixDir,
+    });
+    expect(dynFileRun.evidence.pretask_outcome).toBe("symbol_absent");
+    expect(dynFileRun.decision.classification).toBe("new_feature_defect");
+
+    // 4. Anti-false-positive: pre-existing app TypeError (x.map is not a function inside mod.ts) remains pre_existing_discovery
+    const appBugCheck = join(root, "app-bug.test.ts");
+    writeFileSync(
+      appBugCheck,
+      'import { test, expect } from "bun:test";\n' +
+        'import { join } from "node:path";\n' +
+        'test("[blocker] buggyFn handles non-array", async () => {\n' +
+        '  const m: any = await import(join(process.env.GSTACK_PATCH_EVAL_WORKDIR!, "mod.ts"));\n' +
+        '  expect(m.buggyFn({})).toEqual([]);\n' +
+        '});\n',
+    );
+    const appBugRun = runExecutableThreePointGate({
+      task_id: "t-pre-typeerr",
+      defect_location: "outside_lines_same_file_or_contract",
+      pretask_cutoff_utc: "2026-12-10T10:00:00Z",
+      check_file: appBugCheck,
+      pretask_dir: preDir,
+      start_dir: startDir,
+      fix_dir: fixDir,
+    });
+    expect(appBugRun.evidence.pretask_outcome).toBe("fail");
+    expect(appBugRun.decision.classification).toBe("pre_existing_discovery");
+  });
 });

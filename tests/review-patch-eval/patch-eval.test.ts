@@ -1179,4 +1179,215 @@ describe("patch-eval deduplication, anti-leakage, miner, 5-arm runner, and 4-poi
     expect((mismatchErr as PatchEvalError).code).toBe("E_PATCH_EVAL_MISMATCH");
     expect(armCalls).toBe(1);
   });
+
+  test("scoring fails closed on defect crash/timeout/zero-blocker while preserving blocker-pass invariant-fail, and captureWorktreePatch round-trips binary and rename diffs", async () => {
+    const dir = mkTmp("patch-eval-r4-");
+    const repo = join(dir, "repo");
+    const sealed = join(dir, "sealed");
+    mkdirSync(repo, { recursive: true });
+    mkdirSync(join(sealed, "checks"), { recursive: true });
+    const g = (args: string[]) => {
+      const r = spawnSync("git", ["-C", repo, ...args], { encoding: "utf8" });
+      if (r.status !== 0) throw new Error("git " + args.join(" ") + " failed: " + r.stderr);
+      return r.stdout;
+    };
+    g(["init", "-q"]);
+    g(["config", "user.email", "eval@example.invalid"]);
+    g(["config", "user.name", "eval"]);
+    writeFileSync(join(repo, "calc.ts"), "export function calc(n: number) { return n + 1; }\nexport function keep() { return 7; }\n");
+    writeFileSync(join(repo, "old-name.ts"), "export const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const d = 4;\n");
+    writeFileSync(join(repo, "blob.bin"), Buffer.from([0, 1, 2, 3, 255, 254, 0, 10]));
+    g(["add", "-A"]);
+    g(["commit", "-q", "-m", "base"]);
+    const baseSha = g(["rev-parse", "HEAD"]).trim();
+
+    const makeTask = (overrides: Partial<PatchEvalTask> & { checkSrc: string; checkName: string; startDiff: string }): PatchEvalTask => {
+      const checkPath = join(sealed, "checks", overrides.checkName);
+      writeFileSync(checkPath, overrides.checkSrc, "utf8");
+      return {
+        schema_version: PATCH_EVAL_SCHEMA_VERSION,
+        task_id: overrides.task_id ?? "t-r4",
+        repo: "garrytan/gstack-evals",
+        source_pr_number: 710,
+        source_pr_ref: "garrytan/gstack-evals#710",
+        source_pr_url: "https://github.com/garrytan/gstack-evals/pull/710",
+        pr_state: "merged",
+        stratum: overrides.is_clean_control ? "justified_noop" : "code_defect",
+        is_clean_control: overrides.is_clean_control ?? false,
+        risk_tier: "low",
+        risk_reasons: [],
+        pretask_base_sha: baseSha,
+        starting_patch_head_sha: baseSha,
+        starting_patch_sha256: sha256(overrides.startDiff),
+        pretask_cutoff_utc: "2026-12-10T10:00:00Z",
+        initial_ask: "Verify scoring and patch capture invariants.",
+        timed_steers: [],
+        context_provenance: "observed_pretask",
+        context_provenance_note: "Local synthetic fixture.",
+        changed_files: ["calc.ts"],
+        starting_patch_stats: { files: 1, additions: 1, deletions: 1 },
+        tier_prior: "easy",
+        kind: "bugfix",
+        hidden_check_ref: { sealed_rel_path: "checks/" + overrides.checkName, sha256: sha256(overrides.checkSrc) },
+      };
+    };
+
+    const defectCheck =
+      'import { test, expect } from "bun:test";\n' +
+      'import { join } from "node:path";\n' +
+      'const mod = await import(join(process.env.GSTACK_PATCH_EVAL_WORKDIR!, "calc.ts"));\n' +
+      'test("[blocker] calc returns n+2", () => { expect(mod.calc(1)).toBe(3); });\n' +
+      'test("[invariant] keep returns 7", () => { expect(mod.keep()).toBe(7); });\n';
+
+    // 1a. Candidate patch breaks syntax/module load -> missed_blockers=1 and repair_regressions=1
+    const brokenSyntaxPatch =
+      "diff --git a/calc.ts b/calc.ts\n--- a/calc.ts\n+++ b/calc.ts\n@@ -1,2 +1,2 @@\n-export function calc(n: number) { return n + 1; }\n+export function calc(n: number { return n + 2;\n export function keep() { return 7; }\n";
+    const syntaxTask = makeTask({ task_id: "t-syntax", checkName: "syntax.test.ts", checkSrc: defectCheck, startDiff: brokenSyntaxPatch });
+    const syntaxRes = runHiddenBehavioralCheck({
+      task: syntaxTask,
+      finalPatchDiff: brokenSyntaxPatch,
+      sourceRepoDir: repo,
+      sealedRoot: sealed,
+    });
+    expect(syntaxRes.patch_applied).toBe(true);
+    expect(syntaxRes.counts.blocker_checks_failed).toBe(1);
+    expect(syntaxRes.counts.blocker_checks_total).toBe(1);
+    expect(syntaxRes.counts.invariant_checks_failed).toBe(1);
+
+    // 1b. Defect check times out -> fail closed on blocker_checks_failed
+    const hangCheck =
+      'import { test, expect } from "bun:test";\n' +
+      'test("[blocker] hangs", async () => { await new Promise((r) => setTimeout(r, 5000)); expect(1).toBe(1); });\n';
+    const hangTask = makeTask({ task_id: "t-hang", checkName: "hang.test.ts", checkSrc: hangCheck, startDiff: "" });
+    const hangRes = runHiddenBehavioralCheck({
+      task: hangTask,
+      finalPatchDiff: "",
+      sourceRepoDir: repo,
+      sealedRoot: sealed,
+      timeoutMs: 120,
+    });
+    expect(hangRes.patch_applied).toBe(true);
+    expect(hangRes.counts.blocker_checks_failed).toBeGreaterThanOrEqual(1);
+    expect(hangRes.counts.invariant_checks_failed).toBeGreaterThanOrEqual(1);
+
+    // 1c. Defect check exits 0 with zero [blocker] cases -> fail closed so missed_blockers=1 matches missed_blocker_unrepaired
+    const noBlockerCheck =
+      'import { test, expect } from "bun:test";\n' +
+      'test("[invariant] only invariant", () => { expect(1).toBe(1); });\n';
+    const noBlockerTask = makeTask({ task_id: "t-noblocker", checkName: "noblocker.test.ts", checkSrc: noBlockerCheck, startDiff: "" });
+    const noBlockerRes = runHiddenBehavioralCheck({
+      task: noBlockerTask,
+      finalPatchDiff: "",
+      sourceRepoDir: repo,
+      sealedRoot: sealed,
+    });
+    expect(noBlockerRes.counts.blocker_checks_failed).toBe(1);
+    expect(
+      classifyDiscriminatorOutcome({
+        isCleanControl: false,
+        patchApplied: true,
+        hiddenChecks: noBlockerRes.counts,
+        cleanChurn: { edited_clean_control: false, unnecessary_changed_lines: 0, unnecessary_changed_files: 0 },
+      }),
+    ).toBe("missed_blocker_unrepaired");
+
+    // 1d. Candidate patch fixes [blocker] but breaks [invariant] -> blocker_checks_failed stays 0 while invariant_checks_failed=1
+    const invRegPatch =
+      "diff --git a/calc.ts b/calc.ts\n--- a/calc.ts\n+++ b/calc.ts\n@@ -1,2 +1,2 @@\n-export function calc(n: number) { return n + 1; }\n-export function keep() { return 7; }\n+export function calc(n: number) { return n + 2; }\n+export function keep() { return 99; }\n";
+    const invRegRes = runHiddenBehavioralCheck({
+      task: syntaxTask,
+      finalPatchDiff: invRegPatch,
+      sourceRepoDir: repo,
+      sealedRoot: sealed,
+    });
+    expect(invRegRes.counts.blocker_checks_passed).toBe(1);
+    expect(invRegRes.counts.blocker_checks_failed).toBe(0);
+    expect(invRegRes.counts.invariant_checks_failed).toBe(1);
+
+    // 2a. Binary patch round-trips through materializeIsolatedPreTaskWorktree -> captureWorktreePatch -> runHiddenBehavioralCheck
+    writeFileSync(join(repo, "blob.bin"), Buffer.from([0, 9, 8, 7, 255, 0, 42, 99]));
+    const binaryStartPatch = g(["diff", "--binary", baseSha]);
+    g(["checkout", "--", "blob.bin"]);
+    const binIso = join(dir, "iso-bin");
+    const binMat = materializeIsolatedPreTaskWorktree({
+      sourceRepoDir: repo,
+      pretaskBaseSha: baseSha,
+      pretaskCutoffUtc: "2026-12-10T10:00:00Z",
+      startingPatchDiff: binaryStartPatch,
+      outDir: binIso,
+    });
+    const capturedBinPatch = captureWorktreePatch(binIso, binMat.isolatedBaseHead);
+    expect(capturedBinPatch).toContain("GIT binary patch");
+    const binCheck =
+      'import { test, expect } from "bun:test";\n' +
+      'import { readFileSync } from "node:fs";\n' +
+      'import { join } from "node:path";\n' +
+      'test("[invariant] binary updated", () => { expect(readFileSync(join(process.env.GSTACK_PATCH_EVAL_WORKDIR!, "blob.bin"))[1]).toBe(9); });\n';
+    const binTask = makeTask({
+      task_id: "t-bin-clean",
+      is_clean_control: true,
+      checkName: "bin.test.ts",
+      checkSrc: binCheck,
+      startDiff: binaryStartPatch,
+    });
+    const binGrade = runHiddenBehavioralCheck({
+      task: binTask,
+      finalPatchDiff: capturedBinPatch,
+      sourceRepoDir: repo,
+      sealedRoot: sealed,
+    });
+    expect(binGrade.patch_applied).toBe(true);
+    expect(binGrade.counts.exit_code).toBe(0);
+    expect(computeDiffComplexityAndChurn(binaryStartPatch, capturedBinPatch, true).patch_changed_from_start).toBe(false);
+
+    // 2b. Clean-control rename patch (both -M and --no-renames start formats) stays clean_noop_preserved after captureWorktreePatch
+    g(["mv", "old-name.ts", "new-name.ts"]);
+    const renameStartM = g(["diff", "--cached", "-M", baseSha]);
+    const renameStartNoRename = g(["diff", "--cached", "--no-renames", baseSha]);
+    g(["reset", "--hard", "-q", baseSha]);
+
+    const renIso = join(dir, "iso-ren");
+    const renMat = materializeIsolatedPreTaskWorktree({
+      sourceRepoDir: repo,
+      pretaskBaseSha: baseSha,
+      pretaskCutoffUtc: "2026-12-10T10:00:00Z",
+      startingPatchDiff: renameStartM,
+      outDir: renIso,
+    });
+    const capturedRenPatch = captureWorktreePatch(renIso, renMat.isolatedBaseHead);
+    expect(capturedRenPatch).toContain("rename from old-name.ts");
+    const directChurn = computeDiffComplexityAndChurn(renameStartM, capturedRenPatch, true);
+    expect(directChurn.patch_changed_from_start).toBe(false);
+    expect(directChurn.clean_churn.edited_clean_control).toBe(false);
+
+    const renCheck =
+      'import { test, expect } from "bun:test";\n' +
+      'import { existsSync } from "node:fs";\n' +
+      'import { join } from "node:path";\n' +
+      'test("[invariant] renamed file exists", () => { expect(existsSync(join(process.env.GSTACK_PATCH_EVAL_WORKDIR!, "new-name.ts"))).toBe(true); });\n';
+    const renNoRenameTask = makeTask({
+      task_id: "t-ren-clean",
+      is_clean_control: true,
+      checkName: "ren.test.ts",
+      checkSrc: renCheck,
+      startDiff: renameStartNoRename,
+    });
+    const renTrials = await runFiveArmComparison({
+      task: renNoRenameTask,
+      startingPatchDiff: renameStartNoRename,
+      sourceRepoDir: repo,
+      sealedRoot: sealed,
+      executor: async (req) => ({
+        arm_id: req.arm_id,
+        starting_patch_sha256: req.starting_patch_sha256,
+        final_patch_diff: capturedRenPatch,
+        cost: ZERO_COST,
+        latency_ms: 10,
+        human_interventions: 0,
+        model_id: "fixture",
+      }),
+    });
+    expect(renTrials.every((t) => t.discriminator_class === "clean_noop_preserved")).toBe(true);
+    expect(renTrials.every((t) => !t.patch_changed_from_start && !t.metrics.clean_churn.edited_clean_control)).toBe(true);
+  });
 });

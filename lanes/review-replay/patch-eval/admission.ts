@@ -3,9 +3,9 @@
 // pre_existing_discovery segregation, post-cutoff anachronism exclusion, and positive
 // clean-control invariant verification for patch-eval cohorts.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type {
   AdmissionClassification,
   DefectLocation,
@@ -22,6 +22,51 @@ function parseUtcMs(raw: string | undefined): number | null {
 
 function isNonNegativeInt(n: unknown): n is number {
   return typeof n === "number" && Number.isInteger(n) && n >= 0;
+}
+
+const MODULE_OR_EXPORT_ABSENT_RE =
+  /(?:Export(?: named)? ['"][^'"]+['"] not found|Importing binding name ['"][^'"]+['"] is not found|does not provide an export named|Cannot find module|ResolveMessage|has no exported member)/i;
+const LOAD_TIME_SYMBOL_ABSENT_RE =
+  /(?:Export(?: named)? ['"][^'"]+['"] not found|Importing binding name ['"][^'"]+['"] is not found|does not provide an export named|Cannot find module|ResolveMessage|ENOENT|is not a function|is not a constructor|has no exported member)/i;
+const DYNAMIC_EXPORT_CALL_MISSING_RE =
+  /(?:is not a function|is not a constructor|is not defined)/i;
+
+function decodeXmlEntities(raw: string): string {
+  return raw
+    .replace(/&apos;|&#39;/g, "'")
+    .replace(/&quot;|&#34;/g, '"')
+    .replace(/&lt;|&#60;/g, "<")
+    .replace(/&gt;|&#62;/g, ">")
+    .replace(/&amp;|&#38;/g, "&");
+}
+
+function hasTopFrameInCheckFile(output: string, checkFile: string): boolean {
+  const candidates = new Set<string>([resolve(checkFile)]);
+  if (existsSync(checkFile)) {
+    candidates.add(realpathSync(checkFile));
+  }
+  const lines = output.split(/\r?\n/);
+  let matchedFrames = 0;
+  for (let i = 0; i < lines.length; i++) {
+    if (DYNAMIC_EXPORT_CALL_MISSING_RE.test(lines[i]!)) {
+      for (let j = i + 1; j < Math.min(lines.length, i + 6); j++) {
+        const trimmed = lines[j]!.trim();
+        if (trimmed.startsWith("at ")) {
+          let inCheck = false;
+          for (const c of candidates) {
+            if (trimmed.includes(c)) {
+              inCheck = true;
+              break;
+            }
+          }
+          if (!inCheck) return false;
+          matchedFrames++;
+          break;
+        }
+      }
+    }
+  }
+  return matchedFrames > 0;
 }
 
 /**
@@ -230,6 +275,7 @@ function runCheckAtDir(checkFile: string, workDir: string, timeoutMs = 45_000): 
     let anySkipped = 0;
     let otherFailed = 0;
     let totalCases = 0;
+    const blockerFailureBodies: string[] = [];
     let m: RegExpExecArray | null;
     while ((m = caseRe.exec(xml)) !== null) {
       totalCases++;
@@ -243,17 +289,36 @@ function runCheckAtDir(checkFile: string, workDir: string, timeoutMs = 45_000): 
       }
       const failed = /<(?:failure|error)\b/i.test(body);
       if (name.includes("[blocker]")) {
-        if (failed) bf++;
-        else bp++;
+        if (failed) {
+          bf++;
+          blockerFailureBodies.push(body);
+        } else {
+          bp++;
+        }
       } else if (failed) {
         otherFailed++;
       }
     }
     const exitCode = r.status ?? 1;
     const combined = (r.stdout ?? "") + "\n" + (r.stderr ?? "");
-    const symbolMissing =
-      totalCases === 0 &&
-      /(?:Cannot find module|ENOENT|is not a function|has no exported member)/i.test(combined);
+    const loadTimeSymbolMissing =
+      totalCases === 0 && exitCode !== 0 && LOAD_TIME_SYMBOL_ABSENT_RE.test(combined);
+    const dynamicSymbolMissing =
+      totalCases > 0 &&
+      exitCode !== 0 &&
+      anySkipped === 0 &&
+      bp === 0 &&
+      bf > 0 &&
+      otherFailed === 0 &&
+      blockerFailureBodies.every((body) => {
+        const decoded = decodeXmlEntities(body);
+        if (MODULE_OR_EXPORT_ABSENT_RE.test(decoded)) return true;
+        if (DYNAMIC_EXPORT_CALL_MISSING_RE.test(decoded) && hasTopFrameInCheckFile(combined, checkFile)) {
+          return true;
+        }
+        return !/\bmessage="[^"]+"/.test(body) && MODULE_OR_EXPORT_ABSENT_RE.test(combined);
+      });
+    const symbolMissing = loadTimeSymbolMissing || dynamicSymbolMissing;
     let outcome: ThreePointOutcome;
     if (symbolMissing) {
       outcome = "symbol_absent";

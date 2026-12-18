@@ -10,6 +10,7 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   realpathSync,
@@ -17,6 +18,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 import { PatchEvalError, type PatchEvalTask } from "./types.ts";
 
@@ -805,7 +807,7 @@ export function captureWorktreePatch(worktreeDir: string, isolatedBaseHead?: str
       );
     }
   }
-  const diff = gitRun(worktreeDir, ["diff", "--no-ext-diff", "--no-renames", baseCommit, "--", ".", ":!node_modules"]);
+  const diff = gitRun(worktreeDir, ["diff", "--binary", "--no-ext-diff", "-M", baseCommit, "--", ".", ":!node_modules"]);
   if (diff.status !== 0) {
     throw new PatchEvalError(
       "E_PATCH_EVAL_MISMATCH",
@@ -813,4 +815,31 @@ export function captureWorktreePatch(worktreeDir: string, isolatedBaseHead?: str
     );
   }
   return diff.stdout;
+}
+
+/**
+ * Canonicalize a unified diff against pretaskBaseSha using the same isolated worktree
+ * and captureWorktreePatch flags (--binary --no-ext-diff -M), so clean-control and churn
+ * comparisons are invariant to rename/binary/context formatting differences.
+ */
+export function canonicalizePatchAtPretaskBase(options: {
+  sourceRepoDir: string;
+  pretaskBaseSha: string;
+  pretaskCutoffUtc: string;
+  patchDiff: string;
+}): string {
+  const scratch = mkdtempSync(join(tmpdir(), "patch-eval-canon-"));
+  const workDir = join(scratch, "work");
+  try {
+    const mat = materializeIsolatedPreTaskWorktree({
+      sourceRepoDir: options.sourceRepoDir,
+      pretaskBaseSha: options.pretaskBaseSha,
+      pretaskCutoffUtc: options.pretaskCutoffUtc,
+      startingPatchDiff: options.patchDiff,
+      outDir: workDir,
+    });
+    return captureWorktreePatch(workDir, mat.isolatedBaseHead);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 }

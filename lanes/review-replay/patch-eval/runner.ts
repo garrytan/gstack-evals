@@ -5,7 +5,11 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { scanText } from "../../review-noloss/scan.ts";
 import { REPO_ROOT, sha256 } from "../../review-noloss/suite.ts";
-import { assertAntiLeakage, type AntiLeakageCheckOptions } from "./anti-leakage.ts";
+import {
+  assertAntiLeakage,
+  canonicalizePatchAtPretaskBase,
+  type AntiLeakageCheckOptions,
+} from "./anti-leakage.ts";
 import { classifyRiskFromDiff } from "./miner.ts";
 import {
   classifyDiscriminatorOutcome,
@@ -132,14 +136,29 @@ export async function runFiveArmComparison(options: {
 
   assertIdenticalStartingPatches(actualStartSha, startShaByArm);
 
+  let canonicalStartDiff: string | null | undefined;
+  const getCanonicalStartDiff = (): string | null => {
+    if (canonicalStartDiff !== undefined) return canonicalStartDiff;
+    try {
+      canonicalStartDiff = canonicalizePatchAtPretaskBase({
+        sourceRepoDir: options.sourceRepoDir,
+        pretaskBaseSha: options.task.pretask_base_sha,
+        pretaskCutoffUtc: options.task.pretask_cutoff_utc,
+        patchDiff: options.startingPatchDiff,
+      });
+    } catch (err) {
+      if (err instanceof PatchEvalError && err.code === "E_PATCH_EVAL_MISMATCH") {
+        canonicalStartDiff = null;
+      } else {
+        throw err;
+      }
+    }
+    return canonicalStartDiff;
+  };
+
   const results: PatchEvalTrialResult[] = [];
   for (const out of armOutputs) {
     const routedMode = routeArmMode(options.task, out.arm_id);
-    const { complexity, clean_churn, patch_changed_from_start } = computeDiffComplexityAndChurn(
-      options.startingPatchDiff,
-      out.final_patch_diff,
-      options.task.is_clean_control,
-    );
     const graded = runHiddenBehavioralCheck({
       task: options.task,
       finalPatchDiff: out.final_patch_diff,
@@ -147,6 +166,19 @@ export async function runFiveArmComparison(options: {
       sealedRoot: options.sealedRoot,
       repoRoot: options.repoRoot,
     });
+    const useCanonicalDiffs =
+      out.final_patch_diff !== options.startingPatchDiff &&
+      graded.patch_applied &&
+      graded.canonical_patch_diff !== undefined;
+    const canonStart = useCanonicalDiffs ? getCanonicalStartDiff() : null;
+    const { complexity, clean_churn, patch_changed_from_start } =
+      useCanonicalDiffs && canonStart !== null
+        ? computeDiffComplexityAndChurn(canonStart, graded.canonical_patch_diff!, options.task.is_clean_control)
+        : computeDiffComplexityAndChurn(
+            options.startingPatchDiff,
+            out.final_patch_diff,
+            options.task.is_clean_control,
+          );
     const discriminatorClass = classifyDiscriminatorOutcome({
       isCleanControl: options.task.is_clean_control,
       patchApplied: graded.patch_applied,
