@@ -1071,6 +1071,15 @@ describe("patch-eval deduplication, anti-leakage, miner, 5-arm runner, and 4-poi
       join(resRepo, "node_modules/.pnpm/helper@1.0.0/node_modules/helper"),
       join(resRepo, "node_modules/helper"),
     );
+    mkdirSync(join(resRepo, "node_modules/.pnpm/thirdparty@1.0.0/node_modules/thirdparty"), { recursive: true });
+    writeFileSync(
+      join(resRepo, "node_modules/.pnpm/thirdparty@1.0.0/node_modules/thirdparty/index.js"),
+      'export const tag = "thirdparty-ok";\n',
+    );
+    symlinkSync(
+      join(resRepo, "node_modules/.pnpm/thirdparty@1.0.0/node_modules/thirdparty"),
+      join(resRepo, "node_modules/thirdparty"),
+    );
 
     const isoResDir = join(dir, "iso-res");
     materializeIsolatedPreTaskWorktree({
@@ -1080,13 +1089,15 @@ describe("patch-eval deduplication, anti-leakage, miner, 5-arm runner, and 4-poi
       startingPatchDiff: "",
       outDir: isoResDir,
     });
-    // .bin and .pnpm (including top-level helper -> .pnpm realpath resolution) must resolve to isolated pretask copy
+    // .bin and .pnpm (including top-level helper -> .pnpm realpath resolution and non-escape sibling thirdparty) must resolve cleanly
     expect(readFileSync(join(isoResDir, "node_modules/.bin/ws-cli"), "utf8")).toContain("pretask");
     expect(readFileSync(join(isoResDir, "node_modules/.bin/ws-cli"), "utf8")).not.toContain("mutated");
     expect(readFileSync(join(isoResDir, "node_modules/.pnpm/helper@1.0.0/node_modules/@scope/cli/bin.js"), "utf8")).toContain("pretask");
     const helperMod = await import(join(isoResDir, "node_modules/helper/index.js"));
     expect(helperMod.readCli()).toContain("pretask");
     expect(helperMod.readCli()).not.toContain("mutated");
+    const thirdpartyMod = await import(join(isoResDir, "node_modules/thirdparty/index.js"));
+    expect(thirdpartyMod.tag).toBe("thirdparty-ok");
 
     // Untracked path-resolution.ts and pathResolution.ts must not false-positive on "solution" substring
     writeFileSync(join(isoResDir, "src/path-resolution.ts"), "export const r = 1;\n");

@@ -526,8 +526,11 @@ function materializeIsolatedNodeModules(sourceRepoDir: string, outDir: string): 
     for (const storeRoot of mirroredStoreRoots) {
       if (isUnder(storeRoot, realTarget)) {
         const relInNm = relative(realSrcNm, realTarget);
-        symlinkSync(join(realOutDir, "node_modules", relInNm), dstEntry);
-        return;
+        const mirroredTarget = join(realOutDir, "node_modules", relInNm);
+        if (resolve(mirroredTarget) !== resolve(dstEntry)) {
+          symlinkSync(mirroredTarget, dstEntry);
+          return;
+        }
       }
     }
     symlinkSync(srcEntry, dstEntry);
@@ -584,7 +587,8 @@ function materializeIsolatedNodeModules(sourceRepoDir: string, outDir: string): 
         } else if (depth > 0 && hasWorkspaceEscapeLink(s, depth - 1)) {
           mirrorStoreDir(s, d, depth - 1);
         } else {
-          linkEntry(s, d);
+          // Pure third-party subtree with zero workspace escapes: link directly to source store entry (never self-link)
+          symlinkSync(s, d);
         }
       } else if (st.isFile()) {
         copyFileSync(s, d);
