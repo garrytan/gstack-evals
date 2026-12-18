@@ -961,12 +961,12 @@ describe("patch-eval deduplication, anti-leakage, miner, 5-arm runner, and 4-poi
     const baseIdx = buildDedupIndex({ excludeManifestJsonlPath: baseExclPath, catalogDirs: [] });
     const sharedBaseMined = mineCandidates(
       [
-        { ...baseMine, number: 21, title: "Fix parser edge case A", base_sha: sharedBase, head_sha: "abcdef1234567890abcdef1234567890abcdef12" },
-        { ...baseMine, number: 22, title: "Fix parser edge case B", base_sha: sharedBase, head_sha: "fedcba9876543210fedcba9876543210fedcba98" },
-        { ...baseMine, number: 23, title: "Short prefix dup of 21", base_sha: sharedBase, head_sha: "abcdef123456" },
-        { ...baseMine, number: 24, repo: "  garrytan/gstack-evals ", title: "Trimmed PR ref dup of 21", base_sha: sharedBase, head_sha: "0123456789abcdef0123456789abcdef01234567" },
-        { ...baseMine, number: 25, title: "Non-hex placeholder A", base_sha: sharedBase, head_sha: "unknown" },
-        { ...baseMine, number: 26, title: "Non-hex placeholder B", base_sha: sharedBase, head_sha: "unknown" },
+        { ...baseMine, number: 21, url: "https://github.com/garrytan/gstack-evals/pull/21", title: "Fix parser edge case A", base_sha: sharedBase, head_sha: "abcdef1234567890abcdef1234567890abcdef12" },
+        { ...baseMine, number: 22, url: "https://github.com/garrytan/gstack-evals/pull/22", title: "Fix parser edge case B", base_sha: sharedBase, head_sha: "fedcba9876543210fedcba9876543210fedcba98" },
+        { ...baseMine, number: 23, url: "https://github.com/garrytan/gstack-evals/pull/23", title: "Short prefix dup of 21", base_sha: sharedBase, head_sha: "abcdef123456" },
+        { ...baseMine, number: 24, repo: "  garrytan/gstack-evals ", url: "https://github.com/garrytan/gstack-evals/pull/24", title: "Trimmed repo PR 24", base_sha: sharedBase, head_sha: "0123456789abcdef0123456789abcdef01234567" },
+        { ...baseMine, number: 25, url: "https://github.com/garrytan/gstack-evals/pull/25", title: "Non-hex placeholder A", base_sha: sharedBase, head_sha: "unknown" },
+        { ...baseMine, number: 26, url: "https://github.com/garrytan/gstack-evals/pull/26", title: "Non-hex placeholder B", base_sha: sharedBase, head_sha: "unknown" },
       ],
       baseIdx,
     );
@@ -978,13 +978,19 @@ describe("patch-eval deduplication, anti-leakage, miner, 5-arm runner, and 4-poi
 
     const dupRefMined = mineCandidates(
       [
-        { ...baseMine, number: 30, title: "First PR 30", head_sha: "1111111aaa" },
-        { ...baseMine, number: 30, repo: " garrytan/gstack-evals ", title: "Whitespace dup PR 30", head_sha: "2222222bbb" },
+        { ...baseMine, number: 30, url: "https://github.com/garrytan/gstack-evals/pull/30", title: "First PR 30", head_sha: "a1a1a1a1aa", merge_sha: "c3c3c3c3cc" },
+        { ...baseMine, number: 30, repo: " garrytan/gstack-evals ", url: "https://github.com/garrytan/gstack-evals/pull/30", title: "Whitespace dup PR 30", head_sha: "b2b2b2b2bb" },
+        { ...baseMine, number: 31, url: "https://github.com/garrytan/gstack-evals/pull/30", title: "Alias URL dup", head_sha: "d4d4d4d4dd" },
+        { ...baseMine, number: 32, url: "https://github.com/garrytan/gstack-evals/pull/32", title: "Merge SHA dup", head_sha: "e5e5e5e5ee", merge_sha: "c3c3c3c" },
       ],
       buildDedupIndex({}),
     );
     expect(dupRefMined.admitted_count).toBe(1);
-    expect(dupRefMined.excluded[0]!.reason).toBe("batch_duplicate");
+    expect(dupRefMined.excluded.map((e) => e.reason)).toEqual([
+      "batch_duplicate",
+      "batch_duplicate",
+      "batch_duplicate",
+    ]);
 
     expect(() =>
       mineCandidates([{ ...baseMine, is_private: undefined as unknown as boolean }], buildDedupIndex({})),
@@ -1005,6 +1011,21 @@ describe("patch-eval deduplication, anti-leakage, miner, 5-arm runner, and 4-poi
     expect(malformedReport.findings.some((f) => f.location === "task.context_provenance_note")).toBe(true);
     expect(malformedReport.findings.some((f) => f.location === "task.initial_ask")).toBe(true);
     expect(malformedReport.findings.some((f) => f.location === "task.timed_steers")).toBe(true);
+
+    const malformedSteerElems = checkAntiLeakage({
+      pretask_cutoff_utc: "2026-12-15T00:00:00Z",
+      context_provenance: "observed_pretask",
+      context_provenance_note: "Observed from pre-task fixture description.",
+      initial_ask: "Review patch",
+      timed_steers: [
+        null,
+        { t_offset_sec: "0", steer_text: 123, source_kind: "pr_comment" },
+      ] as unknown as PatchEvalTask["timed_steers"],
+    } as PatchEvalTask);
+    expect(malformedSteerElems.passed).toBe(false);
+    expect(malformedSteerElems.findings.some((f) => f.location === "task.timed_steers[0]")).toBe(true);
+    expect(malformedSteerElems.findings.some((f) => f.location === "task.timed_steers[1].t_offset_sec")).toBe(true);
+    expect(malformedSteerElems.findings.some((f) => f.location === "task.timed_steers[1].steer_text")).toBe(true);
 
     // Tracked pretask solution/ and resolution files do NOT false-positive, while untracked solution.md DOES; .bin workspace symlinks stay isolated
     const resRepo = mkTmp("patch-eval-res-repo-");
@@ -1032,10 +1053,24 @@ describe("patch-eval deduplication, anti-leakage, miner, 5-arm runner, and 4-poi
     rg(["add", "-A"]);
     rg(["commit", "-q", "-m", "pretask base"]);
     const resBase = rg(["rev-parse", "HEAD"]);
-    // Mutate workspace binary in sourceRepoDir after pretask commit and wire node_modules/.bin symlink to it
+    // Mutate workspace binary in sourceRepoDir after pretask commit and wire both .bin and .pnpm symlinks to it
     writeFileSync(join(resRepo, "packages/cli/bin.js"), "console.log('mutated-post-cutoff');\n");
     mkdirSync(join(resRepo, "node_modules/.bin"), { recursive: true });
     symlinkSync(join(resRepo, "packages/cli/bin.js"), join(resRepo, "node_modules/.bin/ws-cli"));
+    mkdirSync(join(resRepo, "node_modules/.pnpm/helper@1.0.0/node_modules/helper"), { recursive: true });
+    mkdirSync(join(resRepo, "node_modules/.pnpm/helper@1.0.0/node_modules/@scope"), { recursive: true });
+    writeFileSync(
+      join(resRepo, "node_modules/.pnpm/helper@1.0.0/node_modules/helper/index.js"),
+      'import fs from "node:fs"; import path from "node:path"; export const readCli = () => fs.readFileSync(path.resolve(import.meta.dir, "../@scope/cli/bin.js"), "utf8");\n',
+    );
+    symlinkSync(
+      join(resRepo, "packages/cli"),
+      join(resRepo, "node_modules/.pnpm/helper@1.0.0/node_modules/@scope/cli"),
+    );
+    symlinkSync(
+      join(resRepo, "node_modules/.pnpm/helper@1.0.0/node_modules/helper"),
+      join(resRepo, "node_modules/helper"),
+    );
 
     const isoResDir = join(dir, "iso-res");
     materializeIsolatedPreTaskWorktree({
@@ -1045,12 +1080,17 @@ describe("patch-eval deduplication, anti-leakage, miner, 5-arm runner, and 4-poi
       startingPatchDiff: "",
       outDir: isoResDir,
     });
-    // .bin symlink must point to isolated pretask copy, not mutated sourceRepoDir
+    // .bin and .pnpm (including top-level helper -> .pnpm realpath resolution) must resolve to isolated pretask copy
     expect(readFileSync(join(isoResDir, "node_modules/.bin/ws-cli"), "utf8")).toContain("pretask");
     expect(readFileSync(join(isoResDir, "node_modules/.bin/ws-cli"), "utf8")).not.toContain("mutated");
+    expect(readFileSync(join(isoResDir, "node_modules/.pnpm/helper@1.0.0/node_modules/@scope/cli/bin.js"), "utf8")).toContain("pretask");
+    const helperMod = await import(join(isoResDir, "node_modules/helper/index.js"));
+    expect(helperMod.readCli()).toContain("pretask");
+    expect(helperMod.readCli()).not.toContain("mutated");
 
-    // Untracked path-resolution.ts must not false-positive on "solution" substring
+    // Untracked path-resolution.ts and pathResolution.ts must not false-positive on "solution" substring
     writeFileSync(join(isoResDir, "src/path-resolution.ts"), "export const r = 1;\n");
+    writeFileSync(join(isoResDir, "src/pathResolution.ts"), "export const r2 = 2;\n");
     const cleanWsTask: PatchEvalTask = {
       schema_version: PATCH_EVAL_SCHEMA_VERSION,
       task_id: "t-ws-clean",
@@ -1078,11 +1118,15 @@ describe("patch-eval deduplication, anti-leakage, miner, 5-arm runner, and 4-poi
       hidden_check_ref: { sealed_rel_path: "checks/res.test.ts", sha256: "a".repeat(64) },
     };
     expect(checkAntiLeakage(cleanWsTask, { workspaceDir: isoResDir }).passed).toBe(true);
-    // Untracked solution.md MUST trigger solution_derived_lessons
-    writeFileSync(join(isoResDir, "solution.md"), "spoilers\n");
+    // Untracked solution.md, solutions/, postmortems/, answer-keys/, solution2.py, mySolution.ts MUST trigger solution_derived_lessons
+    for (const bad of ["solution.md", "solutions.md", "solution2.py", "mySolution.ts", "lessonsLearned.md", "answer-keys.json", "postmortems.md"]) {
+      writeFileSync(join(isoResDir, bad), "spoilers\n");
+    }
     const leakSol = checkAntiLeakage(cleanWsTask, { workspaceDir: isoResDir });
     expect(leakSol.passed).toBe(false);
-    expect(leakSol.findings.some((f) => f.location === "workspace.file:solution.md")).toBe(true);
+    for (const bad of ["solution.md", "solutions.md", "solution2.py", "mySolution.ts", "lessonsLearned.md", "answer-keys.json", "postmortems.md"]) {
+      expect(leakSol.findings.some((f) => f.location === "workspace.file:" + bad)).toBe(true);
+    }
 
     // runFiveArmComparison aborts immediately on arm 1 starting_patch_sha256 mismatch
     const mismatchSealed = mkTmp("patch-eval-mismatch-sealed-");

@@ -3,7 +3,7 @@
 // Lifts hard exclusions on Markdown skills, CI workflows, failed/abandoned PRs,
 // deletion wins, and justified no-ops while adding exclusion-manifest deduplication,
 // initial_ask/timed_steers split, and context_provenance.
-import { checkCandidateDedup, HEX_SHA_RE, normalizePrRef, shaMatchesIndex, type DedupIndex } from "./dedup.ts";
+import { checkCandidateDedup, HEX_SHA_RE, normalizePrRef, normalizePrUrl, shaMatchesIndex, type DedupIndex } from "./dedup.ts";
 import {
   PatchEvalError,
   type ContextProvenance,
@@ -218,7 +218,8 @@ export function mineCandidates(
   const candidates: MinedCandidate[] = [];
   const excluded: Array<{ pr_ref: string; title: string; reason: string }> = [];
   const seenPrRefs = new Set<string>();
-  const seenHeadShas = new Set<string>();
+  const seenPrUrls = new Set<string>();
+  const seenShas = new Set<string>();
 
   for (const raw of records) {
     const prRef = raw.repo.trim() + "#" + raw.number;
@@ -227,9 +228,15 @@ export function mineCandidates(
     }
 
     const normRef = normalizePrRef(raw.repo, raw.number);
-    const normHead = (raw.head_sha ?? "").trim().toLowerCase();
-    const validHead = HEX_SHA_RE.test(normHead);
-    if (seenPrRefs.has(normRef) || (validHead && shaMatchesIndex(normHead, seenHeadShas))) {
+    const normUrl = normalizePrUrl(raw.repo, raw.number, raw.url);
+    const candShas = [raw.head_sha, ...(raw.merge_sha ? [raw.merge_sha] : [])]
+      .map((s) => (s ?? "").trim().toLowerCase())
+      .filter((s) => HEX_SHA_RE.test(s));
+    if (
+      seenPrRefs.has(normRef) ||
+      seenPrUrls.has(normUrl) ||
+      candShas.some((s) => shaMatchesIndex(s, seenShas))
+    ) {
       excluded.push({ pr_ref: prRef, title: raw.title, reason: "batch_duplicate" });
       continue;
     }
@@ -271,7 +278,8 @@ export function mineCandidates(
     }
 
     seenPrRefs.add(normRef);
-    if (validHead) seenHeadShas.add(normHead);
+    seenPrUrls.add(normUrl);
+    for (const s of candShas) seenShas.add(s);
 
     const { stratum, is_clean_control, kind } = classifyStratum(raw);
     const totalLines = raw.additions + raw.deletions;

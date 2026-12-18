@@ -23,12 +23,19 @@ import {
 
 const BRANCH_TOKEN_RE = /\b(?:if|for|while|case|catch)\b|\?\?|&&|\|\||\?(?=[^:?])/g;
 
+interface BinaryIndexMeta {
+  oldSha: string;
+  newSha: string;
+  mode: string;
+}
+
 interface ParsedPatchSummary {
   files: Set<string>;
   addedLines: string[];
   deletedLines: string[];
   perFileBody: Map<string, string[]>;
   perFileSignature: Map<string, string[]>;
+  perFileBinaryIndex: Map<string, BinaryIndexMeta>;
 }
 
 function ensureFileBuckets(
@@ -47,18 +54,38 @@ function normalizeHunkHeader(line: string): string {
   return m ? m[0]! : line;
 }
 
+function parseBinaryIndexLine(line: string): BinaryIndexMeta | null {
+  const m = line.match(/^index\s+([0-9a-f]+)\.\.([0-9a-f]+)(?:\s+(\d+))?$/i);
+  if (!m) return null;
+  return { oldSha: m[1]!.toLowerCase(), newSha: m[2]!.toLowerCase(), mode: m[3] ?? "" };
+}
+
+function shaPrefixCompatible(a: string, b: string): boolean {
+  if (a === b) return true;
+  return a.length >= 7 && b.length >= 7 && (a.startsWith(b) || b.startsWith(a));
+}
+
+function binaryIndexEqual(a: BinaryIndexMeta | undefined, b: BinaryIndexMeta | undefined): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return a.mode === b.mode && shaPrefixCompatible(a.oldSha, b.oldSha) && shaPrefixCompatible(a.newSha, b.newSha);
+}
+
 function parseUnifiedDiff(diff: string): ParsedPatchSummary {
   const files = new Set<string>();
   const addedLines: string[] = [];
   const deletedLines: string[] = [];
   const perFileBody = new Map<string, string[]>();
   const perFileSignature = new Map<string, string[]>();
+  const perFileBinaryIndex = new Map<string, BinaryIndexMeta>();
   let currentFile = "";
   let inHunk = false;
   let inBinaryPatch = false;
   let pendingIndexLine: string | null = null;
 
-  for (const line of diff.split(/\r?\n/)) {
+  const lines = diff.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
     const header = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
     if (header) {
       inHunk = false;
@@ -70,6 +97,28 @@ function parseUnifiedDiff(diff: string): ParsedPatchSummary {
     }
     if (inBinaryPatch) {
       if (currentFile) perFileSignature.get(currentFile)!.push(line);
+      continue;
+    }
+    const nextLine = lines[i + 1];
+    const isHeaderPair =
+      /^--- (?:a\/|\/dev\/null)/.test(line) &&
+      typeof nextLine === "string" &&
+      /^\+\+\+ (?:b\/|\/dev\/null)/.test(nextLine);
+    if (isHeaderPair) {
+      inHunk = false;
+      pendingIndexLine = null;
+      let file = currentFile;
+      if (nextLine.startsWith("+++ b/")) {
+        file = nextLine.slice(6).split("\t")[0]!.trim();
+      } else if (line.startsWith("--- a/")) {
+        file = line.slice(6).split("\t")[0]!.trim();
+      }
+      if (file) {
+        currentFile = file;
+        ensureFileBuckets(currentFile, files, perFileBody, perFileSignature);
+        perFileSignature.get(currentFile)!.push(line, nextLine);
+      }
+      i++;
       continue;
     }
     if (!inHunk) {
@@ -90,19 +139,27 @@ function parseUnifiedDiff(diff: string): ParsedPatchSummary {
         if (currentFile) perFileSignature.get(currentFile)!.push(line);
         continue;
       }
-      if (line.startsWith("Binary files ") || line === "GIT binary patch") {
+      if (line.startsWith("Binary files ")) {
         if (currentFile) {
           if (pendingIndexLine) {
-            perFileSignature.get(currentFile)!.push(pendingIndexLine);
+            const parsedIdx = parseBinaryIndexLine(pendingIndexLine);
+            if (parsedIdx) perFileBinaryIndex.set(currentFile, parsedIdx);
+            else perFileSignature.get(currentFile)!.push(pendingIndexLine);
             pendingIndexLine = null;
           }
           perFileSignature.get(currentFile)!.push(line);
         }
-        if (line === "GIT binary patch") inBinaryPatch = true;
+        continue;
+      }
+      if (line === "GIT binary patch") {
+        // Full binary payload defines content identity; omit volatile abbreviated index line
+        pendingIndexLine = null;
+        if (currentFile) perFileSignature.get(currentFile)!.push(line);
+        inBinaryPatch = true;
         continue;
       }
       if (line.startsWith("+++ b/")) {
-        const f = line.slice(6).trim();
+        const f = line.slice(6).split("\t")[0]!.trim();
         if (f && f !== "/dev/null") {
           currentFile = f;
           ensureFileBuckets(currentFile, files, perFileBody, perFileSignature);
@@ -112,7 +169,7 @@ function parseUnifiedDiff(diff: string): ParsedPatchSummary {
       }
       if (line.startsWith("+++ /dev/null") || line.startsWith("--- ")) {
         if (!currentFile && line.startsWith("--- a/")) {
-          const f = line.slice(6).trim();
+          const f = line.slice(6).split("\t")[0]!.trim();
           if (f) {
             currentFile = f;
             ensureFileBuckets(currentFile, files, perFileBody, perFileSignature);
@@ -155,7 +212,7 @@ function parseUnifiedDiff(diff: string): ParsedPatchSummary {
     }
   }
 
-  return { files, addedLines, deletedLines, perFileBody, perFileSignature };
+  return { files, addedLines, deletedLines, perFileBody, perFileSignature, perFileBinaryIndex };
 }
 
 function countBranches(lines: readonly string[]): number {
@@ -203,7 +260,9 @@ export function computeDiffComplexityAndChurn(
     const fb = f.perFileBody.get(file) ?? [];
     const sSig = s.perFileSignature.get(file) ?? [];
     const fSig = f.perFileSignature.get(file) ?? [];
-    if (inStart !== inFinal || sSig.join("\n") !== fSig.join("\n")) {
+    const sBinIdx = s.perFileBinaryIndex.get(file);
+    const fBinIdx = f.perFileBinaryIndex.get(file);
+    if (inStart !== inFinal || sSig.join("\n") !== fSig.join("\n") || !binaryIndexEqual(sBinIdx, fBinIdx)) {
       changedFilesVsStart++;
       const multi = multisetSymmetricDiffCount(sb, fb);
       if (multi > 0) {

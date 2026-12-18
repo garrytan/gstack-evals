@@ -434,6 +434,41 @@ describe("5-stage failure funnel and justified_non_action vs conservatism_suppre
     expect(binaryChanged.patch_changed_from_start).toBe(true);
     expect(binaryChanged.clean_churn.unnecessary_changed_lines).toBeGreaterThanOrEqual(1);
 
+    // Same binary blob with 8-char vs 7-char core.abbrev=auto index must NOT false-positive as clean churn
+    const binaryAbbrevSame = computeDiffComplexityAndChurn(
+      "diff --git a/img.bin b/img.bin\nindex a1b2c3d4..e4f5a6b7 100644\nBinary files a/img.bin and b/img.bin differ\n",
+      "diff --git a/img.bin b/img.bin\nindex a1b2c3d..e4f5a6b 100644\nBinary files a/img.bin and b/img.bin differ\n",
+      true,
+    );
+    expect(binaryAbbrevSame.patch_changed_from_start).toBe(false);
+    expect(binaryAbbrevSame.clean_churn.edited_clean_control).toBe(false);
+
+    // GIT binary patch ignores volatile index hash length and compares payload
+    const gitBinPatchSame = computeDiffComplexityAndChurn(
+      "diff --git a/img.bin b/img.bin\nindex a1b2c3d4e5..f6a7b8c9d0 100644\nGIT binary patch\nliteral 4\nLcmZQzU|<0R002M$\n",
+      "diff --git a/img.bin b/img.bin\nindex a1b2c3d..f6a7b8c 100644\nGIT binary patch\nliteral 4\nLcmZQzU|<0R002M$\n",
+      true,
+    );
+    expect(gitBinPatchSame.patch_changed_from_start).toBe(false);
+
+    // Headerless multi-file unified diff (including new file from /dev/null) switches files cleanly
+    const headerlessStart = [
+      "--- /dev/null",
+      "+++ b/src/new.ts",
+      "@@ -0,0 +1 @@",
+      "+export const a = 1;",
+      "--- a/src/two.ts",
+      "+++ b/src/two.ts",
+      "@@ -1 +1 @@",
+      "-export const b = 1;",
+      "+export const b = 2;",
+    ].join("\n") + "\n";
+    const headerlessEdit = headerlessStart.replace("+export const b = 2;", "+export const b = 3;");
+    const headerlessStats = computeDiffComplexityAndChurn(headerlessStart, headerlessEdit, true);
+    expect(headerlessStats.patch_changed_from_start).toBe(true);
+    expect(headerlessStats.clean_churn.unnecessary_changed_files).toBe(1);
+    expect(headerlessStats.clean_churn.unnecessary_changed_lines).toBe(2);
+
     // aggregateFiveStageFunnel must exclude invariant_regression observations from passed counts
     const regFunnel = aggregateFiveStageFunnel([
       {

@@ -6,6 +6,7 @@
 //   (c) solution-derived lessons, notes, answer keys, or gold-patch hints
 import { spawnSync } from "node:child_process";
 import {
+  copyFileSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -50,7 +51,12 @@ export interface AntiLeakageCheckOptions {
 const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
 const BASE_HEAD_MARKER = "gstack-patch-eval-base";
 const SUSPICIOUS_SEGMENT_RE =
-  /(?:^|[^a-z0-9])(lessons?|postmortem|review[-_]?findings?|answer[-_]?key|solution)(?:$|[^a-z0-9])/i;
+  /(?:^|[^a-z])(lessons?|postmortems?|review[-_]?findings?|answer[-_]?keys?|solutions?)(?:$|[^a-z])/;
+
+function isSuspiciousEntryName(entry: string): boolean {
+  const normalized = entry.replace(/([a-z0-9])([A-Z])/g, "$1-$2").toLowerCase();
+  return SUSPICIOUS_SEGMENT_RE.test(normalized);
+}
 
 const POST_TASK_REVIEW_PATTERNS: Array<{ label: string; re: RegExp }> = [
   { label: "review_finding_trailer", re: /\bReview-Finding\s*:/i },
@@ -311,7 +317,7 @@ function walkWorkspaceSuspiciousFiles(
     const isDir = Boolean(st && st.isDirectory() && !st.isSymbolicLink());
     const existedAtPretask =
       pretaskTracked !== null && (isDir ? pretaskTracked.dirs.has(relPosix) : pretaskTracked.files.has(relPosix));
-    if (!existedAtPretask && SUSPICIOUS_SEGMENT_RE.test(entry)) {
+    if (!existedAtPretask && isSuspiciousEntryName(entry)) {
       findings.push({
         vector: "solution_derived_lessons",
         location: "workspace.file:" + rel,
@@ -443,25 +449,8 @@ function materializeIsolatedNodeModules(sourceRepoDir: string, outDir: string): 
   const realOutDir = realpathSync(resolve(outDir));
 
   const isUnder = (base: string, target: string) => target === base || target.startsWith(base + sep);
-
-  const linkEntry = (srcEntry: string, dstEntry: string) => {
-    let realTarget: string;
-    try {
-      realTarget = realpathSync(srcEntry);
-    } catch {
-      return;
-    }
-    if (isUnder(realSrcRepo, realTarget) && !isUnder(realSrcNm, realTarget)) {
-      // Workspace/local symlink pointing into mutable sourceRepoDir: redirect into isolated snapshot if present
-      const relInRepo = relative(realSrcRepo, realTarget);
-      const isolatedTarget = join(realOutDir, relInRepo);
-      if (existsSync(isolatedTarget)) {
-        symlinkSync(isolatedTarget, dstEntry);
-      }
-      return;
-    }
-    symlinkSync(srcEntry, dstEntry);
-  };
+  const isWorkspaceEscapeTarget = (target: string) => isUnder(realSrcRepo, target) && !isUnder(realSrcNm, target);
+  const mirroredStoreRoots = new Set<string>();
 
   const hasWorkspaceEscapeLink = (dir: string, depth: number): boolean => {
     let entries: string[];
@@ -480,8 +469,7 @@ function materializeIsolatedNodeModules(sourceRepoDir: string, outDir: string): 
       }
       if (st.isSymbolicLink()) {
         try {
-          const target = realpathSync(full);
-          if (isUnder(realSrcRepo, target) && !isUnder(realSrcNm, target)) return true;
+          if (isWorkspaceEscapeTarget(realpathSync(full))) return true;
         } catch {
           continue;
         }
@@ -492,8 +480,85 @@ function materializeIsolatedNodeModules(sourceRepoDir: string, outDir: string): 
     return false;
   };
 
-  const mirrorDirSafely = (srcDir: string, dstDir: string, depth: number): void => {
+  const dirHasImmediateWorkspaceEscape = (dir: string): boolean => {
+    let entries: string[];
+    try {
+      entries = readdirSync(dir);
+    } catch {
+      return false;
+    }
+    for (const sub of entries) {
+      const full = join(dir, sub);
+      let st: ReturnType<typeof lstatSync> | null = null;
+      try {
+        st = lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink()) {
+        try {
+          if (isWorkspaceEscapeTarget(realpathSync(full))) return true;
+        } catch {
+          continue;
+        }
+      } else if (st.isDirectory() && sub.startsWith("@")) {
+        if (dirHasImmediateWorkspaceEscape(full)) return true;
+      }
+    }
+    return false;
+  };
+
+  const linkEntry = (srcEntry: string, dstEntry: string) => {
+    let realTarget: string;
+    try {
+      realTarget = realpathSync(srcEntry);
+    } catch {
+      return;
+    }
+    if (isWorkspaceEscapeTarget(realTarget)) {
+      const relInRepo = relative(realSrcRepo, realTarget);
+      const isolatedTarget = join(realOutDir, relInRepo);
+      if (existsSync(isolatedTarget)) {
+        symlinkSync(isolatedTarget, dstEntry);
+      }
+      return;
+    }
+    for (const storeRoot of mirroredStoreRoots) {
+      if (isUnder(storeRoot, realTarget)) {
+        const relInNm = relative(realSrcNm, realTarget);
+        symlinkSync(join(realOutDir, "node_modules", relInNm), dstEntry);
+        return;
+      }
+    }
+    symlinkSync(srcEntry, dstEntry);
+  };
+
+  const materializeRealCopy = (srcPath: string, dstPath: string): void => {
+    let st: ReturnType<typeof lstatSync> | null = null;
+    try {
+      st = lstatSync(srcPath);
+    } catch {
+      return;
+    }
+    if (st.isSymbolicLink()) {
+      linkEntry(srcPath, dstPath);
+      return;
+    }
+    if (st.isDirectory()) {
+      mkdirSync(dstPath, { recursive: true });
+      for (const child of readdirSync(srcPath)) {
+        materializeRealCopy(join(srcPath, child), join(dstPath, child));
+      }
+      return;
+    }
+    if (st.isFile()) {
+      copyFileSync(srcPath, dstPath);
+    }
+  };
+
+  const mirrorStoreDir = (srcDir: string, dstDir: string, depth: number): void => {
     mkdirSync(dstDir, { recursive: true });
+    const immediateEscape = dirHasImmediateWorkspaceEscape(srcDir);
     for (const sub of readdirSync(srcDir)) {
       const s = join(srcDir, sub);
       const d = join(dstDir, sub);
@@ -501,18 +566,75 @@ function materializeIsolatedNodeModules(sourceRepoDir: string, outDir: string): 
       try {
         st = lstatSync(s);
       } catch {
-        st = null;
+        continue;
       }
-      if (st && st.isDirectory() && !st.isSymbolicLink() && depth > 0 && hasWorkspaceEscapeLink(s, depth - 1)) {
-        mirrorDirSafely(s, d, depth - 1);
-      } else {
+      if (st.isSymbolicLink()) {
         linkEntry(s, d);
+      } else if (st.isDirectory()) {
+        if (immediateEscape) {
+          if (sub.startsWith("@")) {
+            mkdirSync(d, { recursive: true });
+            for (const pkg of readdirSync(s)) {
+              materializeRealCopy(join(s, pkg), join(d, pkg));
+            }
+          } else {
+            // Materialize sibling package under outDir so Node/Bun realpath stays isolated from sourceRepoDir
+            materializeRealCopy(s, d);
+          }
+        } else if (depth > 0 && hasWorkspaceEscapeLink(s, depth - 1)) {
+          mirrorStoreDir(s, d, depth - 1);
+        } else {
+          linkEntry(s, d);
+        }
+      } else if (st.isFile()) {
+        copyFileSync(s, d);
       }
     }
   };
 
   mkdirSync(dstNm, { recursive: true });
-  for (const name of readdirSync(srcNm)) {
+  const topNames = readdirSync(srcNm);
+
+  // Phase 1: detect and mirror .bun/.pnpm stores containing workspace escapes first
+  for (const name of topNames) {
+    if (name !== ".bun" && name !== ".pnpm") continue;
+    const srcEntry = join(srcNm, name);
+    let st: ReturnType<typeof lstatSync> | null = null;
+    try {
+      st = lstatSync(srcEntry);
+    } catch {
+      continue;
+    }
+    if (st.isDirectory() && !st.isSymbolicLink() && hasWorkspaceEscapeLink(srcEntry, 4)) {
+      let realStore: string | null = null;
+      try {
+        realStore = realpathSync(srcEntry);
+      } catch {
+        realStore = null;
+      }
+      if (realStore) mirroredStoreRoots.add(realStore);
+    }
+  }
+  for (const name of topNames) {
+    if (name !== ".bun" && name !== ".pnpm") continue;
+    const srcEntry = join(srcNm, name);
+    const dstEntry = join(dstNm, name);
+    let realEntry = "";
+    try {
+      realEntry = realpathSync(srcEntry);
+    } catch {
+      continue;
+    }
+    if (mirroredStoreRoots.has(realEntry)) {
+      mirrorStoreDir(srcEntry, dstEntry, 4);
+    } else {
+      linkEntry(srcEntry, dstEntry);
+    }
+  }
+
+  // Phase 2: link remaining top-level entries, redirecting targets inside mirrored stores to outDir
+  for (const name of topNames) {
+    if (name === ".bun" || name === ".pnpm") continue;
     const srcEntry = join(srcNm, name);
     const dstEntry = join(dstNm, name);
     let st: ReturnType<typeof lstatSync> | null = null;
@@ -521,18 +643,12 @@ function materializeIsolatedNodeModules(sourceRepoDir: string, outDir: string): 
     } catch {
       st = null;
     }
-    if (st && st.isDirectory() && !st.isSymbolicLink()) {
-      if (name.startsWith("@") || name === ".bin") {
-        mkdirSync(dstEntry, { recursive: true });
-        for (const sub of readdirSync(srcEntry)) {
-          linkEntry(join(srcEntry, sub), join(dstEntry, sub));
-        }
-        continue;
+    if (st && st.isDirectory() && !st.isSymbolicLink() && (name.startsWith("@") || name === ".bin")) {
+      mkdirSync(dstEntry, { recursive: true });
+      for (const sub of readdirSync(srcEntry)) {
+        linkEntry(join(srcEntry, sub), join(dstEntry, sub));
       }
-      if ((name === ".bun" || name === ".pnpm") && hasWorkspaceEscapeLink(srcEntry, 3)) {
-        mirrorDirSafely(srcEntry, dstEntry, 3);
-        continue;
-      }
+      continue;
     }
     linkEntry(srcEntry, dstEntry);
   }
