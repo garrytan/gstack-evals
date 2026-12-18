@@ -20,6 +20,7 @@ import { ideaWins, labelledJudging, newBlockers } from "./secondary.ts";
 import { armMetrics, DEFAULT_DRAWS, DEFAULT_SEED, falseBlockerTable, renderRecord, scoreComparisons, ScoreError, type Comparison, type LossFamily } from "./score.ts";
 import { OUTCOMES, readScoreRun, verdictLine } from "./verdict.ts";
 import type { PlanStratum } from "../review-replay/catalog/catalog.ts";
+import { patchEvalCli } from "../review-replay/patch-eval/cli.ts";
 import { blockerCount, checkSealedRoot, checkSuite, holdsSealed, insideRepo, loadSuite, sealedAs, sealedLeaks, setSealedRoot, SuiteError, suiteFromCatalog, suiteStub } from "./suite.ts";
 
 export const HELP = `Usage: gstack-evals noloss <command> [options]
@@ -527,6 +528,7 @@ export async function nolossCli(argv: string[], io: NolossIo): Promise<number> {
     if (cmd === "derive") return deriveCmd(rest, io);
     if (cmd === "flag-scan") return flagScanCmd(rest, io);
     if (cmd === "secondary") return secondaryCmd(rest, io);
+    if (cmd === "patch-eval") return patchEvalCli(rest, io);
     throw new Usage("unknown noloss command " + JSON.stringify(cmd) + "; gstack-evals noloss --help lists them");
   } catch (error) {
     if (error instanceof Usage) return report(io, "E_USAGE", "noloss " + cmd, error.message);

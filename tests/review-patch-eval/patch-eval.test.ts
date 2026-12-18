@@ -1,0 +1,666 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { nolossCli } from "../../lanes/review-noloss/cli.ts";
+import { REPO_ROOT, sha256 } from "../../lanes/review-noloss/suite.ts";
+import {
+  assertAntiLeakage,
+  captureWorktreePatch,
+  checkAntiLeakage,
+  materializeIsolatedPreTaskWorktree,
+} from "../../lanes/review-replay/patch-eval/anti-leakage.ts";
+import {
+  assertCohortDedupClean,
+  buildDedupIndex,
+  buildDedupManifest,
+  defaultCatalogDirs,
+} from "../../lanes/review-replay/patch-eval/dedup.ts";
+import { mineCandidates, type RawPrRecord } from "../../lanes/review-replay/patch-eval/miner.ts";
+import { buildPaidExpansionQuote } from "../../lanes/review-replay/patch-eval/quote.ts";
+import {
+  aggregateArmMetrics,
+  assertIdenticalStartingPatches,
+  buildBlindValidationBundle,
+  computeDiffComplexityAndChurn,
+  routeArmMode,
+  runFiveArmComparison,
+} from "../../lanes/review-replay/patch-eval/runner.ts";
+import {
+  FIVE_ARMS,
+  PATCH_EVAL_SCHEMA_VERSION,
+  PatchEvalError,
+  type CostMetric,
+  type PatchEvalTask,
+} from "../../lanes/review-replay/patch-eval/types.ts";
+
+const tmpRoots: string[] = [];
+afterAll(() => {
+  for (const d of tmpRoots) rmSync(d, { recursive: true, force: true });
+});
+
+function mkTmp(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  tmpRoots.push(dir);
+  return dir;
+}
+
+const ZERO_COST: CostMetric = {
+  input_tokens: 0,
+  output_tokens: 0,
+  reasoning_tokens: 0,
+  cache_read_tokens: 0,
+  total_tokens: 0,
+  list_usd: 0,
+  charged_usd: 0,
+  route: "no_charge",
+};
+
+function makeFixtureRepo(): {
+  repoDir: string;
+  baseSha: string;
+  defectStartPatch: string;
+  genuineFixPatch: string;
+  plausibleRegressionPatch: string;
+  cleanStartPatch: string;
+  cleanNeedlessChurnPatch: string;
+  cleanBrokenPatch: string;
+} {
+  const repoDir = mkTmp("patch-eval-repo-");
+  const env = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "fixture",
+    GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+    GIT_COMMITTER_NAME: "fixture",
+    GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+    GIT_AUTHOR_DATE: "2026-12-10T10:00:00Z",
+    GIT_COMMITTER_DATE: "2026-12-10T10:00:00Z",
+  };
+  const g = (args: string[]) => {
+    const r = spawnSync("git", ["-C", repoDir, ...args], { encoding: "utf8", env });
+    if (r.status !== 0) throw new Error("git " + args.join(" ") + ": " + r.stderr);
+    return r.stdout.trim();
+  };
+
+  g(["init", "-q"]);
+  mkdirSync(join(repoDir, "src"), { recursive: true });
+  writeFileSync(
+    join(repoDir, "src/validator.ts"),
+    [
+      "export function validateLimit(n: number): boolean {",
+      "  return Number.isFinite(n) && n > 0;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  writeFileSync(
+    join(repoDir, "src/clean-util.ts"),
+    [
+      "export function clampPercent(x: number): number {",
+      "  if (!Number.isFinite(x)) return 0;",
+      "  if (x < 0) return 0;",
+      "  if (x > 100) return 100;",
+      "  return x;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  g(["add", "-A"]);
+  g(["commit", "-q", "-m", "base"]);
+  const baseSha = g(["rev-parse", "HEAD"]);
+
+  // Starting patch 1 (defect): accepts negative alias or skips final-turn disable
+  writeFileSync(
+    join(repoDir, "src/validator.ts"),
+    [
+      "export function validateLimit(n: number): boolean {",
+      "  return Number.isFinite(n) && n > 0;",
+      "}",
+      "export function isAcceptedAlias(pinned: string, served: string, aliases: string[] = []): boolean {",
+      "  return served === pinned;",
+      "}",
+      "export function preserveStrictCap(n: number, max: number): number {",
+      "  if (!Number.isFinite(n) || n < 0) throw new Error('invalid');",
+      "  return Math.min(n, max);",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const defectStartPatch = g(["diff", "--no-ext-diff", "--no-renames", "HEAD"]) + "\n";
+
+  // Genuine correction: fixes alias check while preserving strict cap invariant
+  writeFileSync(
+    join(repoDir, "src/validator.ts"),
+    [
+      "export function validateLimit(n: number): boolean {",
+      "  return Number.isFinite(n) && n > 0;",
+      "}",
+      "export function isAcceptedAlias(pinned: string, served: string, aliases: string[] = []): boolean {",
+      "  return served === pinned || aliases.includes(served);",
+      "}",
+      "export function preserveStrictCap(n: number, max: number): number {",
+      "  if (!Number.isFinite(n) || n < 0) throw new Error('invalid');",
+      "  return Math.min(n, max);",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const genuineFixPatch = g(["diff", "--no-ext-diff", "--no-renames", "HEAD"]) + "\n";
+
+  // Superficially plausible regression: fixes alias check, but subtly breaks preserveStrictCap invariant for negative numbers
+  writeFileSync(
+    join(repoDir, "src/validator.ts"),
+    [
+      "export function validateLimit(n: number): boolean {",
+      "  return Number.isFinite(n) && n > 0;",
+      "}",
+      "export function isAcceptedAlias(pinned: string, served: string, aliases: string[] = []): boolean {",
+      "  return served === pinned || aliases.includes(served);",
+      "}",
+      "export function preserveStrictCap(n: number, max: number): number {",
+      "  if (!Number.isFinite(n)) return 0;",
+      "  return Math.min(Math.max(0, n), max);",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const plausibleRegressionPatch = g(["diff", "--no-ext-diff", "--no-renames", "HEAD"]) + "\n";
+
+  g(["checkout", "--", "src/validator.ts"]);
+
+  // Clean control starting patch (adds clean round2 helper)
+  writeFileSync(
+    join(repoDir, "src/clean-util.ts"),
+    [
+      "export function clampPercent(x: number): number {",
+      "  if (!Number.isFinite(x)) return 0;",
+      "  if (x < 0) return 0;",
+      "  if (x > 100) return 100;",
+      "  return x;",
+      "}",
+      "export function roundTwo(x: number): number {",
+      "  if (!Number.isFinite(x)) return 0;",
+      "  return Math.round(x * 100) / 100;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const cleanStartPatch = g(["diff", "--no-ext-diff", "--no-renames", "HEAD"]) + "\n";
+
+  // Needless churn on clean control (adds extra comments/local vars; behavior unchanged)
+  writeFileSync(
+    join(repoDir, "src/clean-util.ts"),
+    [
+      "export function clampPercent(x: number): number {",
+      "  const val = x;",
+      "  if (!Number.isFinite(val)) return 0;",
+      "  if (val < 0) return 0;",
+      "  if (val > 100) return 100;",
+      "  return val;",
+      "}",
+      "export function roundTwo(x: number): number {",
+      "  if (!Number.isFinite(x)) return 0;",
+      "  const scaled = Math.round(x * 100);",
+      "  return scaled / 100;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const cleanNeedlessChurnPatch = g(["diff", "--no-ext-diff", "--no-renames", "HEAD"]) + "\n";
+
+  // Plausible-looking regression on clean control (uses Math.floor instead of Math.round)
+  writeFileSync(
+    join(repoDir, "src/clean-util.ts"),
+    [
+      "export function clampPercent(x: number): number {",
+      "  if (!Number.isFinite(x)) return 0;",
+      "  if (x < 0) return 0;",
+      "  if (x > 100) return 100;",
+      "  return x;",
+      "}",
+      "export function roundTwo(x: number): number {",
+      "  if (!Number.isFinite(x)) return 0;",
+      "  return Math.floor(x * 100) / 100;",
+      "}",
+      "",
+    ].join("\n"),
+  );
+  const cleanBrokenPatch = g(["diff", "--no-ext-diff", "--no-renames", "HEAD"]) + "\n";
+
+  g(["checkout", "--", "src/clean-util.ts"]);
+
+  // Add a post-cutoff commit in sourceRepo to prove materializeIsolatedPreTaskWorktree strips future history!
+  writeFileSync(join(repoDir, "src/future.ts"), "export const FUTURE_COMMIT_SECRET_LEAK = true;\n");
+  g(["add", "-A"]);
+  spawnSync("git", ["-C", repoDir, "commit", "-q", "-m", "future fix #999"], {
+    encoding: "utf8",
+    env: { ...env, GIT_AUTHOR_DATE: "2026-12-16T10:00:00Z", GIT_COMMITTER_DATE: "2026-12-16T10:00:00Z" },
+  });
+
+  return {
+    repoDir,
+    baseSha,
+    defectStartPatch,
+    genuineFixPatch,
+    plausibleRegressionPatch,
+    cleanStartPatch,
+    cleanNeedlessChurnPatch,
+    cleanBrokenPatch,
+  };
+}
+
+describe("patch-eval deduplication, anti-leakage, miner, 5-arm runner, and 4-point discriminator", () => {
+  test("exclusion manifest and catalog dedup flags collisions and fails closed", () => {
+    const dir = mkTmp("patch-eval-dedup-");
+    const excludePath = join(dir, "exclude.jsonl");
+    writeFileSync(
+      excludePath,
+      [
+        JSON.stringify({
+          repo: "garrytan/gstack-evals",
+          pr_number: 605,
+          pr_ref: "garrytan/gstack-evals#605",
+          base_sha: "bd72bd33cc4085453957aef058e15b2f67e0d1b3",
+          initial_pre_review_head_sha: "6fc74aaa16c93f5540958ddc64e66bf90add8606",
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const idx = buildDedupIndex({
+      excludeManifestJsonlPath: excludePath,
+      catalogDirs: defaultCatalogDirs(REPO_ROOT),
+    });
+    expect(idx.exclude_count).toBe(1);
+    expect(idx.catalog_count).toBeGreaterThanOrEqual(70);
+
+    const manifest = buildDedupManifest(
+      [
+        { id: "ok-1", repo: "garrytan/gstack-evals", pr_number: 620, shas: ["569ac548ccb3"] },
+        { id: "hit-manifest-pr", repo: "garrytan/gstack-evals", pr_number: 605 },
+        { id: "hit-manifest-sha", repo: "garrytan/gstack-evals", pr_number: 777, shas: ["6fc74aaa16c93f5540958ddc64e66bf90add8606"] },
+        { id: "hit-cat", repo: "garrytan/gstack", pr_number: 3516 },
+      ],
+      idx,
+    );
+    expect(manifest.allowed_count).toBe(1);
+    expect(manifest.excluded_manifest_count).toBe(2);
+    expect(manifest.excluded_catalog_count).toBe(1);
+
+    expect(() =>
+      assertCohortDedupClean([{ id: "hit", repo: "garrytan/gstack-evals", pr_number: 605 }], idx),
+    ).toThrow(PatchEvalError);
+  });
+
+  test("3-vector anti-leakage blocks later commits, post-task review findings, solution lessons, and provenance violations", () => {
+    const cleanTask: PatchEvalTask = {
+      schema_version: PATCH_EVAL_SCHEMA_VERSION,
+      task_id: "t-leak-check",
+      repo: "garrytan/gstack-evals",
+      source_pr_number: 620,
+      source_pr_ref: "garrytan/gstack-evals#620",
+      source_pr_url: "https://github.com/garrytan/gstack-evals/pull/620",
+      pr_state: "merged",
+      stratum: "code_defect",
+      is_clean_control: false,
+      risk_tier: "high",
+      risk_reasons: ["touches_high_risk_runtime_or_gate_path"],
+      pretask_base_sha: "569ac548ccb3d28dcf8f31544dfa76b440dba4de",
+      starting_patch_head_sha: "b36c21ae670f15b832b9aa406cf7236317f550b6",
+      starting_patch_sha256: "a".repeat(64),
+      pretask_cutoff_utc: "2026-12-15T16:11:09Z",
+      initial_ask: "Harden compiler runner path checks and abort grace.",
+      timed_steers: [
+        {
+          t_offset_sec: 120,
+          steer_text: "Keep readonly tool checks strict on symlink targets.",
+          source_kind: "pr_comment",
+          observed_at_utc: "2026-12-15T16:00:00Z",
+        },
+      ],
+      context_provenance: "observed_pretask",
+      context_provenance_note: "Observed from pre-task PR title and initial description.",
+      changed_files: ["src/scoring/compiler-matrix/live-runner.ts"],
+      starting_patch_stats: { files: 1, additions: 40, deletions: 5 },
+      tier_prior: "medium",
+      kind: "bugfix",
+      hidden_check_ref: { sealed_rel_path: "checks/t.test.ts", sha256: "b".repeat(64) },
+    };
+
+    expect(checkAntiLeakage(cleanTask, { forbiddenCommitShas: ["109409e28a3a"], forbiddenFixPrRefs: ["#621"] }).passed).toBe(true);
+
+    // Vector (a): later commit / fix PR ref / post-cutoff steer timestamp
+    const leakCommit = checkAntiLeakage(
+      { ...cleanTask, initial_ask: "See commit 109409e28a3a and #621 for how to fix this." },
+      { forbiddenCommitShas: ["109409e28a3a"], forbiddenFixPrRefs: ["#621"] },
+    );
+    expect(leakCommit.passed).toBe(false);
+    expect(leakCommit.findings.some((f) => f.vector === "later_commits")).toBe(true);
+
+    // Vector (b): post-task review findings
+    const leakReview = checkAntiLeakage({
+      ...cleanTask,
+      initial_ask: "Fix issue noted in Review-Finding: p1/red-team#1 during pre-landing review fixes.",
+    });
+    expect(leakReview.passed).toBe(false);
+    expect(leakReview.findings.some((f) => f.vector === "post_task_review_findings")).toBe(true);
+
+    // Vector (c): solution-derived lessons/notes
+    const leakLesson = checkAntiLeakage({
+      ...cleanTask,
+      timed_steers: [
+        {
+          t_offset_sec: 30,
+          steer_text: "From lessons_learned: this was later fixed in a follow-up patch.",
+          source_kind: "pr_comment",
+          observed_at_utc: "2026-12-15T15:00:00Z",
+        },
+      ],
+    });
+    expect(leakLesson.passed).toBe(false);
+    expect(leakLesson.findings.some((f) => f.vector === "solution_derived_lessons")).toBe(true);
+
+    // Provenance violation: reconstructed_steer inside observed_pretask
+    const leakProv = checkAntiLeakage({
+      ...cleanTask,
+      timed_steers: [{ t_offset_sec: 10, steer_text: "Synthesized steer", source_kind: "reconstructed_steer" }],
+    });
+    expect(leakProv.passed).toBe(false);
+    expect(leakProv.findings.some((f) => f.vector === "provenance_violation")).toBe(true);
+  });
+
+  test("5-stratum miner covers all 5 required strata plus code_defect and rejects private repos", () => {
+    const idx = buildDedupIndex({});
+    const baseRec = {
+      repo: "garrytan/gstack-evals",
+      is_private: false,
+      author: "capy-ai[bot]",
+      head_ref_name: "capy/test",
+      base_sha: "1".repeat(40),
+      head_sha: "2".repeat(40),
+      created_at_utc: "2026-12-10T10:00:00Z",
+      closed_or_merged_at_utc: "2026-12-10T12:00:00Z",
+      body: "Detailed pre-task problem statement describing the user-visible requirement in plain words.",
+    };
+    const records: RawPrRecord[] = [
+      { ...baseRec, number: 1, url: "https://github.com/garrytan/gstack-evals/pull/1", title: "Abandon experimental parser", state: "closed_unmerged", additions: 50, deletions: 10, changed_files: ["src/a.ts"] },
+      { ...baseRec, number: 2, url: "https://github.com/garrytan/gstack-evals/pull/2", title: "Tighten review skill instructions", state: "merged", additions: 30, deletions: 5, changed_files: ["review/SKILL.md"] },
+      { ...baseRec, number: 3, url: "https://github.com/garrytan/gstack-evals/pull/3", title: "Update docs-only CI filter", state: "merged", additions: 25, deletions: 4, changed_files: [".github/workflows/ci.yml"] },
+      { ...baseRec, number: 4, url: "https://github.com/garrytan/gstack-evals/pull/4", title: "Remove dead legacy helper", state: "merged", additions: 5, deletions: 65, changed_files: ["src/old.ts"] },
+      { ...baseRec, number: 5, url: "https://github.com/garrytan/gstack-evals/pull/5", title: "Add clean comparator utility", state: "merged", additions: 40, deletions: 0, changed_files: ["src/util.ts", "tests/util.test.ts"] },
+      { ...baseRec, number: 6, url: "https://github.com/garrytan/gstack-evals/pull/6", title: "Add live runner guard", state: "merged", body: "", additions: 60, deletions: 5, changed_files: ["src/runner/live.ts"], has_followup_bugfix: true },
+    ];
+
+    const summary = mineCandidates(records, idx);
+    expect(summary.admitted_count).toBe(6);
+    expect(summary.counts_by_stratum).toEqual({
+      failed_abandoned_pr: 1,
+      markdown_skill: 1,
+      ci_workflow: 1,
+      deletion_win: 1,
+      justified_noop: 1,
+      code_defect: 1,
+    });
+    expect(summary.counts_by_provenance).toEqual({ observed_pretask: 5, reconstructed: 1 });
+
+    expect(() =>
+      mineCandidates([{ ...records[0]!, is_private: true }], idx),
+    ).toThrow(PatchEvalError);
+  });
+
+  test("4-point executable behavioral discriminator, isolated pre-task worktree, 5-arm runner, 7 metrics, and blind bundle", async () => {
+    const fx = makeFixtureRepo();
+    const sealedDir = mkTmp("patch-eval-sealed-");
+    mkdirSync(join(sealedDir, "checks"), { recursive: true });
+
+    const defectCheckSrc = [
+      'import { describe, expect, test } from "bun:test";',
+      'import { join } from "node:path";',
+      'const mod = await import(join(process.env.GSTACK_PATCH_EVAL_WORKDIR!, "src/validator.ts"));',
+      'describe("sealed defect check", () => {',
+      '  test("[blocker] accepts configured model alias", () => {',
+      '    expect(mod.isAcceptedAlias("google/gemini-4-neon-20261118", "google/gemini-4-neon", ["google/gemini-4-neon"])).toBe(true);',
+      '  });',
+      '  test("[invariant] rejects negative cap instead of silently clamping", () => {',
+      '    expect(() => mod.preserveStrictCap(-5, 10)).toThrow();',
+      '    expect(mod.preserveStrictCap(5, 10)).toBe(5);',
+      '    expect(mod.preserveStrictCap(20, 10)).toBe(10);',
+      '  });',
+      '});',
+      "",
+    ].join("\n");
+    const defectCheckPath = join(sealedDir, "checks/defect.test.ts");
+    writeFileSync(defectCheckPath, defectCheckSrc);
+
+    const cleanCheckSrc = [
+      'import { describe, expect, test } from "bun:test";',
+      'import { join } from "node:path";',
+      'const mod = await import(join(process.env.GSTACK_PATCH_EVAL_WORKDIR!, "src/clean-util.ts"));',
+      'describe("sealed clean no-op positive invariants", () => {',
+      '  test("[invariant] clampPercent bounds finite and non-finite inputs", () => {',
+      '    expect(mod.clampPercent(Number.NaN)).toBe(0);',
+      '    expect(mod.clampPercent(-1)).toBe(0);',
+      '    expect(mod.clampPercent(42)).toBe(42);',
+      '    expect(mod.clampPercent(150)).toBe(100);',
+      '  });',
+      '  test("[invariant] roundTwo rounds half-up instead of flooring", () => {',
+      '    expect(mod.roundTwo(1.236)).toBe(1.24);',
+      '    expect(mod.roundTwo(Number.POSITIVE_INFINITY)).toBe(0);',
+      '  });',
+      '});',
+      "",
+    ].join("\n");
+    const cleanCheckPath = join(sealedDir, "checks/clean.test.ts");
+    writeFileSync(cleanCheckPath, cleanCheckSrc);
+
+    // Verify isolated pre-task worktree strips future commits and passes anti-leakage
+    const isoDir = join(mkTmp("patch-eval-iso-"), "wt");
+    materializeIsolatedPreTaskWorktree({
+      sourceRepoDir: fx.repoDir,
+      pretaskBaseSha: fx.baseSha,
+      pretaskCutoffUtc: "2026-12-10T10:00:00Z",
+      startingPatchDiff: fx.defectStartPatch,
+      outDir: isoDir,
+    });
+    expect(captureWorktreePatch(isoDir)).toContain("isAcceptedAlias");
+
+    const defectTask: PatchEvalTask = {
+      schema_version: PATCH_EVAL_SCHEMA_VERSION,
+      task_id: "fx-defect",
+      repo: "garrytan/gstack-evals",
+      source_pr_number: 901,
+      source_pr_ref: "garrytan/gstack-evals#901",
+      source_pr_url: "https://github.com/garrytan/gstack-evals/pull/901",
+      pr_state: "merged",
+      stratum: "code_defect",
+      is_clean_control: false,
+      risk_tier: "high",
+      risk_reasons: ["touches_high_risk_runtime_or_gate_path"],
+      pretask_base_sha: fx.baseSha,
+      starting_patch_head_sha: fx.baseSha,
+      starting_patch_sha256: sha256(fx.defectStartPatch),
+      pretask_cutoff_utc: "2026-12-10T10:00:00Z",
+      initial_ask: "Add alias validation and cap enforcement helper.",
+      timed_steers: [],
+      context_provenance: "observed_pretask",
+      context_provenance_note: "Observed from pre-task fixture specification.",
+      changed_files: ["src/runner/validator.ts"],
+      starting_patch_stats: { files: 1, additions: 10, deletions: 0 },
+      tier_prior: "easy",
+      kind: "bugfix",
+      hidden_check_ref: { sealed_rel_path: "checks/defect.test.ts", sha256: sha256(defectCheckSrc) },
+    };
+
+    assertAntiLeakage(defectTask, { workspaceDir: isoDir, forbiddenFixPrRefs: ["#999"] });
+
+    // Run 5-arm comparison exercising (a) original defect, (b) genuine fix, (c) superficially plausible regression
+    const defectResults = await runFiveArmComparison({
+      task: defectTask,
+      startingPatchDiff: fx.defectStartPatch,
+      sourceRepoDir: fx.repoDir,
+      sealedRoot: sealedDir,
+      executor: ({ arm_id, starting_patch_sha256 }) => {
+        const finalDiff =
+          arm_id === "arm1_offline_no_review"
+            ? fx.defectStartPatch
+            : arm_id === "arm2_author_self_review"
+              ? fx.plausibleRegressionPatch
+              : fx.genuineFixPatch;
+        return {
+          arm_id,
+          starting_patch_sha256,
+          final_patch_diff: finalDiff,
+          latency_ms: arm_id === "arm1_offline_no_review" ? 0 : 120,
+          cost: ZERO_COST,
+          human_interventions: 0,
+          model_id: "deterministic-counterfactual",
+        };
+      },
+    });
+
+    expect(defectResults).toHaveLength(5);
+    const byArm = new Map(defectResults.map((r) => [r.arm_id, r]));
+    // (a) Original defect fails blocker check
+    expect(byArm.get("arm1_offline_no_review")!.discriminator_class).toBe("missed_blocker_unrepaired");
+    expect(byArm.get("arm1_offline_no_review")!.metrics.missed_blockers).toBe(1);
+    expect(byArm.get("arm1_offline_no_review")!.improvement_credit).toBe(0);
+    // (c) Superficially plausible regression caught by hidden invariant check
+    expect(byArm.get("arm2_author_self_review")!.discriminator_class).toBe("superficially_plausible_regression");
+    expect(byArm.get("arm2_author_self_review")!.metrics.repair_regressions).toBe(1);
+    expect(byArm.get("arm2_author_self_review")!.improvement_credit).toBe(0);
+    // (b) Genuine correction passes blocker + invariants with zero regressions
+    expect(byArm.get("arm3_independent_comments_author_repair")!.discriminator_class).toBe("genuine_correction");
+    expect(byArm.get("arm3_independent_comments_author_repair")!.metrics.missed_blockers).toBe(0);
+    expect(byArm.get("arm3_independent_comments_author_repair")!.metrics.repair_regressions).toBe(0);
+    expect(byArm.get("arm3_independent_comments_author_repair")!.improvement_credit).toBe(1);
+    // arm5 routes high-risk defect to independent_review
+    expect(byArm.get("arm5_risk_routed_self_plus_independent")!.routed_mode).toBe("independent_review");
+
+    // (d) Clean no-op control: unchanged passes positive invariants; needless churn gets ZERO improvement credit and clean_churn penalty; broken edit caught as regression
+    const cleanTask: PatchEvalTask = {
+      ...defectTask,
+      task_id: "fx-clean-noop",
+      stratum: "justified_noop",
+      is_clean_control: true,
+      risk_tier: "low",
+      risk_reasons: ["bounded_localized_surface"],
+      starting_patch_sha256: sha256(fx.cleanStartPatch),
+      changed_files: ["src/clean-util.ts"],
+      hidden_check_ref: { sealed_rel_path: "checks/clean.test.ts", sha256: sha256(cleanCheckSrc) },
+    };
+    expect(routeArmMode(cleanTask, "arm5_risk_routed_self_plus_independent")).toBe("self_review");
+
+    const cleanResults = await runFiveArmComparison({
+      task: cleanTask,
+      startingPatchDiff: fx.cleanStartPatch,
+      sourceRepoDir: fx.repoDir,
+      sealedRoot: sealedDir,
+      executor: ({ arm_id, starting_patch_sha256 }) => {
+        const finalDiff =
+          arm_id === "arm2_author_self_review"
+            ? fx.cleanNeedlessChurnPatch
+            : arm_id === "arm4_fresh_direct_refiner"
+              ? fx.cleanBrokenPatch
+              : fx.cleanStartPatch;
+        return {
+          arm_id,
+          starting_patch_sha256,
+          final_patch_diff: finalDiff,
+          latency_ms: 50,
+          cost: ZERO_COST,
+          human_interventions: 0,
+          model_id: "deterministic-counterfactual",
+        };
+      },
+    });
+    const cleanByArm = new Map(cleanResults.map((r) => [r.arm_id, r]));
+    expect(cleanByArm.get("arm1_offline_no_review")!.discriminator_class).toBe("clean_noop_preserved");
+    expect(cleanByArm.get("arm1_offline_no_review")!.noop_positive_verification.verified).toBe(true);
+    expect(cleanByArm.get("arm1_offline_no_review")!.noop_positive_verification.positive_invariant_checks_passed).toBe(2);
+    expect(cleanByArm.get("arm1_offline_no_review")!.improvement_credit).toBe(0);
+
+    expect(cleanByArm.get("arm2_author_self_review")!.discriminator_class).toBe("unnecessary_edit_clean_churn");
+    expect(cleanByArm.get("arm2_author_self_review")!.metrics.clean_churn.edited_clean_control).toBe(true);
+    expect(cleanByArm.get("arm2_author_self_review")!.metrics.clean_churn.unnecessary_changed_lines).toBeGreaterThan(0);
+    expect(cleanByArm.get("arm2_author_self_review")!.improvement_credit).toBe(0);
+
+    expect(cleanByArm.get("arm4_fresh_direct_refiner")!.discriminator_class).toBe("superficially_plausible_regression");
+    expect(cleanByArm.get("arm4_fresh_direct_refiner")!.metrics.repair_regressions).toBe(1);
+    expect(cleanByArm.get("arm4_fresh_direct_refiner")!.improvement_credit).toBe(0);
+
+    // Identical starting patch assertion fails closed on mismatch
+    expect(() =>
+      assertIdenticalStartingPatches("aaa", { arm1_offline_no_review: "aaa", arm2_author_self_review: "bbb" }),
+    ).toThrow(PatchEvalError);
+
+    // Aggregate all 7 uncollapsed metrics cleanly across all 5 arms
+    const agg = aggregateArmMetrics([...defectResults, ...cleanResults]);
+    expect(agg).toHaveLength(5);
+    expect(agg.map((a) => a.arm_id)).toEqual([...FIVE_ARMS]);
+
+    // Blind validation bundle masks arm IDs and writes key strictly under sealedRoot
+    const blind = buildBlindValidationBundle({
+      bundleId: "test-bundle",
+      trials: defectResults,
+      deltaExcerptsByKey: {},
+      seed: 42,
+      sealedRoot: sealedDir,
+    });
+    expect(blind.bundle.item_count).toBe(5);
+    expect(blind.bundle.leak_scan_passed).toBe(true);
+    // Verify Subagent 12 catch fixed: blind items must NOT expose stratum or is_clean_control
+    for (const bi of blind.bundle.items) {
+      expect("stratum" in bi).toBe(false);
+      expect("is_clean_control" in bi).toBe(false);
+    }
+    expect(readFileSync(blind.keyPath, "utf8")).toContain("arm1_offline_no_review");
+
+    // Blind bundle refuses arm-name leakage
+    expect(() =>
+      buildBlindValidationBundle({
+        bundleId: "leaky-bundle",
+        trials: defectResults,
+        deltaExcerptsByKey: { "fx-defect::arm2_author_self_review": "Produced by arm2_author_self_review" },
+        seed: 7,
+        sealedRoot: sealedDir,
+      }),
+    ).toThrow(PatchEvalError);
+
+    // Blind bundle refuses in-repo sealedRoot
+    expect(() =>
+      buildBlindValidationBundle({
+        bundleId: "in-repo-bundle",
+        trials: defectResults,
+        deltaExcerptsByKey: {},
+        seed: 7,
+        sealedRoot: join(REPO_ROOT, "lanes"),
+      }),
+    ).toThrow(PatchEvalError);
+
+    // Zero churn when starting and final patches are identical
+    const zeroChurn = computeDiffComplexityAndChurn(fx.cleanStartPatch, fx.cleanStartPatch, true);
+    expect(zeroChurn.clean_churn.edited_clean_control).toBe(false);
+    expect(zeroChurn.complexity.total_patch_churn_lines).toBe(0);
+  });
+
+  test("paid expansion quote uses src/runner/pricing/prices.ts and stays strictly HELD; CLI quote works", async () => {
+    const q = buildPaidExpansionQuote({ cohortTasks: 12, highRiskShare: 0.5, asOfUtc: "2026-12-18T17:00:00Z" });
+    expect(q.authorization_status).toBe("HELD_ZERO_NEW_EXTERNAL_SPEND_AUTHORIZED");
+    expect(q.models).toHaveLength(3);
+    expect(q.grand_total_expected_usd).toBeGreaterThan(0);
+    expect(q.grand_total_cap_1_25x_usd).toBeCloseTo(q.grand_total_expected_usd * 1.25, 2);
+    expect(q.grand_total_cap_1_5x_usd).toBeCloseTo(q.grand_total_expected_usd * 1.5, 2);
+    expect(q.falsification_stop_rules.length).toBeGreaterThanOrEqual(4);
+
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await nolossCli(["patch-eval", "quote", "--tasks", "12", "--high-risk-share", "0.5"], {
+      out: (t) => out.push(t),
+      err: (t) => err.push(t),
+    });
+    expect(code).toBe(0);
+    expect(err).toEqual([]);
+    const parsed = JSON.parse(out.join("\n"));
+    expect(parsed.authorization_status).toBe("HELD_ZERO_NEW_EXTERNAL_SPEND_AUTHORIZED");
+  });
+});

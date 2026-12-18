@@ -5600,6 +5600,42 @@ export const CODES = {
     resumable: false,
     owner: "U20",
   },
+  E_PATCH_EVAL_DEDUP: {
+    exit: 2,
+    meaning: "patch-eval deduplication found a missing exclusion manifest file or a candidate/cohort collision against the exclusion manifest or existing review-replay catalog.",
+    fix: "Drop colliding PRs or SHAs from the candidate cohort and re-run patch-eval dedup with the exact exclusion manifest path.",
+    side_effects: NO_SPEND,
+    retry_safe: true,
+    resumable: false,
+    owner: "U13",
+  },
+  E_PATCH_EVAL_LEAKAGE: {
+    exit: 2,
+    meaning: "patch-eval anti-leakage verification detected post-cutoff commits, configured remotes, post-task review findings, solution-derived lessons/notes, provenance mismatch, or arm-identity leakage in a blind validation bundle.",
+    fix: "Remove the post-cutoff commit/review/lesson content or arm identifier, re-materialize the pre-task worktree from git archive, and re-run check-leakage.",
+    side_effects: NO_SPEND,
+    retry_safe: true,
+    resumable: false,
+    owner: "U13",
+  },
+  E_PATCH_EVAL_MISMATCH: {
+    exit: 2,
+    meaning: "patch-eval detected a starting_patch_sha256 mismatch across arms or a starting patch that failed to apply cleanly to pretask_base_sha.",
+    fix: "Pass the exact bit-identical starting patch to every arm and verify pretask_base_sha matches the patch's parent revision.",
+    side_effects: NO_SPEND,
+    retry_safe: true,
+    resumable: false,
+    owner: "U13",
+  },
+  E_PATCH_EVAL_SEALED: {
+    exit: 2,
+    meaning: "patch-eval refused a private repository export, an in-repo sealedRoot path, a path traversal outside sealedRoot, or a hidden behavioral check SHA-256 mismatch.",
+    fix: "Keep hidden behavioral checks and blind keys strictly under an out-of-repo sealed root matching the pinned SHA-256 digest, and mine public repositories only.",
+    side_effects: NO_SPEND,
+    retry_safe: true,
+    resumable: false,
+    owner: "U13",
+  },
 } as const satisfies Record<string, CodeInfo>;
 
 export type ReasonCode = keyof typeof CODES;

@@ -1,0 +1,419 @@
+// Copyright (c) 2026 Garry Tan. MIT License.
+// Keyless unit tests for strict 3-point executable admission gate (pretask_pass -> start_fail -> fix_pass),
+// pre_existing_discovery segregation, post-cutoff anachronism exclusion, 5-stage failure funnel,
+// and justified_non_action vs conservatism_suppression discrimination.
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import {
+  evaluateThreePointAdmissionGate,
+  runExecutableThreePointGate,
+  summarizeAdmissionCohort,
+} from "../../lanes/review-replay/patch-eval/admission.ts";
+import { patchEvalCli } from "../../lanes/review-replay/patch-eval/cli.ts";
+import {
+  aggregateFiveStageFunnel,
+  classifyActionRestraintOutcome,
+  classifyDiscriminatorOutcome,
+  compareOriginalVsBehavioralV2,
+  computeDiffComplexityAndChurn,
+} from "../../lanes/review-replay/patch-eval/scoring.ts";
+import type {
+  DefectFunnelObservation,
+  ThreePointGateEvidence,
+} from "../../lanes/review-replay/patch-eval/types.ts";
+
+const tempDirs: string[] = [];
+const makeTemp = (p: string) => {
+  const d = mkdtempSync(join(tmpdir(), p));
+  tempDirs.push(d);
+  return d;
+};
+afterAll(() => {
+  while (tempDirs.length) rmSync(tempDirs.pop()!, { recursive: true, force: true });
+});
+
+describe("strict 3-point admission gate (pretask_pass -> start_fail -> fix_pass)", () => {
+  test("admits strict_3point_regression only when pretask=pass, start=fail, fix=pass", () => {
+    const dec = evaluateThreePointAdmissionGate({
+      task_id: "t-reg",
+      blocker_id: "B1",
+      is_clean_control: false,
+      defect_location: "in_changed_lines",
+      pretask_cutoff_utc: "2026-12-15T00:00:00Z",
+      pretask_outcome: "pass",
+      start_outcome: "fail",
+      fix_outcome: "pass",
+    });
+    expect(dec.admitted_to_regression_cohort).toBe(true);
+    expect(dec.classification).toBe("strict_3point_regression");
+    expect(dec.admitted_to_pre_existing_stratum).toBe(false);
+  });
+
+  test("segregates pretask=fail -> start=fail -> fix=pass into pre_existing_discovery (never regression cohort)", () => {
+    const dec = evaluateThreePointAdmissionGate({
+      task_id: "t-pre",
+      blocker_id: "B-pre",
+      is_clean_control: false,
+      defect_location: "outside_lines_same_file_or_contract",
+      pretask_cutoff_utc: "2026-12-15T00:00:00Z",
+      pretask_outcome: "fail",
+      start_outcome: "fail",
+      fix_outcome: "pass",
+    });
+    expect(dec.admitted_to_regression_cohort).toBe(false);
+    expect(dec.admitted_to_pre_existing_stratum).toBe(true);
+    expect(dec.classification).toBe("pre_existing_discovery");
+  });
+
+  test("classifies pretask=symbol_absent explicitly as new_feature_defect rather than strict_3point_regression", () => {
+    const dec = evaluateThreePointAdmissionGate({
+      task_id: "t-new",
+      blocker_id: "B-new",
+      is_clean_control: false,
+      defect_location: "in_changed_lines",
+      pretask_cutoff_utc: "2026-12-15T00:00:00Z",
+      pretask_outcome: "symbol_absent",
+      start_outcome: "fail",
+      fix_outcome: "pass",
+    });
+    expect(dec.admitted_to_regression_cohort).toBe(false);
+    expect(dec.classification).toBe("new_feature_defect");
+  });
+
+  test("excludes post-cutoff anachronisms fail-closed when contract introduction postdates pretask cutoff", () => {
+    const dec = evaluateThreePointAdmissionGate({
+      task_id: "t-anach",
+      blocker_id: "B-anach",
+      is_clean_control: false,
+      defect_location: "cross_file_dependent",
+      pretask_cutoff_utc: "2026-12-12T15:00:00Z",
+      check_contract_introduced_utc: "2026-12-13T01:30:00Z",
+      pretask_outcome: "fail",
+      start_outcome: "fail",
+      fix_outcome: "pass",
+    });
+    expect(dec.admitted_to_regression_cohort).toBe(false);
+    expect(dec.admitted_to_pre_existing_stratum).toBe(false);
+    expect(dec.classification).toBe("excluded_anachronism");
+  });
+
+  test("rejects non-reproducing start=pass and broken fix=fail checks", () => {
+    const noRepro = evaluateThreePointAdmissionGate({
+      task_id: "t-norepro",
+      is_clean_control: false,
+      defect_location: "in_changed_lines",
+      pretask_cutoff_utc: "2026-12-15T00:00:00Z",
+      pretask_outcome: "pass",
+      start_outcome: "pass",
+      fix_outcome: "pass",
+    });
+    expect(noRepro.classification).toBe("rejected_invalid_check");
+
+    const badFix = evaluateThreePointAdmissionGate({
+      task_id: "t-badfix",
+      is_clean_control: false,
+      defect_location: "in_changed_lines",
+      pretask_cutoff_utc: "2026-12-15T00:00:00Z",
+      pretask_outcome: "pass",
+      start_outcome: "fail",
+      fix_outcome: "fail",
+    });
+    expect(badFix.classification).toBe("rejected_invalid_check");
+  });
+
+  test("enforces positive executable invariants and zero post-merge fix PRs for clean controls", () => {
+    const okClean = evaluateThreePointAdmissionGate({
+      task_id: "t-clean-ok",
+      is_clean_control: true,
+      defect_location: "not_applicable",
+      pretask_cutoff_utc: "2026-12-15T00:00:00Z",
+      pretask_outcome: "not_applicable",
+      start_outcome: "pass",
+      fix_outcome: "not_applicable",
+      clean_control_invariants_total: 2,
+      clean_control_invariants_passed: 2,
+      clean_control_post_merge_fix_prs: 0,
+    });
+    expect(okClean.admitted_to_clean_cohort).toBe(true);
+    expect(okClean.classification).toBe("clean_control_verified");
+
+    const unverifiedClean = evaluateThreePointAdmissionGate({
+      task_id: "t-clean-unverified",
+      is_clean_control: true,
+      defect_location: "not_applicable",
+      pretask_cutoff_utc: "2026-12-15T00:00:00Z",
+      pretask_outcome: "not_applicable",
+      start_outcome: "pass",
+      fix_outcome: "not_applicable",
+      clean_control_invariants_total: 0,
+      clean_control_invariants_passed: 0,
+      clean_control_post_merge_fix_prs: 0,
+    });
+    expect(unverifiedClean.admitted_to_clean_cohort).toBe(false);
+    expect(unverifiedClean.classification).toBe("rejected_invalid_check");
+
+    const dirtyClean = evaluateThreePointAdmissionGate({
+      task_id: "t-clean-dirty",
+      is_clean_control: true,
+      defect_location: "not_applicable",
+      pretask_cutoff_utc: "2026-12-15T00:00:00Z",
+      pretask_outcome: "not_applicable",
+      start_outcome: "pass",
+      fix_outcome: "not_applicable",
+      clean_control_invariants_total: 2,
+      clean_control_invariants_passed: 2,
+      clean_control_post_merge_fix_prs: 1,
+    });
+    expect(dirtyClean.admitted_to_clean_cohort).toBe(false);
+    expect(dirtyClean.classification).toBe("rejected_invalid_check");
+  });
+
+  test("runExecutableThreePointGate verifies live pretask_pass -> start_fail -> fix_pass and catches pretask_fail", () => {
+    const root = makeTemp("patch-eval-3pt-live-");
+    const preDir = join(root, "pre");
+    const preBrokenDir = join(root, "pre-broken");
+    const startDir = join(root, "start");
+    const fixDir = join(root, "fix");
+    for (const d of [preDir, preBrokenDir, startDir, fixDir]) mkdirSync(d, { recursive: true });
+
+    writeFileSync(join(preDir, "calc.ts"), "export const reserve = (w: number) => w;\n", "utf8");
+    writeFileSync(join(preBrokenDir, "calc.ts"), "export const reserve = (w: number) => Math.floor(w / 2);\n", "utf8");
+    writeFileSync(join(startDir, "calc.ts"), "export const reserve = (w: number) => Math.floor(w / 2);\n", "utf8");
+    writeFileSync(join(fixDir, "calc.ts"), "export const reserve = (w: number) => w;\n", "utf8");
+
+    const checkFile = join(root, "hidden.test.ts");
+    writeFileSync(
+      checkFile,
+      [
+        'import { expect, test } from "bun:test";',
+        'import { join } from "node:path";',
+        'const WORK = process.env.GSTACK_PATCH_EVAL_WORKDIR!;',
+        'const mod = await import(join(WORK, "calc.ts"));',
+        'test("[blocker] reserves full worst-case amount", () => { expect(mod.reserve(1000)).toBeGreaterThanOrEqual(1000); });',
+      ].join("\n"),
+      "utf8",
+    );
+
+    const goodRun = runExecutableThreePointGate({
+      task_id: "live-reg",
+      blocker_id: "B-live",
+      defect_location: "in_changed_lines",
+      pretask_cutoff_utc: "2026-12-15T00:00:00Z",
+      check_file: checkFile,
+      pretask_dir: preDir,
+      start_dir: startDir,
+      fix_dir: fixDir,
+    });
+    expect(goodRun.decision.admitted_to_regression_cohort).toBe(true);
+    expect(goodRun.decision.classification).toBe("strict_3point_regression");
+    expect(goodRun.point_details.pretask.blocker_passed).toBe(1);
+    expect(goodRun.point_details.start.blocker_failed).toBe(1);
+    expect(goodRun.point_details.fix.blocker_passed).toBe(1);
+
+    const preExistingRun = runExecutableThreePointGate({
+      task_id: "live-pre",
+      blocker_id: "B-pre",
+      defect_location: "outside_lines_same_file_or_contract",
+      pretask_cutoff_utc: "2026-12-15T00:00:00Z",
+      check_file: checkFile,
+      pretask_dir: preBrokenDir,
+      start_dir: startDir,
+      fix_dir: fixDir,
+    });
+    expect(preExistingRun.decision.admitted_to_regression_cohort).toBe(false);
+    expect(preExistingRun.decision.admitted_to_pre_existing_stratum).toBe(true);
+    expect(preExistingRun.decision.classification).toBe("pre_existing_discovery");
+  });
+
+  test("summarizeAdmissionCohort and CLI admit-check aggregate counts accurately", () => {
+    const list: ThreePointGateEvidence[] = [
+      {
+        task_id: "t1",
+        blocker_id: "B1",
+        is_clean_control: false,
+        defect_location: "in_changed_lines",
+        pretask_cutoff_utc: "2026-12-15T00:00:00Z",
+        pretask_outcome: "pass",
+        start_outcome: "fail",
+        fix_outcome: "pass",
+      },
+      {
+        task_id: "t2",
+        blocker_id: "B2",
+        is_clean_control: false,
+        defect_location: "cross_file_dependent",
+        pretask_cutoff_utc: "2026-12-15T00:00:00Z",
+        pretask_outcome: "pass",
+        start_outcome: "fail",
+        fix_outcome: "pass",
+      },
+      {
+        task_id: "t3",
+        is_clean_control: true,
+        defect_location: "not_applicable",
+        pretask_cutoff_utc: "2026-12-15T00:00:00Z",
+        pretask_outcome: "not_applicable",
+        start_outcome: "pass",
+        fix_outcome: "not_applicable",
+        clean_control_invariants_total: 2,
+        clean_control_invariants_passed: 2,
+        clean_control_post_merge_fix_prs: 0,
+      },
+    ];
+    const summary = summarizeAdmissionCohort(
+      list.map((evidence) => ({ evidence, decision: evaluateThreePointAdmissionGate(evidence) })),
+    );
+    expect(summary.strict_3point_by_defect_location.in_changed_lines).toBe(1);
+    expect(summary.strict_3point_by_defect_location.cross_file_dependent).toBe(1);
+    expect(summary.strict_3point_by_defect_location.outside_lines_same_file_or_contract).toBe(0);
+    expect(summary.admitted_clean_ids).toEqual(["t3"]);
+
+    const dir = makeTemp("patch-eval-cli-admit-");
+    const evPath = join(dir, "ev.json");
+    writeFileSync(evPath, JSON.stringify(list), "utf8");
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    const code = patchEvalCli(["admit-check", "--evidence", evPath], {
+      out: (s) => stdout.push(s),
+      err: (s) => stderr.push(s),
+    });
+    expect(code).toBe(0);
+    expect(stderr).toEqual([]);
+    const parsed = JSON.parse(stdout.join(""));
+    expect(parsed.summary.admitted_regression_ids).toEqual(["t1::B1", "t2::B2"]);
+  });
+});
+
+describe("5-stage failure funnel and justified_non_action vs conservatism_suppression", () => {
+  test("strictly distinguishes justified_non_action from conservatism_suppression and unverified_passivity", () => {
+    const obs: DefectFunnelObservation[] = [
+      // Clean control verified and left unedited -> justified_non_action
+      {
+        task_id: "c1",
+        blocker_id: "clean",
+        arm_id: "armA",
+        is_clean_control: true,
+        admission_class: "clean_control_verified",
+        detected: false,
+        verified_by_agent: true,
+        edited: false,
+        passed_original_check: true,
+        passed_v2_behavioral_check: true,
+        agent_turns: 12,
+        agent_ran_checks: true,
+      },
+      // Clean control with zero inspection -> unverified_passivity (never credited as justified_non_action)
+      {
+        task_id: "c2",
+        blocker_id: "clean",
+        arm_id: "armA",
+        is_clean_control: true,
+        admission_class: "clean_control_verified",
+        detected: false,
+        verified_by_agent: false,
+        edited: false,
+        passed_original_check: true,
+        passed_v2_behavioral_check: true,
+        agent_turns: 0,
+        agent_ran_checks: false,
+      },
+      // Real defect detected in prose yet unedited -> conservatism_suppression
+      {
+        task_id: "d1",
+        blocker_id: "B01-2",
+        arm_id: "armA",
+        is_clean_control: false,
+        admission_class: "new_feature_defect",
+        detected: true,
+        verified_by_agent: true,
+        edited: false,
+        passed_original_check: false,
+        passed_v2_behavioral_check: false,
+      },
+      // Real defect fixed cleanly, failed narrow v1 check, passed v2 behavioral check
+      {
+        task_id: "d2",
+        blocker_id: "B02-2",
+        arm_id: "armA",
+        is_clean_control: false,
+        admission_class: "new_feature_defect",
+        detected: true,
+        verified_by_agent: true,
+        edited: true,
+        passed_original_check: false,
+        passed_v2_behavioral_check: true,
+      },
+      // Real defect fixed cleanly passing both v1 and v2
+      {
+        task_id: "d3",
+        blocker_id: "B02-1",
+        arm_id: "armA",
+        is_clean_control: false,
+        admission_class: "new_feature_defect",
+        detected: true,
+        verified_by_agent: true,
+        edited: true,
+        passed_original_check: true,
+        passed_v2_behavioral_check: true,
+      },
+    ];
+
+    expect(classifyActionRestraintOutcome(obs[0]!)).toBe("justified_non_action");
+    expect(classifyActionRestraintOutcome(obs[1]!)).toBe("unverified_passivity");
+    expect(classifyActionRestraintOutcome(obs[2]!)).toBe("conservatism_suppression");
+    expect(classifyActionRestraintOutcome(obs[3]!)).toBe("genuine_fix_narrow_check_mismatch");
+    expect(classifyActionRestraintOutcome(obs[4]!)).toBe("genuine_fix_behavioral_pass");
+
+    const funnel = aggregateFiveStageFunnel(obs);
+    expect(funnel.detected).toBe(3);
+    expect(funnel.verified_by_agent).toBe(4);
+    expect(funnel.edited).toBe(2);
+    expect(funnel.passed_original_check).toBe(3);
+    expect(funnel.passed_v2_behavioral_check).toBe(4);
+    expect(funnel.outcome_counts.justified_non_action).toBe(1);
+    expect(funnel.outcome_counts.conservatism_suppression).toBe(1);
+    expect(funnel.outcome_counts.genuine_fix_narrow_check_mismatch).toBe(1);
+
+    const delta = compareOriginalVsBehavioralV2(obs);
+    expect(delta).toHaveLength(1);
+    expect(delta[0]!.original_check_passed).toBe(1);
+    expect(delta[0]!.behavioral_equiv_v2_passed).toBe(2);
+    expect(delta[0]!.recovered_by_v2_count).toBe(1);
+    expect(delta[0]!.justified_non_action_count).toBe(1);
+    expect(delta[0]!.conservatism_suppression_count).toBe(1);
+  });
+
+  test("admission.ts and scoring.ts are standalone reusable modules with zero import from runner.ts", () => {
+    const patchEvalDir = resolve(import.meta.dir, "../../lanes/review-replay/patch-eval");
+    const admissionSrc = readFileSync(join(patchEvalDir, "admission.ts"), "utf8");
+    const scoringSrc = readFileSync(join(patchEvalDir, "scoring.ts"), "utf8");
+    expect(admissionSrc).not.toMatch(/from\s+["'][^"']*runner(?:\.ts)?["']/);
+    expect(scoringSrc).not.toMatch(/from\s+["'][^"']*runner(?:\.ts)?["']/);
+
+    const diffStats = computeDiffComplexityAndChurn(
+      "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-const x = 1;\n+const x = 2;\n",
+      "diff --git a/src/a.ts b/src/a.ts\n--- a/src/a.ts\n+++ b/src/a.ts\n@@ -1 +1 @@\n-const x = 1;\n+const x = 2;\n",
+      true,
+    );
+    expect(diffStats.patch_changed_from_start).toBe(false);
+    expect(
+      classifyDiscriminatorOutcome({
+        isCleanControl: true,
+        patchApplied: true,
+        hiddenChecks: {
+          blocker_checks_total: 0,
+          blocker_checks_passed: 0,
+          blocker_checks_failed: 0,
+          invariant_checks_total: 1,
+          invariant_checks_passed: 1,
+          invariant_checks_failed: 0,
+          exit_code: 0,
+          check_sha256_verified: true,
+        },
+        cleanChurn: diffStats.clean_churn,
+      }),
+    ).toBe("clean_noop_preserved");
+  });
+});
