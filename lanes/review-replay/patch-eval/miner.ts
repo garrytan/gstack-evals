@@ -170,6 +170,12 @@ function extractContextAndSteers(raw: RawPrRecord): {
   context_provenance_note: string;
 } {
   const cutoffMs = Date.parse(raw.created_at_utc);
+  if (!Number.isFinite(cutoffMs)) {
+    throw new PatchEvalError(
+      "E_PATCH_EVAL_LEAKAGE",
+      "invalid raw.created_at_utc timestamp for " + raw.repo + "#" + raw.number,
+    );
+  }
   const bodyClean = (raw.body ?? "").trim();
   const paragraphs = bodyClean
     .split(/\r?\n\s*\r?\n/)
@@ -181,18 +187,17 @@ function extractContextAndSteers(raw: RawPrRecord): {
     ? raw.title.trim() + "\n\n" + paragraphs[0]!.slice(0, 600)
     : "Review and verify the proposed patch for: " + raw.title.trim();
 
-  const timed_steers: TimedSteer[] = [];
-  for (const c of raw.pretask_comments ?? []) {
-    const cMs = Date.parse(c.created_at_utc);
-    if (!Number.isFinite(cMs) || (Number.isFinite(cutoffMs) && cMs > cutoffMs)) continue;
-    const offset = Number.isFinite(cutoffMs) ? Math.max(0, Math.round((cMs - cutoffMs) / 1000)) : 0;
-    timed_steers.push({
-      t_offset_sec: offset,
-      steer_text: c.body.trim().slice(0, 500),
-      source_kind: c.source_kind,
-      observed_at_utc: c.created_at_utc,
-    });
-  }
+  const validComments = (raw.pretask_comments ?? [])
+    .map((c) => ({ c, cMs: Date.parse(c.created_at_utc) }))
+    .filter((entry) => Number.isFinite(entry.cMs) && entry.cMs <= cutoffMs)
+    .sort((a, b) => a.cMs - b.cMs);
+  const firstCommentMs = validComments.length > 0 ? validComments[0]!.cMs : cutoffMs;
+  const timed_steers: TimedSteer[] = validComments.map(({ c, cMs }) => ({
+    t_offset_sec: Math.max(0, Math.round((cMs - firstCommentMs) / 1000)),
+    steer_text: c.body.trim().slice(0, 500),
+    source_kind: c.source_kind,
+    observed_at_utc: c.created_at_utc,
+  }));
 
   const context_provenance: ContextProvenance = hasObservedBody ? "observed_pretask" : "reconstructed";
   const context_provenance_note = hasObservedBody
@@ -212,11 +217,20 @@ export function mineCandidates(
 
   const candidates: MinedCandidate[] = [];
   const excluded: Array<{ pr_ref: string; title: string; reason: string }> = [];
+  const seenPrRefs = new Set<string>();
+  const seenHeadShas = new Set<string>();
 
   for (const raw of records) {
     const prRef = raw.repo + "#" + raw.number;
-    if (raw.is_private) {
-      throw new PatchEvalError("E_PATCH_EVAL_SEALED", "private repository export forbidden: " + raw.repo);
+    if (raw.is_private !== false) {
+      throw new PatchEvalError("E_PATCH_EVAL_SEALED", "private or unverified repository export forbidden: " + raw.repo);
+    }
+
+    const normRef = prRef.trim().toLowerCase();
+    const normHead = (raw.head_sha ?? "").trim().toLowerCase();
+    if (seenPrRefs.has(normRef) || (normHead.length >= 7 && seenHeadShas.has(normHead))) {
+      excluded.push({ pr_ref: prRef, title: raw.title, reason: "batch_duplicate" });
+      continue;
     }
 
     const dedup = checkCandidateDedup(
@@ -250,10 +264,13 @@ export function mineCandidates(
       excluded.push({ pr_ref: prRef, title: raw.title, reason: "exceeds_max_lines:" + maxLines });
       continue;
     }
-    if (/^(?:revert|cherry-pick|release|bump version)/i.test(raw.title.trim())) {
+    if (isRevertPrTitle(raw.title) || /^(?:cherry-pick|release|bump version)/i.test(raw.title.trim())) {
       excluded.push({ pr_ref: prRef, title: raw.title, reason: "release_or_revert_pr" });
       continue;
     }
+
+    seenPrRefs.add(normRef);
+    if (normHead.length >= 7) seenHeadShas.add(normHead);
 
     const { stratum, is_clean_control, kind } = classifyStratum(raw);
     const totalLines = raw.additions + raw.deletions;

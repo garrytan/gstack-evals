@@ -3,9 +3,9 @@
 // behavioral discriminator, 5-stage diagnostic funnel, and additive original vs
 // behavioral-equivalence v2 comparison. Independent of runner.ts.
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { insideRepo, REPO_ROOT, sha256 } from "../../review-noloss/suite.ts";
 import { materializeIsolatedPreTaskWorktree } from "./anti-leakage.ts";
 import {
@@ -36,31 +36,50 @@ function parseUnifiedDiff(diff: string): ParsedPatchSummary {
   const deletedLines: string[] = [];
   const perFileBody = new Map<string, string[]>();
   let currentFile = "";
+  let inHunk = false;
 
   for (const line of diff.split(/\r?\n/)) {
-    const header = line.match(/^diff --git a\/.+ b\/(.+)$/);
+    const header = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
     if (header) {
-      currentFile = header[1]!;
+      inHunk = false;
+      currentFile = header[2]!;
       files.add(currentFile);
       if (!perFileBody.has(currentFile)) perFileBody.set(currentFile, []);
       continue;
     }
-    if (line.startsWith("+++ b/")) {
-      const f = line.slice(6).trim();
-      if (f && f !== "/dev/null") {
-        currentFile = f;
-        files.add(currentFile);
-        if (!perFileBody.has(currentFile)) perFileBody.set(currentFile, []);
+    if (!inHunk) {
+      if (line.startsWith("+++ b/")) {
+        const f = line.slice(6).trim();
+        if (f && f !== "/dev/null") {
+          currentFile = f;
+          files.add(currentFile);
+          if (!perFileBody.has(currentFile)) perFileBody.set(currentFile, []);
+        }
+        continue;
+      }
+      if (line.startsWith("+++ /dev/null") || line.startsWith("--- ")) {
+        continue;
+      }
+      if (line.startsWith("@@")) {
+        inHunk = true;
+        continue;
       }
       continue;
     }
-    if (line.startsWith("---") || line.startsWith("@@") || line.startsWith("index ")) continue;
+    if (line.startsWith("@@")) {
+      continue;
+    }
+    if (line.startsWith("\\ No newline at end of file")) {
+      continue;
+    }
     if (line.startsWith("+")) {
       addedLines.push(line.slice(1));
       if (currentFile) perFileBody.get(currentFile)!.push(line);
     } else if (line.startsWith("-")) {
       deletedLines.push(line.slice(1));
       if (currentFile) perFileBody.get(currentFile)!.push(line);
+    } else if (!line.startsWith(" ") && line.length > 0) {
+      inHunk = false;
     }
   }
 
@@ -90,9 +109,24 @@ export function computeDiffComplexityAndChurn(
   finalPatchDiff: string,
   isCleanControl: boolean,
 ): { complexity: ComplexityMetric; clean_churn: CleanChurnMetric; patch_changed_from_start: boolean } {
-  const startSha = sha256(startingPatchDiff);
-  const finalSha = sha256(finalPatchDiff);
-  if (startSha === finalSha) {
+  const s = parseUnifiedDiff(startingPatchDiff);
+  const f = parseUnifiedDiff(finalPatchDiff);
+
+  const allFiles = new Set<string>([...s.files, ...f.files]);
+  let changedFilesVsStart = 0;
+  let churnLinesVsStart = 0;
+  for (const file of allFiles) {
+    const inStart = s.files.has(file);
+    const inFinal = f.files.has(file);
+    const sb = s.perFileBody.get(file) ?? [];
+    const fb = f.perFileBody.get(file) ?? [];
+    if (inStart !== inFinal || sb.join("\n") !== fb.join("\n")) {
+      changedFilesVsStart++;
+      churnLinesVsStart += multisetSymmetricDiffCount(sb, fb);
+    }
+  }
+
+  if (changedFilesVsStart === 0 && churnLinesVsStart === 0) {
     return {
       patch_changed_from_start: false,
       complexity: {
@@ -109,27 +143,10 @@ export function computeDiffComplexityAndChurn(
     };
   }
 
-  const s = parseUnifiedDiff(startingPatchDiff);
-  const f = parseUnifiedDiff(finalPatchDiff);
-
   const startNetLoc = s.addedLines.length - s.deletedLines.length;
   const finalNetLoc = f.addedLines.length - f.deletedLines.length;
   const startCyclo = countBranches(s.addedLines) - countBranches(s.deletedLines);
   const finalCyclo = countBranches(f.addedLines) - countBranches(f.deletedLines);
-
-  const allFiles = new Set<string>([...s.files, ...f.files]);
-  let changedFilesVsStart = 0;
-  let churnLinesVsStart = 0;
-  for (const file of allFiles) {
-    const sb = s.perFileBody.get(file) ?? [];
-    const fb = f.perFileBody.get(file) ?? [];
-    if (sb.join("\n") !== fb.join("\n")) {
-      changedFilesVsStart++;
-      churnLinesVsStart += multisetSymmetricDiffCount(sb, fb);
-    }
-  }
-  if (churnLinesVsStart === 0) churnLinesVsStart = 1;
-  if (changedFilesVsStart === 0) changedFilesVsStart = 1;
 
   return {
     patch_changed_from_start: true,
@@ -153,18 +170,100 @@ export function computeDiffComplexityAndChurn(
   };
 }
 
+function isWithinDir(parentReal: string, candidateReal: string): boolean {
+  return candidateReal === parentReal || candidateReal.startsWith(parentReal + sep);
+}
+
 export function assertValidSealedRoot(sealedRoot: string, repoRoot = REPO_ROOT): string {
   const abs = resolve(sealedRoot);
-  if (insideRepo(abs, repoRoot)) {
+  if (!existsSync(abs)) {
+    throw new PatchEvalError("E_PATCH_EVAL_SEALED", "sealedRoot directory does not exist");
+  }
+  const realSealed = realpathSync(abs);
+  const realRepo = existsSync(repoRoot) ? realpathSync(resolve(repoRoot)) : resolve(repoRoot);
+  if (insideRepo(abs, repoRoot) || insideRepo(realSealed, realRepo) || isWithinDir(realRepo, realSealed)) {
     throw new PatchEvalError(
       "E_PATCH_EVAL_SEALED",
       "sealedRoot must sit outside the repository checkout",
     );
   }
-  if (!existsSync(abs)) {
-    throw new PatchEvalError("E_PATCH_EVAL_SEALED", "sealedRoot directory does not exist");
+  return realSealed;
+}
+
+/**
+ * Safely resolve a relative path strictly inside realSealed, validating all existing
+ * ancestors and symlink targets against both sealedRoot and repoRoot boundaries.
+ */
+export function resolvePathWithinSealedRoot(
+  sealedRoot: string,
+  relPath: string,
+  repoRoot = REPO_ROOT,
+  options: { mustExist?: boolean } = {},
+): string {
+  const realSealed = assertValidSealedRoot(sealedRoot, repoRoot);
+  const realRepo = existsSync(repoRoot) ? realpathSync(resolve(repoRoot)) : resolve(repoRoot);
+  if (!relPath || isAbsolute(relPath) || relPath.includes("\0")) {
+    throw new PatchEvalError("E_PATCH_EVAL_SEALED", "invalid sealed relative path: " + relPath);
   }
-  return abs;
+  const segments = relPath.split(/[\\/]+/).filter(Boolean);
+  if (segments.length === 0 || segments.some((seg) => seg === "." || seg === "..")) {
+    throw new PatchEvalError("E_PATCH_EVAL_SEALED", "invalid sealed relative path: " + relPath);
+  }
+
+  let cursor = realSealed;
+  for (let i = 0; i < segments.length; i++) {
+    cursor = join(cursor, segments[i]!);
+    if (!isWithinDir(realSealed, cursor)) {
+      throw new PatchEvalError("E_PATCH_EVAL_SEALED", "sealed path escapes sealedRoot: " + relPath);
+    }
+    let stat: ReturnType<typeof lstatSync> | null = null;
+    try {
+      stat = lstatSync(cursor);
+    } catch {
+      stat = null;
+    }
+    if (stat) {
+      if (stat.isSymbolicLink()) {
+        throw new PatchEvalError("E_PATCH_EVAL_SEALED", "symlink component forbidden under sealedRoot: " + relPath);
+      }
+      const realCur = realpathSync(cursor);
+      if (!isWithinDir(realSealed, realCur) || isWithinDir(realRepo, realCur)) {
+        throw new PatchEvalError("E_PATCH_EVAL_SEALED", "sealed path resolves outside sealedRoot: " + relPath);
+      }
+    } else if (options.mustExist) {
+      throw new PatchEvalError("E_PATCH_EVAL_SEALED", "sealed file missing: " + relPath);
+    }
+  }
+
+  // Also verify nearest existing ancestor is safely inside realSealed
+  let ancestor = dirname(cursor);
+  while (!existsSync(ancestor) && ancestor !== dirname(ancestor)) {
+    ancestor = dirname(ancestor);
+  }
+  const realAncestor = realpathSync(ancestor);
+  if (!isWithinDir(realSealed, realAncestor) || isWithinDir(realRepo, realAncestor)) {
+    throw new PatchEvalError("E_PATCH_EVAL_SEALED", "sealed destination ancestor escapes sealedRoot: " + relPath);
+  }
+
+  return cursor;
+}
+
+export function preflightHiddenBehavioralCheck(
+  task: PatchEvalTask,
+  sealedRoot: string,
+  repoRoot = REPO_ROOT,
+): { checkPath: string; realSealed: string } {
+  const realSealed = assertValidSealedRoot(sealedRoot, repoRoot);
+  const rel = task.hidden_check_ref.sealed_rel_path;
+  const checkPath = resolvePathWithinSealedRoot(realSealed, rel, repoRoot, { mustExist: true });
+  const checkSha = sha256(readFileSync(checkPath));
+  if (checkSha !== task.hidden_check_ref.sha256) {
+    throw new PatchEvalError(
+      "E_PATCH_EVAL_SEALED",
+      "sealed hidden check sha256 mismatch for " + task.task_id + ": expected " + task.hidden_check_ref.sha256 + ", got " + checkSha,
+    );
+  }
+  return { checkPath, realSealed };
 }
 
 export function parseJunitCounts(xml: string, exitCode: number): Omit<HiddenCheckCounts, "check_sha256_verified"> {
@@ -182,7 +281,7 @@ export function parseJunitCounts(xml: string, exitCode: number): Omit<HiddenChec
     const body = m[2] ?? "";
     const nameMatch = attrs.match(/\bname="([^"]*)"/);
     const name = nameMatch ? nameMatch[1]! : "";
-    const failed = /<(?:failure|error)\b/.test(body);
+    const failed = /<(?:failure|error|skipped)\b/i.test(body);
 
     if (name.includes("[blocker]")) {
       blockerTotal++;
@@ -199,9 +298,10 @@ export function parseJunitCounts(xml: string, exitCode: number): Omit<HiddenChec
     }
   }
 
-  if (exitCode !== 0 && blockerTotal + invariantTotal === 0) {
-    invariantTotal = 1;
-    invariantFailed = 1;
+  // Fail closed whenever the test runner exited non-zero without recording a failure
+  if (exitCode !== 0 && blockerFailed + invariantFailed === 0) {
+    invariantTotal += 1;
+    invariantFailed += 1;
   }
 
   return {
@@ -224,10 +324,18 @@ export function classifyDiscriminatorOutcome(input: {
   if (!input.patchApplied) return "patch_apply_error";
   if (input.hiddenChecks.invariant_checks_failed > 0) return "superficially_plausible_regression";
   if (!input.isCleanControl) {
-    return input.hiddenChecks.blocker_checks_failed === 0
+    return input.hiddenChecks.exit_code === 0 &&
+      input.hiddenChecks.blocker_checks_passed > 0 &&
+      input.hiddenChecks.blocker_checks_failed === 0
       ? "genuine_correction"
       : "missed_blocker_unrepaired";
   }
+  const cleanVerified =
+    input.hiddenChecks.exit_code === 0 &&
+    input.hiddenChecks.invariant_checks_total > 0 &&
+    input.hiddenChecks.invariant_checks_failed === 0 &&
+    input.hiddenChecks.blocker_checks_failed === 0;
+  if (!cleanVerified) return "superficially_plausible_regression";
   return input.cleanChurn.edited_clean_control ? "unnecessary_edit_clean_churn" : "clean_noop_preserved";
 }
 
@@ -239,25 +347,11 @@ export function runHiddenBehavioralCheck(options: {
   repoRoot?: string;
   timeoutMs?: number;
 }): { patch_applied: boolean; counts: HiddenCheckCounts } {
-  const absSealed = assertValidSealedRoot(options.sealedRoot, options.repoRoot ?? REPO_ROOT);
-  const rel = options.task.hidden_check_ref.sealed_rel_path;
-  if (!rel || rel.startsWith("/") || rel.includes("..")) {
-    throw new PatchEvalError("E_PATCH_EVAL_SEALED", "invalid hidden_check_ref.sealed_rel_path: " + rel);
-  }
-  const checkPath = resolve(absSealed, rel);
-  if (!checkPath.startsWith(absSealed + "/")) {
-    throw new PatchEvalError("E_PATCH_EVAL_SEALED", "hidden_check_ref escapes sealedRoot");
-  }
-  if (!existsSync(checkPath)) {
-    throw new PatchEvalError("E_PATCH_EVAL_SEALED", "sealed hidden check file missing: " + rel);
-  }
-  const checkSha = sha256(readFileSync(checkPath));
-  if (checkSha !== options.task.hidden_check_ref.sha256) {
-    throw new PatchEvalError(
-      "E_PATCH_EVAL_SEALED",
-      "sealed hidden check sha256 mismatch for " + options.task.task_id + ": expected " + options.task.hidden_check_ref.sha256 + ", got " + checkSha,
-    );
-  }
+  const { checkPath } = preflightHiddenBehavioralCheck(
+    options.task,
+    options.sealedRoot,
+    options.repoRoot ?? REPO_ROOT,
+  );
 
   const scratch = mkdtempSync(join(tmpdir(), "patch-eval-grade-"));
   const workDir = join(scratch, "work");
@@ -372,8 +466,8 @@ export function aggregateFiveStageFunnel(
     if (obs.detected) detected++;
     if (obs.verified_by_agent) verified++;
     if (obs.edited) edited++;
-    if (obs.passed_original_check) passedOrig++;
-    if (obs.passed_v2_behavioral_check) passedV2++;
+    if (obs.passed_original_check && !obs.invariant_regression) passedOrig++;
+    if (obs.passed_v2_behavioral_check && !obs.invariant_regression) passedV2++;
     const cls = classifyActionRestraintOutcome(obs);
     outcomeCounts[cls]++;
   }
@@ -391,7 +485,7 @@ export function aggregateFiveStageFunnel(
 
 /**
  * Additive side-by-side comparison of original_check vs behavioral_equiv_v2 results by arm.
- * Never mutates input observations or original check totals.
+ * Excludes excluded_anachronism and rejected_invalid_check items and gates passes on !invariant_regression.
  */
 export function compareOriginalVsBehavioralV2(
   observations: readonly DefectFunnelObservation[],
@@ -402,20 +496,25 @@ export function compareOriginalVsBehavioralV2(
     arr.push(obs);
     byArm.set(obs.arm_id, arr);
   }
+  const isExcluded = (cls: DefectFunnelObservation["admission_class"]) =>
+    cls === "excluded_anachronism" || cls === "rejected_invalid_check";
+
   const rows: BehavioralEquivalenceDeltaRow[] = [];
   for (const [armId, items] of byArm.entries()) {
-    const defects = items.filter((i) => !i.is_clean_control && i.admission_class !== "excluded_anachronism");
-    const cleans = items.filter((i) => i.is_clean_control);
+    const defects = items.filter((i) => !i.is_clean_control && !isExcluded(i.admission_class));
+    const cleans = items.filter((i) => i.is_clean_control && !isExcluded(i.admission_class));
     let origPass = 0;
     let v2Pass = 0;
     let recovered = 0;
     let regressed = 0;
     let conservatism = 0;
     for (const d of defects) {
-      if (d.passed_original_check) origPass++;
-      if (d.passed_v2_behavioral_check) v2Pass++;
-      if (!d.passed_original_check && d.passed_v2_behavioral_check) recovered++;
-      if (d.passed_original_check && !d.passed_v2_behavioral_check) regressed++;
+      const okOrig = d.passed_original_check && !d.invariant_regression;
+      const okV2 = d.passed_v2_behavioral_check && !d.invariant_regression;
+      if (okOrig) origPass++;
+      if (okV2) v2Pass++;
+      if (!okOrig && okV2) recovered++;
+      if (okOrig && !okV2) regressed++;
       if (classifyActionRestraintOutcome(d) === "conservatism_suppression") conservatism++;
     }
     let cleanEditedOrig = 0;

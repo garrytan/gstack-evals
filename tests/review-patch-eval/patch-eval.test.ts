@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { nolossCli } from "../../lanes/review-noloss/cli.ts";
@@ -27,6 +27,11 @@ import {
   routeArmMode,
   runFiveArmComparison,
 } from "../../lanes/review-replay/patch-eval/runner.ts";
+import {
+  classifyDiscriminatorOutcome,
+  parseJunitCounts,
+  runHiddenBehavioralCheck,
+} from "../../lanes/review-replay/patch-eval/scoring.ts";
 import {
   FIVE_ARMS,
   PATCH_EVAL_SCHEMA_VERSION,
@@ -383,12 +388,12 @@ describe("patch-eval deduplication, anti-leakage, miner, 5-arm runner, and 4-poi
       body: "Detailed pre-task problem statement describing the user-visible requirement in plain words.",
     };
     const records: RawPrRecord[] = [
-      { ...baseRec, number: 1, url: "https://github.com/garrytan/gstack-evals/pull/1", title: "Abandon experimental parser", state: "closed_unmerged", additions: 50, deletions: 10, changed_files: ["src/a.ts"] },
-      { ...baseRec, number: 2, url: "https://github.com/garrytan/gstack-evals/pull/2", title: "Tighten review skill instructions", state: "merged", additions: 30, deletions: 5, changed_files: ["review/SKILL.md"] },
-      { ...baseRec, number: 3, url: "https://github.com/garrytan/gstack-evals/pull/3", title: "Update docs-only CI filter", state: "merged", additions: 25, deletions: 4, changed_files: [".github/workflows/ci.yml"] },
-      { ...baseRec, number: 4, url: "https://github.com/garrytan/gstack-evals/pull/4", title: "Remove dead legacy helper", state: "merged", additions: 5, deletions: 65, changed_files: ["src/old.ts"] },
-      { ...baseRec, number: 5, url: "https://github.com/garrytan/gstack-evals/pull/5", title: "Add clean comparator utility", state: "merged", additions: 40, deletions: 0, changed_files: ["src/util.ts", "tests/util.test.ts"] },
-      { ...baseRec, number: 6, url: "https://github.com/garrytan/gstack-evals/pull/6", title: "Add live runner guard", state: "merged", body: "", additions: 60, deletions: 5, changed_files: ["src/runner/live.ts"], has_followup_bugfix: true },
+      { ...baseRec, number: 1, head_sha: "a".repeat(40), url: "https://github.com/garrytan/gstack-evals/pull/1", title: "Abandon experimental parser", state: "closed_unmerged", additions: 50, deletions: 10, changed_files: ["src/a.ts"] },
+      { ...baseRec, number: 2, head_sha: "b".repeat(40), url: "https://github.com/garrytan/gstack-evals/pull/2", title: "Tighten review skill instructions", state: "merged", additions: 30, deletions: 5, changed_files: ["review/SKILL.md"] },
+      { ...baseRec, number: 3, head_sha: "c".repeat(40), url: "https://github.com/garrytan/gstack-evals/pull/3", title: "Update docs-only CI filter", state: "merged", additions: 25, deletions: 4, changed_files: [".github/workflows/ci.yml"] },
+      { ...baseRec, number: 4, head_sha: "d".repeat(40), url: "https://github.com/garrytan/gstack-evals/pull/4", title: "Remove dead legacy helper", state: "merged", additions: 5, deletions: 65, changed_files: ["src/old.ts"] },
+      { ...baseRec, number: 5, head_sha: "e".repeat(40), url: "https://github.com/garrytan/gstack-evals/pull/5", title: "Add clean comparator utility", state: "merged", additions: 40, deletions: 0, changed_files: ["src/util.ts", "tests/util.test.ts"] },
+      { ...baseRec, number: 6, head_sha: "f".repeat(40), url: "https://github.com/garrytan/gstack-evals/pull/6", title: "Add live runner guard", state: "merged", body: "", additions: 60, deletions: 5, changed_files: ["src/runner/live.ts"], has_followup_bugfix: true },
     ];
 
     const summary = mineCandidates(records, idx);
@@ -608,12 +613,14 @@ describe("patch-eval deduplication, anti-leakage, miner, 5-arm runner, and 4-poi
     });
     expect(blind.bundle.item_count).toBe(5);
     expect(blind.bundle.leak_scan_passed).toBe(true);
-    // Verify Subagent 12 catch fixed: blind items must NOT expose stratum or is_clean_control
+    // Public blind bundle must NOT expose shuffle seed, stratum, or is_clean_control
+    expect("seed" in blind.bundle).toBe(false);
     for (const bi of blind.bundle.items) {
       expect("stratum" in bi).toBe(false);
       expect("is_clean_control" in bi).toBe(false);
     }
     expect(readFileSync(blind.keyPath, "utf8")).toContain("arm1_offline_no_review");
+    expect(JSON.parse(readFileSync(blind.keyPath, "utf8")).seed).toBe(42);
 
     // Blind bundle refuses arm-name leakage
     expect(() =>
@@ -641,7 +648,7 @@ describe("patch-eval deduplication, anti-leakage, miner, 5-arm runner, and 4-poi
     const zeroChurn = computeDiffComplexityAndChurn(fx.cleanStartPatch, fx.cleanStartPatch, true);
     expect(zeroChurn.clean_churn.edited_clean_control).toBe(false);
     expect(zeroChurn.complexity.total_patch_churn_lines).toBe(0);
-  });
+  }, 30_000);
 
   test("paid expansion quote uses src/runner/pricing/prices.ts and stays strictly HELD; CLI quote works", async () => {
     const q = buildPaidExpansionQuote({ cohortTasks: 12, highRiskShare: 0.5, asOfUtc: "2026-12-18T17:00:00Z" });
@@ -662,5 +669,280 @@ describe("patch-eval deduplication, anti-leakage, miner, 5-arm runner, and 4-poi
     expect(err).toEqual([]);
     const parsed = JSON.parse(out.join("\n"));
     expect(parsed.authorization_status).toBe("HELD_ZERO_NEW_EXTERNAL_SPEND_AUTHORIZED");
+  });
+
+  test("hardening: SHA prefix/intra-batch dedup, hunk-aware diff, skipped/zero-case fail-closed, worktree commit capture, symlink isolation, and pre-spend refusal", async () => {
+    // 1. Abbreviated SHA prefix match + intra-batch dedup + corrupt catalog fail-closed
+    const dir = mkTmp("patch-eval-harden-");
+    const excludePath = join(dir, "exclude.jsonl");
+    writeFileSync(
+      excludePath,
+      JSON.stringify({
+        repo: "garrytan/gstack-evals",
+        pr_number: 605,
+        head_sha: "6fc74aaa16c93f5540958ddc64e66bf90add8606",
+      }) + "\n",
+    );
+    const idx = buildDedupIndex({ excludeManifestJsonlPath: excludePath, catalogDirs: [] });
+    const dedupMan = buildDedupManifest(
+      [
+        { id: "abbrev-hit", repo: "org/other", pr_number: 1, shas: ["6fc74aaa16c9"] },
+        { id: "clean-1", repo: "org/other", pr_number: 2, shas: ["aaaaaaa11111"] },
+        { id: "dup-in-batch", repo: "org/other", pr_number: 2, shas: ["bbbbbbb22222"] },
+      ],
+      idx,
+    );
+    expect(dedupMan.allowed_count).toBe(1);
+    expect(dedupMan.excluded_manifest_count).toBe(2);
+
+    const badCatDir = join(dir, "bad-cat");
+    mkdirSync(badCatDir, { recursive: true });
+    writeFileSync(join(badCatDir, "broken.json"), "{not-json", "utf8");
+    expect(() => buildDedupIndex({ catalogDirs: [badCatDir] })).toThrow(PatchEvalError);
+
+    // 2. Hunk-aware parseUnifiedDiff (deleted /dev/null and deleted --- lines) + normalized clean churn
+    const startDiff = [
+      "diff --git a/doc.md b/doc.md",
+      "index a1b2c3d4e5..f6a7b8c9d0 100644",
+      "--- a/doc.md",
+      "+++ b/doc.md",
+      "@@ -1,2 +1,1 @@",
+      "----",
+      " title: x",
+      "diff --git a/old.ts b/old.ts",
+      "deleted file mode 100644",
+      "index c3d4e5f6a7..0000000000",
+      "--- a/old.ts",
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-export const dead = 1;",
+    ].join("\n") + "\n";
+    const sameContentDifferentIndex = startDiff
+      .replace("a1b2c3d4e5..f6a7b8c9d0", "a1b2c3d..f6a7b8c")
+      .replace("c3d4e5f6a7..0000000000", "c3d4e5f..0000000");
+    const normChurn = computeDiffComplexityAndChurn(startDiff, sameContentDifferentIndex, true);
+    expect(normChurn.patch_changed_from_start).toBe(false);
+    expect(normChurn.clean_churn.edited_clean_control).toBe(false);
+    expect(normChurn.complexity.total_patch_churn_lines).toBe(0);
+
+    // 3. JUnit skipped/non-zero/zero-blocker fail-closed
+    const skippedXml = '<testsuite><testcase name="[blocker] skipped"><skipped/></testcase></testsuite>';
+    const skippedCounts = parseJunitCounts(skippedXml, 0);
+    expect(skippedCounts.blocker_checks_passed).toBe(0);
+    expect(skippedCounts.blocker_checks_failed).toBe(1);
+
+    const partialNonZero = parseJunitCounts('<testsuite><testcase name="[blocker] ok"/></testsuite>', 1);
+    expect(partialNonZero.invariant_checks_failed).toBe(1);
+
+    expect(
+      classifyDiscriminatorOutcome({
+        isCleanControl: false,
+        patchApplied: true,
+        hiddenChecks: {
+          blocker_checks_total: 0,
+          blocker_checks_passed: 0,
+          blocker_checks_failed: 0,
+          invariant_checks_total: 0,
+          invariant_checks_passed: 0,
+          invariant_checks_failed: 0,
+          exit_code: 0,
+          check_sha256_verified: true,
+        },
+        cleanChurn: normChurn.clean_churn,
+      }),
+    ).toBe("missed_blocker_unrepaired");
+
+    // 4. Worktree isolation: agent git commit preserved by captureWorktreePatch, workspace symlink isolated, non-hex pretaskBaseSha rejected, auditWorkspaceIsolation fails closed
+    const fx = makeFixtureRepo();
+    mkdirSync(join(fx.repoDir, "packages/local-pkg"), { recursive: true });
+    writeFileSync(join(fx.repoDir, "packages/local-pkg/index.ts"), "export const v = 'mutated-source';\n");
+    mkdirSync(join(fx.repoDir, "node_modules"), { recursive: true });
+    symlinkSync(join(fx.repoDir, "packages/local-pkg"), join(fx.repoDir, "node_modules/local-pkg"));
+
+    expect(() =>
+      materializeIsolatedPreTaskWorktree({
+        sourceRepoDir: fx.repoDir,
+        pretaskBaseSha: "--output=/tmp/evil",
+        pretaskCutoffUtc: "2026-12-10T10:00:00Z",
+        startingPatchDiff: "",
+        outDir: join(dir, "bad-sha"),
+      }),
+    ).toThrow(PatchEvalError);
+
+    const workDir = join(dir, "worktree-commit");
+    const mat = materializeIsolatedPreTaskWorktree({
+      sourceRepoDir: fx.repoDir,
+      pretaskBaseSha: fx.baseSha,
+      pretaskCutoffUtc: "2026-12-10T10:00:00Z",
+      startingPatchDiff: fx.defectStartPatch,
+      outDir: workDir,
+    });
+    // Workspace symlink pointing into mutable sourceRepoDir outside node_modules must NOT leak
+    expect(() => readFileSync(join(workDir, "node_modules/local-pkg/index.ts"), "utf8")).toThrow();
+
+    // Agent commits its edit + adds a file with spaces in name: captureWorktreePatch must capture full diff from isolatedBaseHead
+    writeFileSync(join(workDir, "src/validator.ts"), "export function validateEmail(s: string): boolean { return s.includes('@') && s.trim().length > 3; }\n");
+    writeFileSync(join(workDir, "src/new note.ts"), "export const ok = true;\n");
+    spawnSync("git", ["-C", workDir, "-c", "user.name=agent", "-c", "user.email=agent@example.invalid", "add", "src/validator.ts"], { encoding: "utf8" });
+    spawnSync("git", ["-C", workDir, "-c", "user.name=agent", "-c", "user.email=agent@example.invalid", "commit", "-q", "-m", "agent repair"], { encoding: "utf8" });
+    const captured = captureWorktreePatch(workDir, mat.isolatedBaseHead);
+    expect(captured).toContain("s.trim().length > 3");
+    expect(captured).toContain("src/new note.ts");
+
+    // auditWorkspaceIsolation fails closed on non-git dir, git remote, tag, commit body trailer, and nested lesson file
+    const nonGitDir = join(dir, "not-a-git-repo");
+    mkdirSync(nonGitDir, { recursive: true });
+    mkdirSync(join(nonGitDir, "nested"), { recursive: true });
+    writeFileSync(join(nonGitDir, "nested/lessons-learned.md"), "hint");
+    const dummyTask: PatchEvalTask = {
+      schema_version: PATCH_EVAL_SCHEMA_VERSION,
+      task_id: "t-iso",
+      repo: "garrytan/gstack-evals",
+      source_pr_number: 999,
+      source_pr_ref: "garrytan/gstack-evals#999",
+      source_pr_url: "https://github.com/garrytan/gstack-evals/pull/999",
+      pr_state: "merged",
+      stratum: "code_defect",
+      is_clean_control: false,
+      tier_prior: "medium",
+      kind: "bugfix",
+      risk_tier: "high",
+      risk_reasons: [],
+      pretask_base_sha: fx.baseSha,
+      starting_patch_head_sha: fx.baseSha,
+      starting_patch_sha256: sha256(fx.defectStartPatch),
+      pretask_cutoff_utc: "2026-12-10T10:00:00Z",
+      initial_ask: "Check email validation.",
+      timed_steers: [],
+      context_provenance: "observed_pretask",
+      context_provenance_note: "Observed from PR description.",
+      changed_files: ["src/validator.ts"],
+      starting_patch_stats: { files: 1, additions: 2, deletions: 1 },
+      hidden_check_ref: { sealed_rel_path: "checks/missing.test.ts", sha256: "0".repeat(64) },
+    };
+    const nonGitReport = checkAntiLeakage(dummyTask, { workspaceDir: nonGitDir, forbiddenCommitShas: ["[not-hex("] });
+    expect(nonGitReport.passed).toBe(false);
+    expect(nonGitReport.findings.some((f) => f.location === "workspace.git.worktree")).toBe(true);
+    expect(nonGitReport.findings.some((f) => f.location === "workspace.file:nested/lessons-learned.md")).toBe(true);
+
+    // Seed remote, tag, and commit body trailer into workDir
+    spawnSync("git", ["-C", workDir, "remote", "add", "origin", "https://example.invalid/r.git"], { encoding: "utf8" });
+    spawnSync("git", ["-C", workDir, "tag", "v9.9.9"], { encoding: "utf8" });
+    spawnSync("git", ["-C", workDir, "-c", "user.name=a", "-c", "user.email=a@b.c", "commit", "--allow-empty", "-m", "title | piped", "-m", "Review-Finding: p1/red-team#1"], { encoding: "utf8" });
+    const dirtyWsReport = checkAntiLeakage(dummyTask, { workspaceDir: workDir });
+    expect(dirtyWsReport.passed).toBe(false);
+    expect(dirtyWsReport.findings.some((f) => f.location === "workspace.git.remote")).toBe(true);
+    expect(dirtyWsReport.findings.some((f) => f.location === "workspace.git.tags")).toBe(true);
+    expect(dirtyWsReport.findings.some((f) => f.location.startsWith("workspace.git.commit_body:"))).toBe(true);
+
+    // 5. Pre-spend NO_SPEND refusal before executor runs + symlink escape inside sealedRoot + patch_apply_error
+    let executorCalls = 0;
+    const sealedDir = mkTmp("patch-eval-sealed-harden-");
+    await expect(
+      runFiveArmComparison({
+        task: dummyTask,
+        startingPatchDiff: fx.defectStartPatch,
+        sourceRepoDir: fx.repoDir,
+        sealedRoot: sealedDir,
+        executor: () => {
+          executorCalls++;
+          throw new Error("should not execute");
+        },
+      }),
+    ).rejects.toThrow(PatchEvalError);
+    expect(executorCalls).toBe(0);
+
+    symlinkSync(join(REPO_ROOT, "lanes"), join(sealedDir, "blind-keys"));
+    expect(() =>
+      buildBlindValidationBundle({
+        bundleId: "escape-test",
+        trials: [],
+        deltaExcerptsByKey: {},
+        seed: 1,
+        sealedRoot: sealedDir,
+      }),
+    ).toThrow(PatchEvalError);
+    expect(() =>
+      buildBlindValidationBundle({
+        bundleId: "../bad",
+        trials: [],
+        deltaExcerptsByKey: {},
+        seed: 1,
+        sealedRoot: sealedDir,
+      }),
+    ).toThrow(PatchEvalError);
+
+    const checkFile = join(sealedDir, "ok.test.ts");
+    writeFileSync(checkFile, 'import { test, expect } from "bun:test"; test("[blocker] ok", () => { expect(1).toBe(1); });\n');
+    const badApply = runHiddenBehavioralCheck({
+      task: { ...dummyTask, hidden_check_ref: { sealed_rel_path: "ok.test.ts", sha256: sha256(readFileSync(checkFile)) } },
+      finalPatchDiff: "diff --git a/nope.ts b/nope.ts\n--- a/nope.ts\n+++ b/nope.ts\n@@ -1 +1 @@\n-nope\n+yes\n",
+      sourceRepoDir: fx.repoDir,
+      sealedRoot: sealedDir,
+    });
+    expect(badApply.patch_applied).toBe(false);
+
+    // 6. Quote numeric validation, miner exclusion filters/comments, and noloss patch-eval --help CLI routing
+    expect(() => buildPaidExpansionQuote({ cohortTasks: Number.NaN, highRiskShare: 0.5 })).toThrow();
+    expect(() => buildPaidExpansionQuote({ cohortTasks: -1, highRiskShare: 0.5 })).toThrow();
+    expect(() => buildPaidExpansionQuote({ cohortTasks: 5, highRiskShare: 1.5 })).toThrow();
+    expect(() => buildPaidExpansionQuote({ cohortTasks: 5, highRiskShare: 0.5, replicates: 0 })).toThrow();
+
+    const helpOut: string[] = [];
+    const helpErr: string[] = [];
+    const helpCode = await nolossCli(["patch-eval", "--help"], { out: (t) => helpOut.push(t), err: (t) => helpErr.push(t) });
+    expect(helpCode).toBe(0);
+    expect(helpOut.join("\n")).toContain("admit-check");
+
+    const badQuoteErr: string[] = [];
+    const badQuoteCode = await nolossCli(["patch-eval", "quote", "--tasks", "abc", "--high-risk-share", "0.5"], {
+      out: () => {},
+      err: (t) => badQuoteErr.push(t),
+    });
+    expect(badQuoteCode).toBe(2);
+    expect(badQuoteErr.join("\n")).toContain("E_USAGE");
+
+    const baseMine: RawPrRecord = {
+      repo: "garrytan/gstack-evals",
+      is_private: false,
+      number: 10,
+      url: "https://github.com/garrytan/gstack-evals/pull/10",
+      title: "[revert] Rollback experimental patch",
+      body: "Reverts earlier change cleanly.",
+      state: "merged",
+      author: "dev",
+      head_ref_name: "fix/a",
+      base_sha: "1".repeat(40),
+      head_sha: "2".repeat(40),
+      created_at_utc: "2026-12-10T10:00:00Z",
+      closed_or_merged_at_utc: "2026-12-10T11:00:00Z",
+      additions: 10,
+      deletions: 5,
+      changed_files: ["src/a.ts"],
+    };
+    const minedExcl = mineCandidates(
+      [
+        { ...baseMine, number: 11, head_sha: "3".repeat(40), changed_files: [] },
+        { ...baseMine, number: 12, head_sha: "4".repeat(40), changed_files: [".env.local"] },
+        { ...baseMine, number: 13, head_sha: "5".repeat(40), changed_files: ["bun.lock"] },
+        { ...baseMine, number: 14, head_sha: "6".repeat(40), additions: 3000 },
+        { ...baseMine, number: 15, head_sha: "7".repeat(40) },
+        {
+          ...baseMine,
+          number: 16,
+          head_sha: "8".repeat(40),
+          title: "Add parser check",
+          pretask_comments: [
+            { created_at_utc: "2026-12-10T09:00:00Z", body: "First pretask note", source_kind: "pr_comment" },
+            { created_at_utc: "2026-12-10T09:05:00Z", body: "Second pretask note", source_kind: "pr_comment" },
+            { created_at_utc: "2026-12-10T10:30:00Z", body: "Post-cutoff note ignored", source_kind: "pr_comment" },
+          ],
+        },
+      ],
+      buildDedupIndex({}),
+    );
+    expect(minedExcl.excluded_count).toBe(5);
+    expect(minedExcl.admitted_count).toBe(1);
+    expect(minedExcl.candidates[0]!.timed_steers.map((s) => s.t_offset_sec)).toEqual([0, 300]);
   });
 });

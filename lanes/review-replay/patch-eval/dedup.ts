@@ -6,6 +6,8 @@ import { loadCatalog } from "../catalog/catalog.ts";
 import { sha256 } from "../../review-noloss/suite.ts";
 import { PatchEvalError } from "./types.ts";
 
+const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
+
 export interface DedupIndex {
   exclude_source_sha256: string | null;
   exclude_count: number;
@@ -56,6 +58,22 @@ export function normalizePrUrl(repo: string, prNumber: number, explicitUrl?: str
   return "https://github.com/" + repo.trim().toLowerCase() + "/pull/" + String(prNumber);
 }
 
+function addValidSha(set: Set<string>, raw: unknown): void {
+  if (typeof raw !== "string") return;
+  const clean = raw.trim().toLowerCase();
+  if (HEX_SHA_RE.test(clean)) set.add(clean);
+}
+
+function shaMatchesIndex(candidateSha: string, indexedShas: ReadonlySet<string>): boolean {
+  if (indexedShas.has(candidateSha)) return true;
+  for (const indexed of indexedShas) {
+    if (indexed.startsWith(candidateSha) || candidateSha.startsWith(indexed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function buildDedupIndex(options: {
   excludeManifestJsonlPath?: string | null;
   catalogDirs?: string[];
@@ -99,9 +117,7 @@ export function buildDedupIndex(options: {
       if (row.pr_ref) excludePrRefs.add(row.pr_ref.trim().toLowerCase());
       if (row.pr_url) excludePrUrls.add(row.pr_url.trim().replace(/\/+$/, "").toLowerCase());
       for (const s of [row.base_sha, row.initial_pre_review_head_sha, row.head_sha, row.merge_sha]) {
-        if (typeof s === "string" && s.trim().length >= 7) {
-          excludeShas.add(s.trim().toLowerCase());
-        }
+        addValidSha(excludeShas, s);
       }
     }
   }
@@ -110,6 +126,13 @@ export function buildDedupIndex(options: {
   for (const dir of options.catalogDirs ?? []) {
     if (!existsSync(dir)) continue;
     const loaded = loadCatalog(dir);
+    if (loaded.problems.length > 0) {
+      const summary = loaded.problems.slice(0, 5).map((p) => p.file + ":" + p.message).join("; ");
+      throw new PatchEvalError(
+        "E_PATCH_EVAL_DEDUP",
+        "catalog dir " + dir + " has " + loaded.problems.length + " invalid file(s): " + summary,
+      );
+    }
     for (const c of loaded.cases) {
       catalogCount++;
       if (c.repo && typeof c.pr === "number") {
@@ -118,11 +141,24 @@ export function buildDedupIndex(options: {
       if (c.repo && typeof c.fix?.pr === "number") {
         catalogPrRefs.add(normalizePrRef(c.repo, c.fix.pr));
       }
-      for (const s of [c.merge_base, c.reviewed_head, c.fix?.commit]) {
-        if (typeof s === "string" && s.trim().length >= 7) {
-          catalogShas.add(s.trim().toLowerCase());
-        }
+      for (const s of [c.merge_base, c.reviewed_head, c.fix?.commit, c.diff_range?.from, c.diff_range?.to]) {
+        addValidSha(catalogShas, s);
       }
+      for (const decoy of c.decoys ?? []) {
+        if (decoy.repo && typeof decoy.pr === "number") {
+          catalogPrRefs.add(normalizePrRef(decoy.repo, decoy.pr));
+        }
+        addValidSha(catalogShas, decoy.range?.from);
+        addValidSha(catalogShas, decoy.range?.to);
+      }
+    }
+    for (const p of loaded.plans) {
+      catalogCount++;
+      if (p.repo && typeof p.pr === "number") {
+        catalogPrRefs.add(normalizePrRef(p.repo, p.pr));
+      }
+      addValidSha(catalogShas, p.merge_base);
+      addValidSha(catalogShas, p.reviewed_head);
     }
   }
 
@@ -141,13 +177,15 @@ export function buildDedupIndex(options: {
 export function checkCandidateDedup(candidate: CandidateRef, index: DedupIndex): DedupVerdict {
   const prRef = normalizePrRef(candidate.repo, candidate.pr_number);
   const prUrl = normalizePrUrl(candidate.repo, candidate.pr_number, candidate.pr_url);
-  const shas = (candidate.shas ?? []).map((s) => s.trim().toLowerCase()).filter((s) => s.length >= 7);
+  const shas = (candidate.shas ?? [])
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => HEX_SHA_RE.test(s));
 
   const manifestReasons: string[] = [];
   if (index.exclude_pr_refs.has(prRef)) manifestReasons.push("exclude_manifest_pr_ref:" + prRef);
   if (index.exclude_pr_urls.has(prUrl)) manifestReasons.push("exclude_manifest_pr_url:" + prUrl);
   for (const s of shas) {
-    if (index.exclude_shas.has(s)) manifestReasons.push("exclude_manifest_sha:" + s.slice(0, 12));
+    if (shaMatchesIndex(s, index.exclude_shas)) manifestReasons.push("exclude_manifest_sha:" + s.slice(0, 12));
   }
   if (manifestReasons.length > 0) {
     return { id: candidate.id, pr_ref: prRef, status: "exclude_manifest", reasons: manifestReasons };
@@ -156,7 +194,7 @@ export function checkCandidateDedup(candidate: CandidateRef, index: DedupIndex):
   const catReasons: string[] = [];
   if (index.catalog_pr_refs.has(prRef)) catReasons.push("catalog_pr_ref:" + prRef);
   for (const s of shas) {
-    if (index.catalog_shas.has(s)) catReasons.push("catalog_sha:" + s.slice(0, 12));
+    if (shaMatchesIndex(s, index.catalog_shas)) catReasons.push("catalog_sha:" + s.slice(0, 12));
   }
   if (catReasons.length > 0) {
     return { id: candidate.id, pr_ref: prRef, status: "exclude_catalog", reasons: catReasons };
@@ -166,7 +204,36 @@ export function checkCandidateDedup(candidate: CandidateRef, index: DedupIndex):
 }
 
 export function buildDedupManifest(candidates: readonly CandidateRef[], index: DedupIndex): DedupManifest {
-  const verdicts = candidates.map((c) => checkCandidateDedup(c, index));
+  const seenPrRefs = new Set<string>();
+  const seenPrUrls = new Set<string>();
+  const seenShas = new Set<string>();
+
+  const verdicts: DedupVerdict[] = [];
+  for (const c of candidates) {
+    const base = checkCandidateDedup(c, index);
+    if (base.status !== "allow") {
+      verdicts.push(base);
+      continue;
+    }
+    const prRef = normalizePrRef(c.repo, c.pr_number);
+    const prUrl = normalizePrUrl(c.repo, c.pr_number, c.pr_url);
+    const shas = (c.shas ?? []).map((s) => s.trim().toLowerCase()).filter((s) => HEX_SHA_RE.test(s));
+    const dupReasons: string[] = [];
+    if (seenPrRefs.has(prRef)) dupReasons.push("batch_duplicate_pr_ref:" + prRef);
+    if (seenPrUrls.has(prUrl)) dupReasons.push("batch_duplicate_pr_url:" + prUrl);
+    for (const s of shas) {
+      if (shaMatchesIndex(s, seenShas)) dupReasons.push("batch_duplicate_sha:" + s.slice(0, 12));
+    }
+    if (dupReasons.length > 0) {
+      verdicts.push({ id: c.id, pr_ref: prRef, status: "exclude_manifest", reasons: dupReasons });
+      continue;
+    }
+    seenPrRefs.add(prRef);
+    seenPrUrls.add(prUrl);
+    for (const s of shas) seenShas.add(s);
+    verdicts.push(base);
+  }
+
   return {
     schema_version: "patch-eval-dedup-manifest-v1",
     generated_at_utc: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),

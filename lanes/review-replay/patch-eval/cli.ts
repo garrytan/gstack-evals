@@ -42,7 +42,11 @@ function flag(args: string[], name: string): string | null {
 function flags(args: string[], name: string): string[] {
   const out: string[] = [];
   for (let i = 0; i < args.length; i++) {
-    if (args[i] === name && args[i + 1]) out.push(args[i + 1]!);
+    if (args[i] === name) {
+      const v = args[i + 1];
+      if (!v || v.startsWith("--")) throw new Error(name + " requires a value");
+      out.push(v);
+    }
   }
   return out;
 }

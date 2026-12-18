@@ -226,7 +226,6 @@ export interface BlindKeyEntry {
 export interface BlindValidationBundle {
   schema_version: "patch-eval-blind-bundle-v1";
   bundle_id: string;
-  seed: number;
   created_at_utc: string;
   item_count: number;
   leak_scan_passed: boolean;

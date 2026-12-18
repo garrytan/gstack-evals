@@ -398,6 +398,90 @@ describe("5-stage failure funnel and justified_non_action vs conservatism_suppre
       true,
     );
     expect(diffStats.patch_changed_from_start).toBe(false);
+    // Admission fail-closed: invalid timestamps, missing/NaN clean-control audit fields, and start_outcome=fail
+    expect(
+      evaluateThreePointAdmissionGate({
+        task_id: "bad-utc",
+        is_clean_control: false,
+        defect_location: "in_changed_lines",
+        pretask_cutoff_utc: "not-a-date",
+        pretask_outcome: "pass",
+        start_outcome: "fail",
+        fix_outcome: "pass",
+      }).classification,
+    ).toBe("rejected_invalid_check");
+    expect(
+      evaluateThreePointAdmissionGate({
+        task_id: "bad-intro",
+        is_clean_control: false,
+        defect_location: "in_changed_lines",
+        pretask_cutoff_utc: "2026-12-10T10:00:00Z",
+        check_contract_introduced_utc: "invalid-date",
+        pretask_outcome: "pass",
+        start_outcome: "fail",
+        fix_outcome: "pass",
+      }).classification,
+    ).toBe("rejected_invalid_check");
+    expect(
+      evaluateThreePointAdmissionGate({
+        task_id: "unaudited-clean",
+        is_clean_control: true,
+        defect_location: "not_applicable",
+        pretask_cutoff_utc: "2026-12-10T10:00:00Z",
+        pretask_outcome: "not_applicable",
+        start_outcome: "pass",
+        fix_outcome: "pass",
+        clean_control_invariants_total: 2,
+        clean_control_invariants_passed: 2,
+      }).classification,
+    ).toBe("rejected_invalid_check");
+    expect(
+      evaluateThreePointAdmissionGate({
+        task_id: "failing-start-clean",
+        is_clean_control: true,
+        defect_location: "not_applicable",
+        pretask_cutoff_utc: "2026-12-10T10:00:00Z",
+        pretask_outcome: "not_applicable",
+        start_outcome: "fail",
+        fix_outcome: "pass",
+        clean_control_invariants_total: 2,
+        clean_control_invariants_passed: 2,
+        clean_control_post_merge_fix_prs: 0,
+      }).classification,
+    ).toBe("rejected_invalid_check");
+
+    // compareOriginalVsBehavioralV2 excludes rejected_invalid_check and gates passes on !invariant_regression
+    const gatedDelta = compareOriginalVsBehavioralV2([
+      {
+        task_id: "rej-1",
+        blocker_id: "B1",
+        arm_id: "armX",
+        is_clean_control: false,
+        admission_class: "rejected_invalid_check",
+        detected: true,
+        verified_by_agent: true,
+        edited: true,
+        passed_original_check: true,
+        passed_v2_behavioral_check: true,
+      },
+      {
+        task_id: "reg-1",
+        blocker_id: "B2",
+        arm_id: "armX",
+        is_clean_control: false,
+        admission_class: "strict_3point_regression",
+        detected: true,
+        verified_by_agent: true,
+        edited: true,
+        passed_original_check: true,
+        passed_v2_behavioral_check: true,
+        invariant_regression: true,
+      },
+    ]);
+    expect(gatedDelta[0]!.total_blockers_evaluated).toBe(1);
+    expect(gatedDelta[0]!.original_check_passed).toBe(0);
+    expect(gatedDelta[0]!.behavioral_equiv_v2_passed).toBe(0);
+
     expect(
       classifyDiscriminatorOutcome({
         isCleanControl: true,

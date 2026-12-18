@@ -15,18 +15,23 @@ import type {
 } from "./types.ts";
 
 function parseUtcMs(raw: string | undefined): number | null {
-  if (!raw || typeof raw !== "string") return null;
+  if (!raw || typeof raw !== "string" || raw.trim().length === 0) return null;
   const ms = Date.parse(raw);
   return Number.isFinite(ms) ? ms : null;
 }
 
+function isNonNegativeInt(n: unknown): n is number {
+  return typeof n === "number" && Number.isInteger(n) && n >= 0;
+}
+
 /**
  * Evaluate strict 3-point admission rules for one defect blocker or clean control.
+ * - Fails closed on invalid pretask_cutoff_utc or unparseable check_contract_introduced_utc.
  * - Rejects post-cutoff anachronisms fail-closed when check_contract_introduced_utc > pretask_cutoff_utc.
  * - Requires pretask_pass -> start_fail -> fix_pass for strict_3point_regression admission.
  * - Segregates pretask_fail -> start_fail -> fix_pass into pre_existing_discovery (never mixed into regressions).
  * - Labels pretask symbol_absent -> start_fail -> fix_pass explicitly as new_feature_defect.
- * - Requires positive passing invariants and zero post-merge fix PRs for clean controls.
+ * - Requires positive passing invariants, non-failing start, and explicit zero post-merge fix PRs for clean controls.
  */
 export function evaluateThreePointAdmissionGate(evidence: ThreePointGateEvidence): ThreePointGateDecision {
   const reasons: string[] = [];
@@ -36,36 +41,70 @@ export function evaluateThreePointAdmissionGate(evidence: ThreePointGateEvidence
   };
 
   const cutoffMs = parseUtcMs(evidence.pretask_cutoff_utc);
-  const introMs = parseUtcMs(evidence.check_contract_introduced_utc);
-  if (cutoffMs !== null && introMs !== null && introMs > cutoffMs) {
-    reasons.push(
-      "post_cutoff_anachronism: check contract introduced at " +
-        evidence.check_contract_introduced_utc +
-        " after pretask cutoff " +
-        evidence.pretask_cutoff_utc,
-    );
+  if (cutoffMs === null) {
     return {
       ...base,
       admitted_to_regression_cohort: false,
       admitted_to_clean_cohort: false,
       admitted_to_pre_existing_stratum: false,
-      classification: "excluded_anachronism",
-      reasons,
+      classification: "rejected_invalid_check",
+      reasons: ["invalid or missing pretask_cutoff_utc timestamp"],
     };
   }
 
+  if (evidence.check_contract_introduced_utc !== undefined) {
+    const introMs = parseUtcMs(evidence.check_contract_introduced_utc);
+    if (introMs === null) {
+      return {
+        ...base,
+        admitted_to_regression_cohort: false,
+        admitted_to_clean_cohort: false,
+        admitted_to_pre_existing_stratum: false,
+        classification: "rejected_invalid_check",
+        reasons: ["invalid check_contract_introduced_utc timestamp: " + String(evidence.check_contract_introduced_utc)],
+      };
+    }
+    if (introMs > cutoffMs) {
+      reasons.push(
+        "post_cutoff_anachronism: check contract introduced at " +
+          evidence.check_contract_introduced_utc +
+          " after pretask cutoff " +
+          evidence.pretask_cutoff_utc,
+      );
+      return {
+        ...base,
+        admitted_to_regression_cohort: false,
+        admitted_to_clean_cohort: false,
+        admitted_to_pre_existing_stratum: false,
+        classification: "excluded_anachronism",
+        reasons,
+      };
+    }
+  }
+
   if (evidence.is_clean_control) {
-    const invTotal = evidence.clean_control_invariants_total ?? 0;
-    const invPassed = evidence.clean_control_invariants_passed ?? 0;
-    const postFixPrs = evidence.clean_control_post_merge_fix_prs ?? 0;
-    if (postFixPrs > 0) {
+    const invTotal = evidence.clean_control_invariants_total;
+    const invPassed = evidence.clean_control_invariants_passed;
+    const postFixPrs = evidence.clean_control_post_merge_fix_prs;
+
+    if (!isNonNegativeInt(postFixPrs)) {
+      reasons.push("clean control missing explicit finite clean_control_post_merge_fix_prs audit count");
+    } else if (postFixPrs > 0) {
       reasons.push("clean control has " + postFixPrs + " post-merge fix PR(s)");
     }
-    if (invTotal < 1) {
+
+    if (!isNonNegativeInt(invTotal) || invTotal < 1) {
       reasons.push("clean control lacks positive executable invariant checks");
+    } else if (!isNonNegativeInt(invPassed) || invPassed > invTotal) {
+      reasons.push("clean control has invalid clean_control_invariants_passed count");
     } else if (invPassed < invTotal) {
       reasons.push("clean control failed " + (invTotal - invPassed) + "/" + invTotal + " positive invariants");
     }
+
+    if (evidence.start_outcome === "fail") {
+      reasons.push("clean control failed on start state (start_outcome=fail)");
+    }
+
     if (reasons.length > 0) {
       return {
         ...base,
@@ -82,24 +121,17 @@ export function evaluateThreePointAdmissionGate(evidence: ThreePointGateEvidence
       admitted_to_clean_cohort: true,
       admitted_to_pre_existing_stratum: false,
       classification: "clean_control_verified",
-      reasons: ["clean control verified by " + invPassed + "/" + invTotal + " positive executable invariants and 0 post-merge fix PRs"],
+      reasons: ["clean control verified with " + invPassed + "/" + invTotal + " positive invariants and 0 post-merge fix PRs"],
     };
   }
 
   if (evidence.start_outcome !== "fail") {
-    reasons.push("start_outcome must be fail to reproduce defect; got " + evidence.start_outcome);
-    return {
-      ...base,
-      admitted_to_regression_cohort: false,
-      admitted_to_clean_cohort: false,
-      admitted_to_pre_existing_stratum: false,
-      classification: "rejected_invalid_check",
-      reasons,
-    };
+    reasons.push("defect check did not fail on starting patch (start_outcome=" + evidence.start_outcome + ")");
   }
-
   if (evidence.fix_outcome !== "pass") {
-    reasons.push("fix_outcome must be pass to confirm valid repair oracle; got " + evidence.fix_outcome);
+    reasons.push("defect check did not pass on merged fix (fix_outcome=" + evidence.fix_outcome + ")");
+  }
+  if (reasons.length > 0) {
     return {
       ...base,
       admitted_to_regression_cohort: false,
@@ -117,18 +149,7 @@ export function evaluateThreePointAdmissionGate(evidence: ThreePointGateEvidence
       admitted_to_clean_cohort: false,
       admitted_to_pre_existing_stratum: false,
       classification: "strict_3point_regression",
-      reasons: ["verified pretask_pass -> start_fail -> fix_pass"],
-    };
-  }
-
-  if (evidence.pretask_outcome === "fail") {
-    return {
-      ...base,
-      admitted_to_regression_cohort: false,
-      admitted_to_clean_cohort: false,
-      admitted_to_pre_existing_stratum: true,
-      classification: "pre_existing_discovery",
-      reasons: ["pretask_outcome=fail proves defect pre-existed starting patch; segregated into pre_existing_discovery stratum"],
+      reasons: ["strict 3-point verified: pretask_pass -> start_fail -> fix_pass"],
     };
   }
 
@@ -139,18 +160,32 @@ export function evaluateThreePointAdmissionGate(evidence: ThreePointGateEvidence
       admitted_to_clean_cohort: false,
       admitted_to_pre_existing_stratum: false,
       classification: "new_feature_defect",
-      reasons: ["symbol absent before starting patch; classified as new_feature_defect rather than strict_3point_regression"],
+      reasons: [
+        "starting patch introduced new symbol/file absent at pretask_base_sha; admitted as new_feature_defect (distinct from strict_3point_regression)",
+      ],
     };
   }
 
-  reasons.push("invalid pretask_outcome for defect case: " + evidence.pretask_outcome);
+  if (evidence.pretask_outcome === "fail") {
+    return {
+      ...base,
+      admitted_to_regression_cohort: false,
+      admitted_to_clean_cohort: false,
+      admitted_to_pre_existing_stratum: true,
+      classification: "pre_existing_discovery",
+      reasons: [
+        "check already failed at pretask_base_sha (pretask_fail -> start_fail -> fix_pass); segregated into pre_existing_discovery, excluded from regression cohort",
+      ],
+    };
+  }
+
   return {
     ...base,
     admitted_to_regression_cohort: false,
     admitted_to_clean_cohort: false,
     admitted_to_pre_existing_stratum: false,
     classification: "rejected_invalid_check",
-    reasons,
+    reasons: ["unresolved pretask_outcome=" + evidence.pretask_outcome],
   };
 }
 
@@ -192,28 +227,42 @@ function runCheckAtDir(checkFile: string, workDir: string, timeoutMs = 45_000): 
     const caseRe = /<testcase\b([^>]*?)(?:\/>|>([\s\S]*?)<\/testcase>)/g;
     let bp = 0;
     let bf = 0;
+    let bSkipped = 0;
     let m: RegExpExecArray | null;
     while ((m = caseRe.exec(xml)) !== null) {
       const attrs = m[1] ?? "";
       const body = m[2] ?? "";
       const nameMatch = attrs.match(/\bname="([^"]*)"/);
       const name = nameMatch ? nameMatch[1]! : "";
-      const failed = /<(?:failure|error)\b/.test(body);
       if (name.includes("[blocker]")) {
-        if (failed) bf++;
-        else bp++;
+        if (/<skipped\b/i.test(body)) {
+          bSkipped++;
+        } else if (/<(?:failure|error)\b/i.test(body)) {
+          bf++;
+        } else {
+          bp++;
+        }
       }
     }
     const exitCode = r.status ?? 1;
     const combined = (r.stdout ?? "") + "\n" + (r.stderr ?? "");
     const symbolMissing =
-      bp + bf === 0 &&
+      bp + bf + bSkipped === 0 &&
       /(?:Cannot find module|ENOENT|is not a function|has no exported member)/i.test(combined);
-    const outcome: ThreePointOutcome = symbolMissing
-      ? "symbol_absent"
-      : exitCode === 0 && bf === 0 && bp > 0
-        ? "pass"
-        : "fail";
+    let outcome: ThreePointOutcome;
+    if (symbolMissing) {
+      outcome = "symbol_absent";
+    } else if (bSkipped > 0) {
+      // Skipped blocker checks never prove pass or reproduction
+      outcome = "not_applicable";
+    } else if (exitCode === 0 && bf === 0 && bp > 0) {
+      outcome = "pass";
+    } else if (bf > 0) {
+      outcome = "fail";
+    } else {
+      // Non-zero exit with zero blocker failures (e.g. invariant-only failure or empty suite)
+      outcome = "not_applicable";
+    }
     return { exit_code: exitCode, blocker_passed: bp, blocker_failed: bf, outcome };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
@@ -251,9 +300,10 @@ export function runExecutableThreePointGate(options: {
     start_outcome: start.outcome,
     fix_outcome: fix.outcome,
   };
+  const decision = evaluateThreePointAdmissionGate(evidence);
   return {
     evidence,
-    decision: evaluateThreePointAdmissionGate(evidence),
+    decision,
     point_details: {
       pretask: { exit_code: pre.exit_code, blocker_passed: pre.blocker_passed, blocker_failed: pre.blocker_failed },
       start: { exit_code: start.exit_code, blocker_passed: start.blocker_passed, blocker_failed: start.blocker_failed },

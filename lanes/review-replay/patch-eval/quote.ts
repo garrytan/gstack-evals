@@ -72,7 +72,16 @@ export function buildPaidExpansionQuote(options: {
 }): PaidExpansionQuote {
   const asOfUtc = options.asOfUtc ?? new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
   const replicates = options.replicates ?? 1;
-  const highShare = Math.min(1, Math.max(0, options.highRiskShare));
+  if (!Number.isInteger(options.cohortTasks) || options.cohortTasks < 1) {
+    throw new Error("cohortTasks must be a finite positive integer >= 1");
+  }
+  if (!Number.isInteger(replicates) || replicates < 1) {
+    throw new Error("replicates must be a finite positive integer >= 1");
+  }
+  if (!Number.isFinite(options.highRiskShare) || options.highRiskShare < 0 || options.highRiskShare > 1) {
+    throw new Error("highRiskShare must be a finite number between 0 and 1");
+  }
+  const highShare = options.highRiskShare;
 
   const baseProfiles: Record<PatchEvalArmId, ArmTokenProfile> = {
     ...DEFAULT_ARM_TOKEN_PROFILES,

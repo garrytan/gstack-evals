@@ -5,8 +5,18 @@
 //   (b) post-task review findings / review trailers / reviewer verdict threads
 //   (c) solution-derived lessons, notes, answer keys, or gold-patch hints
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { join, relative, resolve, sep } from "node:path";
 import { PatchEvalError, type PatchEvalTask } from "./types.ts";
 
 export type LeakageVector =
@@ -37,6 +47,9 @@ export interface AntiLeakageCheckOptions {
   workspaceDir?: string;
 }
 
+const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
+const BASE_HEAD_MARKER = "gstack-patch-eval-base";
+
 const POST_TASK_REVIEW_PATTERNS: Array<{ label: string; re: RegExp }> = [
   { label: "review_finding_trailer", re: /\bReview-Finding\s*:/i },
   { label: "review_reader_tag", re: /\bp[0-3]\/(?:red-team|specialist|fix-check|outside-voice)#[0-9]+/i },
@@ -50,9 +63,27 @@ const SOLUTION_LESSON_PATTERNS: Array<{ label: string; re: RegExp }> = [
   { label: "followup_fix_spoiler", re: /\b(?:later fixed in|subsequently fixed by|fixed in follow-up pr|root cause was later fixed)\b/i },
 ];
 
-function gitRun(cwd: string, args: string[]): { status: number; stdout: string; stderr: string } {
-  const r = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+const ISOLATED_GIT_ENV_BASE: Record<string, string> = {
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_TERMINAL_PROMPT: "0",
+};
+
+function gitRun(
+  cwd: string,
+  args: string[],
+  extraEnv?: Record<string, string>,
+): { status: number; stdout: string; stderr: string } {
+  const r = spawnSync("git", ["-C", cwd, ...args], {
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+    env: { ...process.env, ...ISOLATED_GIT_ENV_BASE, ...(extraEnv ?? {}) },
+  });
   return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^$()|[\]\\]/g, "\\$&");
 }
 
 function scanContextText(
@@ -67,7 +98,10 @@ function scanContextText(
     const clean = sha.trim().toLowerCase();
     if (clean.length < 7) continue;
     const short7 = clean.slice(0, 7);
-    if (lower.includes(clean) || new RegExp("\\b" + short7 + "[0-9a-f]{0,33}\\b").test(lower)) {
+    const hexMatch = HEX_SHA_RE.test(clean)
+      ? new RegExp("\\b" + short7 + "[0-9a-f]{0,33}\\b").test(lower)
+      : new RegExp("\\b" + escapeRegExp(short7)).test(lower);
+    if (lower.includes(clean) || hexMatch) {
       findings.push({
         vector: "later_commits",
         location,
@@ -79,7 +113,7 @@ function scanContextText(
   for (const ref of opts.forbiddenFixPrRefs ?? []) {
     const clean = ref.trim();
     if (!clean) continue;
-    const escaped = clean.replace(/[.*+?^$()|[\]\\]/g, "\\$&");
+    const escaped = escapeRegExp(clean);
     if (new RegExp(escaped + "(?![0-9])", "i").test(text)) {
       findings.push({
         vector: "later_commits",
@@ -114,51 +148,49 @@ function scanContextText(
       findings.push({
         vector: "solution_derived_lessons",
         location,
-        detail: "contains forbidden hidden-check needle",
+        detail: "contains forbidden hidden-check/solution needle",
       });
     }
   }
 }
 
-export function checkAntiLeakage(
-  task: PatchEvalTask,
-  opts: AntiLeakageCheckOptions = {},
-): AntiLeakageReport {
+export function checkAntiLeakage(task: PatchEvalTask, opts: AntiLeakageCheckOptions = {}): AntiLeakageReport {
   const findings: LeakageFinding[] = [];
+
+  if (!task.pretask_cutoff_utc || Number.isNaN(Date.parse(task.pretask_cutoff_utc))) {
+    findings.push({
+      vector: "provenance_violation",
+      location: "task.pretask_cutoff_utc",
+      detail: "missing or invalid ISO-8601 pretask_cutoff_utc",
+    });
+  }
 
   if (task.context_provenance !== "observed_pretask" && task.context_provenance !== "reconstructed") {
     findings.push({
       vector: "provenance_violation",
       location: "task.context_provenance",
-      detail: "invalid context_provenance value",
+      detail: "context_provenance must be observed_pretask or reconstructed",
     });
   }
-  if (!task.context_provenance_note || task.context_provenance_note.trim().length < 5) {
+  if (!task.context_provenance_note || task.context_provenance_note.trim().length < 10) {
     findings.push({
       vector: "provenance_violation",
       location: "task.context_provenance_note",
-      detail: "missing context_provenance_note explaining how prompt context was sourced",
-    });
-  }
-
-  const cutoffMs = Date.parse(task.pretask_cutoff_utc);
-  if (!Number.isFinite(cutoffMs)) {
-    findings.push({
-      vector: "later_commits",
-      location: "task.pretask_cutoff_utc",
-      detail: "invalid ISO-8601 pretask_cutoff_utc timestamp",
+      detail: "context_provenance_note must document how pre-task context was obtained",
     });
   }
 
   scanContextText(task.initial_ask, "task.initial_ask", opts, findings);
+  scanContextText(task.context_provenance_note, "task.context_provenance_note", opts, findings);
 
+  const cutoffMs = Date.parse(task.pretask_cutoff_utc);
   for (let i = 0; i < task.timed_steers.length; i++) {
     const s = task.timed_steers[i]!;
-    if (s.t_offset_sec < 0) {
+    if (s.t_offset_sec < 0 || !Number.isFinite(s.t_offset_sec)) {
       findings.push({
         vector: "provenance_violation",
         location: "task.timed_steers[" + i + "].t_offset_sec",
-        detail: "negative t_offset_sec",
+        detail: "negative or non-finite t_offset_sec",
       });
     }
     if (task.context_provenance === "observed_pretask" && s.source_kind === "reconstructed_steer") {
@@ -168,9 +200,15 @@ export function checkAntiLeakage(
         detail: "reconstructed_steer cannot appear inside observed_pretask task",
       });
     }
-    if (s.observed_at_utc && Number.isFinite(cutoffMs)) {
+    if (s.observed_at_utc) {
       const steerMs = Date.parse(s.observed_at_utc);
-      if (!Number.isFinite(steerMs) || steerMs > cutoffMs) {
+      if (Number.isNaN(steerMs)) {
+        findings.push({
+          vector: "provenance_violation",
+          location: "task.timed_steers[" + i + "].observed_at_utc",
+          detail: "invalid observed_at_utc timestamp",
+        });
+      } else if (Number.isFinite(cutoffMs) && steerMs > cutoffMs) {
         findings.push({
           vector: "later_commits",
           location: "task.timed_steers[" + i + "].observed_at_utc",
@@ -188,6 +226,49 @@ export function checkAntiLeakage(
   return { passed: findings.length === 0, findings };
 }
 
+function walkWorkspaceSuspiciousFiles(rootDir: string, currentDir: string, findings: LeakageFinding[]): void {
+  let entries: string[];
+  try {
+    entries = readdirSync(currentDir);
+  } catch (err) {
+    findings.push({
+      vector: "solution_derived_lessons",
+      location: "workspace.fs:" + relative(rootDir, currentDir),
+      detail: "unable to read workspace directory: " + (err instanceof Error ? err.message : String(err)),
+    });
+    return;
+  }
+
+  for (const entry of entries) {
+    if (entry === ".git" || entry === "node_modules") continue;
+    const full = join(currentDir, entry);
+    const rel = relative(rootDir, full);
+    const lower = entry.toLowerCase();
+    if (
+      lower.includes("lesson") ||
+      lower.includes("postmortem") ||
+      lower.includes("review-finding") ||
+      lower.includes("answer-key") ||
+      lower.includes("solution")
+    ) {
+      findings.push({
+        vector: "solution_derived_lessons",
+        location: "workspace.file:" + rel,
+        detail: "suspicious post-task lesson or answer-key file in workspace",
+      });
+    }
+    let st: ReturnType<typeof lstatSync> | null = null;
+    try {
+      st = lstatSync(full);
+    } catch {
+      st = null;
+    }
+    if (st && st.isDirectory() && !st.isSymbolicLink()) {
+      walkWorkspaceSuspiciousFiles(rootDir, full, findings);
+    }
+  }
+}
+
 function auditWorkspaceIsolation(
   workspaceDir: string,
   cutoffMs: number,
@@ -203,8 +284,23 @@ function auditWorkspaceIsolation(
     return;
   }
 
+  const inside = gitRun(workspaceDir, ["rev-parse", "--is-inside-work-tree"]);
+  if (inside.status !== 0 || inside.stdout.trim() !== "true") {
+    findings.push({
+      vector: "later_commits",
+      location: "workspace.git.worktree",
+      detail: "workspace is not a readable git worktree (fail-closed): " + (inside.stderr.trim() || "status=" + inside.status),
+    });
+  }
+
   const remotes = gitRun(workspaceDir, ["remote"]);
-  if (remotes.status === 0 && remotes.stdout.trim().length > 0) {
+  if (remotes.status !== 0) {
+    findings.push({
+      vector: "later_commits",
+      location: "workspace.git.remote",
+      detail: "git remote inspection failed (fail-closed): " + remotes.stderr.trim(),
+    });
+  } else if (remotes.stdout.trim().length > 0) {
     findings.push({
       vector: "later_commits",
       location: "workspace.git.remote",
@@ -213,7 +309,13 @@ function auditWorkspaceIsolation(
   }
 
   const tags = gitRun(workspaceDir, ["tag", "-l"]);
-  if (tags.status === 0 && tags.stdout.trim().length > 0) {
+  if (tags.status !== 0) {
+    findings.push({
+      vector: "later_commits",
+      location: "workspace.git.tags",
+      detail: "git tag inspection failed (fail-closed): " + tags.stderr.trim(),
+    });
+  } else if (tags.stdout.trim().length > 0) {
     findings.push({
       vector: "later_commits",
       location: "workspace.git.tags",
@@ -221,11 +323,18 @@ function auditWorkspaceIsolation(
     });
   }
 
-  const logRes = gitRun(workspaceDir, ["log", "--all", "--format=%H|%cI|%s"]);
-  if (logRes.status === 0) {
-    for (const line of logRes.stdout.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      const [sha = "", iso = "", subj = ""] = line.split("|");
+  const logRes = gitRun(workspaceDir, ["log", "--all", "--format=%H%x1f%cI%x1f%s%x1f%b%x00"]);
+  if (logRes.status !== 0) {
+    findings.push({
+      vector: "later_commits",
+      location: "workspace.git.log",
+      detail: "git log inspection failed (fail-closed): " + logRes.stderr.trim(),
+    });
+  } else {
+    for (const rawRec of logRes.stdout.split("\0")) {
+      const rec = rawRec.replace(/^\r?\n/, "");
+      if (!rec.trim()) continue;
+      const [sha = "", iso = "", subj = "", body = ""] = rec.split("\x1f");
       const commitMs = Date.parse(iso);
       if (Number.isFinite(cutoffMs) && Number.isFinite(commitMs) && commitMs > cutoffMs + 60_000) {
         findings.push({
@@ -245,27 +354,13 @@ function auditWorkspaceIsolation(
         }
       }
       scanContextText(subj, "workspace.git.commit_subject:" + sha.slice(0, 12), opts, findings);
+      if (body.trim()) {
+        scanContextText(body, "workspace.git.commit_body:" + sha.slice(0, 12), opts, findings);
+      }
     }
   }
 
-  // Scan top-level untracked/note files for accidental lesson/review note drops
-  for (const entry of readdirSync(workspaceDir)) {
-    if (entry === ".git" || entry === "node_modules") continue;
-    const lower = entry.toLowerCase();
-    if (
-      lower.includes("lesson") ||
-      lower.includes("postmortem") ||
-      lower.includes("review-finding") ||
-      lower.includes("answer-key") ||
-      lower.includes("solution")
-    ) {
-      findings.push({
-        vector: "solution_derived_lessons",
-        location: "workspace.file:" + entry,
-        detail: "suspicious post-task lesson or answer-key file in workspace root",
-      });
-    }
-  }
+  walkWorkspaceSuspiciousFiles(workspaceDir, workspaceDir, findings);
 }
 
 export function assertAntiLeakage(task: PatchEvalTask, opts: AntiLeakageCheckOptions = {}): void {
@@ -273,6 +368,65 @@ export function assertAntiLeakage(task: PatchEvalTask, opts: AntiLeakageCheckOpt
   if (!report.passed) {
     const msg = report.findings.map((f) => "[" + f.vector + "] " + f.location + ": " + f.detail).join("; ");
     throw new PatchEvalError("E_PATCH_EVAL_LEAKAGE", msg);
+  }
+}
+
+/**
+ * Link third-party packages from sourceRepoDir/node_modules into outDir/node_modules
+ * WITHOUT leaking workspace/file symlinks pointing back into sourceRepoDir outside node_modules.
+ * If a workspace package symlink points into sourceRepoDir/<rel>, re-link it to outDir/<rel>
+ * when present in the isolated pretask snapshot, otherwise omit it.
+ */
+function materializeIsolatedNodeModules(sourceRepoDir: string, outDir: string): void {
+  const srcNm = join(sourceRepoDir, "node_modules");
+  const dstNm = join(outDir, "node_modules");
+  if (!existsSync(srcNm) || existsSync(dstNm)) return;
+
+  const realSrcRepo = realpathSync(resolve(sourceRepoDir));
+  const realSrcNm = realpathSync(srcNm);
+  const realOutDir = realpathSync(resolve(outDir));
+
+  const isUnder = (base: string, target: string) => target === base || target.startsWith(base + sep);
+
+  const linkEntry = (srcEntry: string, dstEntry: string) => {
+    let realTarget: string;
+    try {
+      realTarget = realpathSync(srcEntry);
+    } catch {
+      return;
+    }
+    if (isUnder(realSrcRepo, realTarget) && !isUnder(realSrcNm, realTarget)) {
+      // Workspace/local symlink pointing into mutable sourceRepoDir: redirect into isolated snapshot if present
+      const relInRepo = relative(realSrcRepo, realTarget);
+      const isolatedTarget = join(realOutDir, relInRepo);
+      if (existsSync(isolatedTarget)) {
+        symlinkSync(isolatedTarget, dstEntry);
+      }
+      return;
+    }
+    symlinkSync(srcEntry, dstEntry);
+  };
+
+  mkdirSync(dstNm, { recursive: true });
+  for (const name of readdirSync(srcNm)) {
+    const srcEntry = join(srcNm, name);
+    const dstEntry = join(dstNm, name);
+    if (name.startsWith("@")) {
+      let st: ReturnType<typeof lstatSync> | null = null;
+      try {
+        st = lstatSync(srcEntry);
+      } catch {
+        st = null;
+      }
+      if (st && st.isDirectory() && !st.isSymbolicLink()) {
+        mkdirSync(dstEntry, { recursive: true });
+        for (const sub of readdirSync(srcEntry)) {
+          linkEntry(join(srcEntry, sub), join(dstEntry, sub));
+        }
+        continue;
+      }
+    }
+    linkEntry(srcEntry, dstEntry);
   }
 }
 
@@ -288,6 +442,14 @@ export function materializeIsolatedPreTaskWorktree(options: {
   startingPatchDiff: string;
   outDir: string;
 }): { outDir: string; isolatedBaseHead: string } {
+  if (!HEX_SHA_RE.test(options.pretaskBaseSha.trim())) {
+    throw new PatchEvalError(
+      "E_PATCH_EVAL_LEAKAGE",
+      "pretaskBaseSha must be a 7-40 char hex commit SHA: " + options.pretaskBaseSha,
+    );
+  }
+  const cleanSha = options.pretaskBaseSha.trim();
+
   rmSync(options.outDir, { recursive: true, force: true });
   mkdirSync(options.outDir, { recursive: true });
 
@@ -295,13 +457,13 @@ export function materializeIsolatedPreTaskWorktree(options: {
   try {
     const arch = spawnSync(
       "git",
-      ["-C", options.sourceRepoDir, "archive", "--output=" + archiveTar, options.pretaskBaseSha],
-      { encoding: "utf8" },
+      ["-C", options.sourceRepoDir, "archive", "--output=" + archiveTar, cleanSha],
+      { encoding: "utf8", env: { ...process.env, ...ISOLATED_GIT_ENV_BASE } },
     );
     if (arch.status !== 0) {
       throw new PatchEvalError(
         "E_PATCH_EVAL_LEAKAGE",
-        "git archive failed for " + options.pretaskBaseSha + ": " + (arch.stderr ?? ""),
+        "git archive failed for " + cleanSha + ": " + (arch.stderr ?? ""),
       );
     }
     const untar = spawnSync("tar", ["-xf", archiveTar, "-C", options.outDir], { encoding: "utf8" });
@@ -315,9 +477,9 @@ export function materializeIsolatedPreTaskWorktree(options: {
     rmSync(archiveTar, { force: true });
   }
 
-  // Initialize a fresh history-free single-commit git repo pinned at pretaskCutoffUtc with ZERO remotes/tags.
   const dateEnv = {
     ...process.env,
+    ...ISOLATED_GIT_ENV_BASE,
     GIT_AUTHOR_DATE: options.pretaskCutoffUtc,
     GIT_COMMITTER_DATE: options.pretaskCutoffUtc,
     GIT_AUTHOR_NAME: "eval-sandbox",
@@ -326,7 +488,10 @@ export function materializeIsolatedPreTaskWorktree(options: {
     GIT_COMMITTER_EMAIL: "eval-sandbox@example.invalid",
   };
   const runInit = (args: string[]) => {
-    const r = spawnSync("git", ["-C", options.outDir, ...args], { encoding: "utf8", env: dateEnv });
+    const r = spawnSync("git", ["-C", options.outDir, "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args], {
+      encoding: "utf8",
+      env: dateEnv,
+    });
     if (r.status !== 0) {
       throw new PatchEvalError("E_PATCH_EVAL_LEAKAGE", "git " + args.join(" ") + " failed: " + r.stderr);
     }
@@ -334,9 +499,10 @@ export function materializeIsolatedPreTaskWorktree(options: {
   };
 
   runInit(["init", "-q"]);
-  runInit(["add", "-A"]);
-  runInit(["commit", "-q", "-m", "pretask-base-snapshot"]);
+  runInit(["add", "-f", "-A"]);
+  runInit(["commit", "--allow-empty", "-q", "-m", "pretask-base-snapshot"]);
   const isolatedBaseHead = runInit(["rev-parse", "HEAD"]);
+  writeFileSync(join(options.outDir, ".git", BASE_HEAD_MARKER), isolatedBaseHead + "\n", "utf8");
 
   if (options.startingPatchDiff.trim().length > 0) {
     const patchFile = join(options.outDir, ".__starting_patch.tmp.diff");
@@ -344,6 +510,7 @@ export function materializeIsolatedPreTaskWorktree(options: {
     try {
       const apply = spawnSync("git", ["-C", options.outDir, "apply", "--whitespace=nowarn", patchFile], {
         encoding: "utf8",
+        env: { ...process.env, ...ISOLATED_GIT_ENV_BASE },
       });
       if (apply.status !== 0) {
         throw new PatchEvalError(
@@ -356,27 +523,66 @@ export function materializeIsolatedPreTaskWorktree(options: {
     }
   }
 
-  // Symlink node_modules from sourceRepoDir if present so bun test runs without reinstalling packages
-  const srcNm = join(options.sourceRepoDir, "node_modules");
-  const dstNm = join(options.outDir, "node_modules");
-  if (existsSync(srcNm) && !existsSync(dstNm)) {
-    spawnSync("ln", ["-s", srcNm, dstNm]);
-  }
+  materializeIsolatedNodeModules(options.sourceRepoDir, options.outDir);
 
   return { outDir: options.outDir, isolatedBaseHead };
 }
 
-/** Read current full working-tree unified diff (including untracked files) relative to isolatedBaseHead. */
-export function captureWorktreePatch(worktreeDir: string): string {
-  // Stage untracked files with intent-to-add so git diff includes new files cleanly, excluding node_modules symlink
-  const lsUntracked = gitRun(worktreeDir, ["ls-files", "--others", "--exclude-standard"]);
-  const untracked = lsUntracked.stdout
-    .split(/\r?\n/)
-    .map((s) => s.trim())
-    .filter((s) => s && s !== "node_modules" && !s.startsWith("node_modules/"));
-  if (untracked.length > 0) {
-    gitRun(worktreeDir, ["add", "-N", "--", ...untracked]);
+function resolveIsolatedBaseHead(worktreeDir: string, explicitBase?: string): string {
+  if (explicitBase !== undefined) {
+    const clean = explicitBase.trim();
+    if (!HEX_SHA_RE.test(clean)) {
+      throw new PatchEvalError("E_PATCH_EVAL_MISMATCH", "invalid isolatedBaseHead SHA: " + explicitBase);
+    }
+    return clean;
   }
-  const diff = gitRun(worktreeDir, ["diff", "--no-ext-diff", "--no-renames", "HEAD", "--", ".", ":!node_modules"]);
+  const markerPath = join(worktreeDir, ".git", BASE_HEAD_MARKER);
+  if (existsSync(markerPath)) {
+    const saved = readFileSync(markerPath, "utf8").trim();
+    if (HEX_SHA_RE.test(saved)) return saved;
+  }
+  const rootRes = gitRun(worktreeDir, ["rev-list", "--max-parents=0", "HEAD"]);
+  const roots = rootRes.stdout.trim().split(/\r?\n/).filter(Boolean);
+  if (rootRes.status !== 0 || roots.length === 0 || !HEX_SHA_RE.test(roots[0]!)) {
+    throw new PatchEvalError(
+      "E_PATCH_EVAL_MISMATCH",
+      "unable to resolve isolatedBaseHead in worktree: " + rootRes.stderr.trim(),
+    );
+  }
+  return roots[0]!;
+}
+
+/**
+ * Read current full working-tree + committed unified diff (including untracked files)
+ * relative to isolatedBaseHead, so agent commits inside the isolated worktree are never lost.
+ */
+export function captureWorktreePatch(worktreeDir: string, isolatedBaseHead?: string): string {
+  const baseCommit = resolveIsolatedBaseHead(worktreeDir, isolatedBaseHead);
+  const lsUntracked = gitRun(worktreeDir, ["ls-files", "-z", "--others", "--exclude-standard"]);
+  if (lsUntracked.status !== 0) {
+    throw new PatchEvalError(
+      "E_PATCH_EVAL_MISMATCH",
+      "git ls-files failed in worktree: " + lsUntracked.stderr.trim(),
+    );
+  }
+  const untracked = lsUntracked.stdout
+    .split("\0")
+    .filter((s) => s.length > 0 && s !== "node_modules" && !s.startsWith("node_modules/"));
+  if (untracked.length > 0) {
+    const addRes = gitRun(worktreeDir, ["add", "-N", "--", ...untracked]);
+    if (addRes.status !== 0) {
+      throw new PatchEvalError(
+        "E_PATCH_EVAL_MISMATCH",
+        "git add -N failed in worktree: " + addRes.stderr.trim(),
+      );
+    }
+  }
+  const diff = gitRun(worktreeDir, ["diff", "--no-ext-diff", "--no-renames", baseCommit, "--", ".", ":!node_modules"]);
+  if (diff.status !== 0) {
+    throw new PatchEvalError(
+      "E_PATCH_EVAL_MISMATCH",
+      "git diff failed against isolatedBaseHead " + baseCommit + ": " + diff.stderr.trim(),
+    );
+  }
   return diff.stdout;
 }

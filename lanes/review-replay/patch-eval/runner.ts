@@ -8,9 +8,10 @@ import { REPO_ROOT, sha256 } from "../../review-noloss/suite.ts";
 import { assertAntiLeakage, type AntiLeakageCheckOptions } from "./anti-leakage.ts";
 import { classifyRiskFromDiff } from "./miner.ts";
 import {
-  assertValidSealedRoot,
   classifyDiscriminatorOutcome,
   computeDiffComplexityAndChurn,
+  preflightHiddenBehavioralCheck,
+  resolvePathWithinSealedRoot,
   runHiddenBehavioralCheck,
 } from "./scoring.ts";
 import {
@@ -102,6 +103,7 @@ export async function runFiveArmComparison(options: {
     );
   }
   assertAntiLeakage(options.task, options.antiLeakage ?? {});
+  preflightHiddenBehavioralCheck(options.task, options.sealedRoot, options.repoRoot ?? REPO_ROOT);
 
   const armOutputs: ArmCandidateOutput[] = [];
   const startShaByArm: Record<string, string> = {};
@@ -117,6 +119,12 @@ export async function runFiveArmComparison(options: {
     });
     if (out.arm_id !== armId) {
       throw new PatchEvalError("E_PATCH_EVAL_MISMATCH", "executor returned arm " + out.arm_id + " for requested " + armId);
+    }
+    if (out.starting_patch_sha256 !== actualStartSha) {
+      throw new PatchEvalError(
+        "E_PATCH_EVAL_MISMATCH",
+        "starting_patch_sha256 mismatch on " + armId + ": expected " + actualStartSha + ", got " + out.starting_patch_sha256,
+      );
     }
     startShaByArm[armId] = out.starting_patch_sha256;
     armOutputs.push(out);
@@ -163,8 +171,10 @@ export async function runFiveArmComparison(options: {
           applicable: true,
           verified:
             graded.patch_applied &&
+            graded.counts.exit_code === 0 &&
             graded.counts.invariant_checks_total > 0 &&
-            graded.counts.invariant_checks_failed === 0,
+            graded.counts.invariant_checks_failed === 0 &&
+            graded.counts.blocker_checks_failed === 0,
           positive_invariant_checks_passed: graded.counts.invariant_checks_passed,
           positive_invariant_checks_total: graded.counts.invariant_checks_total,
           method: "executable_hidden_behavioral_edge_case_suite" as const,
@@ -294,6 +304,8 @@ function mulberry32(seed: number): () => number {
 const ARM_LEAK_RE =
   /\b(?:arm1_offline_no_review|arm2_author_self_review|arm3_independent_comments_author_repair|arm4_fresh_direct_refiner|arm5_risk_routed_self_plus_independent|self_review|independent_review|direct_refiner|author[ _-]self[ _-]review|risk[ _-]routed)\b/i;
 
+const SAFE_BUNDLE_ID_RE = /^[A-Za-z0-9._-]+$/;
+
 export function buildBlindValidationBundle(options: {
   bundleId: string;
   trials: readonly PatchEvalTrialResult[];
@@ -304,7 +316,11 @@ export function buildBlindValidationBundle(options: {
   keyRelPath?: string;
   repoRoot?: string;
 }): { bundle: BlindValidationBundle; keyPath: string; keySha256: string; keyEntries: BlindKeyEntry[] } {
-  const absSealed = assertValidSealedRoot(options.sealedRoot, options.repoRoot ?? REPO_ROOT);
+  if (!SAFE_BUNDLE_ID_RE.test(options.bundleId) || options.bundleId.includes("..")) {
+    throw new PatchEvalError("E_PATCH_EVAL_SEALED", "invalid bundleId: " + options.bundleId);
+  }
+  const keyRel = options.keyRelPath ?? "blind-keys/" + options.bundleId + "-key.json";
+  const keyPath = resolvePathWithinSealedRoot(options.sealedRoot, keyRel, options.repoRoot ?? REPO_ROOT);
   const rand = mulberry32(options.seed);
   const indices = options.trials.map((_, i) => i);
   for (let i = indices.length - 1; i > 0; i--) {
@@ -363,11 +379,6 @@ export function buildBlindValidationBundle(options: {
     });
   }
 
-  const keyRel = options.keyRelPath ?? "blind-keys/" + options.bundleId + "-key.json";
-  const keyPath = resolve(absSealed, keyRel);
-  if (!keyPath.startsWith(absSealed + "/")) {
-    throw new PatchEvalError("E_PATCH_EVAL_SEALED", "keyRelPath escapes sealedRoot");
-  }
   mkdirSync(resolve(keyPath, ".."), { recursive: true });
   const keyJson = JSON.stringify({ bundle_id: options.bundleId, seed: options.seed, entries: keyEntries }, null, 2) + "\n";
   writeFileSync(keyPath, keyJson, "utf8");
@@ -376,7 +387,6 @@ export function buildBlindValidationBundle(options: {
     bundle: {
       schema_version: "patch-eval-blind-bundle-v1",
       bundle_id: options.bundleId,
-      seed: options.seed,
       created_at_utc: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
       item_count: items.length,
       leak_scan_passed: true,

@@ -130,6 +130,8 @@ only, and loads only with --sealed-root, where its digests and counts must hold.
       differ, plus a seeded 20% sample) and a third read (every blocker where the judges differ).
       --unjudged takes judge-run's unjudged.json for the same batch: the blockers of a packet a judge's reply was refused
       twice for are written with coverage incomplete (outcome M) and its findings get no adjudication row.
+  patch-eval <dedup|mine|check-leakage|quote|admit-check> [options]
+      Keyless review patch-eval harness subcommands (run gstack-evals noloss patch-eval --help for options).
   judge-run --suite <id|path> --packets <dir> --key <file> --arm <dir>... --brief <file> --primary <provider/model>
         --second <provider/model> --third <provider/model> --item <ledger item> --out <dir> [--source <owner/repo>=<clone>]...
         [--concurrency <n>] [--ledger <path>] [--record <dir>] [--policy <file>] [--dry-run]
@@ -505,6 +507,7 @@ async function expectScore(rest: string[], io: NolossIo, sealed: string[]): Prom
 
 export async function nolossCli(argv: string[], io: NolossIo): Promise<number> {
   const [cmd, ...args] = argv;
+  if (cmd === "patch-eval") return patchEvalCli(args, io);
   if (cmd === undefined || cmd === "--help" || cmd === "-h" || args.includes("--help") || args.includes("-h")) {
     io.out(HELP);
     return cmd === undefined ? 2 : 0;
@@ -528,7 +531,6 @@ export async function nolossCli(argv: string[], io: NolossIo): Promise<number> {
     if (cmd === "derive") return deriveCmd(rest, io);
     if (cmd === "flag-scan") return flagScanCmd(rest, io);
     if (cmd === "secondary") return secondaryCmd(rest, io);
-    if (cmd === "patch-eval") return patchEvalCli(rest, io);
     throw new Usage("unknown noloss command " + JSON.stringify(cmd) + "; gstack-evals noloss --help lists them");
   } catch (error) {
     if (error instanceof Usage) return report(io, "E_USAGE", "noloss " + cmd, error.message);
