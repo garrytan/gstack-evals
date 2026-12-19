@@ -651,6 +651,10 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_REGRADE_CACHED_ARM](#e_regrade_cached_arm) | 2 | U20 |
 | [E_REGRADE_GRADER_LOCK](#e_regrade_grader_lock) | 2 | U20 |
 | [E_REGRADE_MISMATCH](#e_regrade_mismatch) | 2 | U20 |
+| [E_PATCH_EVAL_DEDUP](#e_patch_eval_dedup) | 2 | U13 |
+| [E_PATCH_EVAL_LEAKAGE](#e_patch_eval_leakage) | 2 | U13 |
+| [E_PATCH_EVAL_MISMATCH](#e_patch_eval_mismatch) | 2 | U13 |
+| [E_PATCH_EVAL_SEALED](#e_patch_eval_sealed) | 2 | U13 |
 
 ## Exit 1: the edit lost something (FAIL)
 
@@ -5191,6 +5195,38 @@ compare regrade ran the loop's frozen command grader offline under env -i, and e
 Fix: Inspect the regrade output directory's grader.log, sessions.jsonl and scores.jsonl against the restored archive copy, and verify the original --suite file is present on disk at its recorded path (suites are never archived in plaintext to preserve sealed-suite custody).
 
 Exit 2. Side effects: None on the loop: restored files and regraded outputs stay inside the caller's --out directory, and no model calls or ledger spend occurred. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_PATCH_EVAL_DEDUP
+
+patch-eval deduplication found a missing exclusion manifest file or a candidate/cohort collision against the exclusion manifest or existing review-replay catalog.
+
+Fix: Drop colliding PRs or SHAs from the candidate cohort and re-run patch-eval dedup with the exact exclusion manifest path.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U13.
+
+### E_PATCH_EVAL_LEAKAGE
+
+patch-eval anti-leakage verification detected post-cutoff commits, configured remotes, post-task review findings, solution-derived lessons/notes, provenance mismatch, or arm-identity leakage in a blind validation bundle.
+
+Fix: Remove the post-cutoff commit/review/lesson content or arm identifier, re-materialize the pre-task worktree from git archive, and re-run check-leakage.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U13.
+
+### E_PATCH_EVAL_MISMATCH
+
+patch-eval detected a starting_patch_sha256 mismatch across arms or a starting patch that failed to apply cleanly to pretask_base_sha.
+
+Fix: Pass the exact bit-identical starting patch to every arm and verify pretask_base_sha matches the patch's parent revision.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U13.
+
+### E_PATCH_EVAL_SEALED
+
+patch-eval refused a private repository export, an in-repo sealedRoot path, a path traversal outside sealedRoot, or a hidden behavioral check SHA-256 mismatch.
+
+Fix: Keep hidden behavioral checks and blind keys strictly under an out-of-repo sealed root matching the pinned SHA-256 digest, and mine public repositories only.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U13.
 
 ## Exit 3: calibration failed (INCOMPLETE)
 

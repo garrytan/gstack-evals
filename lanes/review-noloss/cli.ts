@@ -20,6 +20,7 @@ import { ideaWins, labelledJudging, newBlockers } from "./secondary.ts";
 import { armMetrics, DEFAULT_DRAWS, DEFAULT_SEED, falseBlockerTable, renderRecord, scoreComparisons, ScoreError, type Comparison, type LossFamily } from "./score.ts";
 import { OUTCOMES, readScoreRun, verdictLine } from "./verdict.ts";
 import type { PlanStratum } from "../review-replay/catalog/catalog.ts";
+import { patchEvalCli } from "../review-replay/patch-eval/cli.ts";
 import { blockerCount, checkSealedRoot, checkSuite, holdsSealed, insideRepo, loadSuite, sealedAs, sealedLeaks, setSealedRoot, SuiteError, suiteFromCatalog, suiteStub } from "./suite.ts";
 
 export const HELP = `Usage: gstack-evals noloss <command> [options]
@@ -129,6 +130,8 @@ only, and loads only with --sealed-root, where its digests and counts must hold.
       differ, plus a seeded 20% sample) and a third read (every blocker where the judges differ).
       --unjudged takes judge-run's unjudged.json for the same batch: the blockers of a packet a judge's reply was refused
       twice for are written with coverage incomplete (outcome M) and its findings get no adjudication row.
+  patch-eval <dedup|mine|check-leakage|quote|admit-check> [options]
+      Keyless review patch-eval harness subcommands (run gstack-evals noloss patch-eval --help for options).
   judge-run --suite <id|path> --packets <dir> --key <file> --arm <dir>... --brief <file> --primary <provider/model>
         --second <provider/model> --third <provider/model> --item <ledger item> --out <dir> [--source <owner/repo>=<clone>]...
         [--concurrency <n>] [--ledger <path>] [--record <dir>] [--policy <file>] [--dry-run]
@@ -504,6 +507,7 @@ async function expectScore(rest: string[], io: NolossIo, sealed: string[]): Prom
 
 export async function nolossCli(argv: string[], io: NolossIo): Promise<number> {
   const [cmd, ...args] = argv;
+  if (cmd === "patch-eval") return patchEvalCli(args, io);
   if (cmd === undefined || cmd === "--help" || cmd === "-h" || args.includes("--help") || args.includes("-h")) {
     io.out(HELP);
     return cmd === undefined ? 2 : 0;
