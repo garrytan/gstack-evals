@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import {
@@ -21,6 +21,7 @@ describe("judgment-eval privacy, sealed-root, and disjointness guards", () => {
     expect(() => assertValidSealedRoot(REPO_ROOT, REPO_ROOT)).toThrow(JudgmentPrivacyError);
     expect(() => assertValidSealedRoot(join(REPO_ROOT, "src"), REPO_ROOT)).toThrow(JudgmentPrivacyError);
     expect(() => assertValidSealedRoot(join(REPO_ROOT, "does-not-exist-inside"), REPO_ROOT)).toThrow(JudgmentPrivacyError);
+    expect(() => assertValidSealedRoot(join(REPO_ROOT, "..sealed"), REPO_ROOT)).toThrow(JudgmentPrivacyError);
     expect(() => assertValidSealedRoot("", REPO_ROOT)).toThrow(JudgmentPrivacyError);
 
     expect(() => assertValidSealedRoot(dirname(REPO_ROOT), REPO_ROOT)).toThrow(JudgmentPrivacyError);
@@ -46,6 +47,10 @@ describe("judgment-eval privacy, sealed-root, and disjointness guards", () => {
       const ancestorLink = join(outside, "link-to-ancestor");
       symlinkSync(dirname(REPO_ROOT), ancestorLink);
       expect(() => assertValidSealedRoot(ancestorLink, REPO_ROOT)).toThrow(JudgmentPrivacyError);
+
+      const dotDotDir = join(outside, "..sealed");
+      mkdirSync(dotDotDir);
+      expect(() => assertValidSealedRoot(dotDotDir, outside)).toThrow(JudgmentPrivacyError);
 
       expect(() => assertValidSealedRoot(join(outside, "missing-subdir"), REPO_ROOT)).toThrow(JudgmentPrivacyError);
     } finally {
@@ -204,6 +209,8 @@ describe("judgment-eval privacy, sealed-root, and disjointness guards", () => {
     expect(scanForPrivacyLeaks("~12 lines changed")).toEqual([]);
     expect(scanForPrivacyLeaks("/etc/passwd")).toContain("machine-path");
     expect(scanForPrivacyLeaks("~/private-notes")).toContain("machine-path");
+    expect(scanForPrivacyLeaks(["", "Volumes", "External Drive", "sealed", "key.json"].join("/"))).toContain("machine-path");
+    expect(scanForPrivacyLeaks(["C:", "Users", "bob", "My Files", "notes.md"].join("\\"))).toContain("machine-path");
 
     const syntheticToken = ["ghp", "_", "A".repeat(38)].join("");
     const keyLeak = validatePreDecisionRecord(

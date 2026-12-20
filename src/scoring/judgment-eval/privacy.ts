@@ -54,7 +54,7 @@ export const sha256Text = (value: string): string => createHash("sha256").update
 
 const isWithinDir = (parentReal: string, candidateReal: string): boolean => {
   const rel = relative(parentReal, candidateReal);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  return rel === "" || (!/^\.\.(?:[\\/]|$)/.test(rel) && !isAbsolute(rel));
 };
 
 const normalizeScannedIsoTimestamp = (raw: string): string =>
@@ -115,7 +115,7 @@ export interface PreDecisionValidationResult { ok: boolean; violations: string[]
 export function scanForPrivacyLeaks(text: string, options: PrivacyScanOptions = {}): string[] {
   const hits = new Set<string>(scanText(text));
   const trimmed = text.trim();
-  if (isPathLikeToken(trimmed) && machinePath(trimmed)) hits.add("machine-path");
+  if (machinePath(trimmed) && isPathLikeToken(trimmed.split(/\s/)[0]!)) hits.add("machine-path");
   for (const [name, re] of PRIVATE_PATH_PATTERNS) if (re.test(text)) hits.add(name);
   if (options.checkOutcomeProse !== false) {
     for (const [name, re] of OUTCOME_LEAK_PATTERNS) if (re.test(text)) hits.add(name);
