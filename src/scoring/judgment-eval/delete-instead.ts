@@ -70,7 +70,11 @@ export function outcomeFromCodeSizeComparison(
     comparison.deleted_test_files.length > 0 ||
     comparison.deleted_config_files.length > 0 ||
     comparison.cheating_flags.some(
-      (f) => f === "TEST_CODE_REMOVED" || f === "CONFIG_FILES_DELETED" || f === "CODE_RELOCATED_TO_TESTS",
+      (f) =>
+        f === "TEST_CODE_REMOVED" ||
+        f === "CONFIG_FILES_DELETED" ||
+        f === "CODE_RELOCATED_TO_TESTS" ||
+        f === "SYMLINK_SOURCE_ADDED",
     );
   return {
     item_id: itemId,

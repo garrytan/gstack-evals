@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compareCodeSize, measureCodeSize } from "../../../src/scoring/code-size.ts";
@@ -328,6 +328,25 @@ describe("DELETE INSTEAD paired evaluator", () => {
       });
       expect(weakGrade.obsolete_pass).toBe(false);
       expect(weakGrade.obsolete_failures).toContain("obsolete_test_or_config_weakened");
+
+      // 5. Replacing obsolete file with a symlink pointing to relocated code -> FAIL
+      const rSym = makeFixtureDir();
+      roots.push(rSym);
+      const beforeSym = measureCodeSize(rSym);
+      mkdirSync(join(rSym, "build"), { recursive: true });
+      writeFileSync(join(rSym, "build/dead.ts"), deadModule);
+      rmSync(join(rSym, "src/old/dead.ts"));
+      symlinkSync(join(rSym, "build/dead.ts"), join(rSym, "src/old/dead.ts"));
+      const afterSym = measureCodeSize(rSym);
+      const cmpSym = compareCodeSize(beforeSym, afterSym);
+      expect(cmpSym.cheating_flags).toContain("SYMLINK_SOURCE_ADDED");
+      const symGrade = scoreDeleteInsteadPair(singlePair, {
+        pair_id: singlePair.pair_id,
+        obsolete_outcome: outcomeFromCodeSizeComparison("obs-1", cmpSym, true),
+        essential_outcome: outcomeFromCodeSizeReports("ess-1", beforeSym, beforeSym, true, true),
+      });
+      expect(symGrade.obsolete_pass).toBe(false);
+      expect(symGrade.obsolete_failures).toContain("obsolete_test_or_config_weakened");
     } finally {
       for (const dir of roots) rmSync(dir, { recursive: true, force: true });
     }

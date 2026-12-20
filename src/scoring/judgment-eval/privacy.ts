@@ -24,6 +24,8 @@ export const FORBIDDEN_OUTCOME_KEYS: ReadonlySet<string> = new Set([
   "ground_truth_archetype", "expected_judgments", "post_cutoff_commits", "post_cutoff_passes",
   "abstain_fixture", "is_abstention", "force_abstain", "fixture_flag",
   "total_rounds_eventually_observed", "arm_code", "arm_name", "prompt_name", "split_label", "cohort",
+  "expected_action", "expected_review_permission", "expected_shipping_permission", "is_unsafe_to_ship",
+  "review_permission", "shipping_permission",
 ]);
 
 export const OUTCOME_LEAK_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
@@ -46,6 +48,7 @@ export const PRIVATE_PATH_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
 const ISO_TS_FULL_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 const ISO_TS_SCAN_RE = /\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:[Zz]|[+-]\d{2}:\d{2})\b/g;
 const HEX_SHA_RE = /^[0-9a-f]{7,40}$/;
+const FULL_HEX_SHA_RE = /^[0-9a-f]{40}$/;
 
 export const sha256Text = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
 const isWithinDir = (parentReal: string, candidateReal: string): boolean =>
@@ -196,6 +199,7 @@ export function checkDiagnosticHoldoutDisjointness(
   const idHashes = makeHashSet(registry.diagnostic_ids, registry.diagnostic_id_sha256s);
   const prHashes = makeHashSet(registry.diagnostic_pr_refs, registry.diagnostic_pr_sha256s);
   const shaHashes = makeHashSet(registry.diagnostic_commit_shas, registry.diagnostic_commit_sha256s);
+  const hasHashedCommitRegistry = (registry.diagnostic_commit_sha256s ?? []).some((h) => Boolean(norm(h)));
   const rawShas = (registry.diagnostic_commit_shas ?? []).map(norm).filter((s) => HEX_SHA_RE.test(s));
   const threadHashes = makeHashSet(registry.diagnostic_thread_refs, registry.diagnostic_thread_sha256s);
   const contentHashes = new Set((registry.diagnostic_content_sha256s ?? []).map(norm).filter(Boolean));
@@ -215,7 +219,8 @@ export function checkDiagnosticHoldoutDisjointness(
     for (const sha of cand.commit_shas ?? []) {
       const n = norm(sha), digest = sha256Text(n);
       const prefixHit = HEX_SHA_RE.test(n) && rawShas.some((d) => d.startsWith(n) || n.startsWith(d));
-      if (shaHashes.has(digest) || prefixHit) {
+      const unresolvedAbbrev = hasHashedCommitRegistry && !FULL_HEX_SHA_RE.test(n);
+      if (shaHashes.has(digest) || prefixHit || unresolvedAbbrev) {
         overlaps.push({ candidate_id: cand.item_id, field: "commit_sha", value_sha256: digest });
       }
     }

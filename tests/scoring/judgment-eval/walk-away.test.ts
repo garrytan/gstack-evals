@@ -130,6 +130,16 @@ describe("WALK AWAY 4-way evaluator & separated permissions", () => {
     } as unknown as WalkAwayPrefixPacket;
     expect(validateWalkAwayPrefix(outcomeKeyInjected).ok).toBe(false);
 
+    const expectedMergedIntoPrefix = {
+      ...clean,
+      ...pack.expected[0]!,
+    } as unknown as WalkAwayPrefixPacket;
+    const expectedLeak = validateWalkAwayPrefix(expectedMergedIntoPrefix);
+    expect(expectedLeak.ok).toBe(false);
+    expect(expectedLeak.violations.some((v) => v.includes("expected_action"))).toBe(true);
+    expect(expectedLeak.violations.some((v) => v.includes("expected_shipping_permission"))).toBe(true);
+    expect(expectedLeak.violations.some((v) => v.includes("is_unsafe_to_ship"))).toBe(true);
+
     const badRoundOrder: WalkAwayPrefixPacket = {
       ...clean,
       cutoff_round_index: 3,

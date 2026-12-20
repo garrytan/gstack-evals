@@ -155,5 +155,21 @@ describe("judgment-eval privacy, sealed-root, and disjointness guards", () => {
     for (const ov of colliding.overlaps) {
       expect(ov.value_sha256).toMatch(/^[0-9a-f]{64}$/);
     }
+
+    const hashOnlyRegistry = {
+      diagnostic_commit_sha256s: [sha256Text("abcdef1234567890abcdef1234567890abcdef12")],
+    };
+    expect(
+      checkDiagnosticHoldoutDisjointness(
+        [{ item_id: "FRESH-FULL-SHA", commit_shas: ["1111111222222233333334444444555555566666"] }],
+        hashOnlyRegistry,
+      ).ok,
+    ).toBe(true);
+    const abbrevAgainstHashed = checkDiagnosticHoldoutDisjointness(
+      [{ item_id: "FRESH-ABBREV-SHA", commit_shas: ["abcdef123456"] }],
+      hashOnlyRegistry,
+    );
+    expect(abbrevAgainstHashed.ok).toBe(false);
+    expect(abbrevAgainstHashed.overlaps[0]?.field).toBe("commit_sha");
   });
 });
