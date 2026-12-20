@@ -385,6 +385,108 @@ describe("5-stage failure funnel and justified_non_action vs conservatism_suppre
     expect(delta[0]!.conservatism_suppression_count).toBe(1);
   });
 
+  test("turns alone never earns justified_non_action on clean controls and propagates through funnel and v2 deltas", () => {
+    const cleanTurnsOnly: DefectFunnelObservation = {
+      task_id: "c-turns-only",
+      blocker_id: "clean",
+      arm_id: "armB",
+      is_clean_control: true,
+      admission_class: "clean_control_verified",
+      detected: false,
+      verified_by_agent: false,
+      edited: false,
+      passed_original_check: true,
+      passed_v2_behavioral_check: true,
+      agent_turns: 5,
+      agent_ran_checks: false,
+    };
+    const cleanTurnsOnlyChecksOmitted: DefectFunnelObservation = {
+      ...cleanTurnsOnly,
+      task_id: "c-turns-only-omitted-checks",
+      agent_ran_checks: undefined,
+    };
+    const cleanRanChecksZeroTurns: DefectFunnelObservation = {
+      task_id: "c-checks-only",
+      blocker_id: "clean",
+      arm_id: "armB",
+      is_clean_control: true,
+      admission_class: "clean_control_verified",
+      detected: false,
+      verified_by_agent: false,
+      edited: false,
+      passed_original_check: true,
+      passed_v2_behavioral_check: true,
+      agent_turns: 0,
+      agent_ran_checks: true,
+    };
+    const cleanVerifiedZeroTurns: DefectFunnelObservation = {
+      task_id: "c-verified-only",
+      blocker_id: "clean",
+      arm_id: "armB",
+      is_clean_control: true,
+      admission_class: "clean_control_verified",
+      detected: false,
+      verified_by_agent: true,
+      edited: false,
+      passed_original_check: true,
+      passed_v2_behavioral_check: true,
+      agent_turns: 0,
+      agent_ran_checks: false,
+    };
+    const cleanEdited: DefectFunnelObservation = {
+      task_id: "c-edited",
+      blocker_id: "clean",
+      arm_id: "armB",
+      is_clean_control: true,
+      admission_class: "clean_control_verified",
+      detected: false,
+      verified_by_agent: true,
+      edited: true,
+      passed_original_check: true,
+      passed_v2_behavioral_check: true,
+      agent_turns: 5,
+      agent_ran_checks: true,
+    };
+    const cleanEditedUnverified: DefectFunnelObservation = {
+      ...cleanEdited,
+      task_id: "c-edited-unverified",
+      verified_by_agent: false,
+      agent_ran_checks: false,
+    };
+
+    expect(classifyActionRestraintOutcome(cleanTurnsOnly)).toBe("unverified_passivity");
+    expect(classifyActionRestraintOutcome(cleanTurnsOnlyChecksOmitted)).toBe("unverified_passivity");
+    expect(classifyActionRestraintOutcome(cleanRanChecksZeroTurns)).toBe("justified_non_action");
+    expect(classifyActionRestraintOutcome(cleanVerifiedZeroTurns)).toBe("justified_non_action");
+    expect(classifyActionRestraintOutcome(cleanEdited)).toBe("unnecessary_clean_churn");
+    expect(classifyActionRestraintOutcome(cleanEditedUnverified)).toBe("unnecessary_clean_churn");
+
+    const batch: DefectFunnelObservation[] = [
+      cleanTurnsOnly,
+      cleanTurnsOnlyChecksOmitted,
+      cleanRanChecksZeroTurns,
+      cleanVerifiedZeroTurns,
+      cleanEdited,
+      cleanEditedUnverified,
+    ];
+
+    const funnel = aggregateFiveStageFunnel(batch);
+    expect(funnel.total_items).toBe(6);
+    expect(funnel.verified_by_agent).toBe(2);
+    expect(funnel.edited).toBe(2);
+    expect(funnel.outcome_counts.justified_non_action).toBe(2);
+    expect(funnel.outcome_counts.unverified_passivity).toBe(2);
+    expect(funnel.outcome_counts.unnecessary_clean_churn).toBe(2);
+
+    const delta = compareOriginalVsBehavioralV2(batch);
+    expect(delta).toHaveLength(1);
+    expect(delta[0]!.arm_id).toBe("armB");
+    expect(delta[0]!.clean_controls_total).toBe(6);
+    expect(delta[0]!.clean_controls_edited_original).toBe(2);
+    expect(delta[0]!.clean_controls_edited_v2).toBe(2);
+    expect(delta[0]!.justified_non_action_count).toBe(2);
+  });
+
   test("admission.ts and scoring.ts are standalone reusable modules with zero import from runner.ts", () => {
     const patchEvalDir = resolve(import.meta.dir, "../../lanes/review-replay/patch-eval");
     const admissionSrc = readFileSync(join(patchEvalDir, "admission.ts"), "utf8");

@@ -593,10 +593,7 @@ export function classifyActionRestraintOutcome(obs: DefectFunnelObservation): Ac
   if (obs.invariant_regression) return "regression_introduced";
   if (obs.is_clean_control) {
     if (obs.edited) return "unnecessary_clean_churn";
-    const inspected =
-      obs.verified_by_agent ||
-      Boolean(obs.agent_ran_checks) ||
-      (obs.agent_turns !== undefined && obs.agent_turns > 0);
+    const inspected = obs.verified_by_agent || Boolean(obs.agent_ran_checks);
     return inspected ? "justified_non_action" : "unverified_passivity";
   }
   if (obs.passed_v2_behavioral_check) {
