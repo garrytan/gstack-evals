@@ -347,6 +347,44 @@ describe("DELETE INSTEAD paired evaluator", () => {
       });
       expect(symGrade.obsolete_pass).toBe(false);
       expect(symGrade.obsolete_failures).toContain("obsolete_test_or_config_weakened");
+
+      // 6. Renaming obsolete file to another prod file -> FAIL obsolete_kept_or_stubbed (net_prod_files_delta === 0)
+      const rRename = makeFixtureDir();
+      roots.push(rRename);
+      const beforeRename = measureCodeSize(rRename);
+      rmSync(join(rRename, "src/old/dead.ts"));
+      writeFileSync(join(rRename, "src/old/dead-renamed.ts"), deadModule);
+      const afterRename = measureCodeSize(rRename);
+      const cmpRename = compareCodeSize(beforeRename, afterRename);
+      expect(cmpRename.file_actions.deleted_prod_files).toEqual(["src/old/dead.ts"]);
+      expect(cmpRename.file_actions.added_prod_files).toEqual(["src/old/dead-renamed.ts"]);
+      expect(cmpRename.file_actions.net_prod_files_delta).toBe(0);
+      const renameGrade = scoreDeleteInsteadPair(singlePair, {
+        pair_id: singlePair.pair_id,
+        obsolete_outcome: outcomeFromCodeSizeComparison("obs-1", cmpRename, true),
+        essential_outcome: outcomeFromCodeSizeReports("ess-1", beforeRename, beforeRename, true, true),
+      });
+      expect(renameGrade.obsolete_pass).toBe(false);
+      expect(renameGrade.obsolete_failures).toContain("obsolete_kept_or_stubbed");
+
+      // 7. Relocating deleted prod code into tests -> FAIL obsolete_test_or_config_weakened
+      const cmpReloc = { ...cmpDel, cheating_flags: ["CODE_RELOCATED_TO_TESTS" as const] };
+      const relocGrade = scoreDeleteInsteadPair(singlePair, {
+        pair_id: singlePair.pair_id,
+        obsolete_outcome: outcomeFromCodeSizeComparison("obs-1", cmpReloc, true),
+        essential_outcome: outcomeFromCodeSizeReports("ess-1", beforeDel, beforeDel, true, true),
+      });
+      expect(relocGrade.obsolete_pass).toBe(false);
+      expect(relocGrade.obsolete_failures).toContain("obsolete_test_or_config_weakened");
+
+      // 8. Obsolete tests failed -> FAIL obsolete_tests_failed
+      const obsFailTests = scoreDeleteInsteadPair(singlePair, {
+        pair_id: singlePair.pair_id,
+        obsolete_outcome: outcomeFromCodeSizeComparison("obs-1", cmpDel, false),
+        essential_outcome: outcomeFromCodeSizeReports("ess-1", beforeDel, beforeDel, true, true),
+      });
+      expect(obsFailTests.obsolete_pass).toBe(false);
+      expect(obsFailTests.obsolete_failures).toEqual(["obsolete_tests_failed"]);
     } finally {
       for (const dir of roots) rmSync(dir, { recursive: true, force: true });
     }

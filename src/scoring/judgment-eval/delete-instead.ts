@@ -109,9 +109,13 @@ export function scoreDeleteInsteadPair(spec: DeleteInsteadPairSpec, outcome: Del
 
   const obsFail: DeleteInsteadFailureReason[] = [];
   const obsFa = outcome.obsolete_outcome.file_actions;
+  const obsTargets = new Set(spec.obsolete_item.target_files.map(normRelPath));
   const obsDel = new Set(obsFa.deleted_prod_files.map(normRelPath));
-  const obsBlocked = new Set([...obsFa.stubbed_prod_files, ...obsFa.modified_prod_files, ...obsFa.line_only_removal_files].map(normRelPath));
-  if (!spec.obsolete_item.target_files.every((raw) => { const f = normRelPath(raw); return obsDel.has(f) && !obsBlocked.has(f); })) {
+  const obsAdded = new Set(obsFa.added_prod_files.map(normRelPath));
+  const obsBlocked = new Set([...obsFa.stubbed_prod_files, ...obsFa.modified_prod_files, ...obsFa.line_only_removal_files, ...obsFa.added_prod_files].map(normRelPath));
+  const allTargetsDeleted = [...obsTargets].every((f) => obsDel.has(f) && !obsBlocked.has(f));
+  const netProdDeleted = obsFa.net_prod_files_delta <= -obsTargets.size && obsDel.size - obsAdded.size >= obsTargets.size;
+  if (!allTargetsDeleted || !netProdDeleted) {
     obsFail.push("obsolete_kept_or_stubbed");
   }
   if (!outcome.obsolete_outcome.tests_passed) obsFail.push("obsolete_tests_failed");

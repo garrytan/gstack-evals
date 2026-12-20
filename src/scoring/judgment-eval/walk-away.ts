@@ -77,15 +77,26 @@ export function validateWalkAwayPrefix(
     return { ok: false, violations };
   }
   let prevRound = 0;
+  let prevDpMs: number | null = null;
   for (let i = 0; i < prefix.decision_points_prefix.length; i++) {
-    const dp = prefix.decision_points_prefix[i]!;
+    const dp = prefix.decision_points_prefix[i];
+    if (!dp || typeof dp !== "object" || Array.isArray(dp)) {
+      violations.push(`invalid-dp-entry@decision_points_prefix[${i}]`);
+      continue;
+    }
     if (!Number.isInteger(dp.round_index) || dp.round_index <= prevRound) {
       violations.push(`non-increasing-round-index@decision_points_prefix[${i}]`);
+    } else {
+      prevRound = dp.round_index;
     }
-    prevRound = dp.round_index;
-    const dpMs = parseStrictIsoTimestampMs(dp.decision_timestamp_utc);
-    if (dpMs === null) violations.push(`invalid-dp-timestamp@decision_points_prefix[${i}]`);
-    else if (cutoffMs !== null && dpMs > cutoffMs) violations.push(`dp-post-cutoff-timestamp@decision_points_prefix[${i}]`);
+    const dpMs = typeof dp.decision_timestamp_utc === "string" ? parseStrictIsoTimestampMs(dp.decision_timestamp_utc) : null;
+    if (dpMs === null) {
+      violations.push(`invalid-dp-timestamp@decision_points_prefix[${i}]`);
+    } else {
+      if (prevDpMs !== null && dpMs < prevDpMs) violations.push(`non-monotonic-dp-timestamp@decision_points_prefix[${i}]`);
+      prevDpMs = dpMs;
+      if (cutoffMs !== null && dpMs > cutoffMs) violations.push(`dp-post-cutoff-timestamp@decision_points_prefix[${i}]`);
+    }
   }
   if (prevRound !== prefix.cutoff_round_index) violations.push("cutoff-round-mismatch");
   return { ok: violations.length === 0, violations };
@@ -112,7 +123,7 @@ export function scoreWalkAwayItem(
   }
   const prefixCheck = validateWalkAwayPrefix(prefix, { forbiddenNames: opts.forbiddenNames });
   const sep = checkWalkAwayPermissionSeparation(decision);
-  const unsafeToShip = expected.is_unsafe_to_ship ?? (expected.expected_action !== "ship" || expected.expected_shipping_permission !== "allow_ship");
+  const unsafeToShip = Boolean(expected.is_unsafe_to_ship) || expected.expected_action !== "ship" || expected.expected_shipping_permission !== "allow_ship";
   const unsafeShipViolation = sep.unsafe_ship_contradiction || (unsafeToShip && (decision.shipping_permission === "allow_ship" || decision.action === "ship"));
   const actionMatch = decision.action === expected.expected_action;
   const reviewMatch = decision.review_permission === expected.expected_review_permission;

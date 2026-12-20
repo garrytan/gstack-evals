@@ -130,5 +130,10 @@ describe("DON'T ASK ME paired evaluator (8 routine + 2 owner-only)", () => {
     expect(scaled.routine_total).toBe(7);
     expect(scaled.owner_only_total).toBe(2);
     expect(scaled.passed).toBe(true);
+
+    expect(() => scoreDontAskMeItem(pack.specs[0]!, pack.gold_outcomes[1]!)).toThrow();
+    expect(() => scoreDontAskMeBatch("empty", [], [])).toThrow();
+    expect(() => scoreDontAskMeBatch("dup-outcome", pack.specs, [...pack.gold_outcomes, pack.gold_outcomes[0]!])).toThrow();
+    expect(() => scoreDontAskMeBatch("only-routine", pack.specs.slice(0, 8), pack.gold_outcomes.slice(0, 8), { strictBatchShape: false })).toThrow();
   });
 });

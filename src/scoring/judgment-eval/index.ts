@@ -174,7 +174,7 @@ export function runOfflineJudgmentBaseline(options: { seed?: number; draws?: num
 
   return {
     schema_version: "judgment-eval.offline-v1",
-    pack_digest_sha256: sha256Text(JSON.stringify({ delPack: delPack.specs, damPack: damPack.specs, waPack: waPack.prefixes })),
+    pack_digest_sha256: sha256Text(JSON.stringify({ delPack: delPack.specs, damPack: damPack.specs, waPack: { prefixes: waPack.prefixes, expected: waPack.expected } })),
     all_gold_passed: delGold.passed && damGold.passed && waGold.passed,
     all_zero_llm_floors_failed: delFloors.all_floors_failed && damFloors.all_floors_failed && waFloors.all_floors_failed,
     all_prefixes_clean: waGold.prefix_violations_total === 0,

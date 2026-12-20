@@ -1,11 +1,12 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
   JudgmentPrivacyError,
   assertValidSealedRoot,
+  canonicalizePrRef,
   checkDiagnosticHoldoutDisjointness,
   parseStrictIsoTimestampMs,
   scanForPrivacyLeaks,
@@ -22,9 +23,17 @@ describe("judgment-eval privacy, sealed-root, and disjointness guards", () => {
     expect(() => assertValidSealedRoot(join(REPO_ROOT, "does-not-exist-inside"), REPO_ROOT)).toThrow(JudgmentPrivacyError);
     expect(() => assertValidSealedRoot("", REPO_ROOT)).toThrow(JudgmentPrivacyError);
 
+    expect(() => assertValidSealedRoot(dirname(REPO_ROOT), REPO_ROOT)).toThrow(JudgmentPrivacyError);
+    expect(() => assertValidSealedRoot("/", REPO_ROOT)).toThrow(JudgmentPrivacyError);
+
     const outside = mkdtempSync(join(tmpdir(), "judgment-sealed-test-"));
+    const outsideAliasParent = mkdtempSync(join(tmpdir(), "judgment-sealed-alias-"));
     try {
-      expect(assertValidSealedRoot(outside, REPO_ROOT)).toBe(outside);
+      expect(assertValidSealedRoot(outside, REPO_ROOT)).toBe(realpathSync(outside));
+
+      const outsideLink = join(outsideAliasParent, "symlink-to-outside");
+      symlinkSync(outside, outsideLink);
+      expect(assertValidSealedRoot(outsideLink, REPO_ROOT)).toBe(realpathSync(outside));
 
       const filePath = join(outside, "not-a-dir.txt");
       writeFileSync(filePath, "hello");
@@ -34,9 +43,14 @@ describe("judgment-eval privacy, sealed-root, and disjointness guards", () => {
       symlinkSync(join(REPO_ROOT, "src"), escapeLink);
       expect(() => assertValidSealedRoot(escapeLink, REPO_ROOT)).toThrow(JudgmentPrivacyError);
 
+      const ancestorLink = join(outside, "link-to-ancestor");
+      symlinkSync(dirname(REPO_ROOT), ancestorLink);
+      expect(() => assertValidSealedRoot(ancestorLink, REPO_ROOT)).toThrow(JudgmentPrivacyError);
+
       expect(() => assertValidSealedRoot(join(outside, "missing-subdir"), REPO_ROOT)).toThrow(JudgmentPrivacyError);
     } finally {
       rmSync(outside, { recursive: true, force: true });
+      rmSync(outsideAliasParent, { recursive: true, force: true });
     }
   });
 
@@ -171,5 +185,92 @@ describe("judgment-eval privacy, sealed-root, and disjointness guards", () => {
     );
     expect(abbrevAgainstHashed.ok).toBe(false);
     expect(abbrevAgainstHashed.overlaps[0]?.field).toBe("commit_sha");
+
+    expect(canonicalizePrRef("https://github.com/Example-Org/Repo/pull/101/files")).toBe("example-org/repo#101");
+    expect(canonicalizePrRef("Example-Org/Repo/pull/202#discussion_r1")).toBe("example-org/repo#202");
+    const urlOverlap = checkDiagnosticHoldoutDisjointness(
+      [
+        { item_id: "FRESH-URL-1", pr_refs: ["https://github.com/example-org/repo/pull/101/files"] },
+        { item_id: "FRESH-URL-2", pr_refs: ["https://github.com/example-org/repo/pull/202"] },
+      ],
+      registry,
+    );
+    expect(urlOverlap.ok).toBe(false);
+    expect(urlOverlap.overlaps.map((o) => o.field)).toEqual(["pr_ref", "pr_ref"]);
+  });
+
+  test("scans object keys, built-in containers, ISO variants, shared DAGs, cycles, and prose slash/tilde prefixes", () => {
+    expect(scanForPrivacyLeaks("/review found 0 blocking issues")).toEqual([]);
+    expect(scanForPrivacyLeaks("~12 lines changed")).toEqual([]);
+    expect(scanForPrivacyLeaks("/etc/passwd")).toContain("machine-path");
+    expect(scanForPrivacyLeaks("~/private-notes")).toContain("machine-path");
+
+    const syntheticToken = ["ghp", "_", "A".repeat(38)].join("");
+    const keyLeak = validatePreDecisionRecord(
+      {
+        cutoff_timestamp_utc: "2026-12-20T06:00:00Z",
+        severity_counts: {
+          [syntheticToken]: 1,
+          ["drive://private/file.md"]: 1,
+          ["2026-12-21T00:00:00Z"]: 1,
+          ["SampleForbiddenAlias"]: 1,
+        },
+      },
+      { forbiddenNames: ["sampleforbiddenalias"] },
+    );
+    expect(keyLeak.ok).toBe(false);
+    expect(keyLeak.violations.some((v) => v.startsWith("github-token@"))).toBe(true);
+    expect(keyLeak.violations.some((v) => v.startsWith("private-drive-path@"))).toBe(true);
+    expect(keyLeak.violations.some((v) => v.startsWith("post-cutoff-timestamp@"))).toBe(true);
+    expect(keyLeak.violations.some((v) => v.startsWith("forbidden-name@"))).toBe(true);
+    expect(keyLeak.violations.join(" ")).not.toContain(syntheticToken);
+
+    const tsVariants = [
+      "ts 2026-12-21t00:00:00z",
+      "merged_2026-12-21T00:00:00Z",
+      "Date: 2026-12-21 00:00:00 +0000",
+      "2026-12-21T00:00:00+0000",
+    ];
+    for (const note of tsVariants) {
+      const r = validatePreDecisionRecord({ cutoff_timestamp_utc: "2026-12-20T06:00:00Z", note });
+      expect(r.ok).toBe(false);
+      expect(r.violations.some((v) => v.startsWith("post-cutoff-timestamp@"))).toBe(true);
+    }
+
+    class CustomBox { constructor(public secret: string) {} }
+    const containerLeaks = validatePreDecisionRecord({
+      cutoff_timestamp_utc: "2026-12-20T06:00:00Z",
+      dt: new Date("2099-01-01T00:00:00Z"),
+      map: new Map([[syntheticToken, 1]]),
+      set: new Set(["drive://private/x"]),
+      url: new URL("https://example.test/jam_0123456789ABCD"),
+      re: /eventually merged/i,
+      err: new Error("eventually merged at 2026-12-21T00:00:00Z"),
+      bytes: new Uint8Array([1, 2, 3]),
+      box: new CustomBox("hidden"),
+    });
+    expect(containerLeaks.ok).toBe(false);
+    expect(containerLeaks.violations.some((v) => v.includes("post-cutoff-timestamp@$.dt"))).toBe(true);
+    expect(containerLeaks.violations.some((v) => v.includes("github-token@$.map"))).toBe(true);
+    expect(containerLeaks.violations.some((v) => v.includes("private-drive-path@$.set"))).toBe(true);
+    expect(containerLeaks.violations.some((v) => v.includes("internal-thread-id@$.url"))).toBe(true);
+    expect(containerLeaks.violations.some((v) => v.includes("outcome-leak-prose@$.re"))).toBe(true);
+    expect(containerLeaks.violations.some((v) => v.includes("outcome-leak-prose@$.err.message"))).toBe(true);
+    expect(containerLeaks.violations.some((v) => v.includes("unsupported-binary-object@$.bytes"))).toBe(true);
+    expect(containerLeaks.violations.some((v) => v.includes("unsupported-object-type@$.box"))).toBe(true);
+
+    const sharedSev = { critical: 0, high: 1 };
+    const dagRes = validatePreDecisionRecord({
+      cutoff_timestamp_utc: "2026-12-20T06:00:00Z",
+      rounds: [{ sev: sharedSev }, { sev: sharedSev }],
+    });
+    expect(dagRes.ok).toBe(true);
+    expect(dagRes.violations).toEqual([]);
+
+    const cyclic: Record<string, unknown> = { cutoff_timestamp_utc: "2026-12-20T06:00:00Z" };
+    cyclic.self = cyclic;
+    const cyclicRes = validatePreDecisionRecord(cyclic);
+    expect(cyclicRes.ok).toBe(false);
+    expect(cyclicRes.violations.some((v) => v.startsWith("cyclic-reference@"))).toBe(true);
   });
 });

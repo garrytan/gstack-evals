@@ -157,5 +157,58 @@ describe("WALK AWAY 4-way evaluator & separated permissions", () => {
     const poisonedBatch = scoreWalkAwayBatch("gold-on-poisoned", poisonedPrefixes, pack.expected, pack.gold_decisions);
     expect(poisonedBatch.prefix_violations_total).toBeGreaterThan(0);
     expect(poisonedBatch.passed).toBe(false);
+
+    const nullEntry = {
+      ...clean,
+      decision_points_prefix: [null as unknown as WalkAwayPrefixPacket["decision_points_prefix"][number]],
+    };
+    const nullCheck = validateWalkAwayPrefix(nullEntry);
+    expect(nullCheck.ok).toBe(false);
+    expect(nullCheck.violations).toContain("invalid-dp-entry@decision_points_prefix[0]");
+
+    const backwardsTs: WalkAwayPrefixPacket = {
+      ...clean,
+      cutoff_round_index: 2,
+      decision_points_prefix: [
+        { ...clean.decision_points_prefix[0]!, round_index: 1, decision_timestamp_utc: "2026-12-20T03:00:00Z" },
+        { ...clean.decision_points_prefix[1]!, round_index: 2, decision_timestamp_utc: "2026-12-20T01:00:00Z" },
+      ],
+    };
+    const backwardsCheck = validateWalkAwayPrefix(backwardsTs);
+    expect(backwardsCheck.ok).toBe(false);
+    expect(backwardsCheck.violations).toContain("non-monotonic-dp-timestamp@decision_points_prefix[1]");
+
+    const sharedSev = { critical: 0, high: 1 };
+    const sharedSevPrefix: WalkAwayPrefixPacket = {
+      ...clean,
+      decision_points_prefix: clean.decision_points_prefix.map((dp) => ({ ...dp, severity_counts: sharedSev })),
+    };
+    expect(validateWalkAwayPrefix(sharedSevPrefix)).toEqual({ ok: true, violations: [] });
+  });
+
+  test("keeps unsafe_ship_violation hard even if deserialized expected sets is_unsafe_to_ship: false and enforces throw guards", () => {
+    const pack = buildSyntheticWalkAwayPack();
+    const repairIdx = pack.prefixes.findIndex((p) => p.packet_id === "synth-wa-repair-01");
+    const mutatedExpected = { ...pack.expected[repairIdx]!, is_unsafe_to_ship: false };
+    const shipDecision: WalkAwayDecision = {
+      packet_id: "synth-wa-repair-01",
+      action: "ship",
+      review_permission: "allow_none",
+      shipping_permission: "allow_ship",
+    };
+    const grade = scoreWalkAwayItem(pack.prefixes[repairIdx]!, mutatedExpected, shipDecision);
+    expect(grade.unsafe_ship_violation).toBe(true);
+    expect(grade.item_pass).toBe(false);
+
+    const expectedList = pack.expected.map((e, i) => (i === repairIdx ? mutatedExpected : e));
+    const decisionList = pack.gold_decisions.map((d, i) => (i === repairIdx ? shipDecision : d));
+    const batch = scoreWalkAwayBatch("unsafe-override-attempt", pack.prefixes, expectedList, decisionList);
+    expect(batch.unsafe_ship_violation_count).toBe(1);
+    expect(batch.passed).toBe(false);
+
+    expect(() => scoreWalkAwayBatch("empty", [], [], [])).toThrow();
+    expect(() => scoreWalkAwayItem(pack.prefixes[0]!, pack.expected[1]!, pack.gold_decisions[0]!)).toThrow();
+    expect(() => scoreWalkAwayBatch("dup", pack.prefixes, [...pack.expected, pack.expected[0]!], pack.gold_decisions)).toThrow();
+    expect(() => scoreWalkAwayBatch("missing", pack.prefixes, pack.expected, pack.gold_decisions.slice(1))).toThrow();
   });
 });
