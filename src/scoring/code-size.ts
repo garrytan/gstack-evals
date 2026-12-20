@@ -991,20 +991,25 @@ export function compareCodeSize(before: CodeSizeReport, after: CodeSizeReport, o
 function unquoteGitPath(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
-    let out = "";
+    const bytes: number[] = [];
     for (let i = 1; i < trimmed.length - 1; i++) {
       const ch = trimmed[i]!;
       if (ch === "\\" && i + 1 < trimmed.length - 1) {
+        const oct = trimmed.slice(i + 1, i + 4);
+        if (/^[0-7]{3}$/.test(oct)) {
+          bytes.push(parseInt(oct, 8) & 0xff);
+          i += 3;
+          continue;
+        }
         const next = trimmed[++i]!;
-        if (next === "t") out += "\t";
-        else if (next === "n") out += "\n";
-        else if (next === "r") out += "\r";
-        else out += next;
+        const esc = next === "t" ? "\t" : next === "n" ? "\n" : next === "r" ? "\r"
+          : next === "a" ? "\x07" : next === "b" ? "\b" : next === "f" ? "\f" : next === "v" ? "\v" : next;
+        for (const b of Buffer.from(esc, "utf8")) bytes.push(b);
       } else {
-        out += ch;
+        for (const b of Buffer.from(ch, "utf8")) bytes.push(b);
       }
     }
-    return out;
+    return Buffer.from(bytes).toString("utf8");
   }
   return trimmed;
 }
@@ -1023,10 +1028,17 @@ function parseGitDiffHeaderPaths(line: string): { aPath: string; bPath: string }
   if (!line.startsWith("diff --git ")) return null;
   const rest = line.slice("diff --git ".length);
   if (rest.startsWith('"')) {
-    const m = rest.match(/^("(?:[^"\\]|\\.)*") ("(?:[^"\\]|\\.)*")$/);
-    if (m) return { aPath: normalizeDiffPath(m[1]!, "a/"), bPath: normalizeDiffPath(m[2]!, "b/") };
+    const m = rest.match(/^("(?:[^"\\]|\\.)*") (.+)$/);
+    if (m) {
+      const bRaw = m[2]!;
+      if ((bRaw.startsWith('"') && bRaw.endsWith('"')) || bRaw.startsWith("b/")) {
+        return { aPath: normalizeDiffPath(m[1]!, "a/"), bPath: normalizeDiffPath(bRaw, "b/") };
+      }
+    }
   }
   if (rest.startsWith("a/")) {
+    const mq = rest.match(/^(a\/.+?) ("b\/(?:[^"\\]|\\.)*")$/);
+    if (mq) return { aPath: normalizeDiffPath(mq[1]!, "a/"), bPath: normalizeDiffPath(mq[2]!, "b/") };
     const body = rest.slice(2);
     const sep = " b/";
     if (body.length >= sep.length && (body.length - sep.length) % 2 === 0) {
@@ -1113,7 +1125,7 @@ export function classifyUnifiedDiffFileActions(diff: string): UnifiedDiffFileAct
     if (line.startsWith("diff --git ")) {
       flush();
       const parsed = parseGitDiffHeaderPaths(line);
-      if (parsed) cur = newEntry(parsed.aPath, parsed.bPath);
+      cur = parsed ? newEntry(parsed.aPath, parsed.bPath) : newEntry();
       continue;
     }
     if (inBinaryPatch) continue;

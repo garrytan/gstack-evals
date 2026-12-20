@@ -1166,4 +1166,39 @@ describe("FileActionSummary whole-file deletion vs line removal vs stubbing", ()
     expect(cmp.file_actions.line_only_removal_files).toEqual([]);
     expect(cmp.file_actions.stubbed_prod_files).toEqual([]);
   });
+
+  test("classifyUnifiedDiffFileActions parses mixed-quoted diff headers and octal UTF-8 escapes", () => {
+    const diff = [
+      'diff --git "a/src/caf\\303\\251.ts" b/src/cafe.ts',
+      "similarity index 100%",
+      'rename from "src/caf\\303\\251.ts"',
+      "rename to src/cafe.ts",
+      'diff --git a/src/old.ts "b/src/r\\303\\251sum\\303\\251.ts"',
+      "similarity index 80%",
+      "rename from src/old.ts",
+      'rename to "src/r\\303\\251sum\\303\\251.ts"',
+      "--- a/src/old.ts",
+      '+++ "b/src/r\\303\\251sum\\303\\251.ts"',
+      "@@ -1,3 +1,2 @@",
+      " export const keep = 1;",
+      "-export const drop = 2;",
+      " export const end = 3;",
+      'diff --git "a/src/na\\303\\257ve.ts" "b/src/na\\303\\257ve.ts"',
+      "deleted file mode 100644",
+      "--- \"a/src/na\\303\\257ve.ts\"",
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-export const dead = 1;",
+    ].join("\n") + "\n";
+
+    const res = classifyUnifiedDiffFileActions(diff);
+    expect(res.renamed_files).toEqual([
+      { from: "src/café.ts", to: "src/cafe.ts" },
+      { from: "src/old.ts", to: "src/résumé.ts" },
+    ]);
+    expect(res.deleted_prod_files).toEqual(["src/naïve.ts"]);
+    expect(res.modified_prod_files).toEqual([]);
+    expect(res.line_only_removal_files).toEqual([]);
+    expect(res.net_prod_files_delta).toBe(-1);
+  });
 });
