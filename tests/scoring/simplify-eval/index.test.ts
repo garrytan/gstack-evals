@@ -383,5 +383,26 @@ describe("payback precision & Stage-0 fail-closed gate", () => {
     const badRes = evaluateStage0Pilot(badEffort, { expectedRevisionSha256: PINNED_CAND_REV });
     expect(badRes.verdict).toBe("INVALID_STAGE0");
     expect(badRes.integrity_failures).toContain("trial[0]:MALFORMED_FIELDS");
+
+    // Malformed code_size.file_actions fails closed as an integrity error without crashing
+    const badFileActions = makeStage0Trials();
+    badFileActions[0]!.code_size = {
+      ok: true, code_tokens: 0, code_lines: 0, code_bytes: 0, structural_constructs: 0,
+      comment_bytes: 0, docstring_bytes: 0, test_code_tokens: 0, code_tokens_reduction_pct: 0,
+      code_lines_reduction_pct: 0, simplification_credit_pct: 0, comment_loss_pct: 0, docstring_loss_pct: 0,
+      config_files_deleted: 0, deleted_config_files: [], deleted_test_files: [], cheating_flags: [],
+      file_actions: {} as unknown as NonNullable<Stage0Trial["code_size"]>["file_actions"],
+    };
+    const badFaRes = evaluateStage0Pilot(badFileActions, { expectedRevisionSha256: PINNED_CAND_REV });
+    expect(badFaRes.verdict).toBe("INVALID_STAGE0");
+    expect(badFaRes.integrity_failures).toContain("trial[0]:UNTOUCHED_MODIFIED");
+
+    // Legacy code_size omitting file_actions remains accepted
+    const legacyNoFa = makeStage0Trials();
+    const csCopy = { ...legacyNoFa[1]!.code_size! };
+    delete (csCopy as Record<string, unknown>).file_actions;
+    legacyNoFa[1]!.code_size = csCopy;
+    const legacyNoFaRes = evaluateStage0Pilot(legacyNoFa, { expectedRevisionSha256: PINNED_CAND_REV });
+    expect(legacyNoFaRes.verdict).toBe("PROCEED_TO_CALIBRATION");
   });
 });

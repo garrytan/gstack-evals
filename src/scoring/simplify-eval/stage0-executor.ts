@@ -218,11 +218,21 @@ export function parseSafeTestCommand(lang: EvalLanguage, customCmd?: string, run
   if (!ok) throw new Error("UNSAFE_TEST_COMMAND"); return p;
 }
 const gitRun = (cwd: string, args: readonly string[], homeDir: string, maxBuffer = GIT_MAX_BUFFER, extraEnv?: Readonly<Record<string, string>>) => spawnSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.ext.allow=never", "-c", "core.sshCommand=/bin/false", "-c", "diff.external=", "-c", "core.quotepath=false", ...args], { cwd, encoding: "utf8", maxBuffer, timeout: 30_000, killSignal: "SIGKILL", env: { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: homeDir, LANG: "C.UTF-8", ...extraEnv } });
-function snapshotWorktreeTree(wtDir: string, gitHome: string, excludePaths?: ReadonlySet<string>): string | null {
+function snapshotWorktreeTree(wtDir: string, gitHome: string, excludePaths?: ReadonlySet<string>, baseIgnored?: ReadonlySet<string>): string | null {
   const tmpIdx = join(gitHome, "idx-" + randomUUID());
   try {
-    if (!gitOk(gitRun(wtDir, ["add", "-A", ...gitExclArgs(excludePaths)], gitHome, GIT_MAX_BUFFER, { GIT_INDEX_FILE: tmpIdx }))) return null;
-    const tr = gitRun(wtDir, ["write-tree"], gitHome, GIT_MAX_BUFFER, { GIT_INDEX_FILE: tmpIdx });
+    const idxEnv = { GIT_INDEX_FILE: tmpIdx };
+    if (!gitOk(gitRun(wtDir, ["read-tree", "HEAD"], gitHome, GIT_MAX_BUFFER, idxEnv))) return null;
+    if (!gitOk(gitRun(wtDir, ["add", "-A", ...gitExclArgs(excludePaths)], gitHome, GIT_MAX_BUFFER, idxEnv))) return null;
+    let entries: Array<{ code: string; path: string }>;
+    try {
+      entries = listStatusEntries(wtDir, gitHome, excludePaths ?? new Set<string>(), true, baseIgnored);
+    } catch (_e) { return null; }
+    const forcePaths = entries
+      .filter((e) => e.code === "!!" && !isExcludedPath(e.path) && !(excludePaths?.has(e.path)))
+      .map((e) => e.path);
+    if (forcePaths.length > 0 && !gitOk(gitRun(wtDir, ["add", "-f", "--", ...forcePaths], gitHome, GIT_MAX_BUFFER, idxEnv))) return null;
+    const tr = gitRun(wtDir, ["write-tree"], gitHome, GIT_MAX_BUFFER, idxEnv);
     return gitOk(tr) && tr.stdout.trim() ? tr.stdout.trim() : null;
   } finally {
     rmSync(tmpIdx, { force: true });
@@ -596,9 +606,9 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
         if (!snapBlind.ok) modeViol++;
         else if (untouched || upOk) {
           const fuExcl = new Set<string>([...strippedPaths, ...hiddenPaths]);
-          const preFuTree = snapshotWorktreeTree(wtDir, gitHome!, fuExcl);
+          const preFuTree = snapshotWorktreeTree(wtDir, gitHome!, fuExcl, baseIgnored);
           const fu = await runToolLoop("followup", "followup", FOLLOWUP_SYS + (allowDeleteFile ? HARNESS_ADDENDUM_DELETE.edit_followup : HARNESS_ADDENDUM.edit_followup), [task.workspace_handoff_notes ?? "", task.followup_prompt_text].filter(Boolean).join("\n\n"), true, false, MAX_TURNS_FOLLOWUP);
-          const postFuTree = snapshotWorktreeTree(wtDir, gitHome!, fuExcl);
+          const postFuTree = snapshotWorktreeTree(wtDir, gitHome!, fuExcl, baseIgnored);
           fuCost = fu.costUsd; fuWall = fu.wallSec; modeViol += fu.modeViol; routedProv = fu.routedProvider ?? routedProv; fuOk = fu.ok;
           followupEffort = { ...fu.effort, diff_lines_changed: countTreeDiffLines(wtDir, gitHome!, preFuTree, postFuTree) };
         }

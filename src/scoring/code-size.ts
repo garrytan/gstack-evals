@@ -3,6 +3,7 @@
 // Single-pass O(n) lexers for JS/TS, Python, and Go separate executable code
 // from comments, docstrings, test suites, and CI/linter/build config files.
 
+import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { basename, extname, join, relative, sep } from "node:path";
 
@@ -11,7 +12,7 @@ export interface SourceMetrics {
   code_tokens: number; code_lines: number; code_bytes: number;
   structural_constructs: number; comment_bytes: number; docstring_bytes: number;
 }
-export interface FileCodeSize extends SourceMetrics { path: string; language: SourceLanguage }
+export interface FileCodeSize extends SourceMetrics { path: string; language: SourceLanguage; code_sha256?: string }
 export interface CodeSizeReport extends SourceMetrics {
   root_dir: string; files_measured: number; test_files: string[]; test_code_tokens: number;
   test_file_tokens: Record<string, number>; prod_shingles: number[]; test_shingles: number[];
@@ -868,7 +869,9 @@ export function measureCodeSize(rootDir: string, opts: MeasureCodeSizeOptions = 
       addShingles(collector.tokens, testShingleSet);
       continue;
     }
-    byFile[rel] = { path: rel, language, ...m };
+    const tokenHash = createHash("sha256");
+    for (const tok of collector.tokens) { tokenHash.update(tok); tokenHash.update("\0"); }
+    byFile[rel] = { path: rel, language, ...m, code_sha256: tokenHash.digest("hex") };
     filesMeasured++;
     addShingles(collector.tokens, prodShingleSet);
     totals.code_tokens += m.code_tokens; totals.code_lines += m.code_lines; totals.code_bytes += m.code_bytes;
@@ -910,7 +913,8 @@ export function compareCodeSize(before: CodeSizeReport, after: CodeSizeReport, o
     }
     const b = before.by_file[f]!;
     const a = after.by_file[f]!;
-    const changed = a.code_tokens !== b.code_tokens || a.code_lines !== b.code_lines;
+    const changed = a.code_tokens !== b.code_tokens || a.code_lines !== b.code_lines || a.code_bytes !== b.code_bytes
+      || (a.code_sha256 !== undefined && b.code_sha256 !== undefined && a.code_sha256 !== b.code_sha256);
     const stubbed = b.code_tokens >= 20 && a.code_tokens <= 5;
     if (changed) modifiedProdFiles.push(f);
     if (stubbed) stubbedProdFiles.push(f);

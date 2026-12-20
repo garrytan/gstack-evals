@@ -4115,5 +4115,58 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     expect(badResumeV2.ok).toBe(false);
     expect(badResumeV2.issues.some((i) => i.includes("SCOPE_HASH_MISMATCH") || i.includes("CHECKPOINT_SCOPE_MISMATCH"))).toBe(true);
   }, 60_000);
+
+  test("followup_effort.diff_lines_changed captures edits to tracked gitignored files and newly created gitignored files", async () => {
+    const fx = makeMiniStage0Suite();
+    const tsRepo = join(fx.root, "repos", "ts-real");
+    writeFileSync(join(tsRepo, ".gitignore"), "*.ignored.ts\n", "utf8");
+    writeFileSync(join(tsRepo, "src/tracked.ignored.ts"), "export const trackedIgnored = 1;\n", "utf8");
+    const gitHome = makeTemp("simplify-s0-ign-home-");
+    const gitEnv = { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: gitHome, GIT_AUTHOR_NAME: "Eval Test", GIT_AUTHOR_EMAIL: "eval@example.com", GIT_COMMITTER_NAME: "Eval Test", GIT_COMMITTER_EMAIL: "eval@example.com" };
+    const rAdd1 = spawnSync("git", ["add", ".gitignore"], { cwd: tsRepo, encoding: "utf8", env: gitEnv });
+    const rAdd2 = spawnSync("git", ["add", "-f", "src/tracked.ignored.ts"], { cwd: tsRepo, encoding: "utf8", env: gitEnv });
+    const rCom = spawnSync("git", ["commit", "-q", "-m", "add tracked ignored file"], { cwd: tsRepo, encoding: "utf8", env: gitEnv });
+    expect(rAdd1.status).toBe(0);
+    expect(rAdd2.status).toBe(0);
+    expect(rCom.status).toBe(0);
+    const newHead = spawnSync("git", ["rev-parse", "HEAD"], { cwd: tsRepo, encoding: "utf8", env: gitEnv }).stdout.trim();
+    const corpusObj = JSON.parse(readFileSync(fx.corpusPath, "utf8")) as { tasks: Array<Record<string, unknown>> };
+    corpusObj.tasks[0]!.base_commit_sha = newHead;
+    const updatedCorpus = JSON.stringify(corpusObj, null, 2) + "\n";
+    writeFileSync(fx.corpusPath, updatedCorpus, "utf8");
+    writeFileSync(join(fx.corpusDir, "STAGE0_SHA256SUMS"), `${sha256Text(updatedCorpus)}  stage0-corpus.json\n`, "utf8");
+
+    const transport: ModelTransport = {
+      async send(req) {
+        const routed = req.slot === "neon-zdr" ? "Google Vertex" : req.slot === "particle-1" ? "Particle AI" : undefined;
+        if (req.phase === "preflight") return { text: "OK", usage: makeUsage(req), ...(routed ? { routed_provider: routed } : {}) };
+        if (req.phase === "upfront") return { text: "No upfront edits needed.", tool_calls: [tc("u-fin", "finish", { action: "no_edit", summary: "clean" })], usage: makeUsage(req), ...(routed ? { routed_provider: routed } : {}) };
+        if (req.taskId === "syn-ts-real" && req.conditionId === "untouched-original" && req.slot === "opus-5-5") {
+          return {
+            text: "Editing tracked ignored file and creating a new ignored file.",
+            tool_calls: [
+              tc("ig1", "edit_file", { path: "src/tracked.ignored.ts", old_string: "trackedIgnored = 1;", new_string: "trackedIgnored = 2;\nexport const extra = 3;" }),
+              tc("ig2", "create_file", { path: "src/created.ignored.ts", content: "export const createdA = 10;\nexport const createdB = 20;\n" }),
+              tc("ig3", "finish", { action: "edit", summary: "updated ignored files" }),
+            ],
+            usage: makeUsage(req),
+            ...(routed ? { routed_provider: routed } : {}),
+          };
+        }
+        return { text: "Done.", tool_calls: [tc("f-fin", "finish", { action: "no_edit", summary: "done" })], usage: makeUsage(req), ...(routed ? { routed_provider: routed } : {}) };
+      },
+    };
+    const dbPath = join(fx.root, "ign.sqlite"), outDir = join(fx.root, "ign-out");
+    const res = await runStage0Executor({
+      corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+      maxUsd: 20.91, programId: "ign-effort-test", budgetDbPath: dbPath, outputDir: outDir,
+      goCacheDir: SHARED_GOCACHE, env: validEnv(), transport,
+    });
+    const tsTrial = res.trials.find((t) => t.model_slot === "opus-5-5" && t.task_id === "syn-ts-real" && t.condition_id === "untouched-original");
+    expect(tsTrial).toBeDefined();
+    expect(tsTrial!.followup_effort).toBeDefined();
+    // 1 deleted + 2 added on src/tracked.ignored.ts (3) + 2 added on src/created.ignored.ts (2) = 5 lines changed
+    expect(tsTrial!.followup_effort!.diff_lines_changed).toBe(5);
+  }, 60_000);
 });
 

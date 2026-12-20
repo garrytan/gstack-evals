@@ -1149,4 +1149,21 @@ describe("FileActionSummary whole-file deletion vs line removal vs stubbing", ()
     expect(hRes.line_only_removal_files).toEqual([]);
     expect(hRes.net_prod_files_delta).toBe(-1);
   });
+
+  test("detects equal-token and equal-byte executable edits as modified_prod_files while ignoring comment-only edits", () => {
+    const beforeDir = makeTree({
+      "src/math.ts": "/** Doc. */\nexport function f(x: number) { return x + 1; }\n",
+      "src/op.ts": "export function g(a: number, b: number) { return a + b; }\n",
+      "src/comment.ts": "// old comment\nexport const k = 42;\n",
+    });
+    const afterDir = makeTree({
+      "src/math.ts": "/** Doc. */\nexport function f(x: number) { return x + 100; }\n",
+      "src/op.ts": "export function g(a: number, b: number) { return a - b; }\n",
+      "src/comment.ts": "// completely rewritten comment\nexport const k = 42;\n",
+    });
+    const cmp = compareCodeSize(measureCodeSize(beforeDir), measureCodeSize(afterDir));
+    expect(cmp.file_actions.modified_prod_files).toEqual(["src/math.ts", "src/op.ts"]);
+    expect(cmp.file_actions.line_only_removal_files).toEqual([]);
+    expect(cmp.file_actions.stubbed_prod_files).toEqual([]);
+  });
 });

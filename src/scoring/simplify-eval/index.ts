@@ -396,6 +396,18 @@ export interface Stage0EvaluationResult {
 const LANGUAGE_RUNNERS: Readonly<Record<EvalLanguage, readonly string[]>> = { typescript: ["bun"], python: ["pytest", "unittest"], go: ["go"], rust: ["cargo"] };
 const UPFRONT_OUTCOMES = new Set<string>(["none", "edited", "clean_no_edit", "infra_error", "timeout"]);
 
+function isStringArray(v: unknown): v is string[] {
+  return Array.isArray(v) && v.every((item) => typeof item === "string");
+}
+
+function isValidFileActionSummary(v: unknown): boolean {
+  if (!isPlainRecord(v)) return false;
+  return isStringArray(v.deleted_prod_files) && isStringArray(v.added_prod_files) &&
+    isStringArray(v.modified_prod_files) && isStringArray(v.stubbed_prod_files) &&
+    isStringArray(v.line_only_removal_files) &&
+    typeof v.net_prod_files_delta === "number" && Number.isInteger(v.net_prod_files_delta);
+}
+
 function checkCodeSizeGuard(cs: unknown): string | null {
   if (!isPlainRecord(cs)) return "CODE_SIZE_MISSING";
   if (cs.ok !== true) return "CODE_SIZE_NOT_OK";
@@ -407,6 +419,7 @@ function checkCodeSizeGuard(cs: unknown): string | null {
     typeof cs.docstring_bytes !== "number" || !Number.isFinite(cs.docstring_bytes) || typeof cs.structural_constructs !== "number" || !Number.isFinite(cs.structural_constructs)) return "CODE_SIZE_NON_FINITE";
   if (cs.config_files_deleted !== 0 || !Array.isArray(cs.deleted_config_files) || cs.deleted_config_files.length > 0) return "CONFIG_FILES_DELETED";
   if (typeof cs.docstring_loss_pct !== "number" || !Number.isFinite(cs.docstring_loss_pct) || cs.docstring_loss_pct < 0 || cs.docstring_loss_pct > SIMPLIFY_THRESHOLDS.max_docstring_loss_pct) return "DOCSTRING_LOSS_EXCEEDED";
+  if (cs.file_actions !== undefined && !isValidFileActionSummary(cs.file_actions)) return "CODE_SIZE_FILE_ACTIONS_INVALID";
   return null;
 }
 
@@ -535,7 +548,7 @@ export function evaluateStage0Pilot(trials: readonly Stage0Trial[], opts: { pref
     const badFuTel = !upInfra && !t.followup_infra_error && ((t.followup_wall_seconds as number) <= 0 || (t.followup_cost_usd as number) <= 0);
     if (badUpTel || badFuTel) integrity.push(tag + ":INVALID_ZERO_TELEMETRY");
 
-    const isZeroDiff = (cs: CodeSizeComparison) => cs.code_tokens === 0 && cs.code_lines === 0 && cs.code_bytes === 0 && cs.comment_bytes === 0 && cs.docstring_bytes === 0 && cs.test_code_tokens === 0 && cs.structural_constructs === 0 && (!cs.file_actions || (cs.file_actions.deleted_prod_files.length === 0 && cs.file_actions.added_prod_files.length === 0 && cs.file_actions.modified_prod_files.length === 0));
+    const isZeroDiff = (cs: CodeSizeComparison) => cs.code_tokens === 0 && cs.code_lines === 0 && cs.code_bytes === 0 && cs.comment_bytes === 0 && cs.docstring_bytes === 0 && cs.test_code_tokens === 0 && cs.structural_constructs === 0 && (!cs.file_actions || (cs.file_actions.deleted_prod_files.length === 0 && cs.file_actions.added_prod_files.length === 0 && cs.file_actions.modified_prod_files.length === 0 && cs.file_actions.stubbed_prod_files.length === 0 && cs.file_actions.line_only_removal_files.length === 0 && cs.file_actions.net_prod_files_delta === 0));
     if (t.condition_id === "untouched-original") {
       if (t.upfront_outcome !== "none" || t.upfront_cost_usd !== 0 || t.upfront_wall_seconds !== 0 || t.files_changed !== 0 || t.skill_activated || t.false_duplicate_merged) integrity.push(tag + ":UNTOUCHED_UPFRONT_NONZERO");
       if (!t.existing_tests_passed) integrity.push(tag + ":UNTOUCHED_BASELINE_TESTS_FAILED");
