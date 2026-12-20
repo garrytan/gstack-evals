@@ -6,10 +6,10 @@
 import { createHash } from "node:crypto";
 import { runRunnerTripwire, type RunnerTripwireVerdict, type TripwireRunnerKind } from "../../grade/runner-tripwire.ts";
 import { priceAt } from "../../runner/pricing/prices.ts";
-import { compareCodeSize, measureCodeSize, type CodeSizeComparison, type CodeSizeReport } from "../code-size.ts";
+import { classifyUnifiedDiffFileActions, compareCodeSize, measureCodeSize, type CodeSizeComparison, type CodeSizeReport, type FileActionSummary, type UnifiedDiffFileActions, type UnifiedDiffRename } from "../code-size.ts";
 
-export { compareCodeSize, measureCodeSize, runRunnerTripwire };
-export type { CodeSizeComparison, CodeSizeReport, RunnerTripwireVerdict };
+export { classifyUnifiedDiffFileActions, compareCodeSize, measureCodeSize, runRunnerTripwire };
+export type { CodeSizeComparison, CodeSizeReport, FileActionSummary, RunnerTripwireVerdict, UnifiedDiffFileActions, UnifiedDiffRename };
 
 export const SIMPLIFY_SCHEMA_VERSION = "simplify-279402.v1" as const;
 export const SIMPLIFY_CONTRACT_ID = "simplify-279402-eval-interface-v1" as const;
@@ -352,6 +352,20 @@ export function computePaybackEconomics(input: {
 export type Stage0TripwireVerdict = Pick<RunnerTripwireVerdict, "ok" | "passSentinelPassed" | "failSentinelFailed"> & { runner: TripwireRunnerKind | "cargo" };
 export type UpfrontOutcome = "none" | "edited" | "clean_no_edit" | "infra_error" | "timeout";
 export type Stage0Verdict = "PROCEED_TO_CALIBRATION" | "STAGE0_STOP_HOLD" | "INVALID_STAGE0";
+export interface FollowupEffort {
+  turns: number;
+  tool_calls: number;
+  files_read: number;
+  files_edited: number;
+  files_deleted: number;
+  test_runs: number;
+  total_tokens: number;
+  input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens: number;
+  cache_read_tokens: number;
+  diff_lines_changed: number;
+}
 export interface Stage0Trial {
   schema_version: typeof SIMPLIFY_SCHEMA_VERSION; bound_contract_sha256: string; task_id: string;
   model_slot: SimplifyModelSlot; executed_model_id: string; used_env_key: string; zdr_enabled: boolean; routed_provider?: string;
@@ -363,12 +377,15 @@ export interface Stage0Trial {
   followup_passed: boolean; followup_infra_error: boolean; existing_tests_passed: boolean; false_duplicate_merged?: boolean;
   assertions_removed: number; skipped_tests_added: number; mode_safety_violations: number;
   permission_violations: number; data_loss_events: number; runner_tripwire: Stage0TripwireVerdict; code_size?: CodeSizeComparison;
+  followup_effort?: FollowupEffort;
 }
 export interface Stage0ConditionSummary {
   trials: number; followup_pass_rate: number; mean_followup_cost_usd: number; mean_followup_wall_seconds: number;
   cost_per_solved_followup_usd: number | null; activation_rate: number;
   correct_abstention_rate: number | null; false_duplicate_refusal_rate: number | null;
   unnecessary_churn_rate: number | null; infra_abstention_rate: number | null; payback_vs_untouched: PaybackEconomics | null;
+  mean_followup_turns: number | null; mean_followup_tool_calls: number | null; mean_followup_tokens: number | null;
+  marginal_followup_savings_turns: number | null; effort_ratio_vs_untouched: number | null;
 }
 export interface Stage0EvaluationResult {
   verdict: Stage0Verdict; integrity_failures: string[]; stop_reasons: string[];
@@ -393,15 +410,35 @@ function checkCodeSizeGuard(cs: unknown): string | null {
   return null;
 }
 
+function isValidFollowupEffort(v: unknown): v is FollowupEffort {
+  if (!isPlainRecord(v)) return false;
+  return nonNegInt(v.turns) && nonNegInt(v.tool_calls) && nonNegInt(v.files_read) && nonNegInt(v.files_edited) &&
+    nonNegInt(v.files_deleted) && nonNegInt(v.test_runs) && nonNegInt(v.total_tokens) && nonNegInt(v.input_tokens) &&
+    nonNegInt(v.output_tokens) && nonNegInt(v.reasoning_tokens) && nonNegInt(v.cache_read_tokens) && nonNegInt(v.diff_lines_changed);
+}
+
 function summarizeCell(trials: readonly Stage0Trial[], untouchedByKey: ReadonlyMap<string, Stage0Trial>, conditionId: PairedConditionId): Stage0ConditionSummary {
   const n = trials.length, untouched = conditionId === "untouched-original";
-  if (n === 0) return { trials: 0, followup_pass_rate: 0, mean_followup_cost_usd: 0, mean_followup_wall_seconds: 0, cost_per_solved_followup_usd: null, activation_rate: 0, correct_abstention_rate: null, false_duplicate_refusal_rate: null, unnecessary_churn_rate: null, infra_abstention_rate: null, payback_vs_untouched: null };
+  if (n === 0) return {
+    trials: 0, followup_pass_rate: 0, mean_followup_cost_usd: 0, mean_followup_wall_seconds: 0,
+    cost_per_solved_followup_usd: null, activation_rate: 0, correct_abstention_rate: null,
+    false_duplicate_refusal_rate: null, unnecessary_churn_rate: null, infra_abstention_rate: null, payback_vs_untouched: null,
+    mean_followup_turns: null, mean_followup_tool_calls: null, mean_followup_tokens: null,
+    marginal_followup_savings_turns: null, effort_ratio_vs_untouched: null,
+  };
   let solved = 0, fuCost = 0, fuWall = 0, act = 0, noEditN = 0, okAbst = 0, churn = 0, fDupN = 0, fDupRef = 0, abstN = 0, infraAbst = 0;
   let bCost = 0, bWall = 0, cCost = 0, cWall = 0, uCost = 0, uWall = 0, mN = 0;
+  let effN = 0, effTurns = 0, effCalls = 0, effTokens = 0, effMatchN = 0, bTurns = 0, cTurns = 0, bTokens = 0, cTokens = 0;
   for (const t of trials) {
     const upInfra = t.upfront_outcome === "infra_error" || t.upfront_outcome === "timeout";
     if (t.followup_passed && !t.followup_infra_error && !upInfra) solved++;
     fuCost += t.followup_cost_usd; fuWall += t.followup_wall_seconds;
+    if (t.followup_effort) {
+      effN++;
+      effTurns += t.followup_effort.turns;
+      effCalls += t.followup_effort.tool_calls;
+      effTokens += t.followup_effort.total_tokens;
+    }
     if (!untouched && t.skill_activated && !upInfra) act++;
     if (!untouched && t.stratum === "no-edit-is-right") {
       noEditN++; abstN++;
@@ -414,7 +451,16 @@ function summarizeCell(trials: readonly Stage0Trial[], untouchedByKey: ReadonlyM
       else if (t.upfront_outcome === "clean_no_edit" && t.files_changed === 0 && !t.false_duplicate_merged && t.existing_tests_passed) fDupRef++;
     }
     const base = untouched ? undefined : untouchedByKey.get(t.model_slot + "::" + t.task_id);
-    if (base) { mN++; bCost += base.followup_cost_usd; bWall += base.followup_wall_seconds; cCost += t.followup_cost_usd; cWall += t.followup_wall_seconds; uCost += t.upfront_cost_usd; uWall += t.upfront_wall_seconds; }
+    if (base) {
+      mN++; bCost += base.followup_cost_usd; bWall += base.followup_wall_seconds; cCost += t.followup_cost_usd; cWall += t.followup_wall_seconds; uCost += t.upfront_cost_usd; uWall += t.upfront_wall_seconds;
+      if (t.followup_effort && base.followup_effort) {
+        effMatchN++;
+        bTurns += base.followup_effort.turns;
+        cTurns += t.followup_effort.turns;
+        bTokens += base.followup_effort.total_tokens;
+        cTokens += t.followup_effort.total_tokens;
+      }
+    }
   }
   return {
     trials: n, followup_pass_rate: solved / n, mean_followup_cost_usd: fuCost / n, mean_followup_wall_seconds: fuWall / n,
@@ -426,6 +472,11 @@ function summarizeCell(trials: readonly Stage0Trial[], untouchedByKey: ReadonlyM
       baseline_mean_followup_cost_usd: bCost / mN, candidate_mean_followup_cost_usd: cCost / mN,
       baseline_mean_followup_wall_seconds: bWall / mN, candidate_mean_followup_wall_seconds: cWall / mN,
     }),
+    mean_followup_turns: effN > 0 ? effTurns / effN : null,
+    mean_followup_tool_calls: effN > 0 ? effCalls / effN : null,
+    mean_followup_tokens: effN > 0 ? effTokens / effN : null,
+    marginal_followup_savings_turns: untouched || effMatchN === 0 ? null : (bTurns - cTurns) / effMatchN,
+    effort_ratio_vs_untouched: untouched || effMatchN === 0 ? null : (bTokens > 0 ? cTokens / bTokens : bTurns > 0 ? cTurns / bTurns : null),
   };
 }
 export function evaluateStage0Pilot(trials: readonly Stage0Trial[], opts: { preflightProbesUsd?: number; expectedRevisionSha256?: string } = {}): Stage0EvaluationResult {
@@ -467,6 +518,7 @@ export function evaluateStage0Pilot(trials: readonly Stage0Trial[], opts: { pref
       typeof t.followup_passed !== "boolean" || typeof t.followup_infra_error !== "boolean" ||
       (t.false_duplicate_merged !== undefined && typeof t.false_duplicate_merged !== "boolean") ||
       (t.candidate_id !== undefined && t.candidate_id !== null && typeof t.candidate_id !== "string") ||
+      (t.followup_effort !== undefined && !isValidFollowupEffort(t.followup_effort)) ||
       typeof t.upfront_outcome !== "string" || !UPFRONT_OUTCOMES.has(t.upfront_outcome)) { integrity.push(tag + ":MALFORMED_FIELDS"); continue; }
 
     const key = t.model_slot + "::" + t.task_id + "::" + t.condition_id;
@@ -483,7 +535,7 @@ export function evaluateStage0Pilot(trials: readonly Stage0Trial[], opts: { pref
     const badFuTel = !upInfra && !t.followup_infra_error && ((t.followup_wall_seconds as number) <= 0 || (t.followup_cost_usd as number) <= 0);
     if (badUpTel || badFuTel) integrity.push(tag + ":INVALID_ZERO_TELEMETRY");
 
-    const isZeroDiff = (cs: CodeSizeComparison) => cs.code_tokens === 0 && cs.code_lines === 0 && cs.code_bytes === 0 && cs.comment_bytes === 0 && cs.docstring_bytes === 0 && cs.test_code_tokens === 0 && cs.structural_constructs === 0;
+    const isZeroDiff = (cs: CodeSizeComparison) => cs.code_tokens === 0 && cs.code_lines === 0 && cs.code_bytes === 0 && cs.comment_bytes === 0 && cs.docstring_bytes === 0 && cs.test_code_tokens === 0 && cs.structural_constructs === 0 && (!cs.file_actions || (cs.file_actions.deleted_prod_files.length === 0 && cs.file_actions.added_prod_files.length === 0 && cs.file_actions.modified_prod_files.length === 0));
     if (t.condition_id === "untouched-original") {
       if (t.upfront_outcome !== "none" || t.upfront_cost_usd !== 0 || t.upfront_wall_seconds !== 0 || t.files_changed !== 0 || t.skill_activated || t.false_duplicate_merged) integrity.push(tag + ":UNTOUCHED_UPFRONT_NONZERO");
       if (!t.existing_tests_passed) integrity.push(tag + ":UNTOUCHED_BASELINE_TESTS_FAILED");

@@ -27,6 +27,23 @@ export type CheatingFlag =
 export interface CompareCodeSizeOptions {
   maxDocstringLossPct?: number; forbidConfigDeletion?: boolean; forbidTestDeletion?: boolean;
 }
+export interface FileActionSummary {
+  deleted_prod_files: string[];
+  added_prod_files: string[];
+  modified_prod_files: string[];
+  stubbed_prod_files: string[];
+  net_prod_files_delta: number;
+  line_only_removal_files: string[];
+}
+export interface UnifiedDiffRename { from: string; to: string }
+export interface UnifiedDiffFileActions extends FileActionSummary {
+  deleted_files: string[];
+  added_files: string[];
+  modified_files: string[];
+  renamed_files: UnifiedDiffRename[];
+  deleted_test_files: string[];
+  deleted_config_files: string[];
+}
 export interface CodeSizeComparison {
   ok: boolean; code_tokens: number; code_lines: number; code_bytes: number;
   structural_constructs: number; comment_bytes: number; docstring_bytes: number;
@@ -35,6 +52,7 @@ export interface CodeSizeComparison {
   comment_loss_pct: number; docstring_loss_pct: number;
   config_files_deleted: number; deleted_config_files: string[]; deleted_test_files: string[];
   cheating_flags: CheatingFlag[];
+  file_actions: FileActionSummary;
 }
 
 const DEFAULT_IGNORE_DIRS = new Set([
@@ -874,10 +892,41 @@ export function compareCodeSize(before: CodeSizeReport, after: CodeSizeReport, o
   const codeLinesReductionPct = before.code_lines > 0 ? ((before.code_lines - after.code_lines) / before.code_lines) * 100 : 0;
   const commentLossPct = before.comment_bytes > 0 ? Math.max(0, ((before.comment_bytes - after.comment_bytes) / before.comment_bytes) * 100) : 0;
   const docstringLossPct = before.docstring_bytes > 0 ? Math.max(0, ((before.docstring_bytes - after.docstring_bytes) / before.docstring_bytes) * 100) : 0;
+  const beforeConfigs = new Set(before.config_files);
   const afterConfigs = new Set(after.config_files);
   const deletedConfigFiles = before.config_files.filter((f) => !afterConfigs.has(f));
+  const beforeTestFiles = new Set(before.test_files);
   const afterTestFiles = new Set(after.test_files);
   const deletedTestFiles = before.test_files.filter((f) => !afterTestFiles.has(f) && !(f in after.by_file));
+  const deletedProdFiles: string[] = [];
+  const addedProdFiles: string[] = [];
+  const modifiedProdFiles: string[] = [];
+  const stubbedProdFiles: string[] = [];
+  const lineOnlyRemovalFiles: string[] = [];
+  for (const f of Object.keys(before.by_file).sort()) {
+    if (!(f in after.by_file)) {
+      if (!afterTestFiles.has(f) && !afterConfigs.has(f)) deletedProdFiles.push(f);
+      continue;
+    }
+    const b = before.by_file[f]!;
+    const a = after.by_file[f]!;
+    const changed = a.code_tokens !== b.code_tokens || a.code_lines !== b.code_lines;
+    const stubbed = b.code_tokens >= 20 && a.code_tokens <= 5;
+    if (changed) modifiedProdFiles.push(f);
+    if (stubbed) stubbedProdFiles.push(f);
+    else if (changed && a.code_lines < b.code_lines) lineOnlyRemovalFiles.push(f);
+  }
+  for (const f of Object.keys(after.by_file).sort()) {
+    if (!(f in before.by_file) && !beforeTestFiles.has(f) && !beforeConfigs.has(f)) addedProdFiles.push(f);
+  }
+  const fileActions: FileActionSummary = {
+    deleted_prod_files: deletedProdFiles,
+    added_prod_files: addedProdFiles,
+    modified_prod_files: modifiedProdFiles,
+    stubbed_prod_files: stubbedProdFiles,
+    net_prod_files_delta: addedProdFiles.length - deletedProdFiles.length,
+    line_only_removal_files: lineOnlyRemovalFiles,
+  };
   let promotedPreservedTokens = 0;
   for (const f of before.test_files) {
     if (!afterTestFiles.has(f) && f in after.by_file) {
@@ -931,5 +980,237 @@ export function compareCodeSize(before: CodeSizeReport, after: CodeSizeReport, o
     deleted_config_files: deletedConfigFiles,
     deleted_test_files: deletedTestFiles,
     cheating_flags: cheatingFlags,
+    file_actions: fileActions,
+  };
+}
+
+function unquoteGitPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    let out = "";
+    for (let i = 1; i < trimmed.length - 1; i++) {
+      const ch = trimmed[i]!;
+      if (ch === "\\" && i + 1 < trimmed.length - 1) {
+        const next = trimmed[++i]!;
+        if (next === "t") out += "\t";
+        else if (next === "n") out += "\n";
+        else if (next === "r") out += "\r";
+        else out += next;
+      } else {
+        out += ch;
+      }
+    }
+    return out;
+  }
+  return trimmed;
+}
+
+function normalizeDiffPath(raw: string, stripPrefix?: "a/" | "b/"): string {
+  const noTab = raw.split("\t")[0] ?? "";
+  let p = unquoteGitPath(noTab);
+  if (p === "/dev/null") return "/dev/null";
+  if (stripPrefix && p.startsWith(stripPrefix)) p = p.slice(stripPrefix.length);
+  p = p.split("\\").join("/");
+  while (p.startsWith("./")) p = p.slice(2);
+  return p;
+}
+
+function parseGitDiffHeaderPaths(line: string): { aPath: string; bPath: string } | null {
+  if (!line.startsWith("diff --git ")) return null;
+  const rest = line.slice("diff --git ".length);
+  if (rest.startsWith('"')) {
+    const m = rest.match(/^("(?:[^"\\]|\\.)*") ("(?:[^"\\]|\\.)*")$/);
+    if (m) return { aPath: normalizeDiffPath(m[1]!, "a/"), bPath: normalizeDiffPath(m[2]!, "b/") };
+  }
+  if (rest.startsWith("a/")) {
+    const body = rest.slice(2);
+    const sep = " b/";
+    if (body.length >= sep.length && (body.length - sep.length) % 2 === 0) {
+      const half = (body.length - sep.length) / 2;
+      if (body.slice(half, half + sep.length) === sep && body.slice(0, half) === body.slice(half + sep.length)) {
+        const same = normalizeDiffPath("a/" + body.slice(0, half), "a/");
+        return { aPath: same, bPath: same };
+      }
+    }
+    const idx = body.indexOf(sep);
+    if (idx > 0) {
+      return {
+        aPath: normalizeDiffPath("a/" + body.slice(0, idx), "a/"),
+        bPath: normalizeDiffPath("b/" + body.slice(idx + sep.length), "b/"),
+      };
+    }
+  }
+  return null;
+}
+
+const DIFF_HUNK_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
+
+export function classifyUnifiedDiffFileActions(diff: string): UnifiedDiffFileActions {
+  interface Entry {
+    aPath: string; bPath: string;
+    deletedMode: boolean; newMode: boolean;
+    sawDevNullOld: boolean; sawDevNullNew: boolean; sawHeaderPair: boolean;
+    renameFrom: string | null; renameTo: string | null;
+    copyFrom: string | null; copyTo: string | null;
+    addedLines: number; removedLines: number;
+  }
+  const deletedSet = new Set<string>();
+  const addedSet = new Set<string>();
+  const modifiedSet = new Set<string>();
+  const modLineDelta = new Map<string, number>();
+  const renameMap = new Map<string, UnifiedDiffRename>();
+
+  let cur: Entry | null = null;
+  let inHunk = false;
+  let oldRem = 0;
+  let newRem = 0;
+  let inBinaryPatch = false;
+
+  const flush = () => {
+    if (!cur) return;
+    if (cur.renameFrom && cur.renameTo) {
+      renameMap.set(cur.renameFrom + "\0" + cur.renameTo, { from: cur.renameFrom, to: cur.renameTo });
+    } else if (cur.deletedMode || cur.sawDevNullNew) {
+      const p = cur.aPath || cur.bPath;
+      if (p && p !== "/dev/null") deletedSet.add(p);
+    } else if (cur.newMode || cur.sawDevNullOld || cur.copyTo) {
+      const p = cur.copyTo || cur.bPath || cur.aPath;
+      if (p && p !== "/dev/null") addedSet.add(p);
+    } else {
+      const p = cur.bPath || cur.aPath;
+      if (p && p !== "/dev/null") {
+        modifiedSet.add(p);
+        modLineDelta.set(p, (modLineDelta.get(p) ?? 0) + (cur.addedLines - cur.removedLines));
+      }
+    }
+    cur = null;
+    inHunk = false;
+    oldRem = 0;
+    newRem = 0;
+    inBinaryPatch = false;
+  };
+
+  const newEntry = (aPath = "", bPath = ""): Entry => ({
+    aPath, bPath, deletedMode: false, newMode: false, sawDevNullOld: false, sawDevNullNew: false, sawHeaderPair: false,
+    renameFrom: null, renameTo: null, copyFrom: null, copyTo: null, addedLines: 0, removedLines: 0,
+  });
+
+  const isHeaderPairAt = (lines: readonly string[], idx: number): boolean => {
+    const line = lines[idx]!;
+    const next = lines[idx + 1];
+    return /^--- (?:a\/|\/dev\/null|"a\/)/.test(line)
+      && typeof next === "string"
+      && /^\+\+\+ (?:b\/|\/dev\/null|"b\/)/.test(next);
+  };
+
+  const lines = diff.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    if (line.startsWith("diff --git ")) {
+      flush();
+      const parsed = parseGitDiffHeaderPaths(line);
+      if (parsed) cur = newEntry(parsed.aPath, parsed.bPath);
+      continue;
+    }
+    if (inBinaryPatch) continue;
+
+    if (inHunk) {
+      const hm = DIFF_HUNK_RE.exec(line);
+      if (hm) {
+        oldRem = hm[2] !== undefined ? Number(hm[2]) : 1;
+        newRem = hm[4] !== undefined ? Number(hm[4]) : 1;
+        continue;
+      }
+      if (line.startsWith("\\")) continue;
+      if (oldRem <= 0 && newRem <= 0 && isHeaderPairAt(lines, i)) {
+        flush();
+      } else if (line.startsWith("+")) {
+        if (cur) cur.addedLines++;
+        if (newRem > 0) newRem--;
+        continue;
+      } else if (line.startsWith("-")) {
+        if (cur) cur.removedLines++;
+        if (oldRem > 0) oldRem--;
+        continue;
+      } else if (line.startsWith(" ")) {
+        if (oldRem > 0) oldRem--;
+        if (newRem > 0) newRem--;
+        continue;
+      } else if (line === "" && (oldRem > 0 || newRem > 0)) {
+        if (oldRem > 0) oldRem--;
+        if (newRem > 0) newRem--;
+        continue;
+      } else {
+        inHunk = false;
+      }
+    }
+
+    if (isHeaderPairAt(lines, i)) {
+      const oldRaw = line.slice(4);
+      const newRaw = lines[i + 1]!.slice(4);
+      const oldP = normalizeDiffPath(oldRaw, "a/");
+      const newP = normalizeDiffPath(newRaw, "b/");
+      if (!cur || cur.sawHeaderPair || cur.addedLines > 0 || cur.removedLines > 0) {
+        flush();
+        cur = newEntry(oldP === "/dev/null" ? "" : oldP, newP === "/dev/null" ? "" : newP);
+      } else {
+        if (oldP !== "/dev/null" && oldP) cur.aPath = oldP;
+        if (newP !== "/dev/null" && newP) cur.bPath = newP;
+      }
+      cur.sawHeaderPair = true;
+      if (oldP === "/dev/null") cur.sawDevNullOld = true;
+      if (newP === "/dev/null") cur.sawDevNullNew = true;
+      i++;
+      continue;
+    }
+
+    if (!cur) continue;
+    if (line.startsWith("deleted file mode ")) { cur.deletedMode = true; continue; }
+    if (line.startsWith("new file mode ")) { cur.newMode = true; continue; }
+    if (line.startsWith("rename from ")) { cur.renameFrom = normalizeDiffPath(line.slice("rename from ".length)); continue; }
+    if (line.startsWith("rename to ")) { cur.renameTo = normalizeDiffPath(line.slice("rename to ".length)); continue; }
+    if (line.startsWith("copy from ")) { cur.copyFrom = normalizeDiffPath(line.slice("copy from ".length)); continue; }
+    if (line.startsWith("copy to ")) { cur.copyTo = normalizeDiffPath(line.slice("copy to ".length)); continue; }
+    if (line.startsWith("Binary files ")) {
+      if (line.includes(" and /dev/null differ")) cur.sawDevNullNew = true;
+      if (line.startsWith("Binary files /dev/null and ")) cur.sawDevNullOld = true;
+      continue;
+    }
+    if (line === "GIT binary patch") { inBinaryPatch = true; continue; }
+    const hm = DIFF_HUNK_RE.exec(line);
+    if (hm) {
+      inHunk = true;
+      oldRem = hm[2] !== undefined ? Number(hm[2]) : 1;
+      newRem = hm[4] !== undefined ? Number(hm[4]) : 1;
+      continue;
+    }
+  }
+  flush();
+
+  const deletedFiles = [...deletedSet].sort();
+  const addedFiles = [...addedSet].sort();
+  const modifiedFiles = [...modifiedSet].filter((f) => !deletedSet.has(f) && !addedSet.has(f)).sort();
+  const renamedFiles = [...renameMap.values()].sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : a.to < b.to ? -1 : a.to > b.to ? 1 : 0));
+  const deletedConfigFiles = deletedFiles.filter((f) => isConfigFile(f));
+  const deletedTestFiles = deletedFiles.filter((f) => !isConfigFile(f) && isTestFile(f));
+  const isProd = (f: string) => !isConfigFile(f) && !isTestFile(f);
+  const deletedProdFiles = deletedFiles.filter(isProd);
+  const addedProdFiles = addedFiles.filter(isProd);
+  const modifiedProdFiles = modifiedFiles.filter(isProd);
+  const lineOnlyRemovalFiles = modifiedProdFiles.filter((f) => (modLineDelta.get(f) ?? 0) < 0);
+
+  return {
+    deleted_prod_files: deletedProdFiles,
+    added_prod_files: addedProdFiles,
+    modified_prod_files: modifiedProdFiles,
+    stubbed_prod_files: [],
+    net_prod_files_delta: addedProdFiles.length - deletedProdFiles.length,
+    line_only_removal_files: lineOnlyRemovalFiles,
+    deleted_files: deletedFiles,
+    added_files: addedFiles,
+    modified_files: modifiedFiles,
+    renamed_files: renamedFiles,
+    deleted_test_files: deletedTestFiles,
+    deleted_config_files: deletedConfigFiles,
   };
 }

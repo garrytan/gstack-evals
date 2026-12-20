@@ -226,6 +226,7 @@ function buildSyntheticStage0Trials(tasks: readonly Stage0CorpusTask[], candidat
     ok: true, code_tokens: d, code_lines: d < 0 ? -6 : 0, code_bytes: d * 4, structural_constructs: d < 0 ? -1 : 0,
     comment_bytes: 0, docstring_bytes: 0, test_code_tokens: 0, code_tokens_reduction_pct: d < 0 ? 10 : 0, code_lines_reduction_pct: d < 0 ? 10 : 0,
     simplification_credit_pct: d < 0 ? 10 : 0, comment_loss_pct: 0, docstring_loss_pct: 0, config_files_deleted: 0, deleted_config_files: [], deleted_test_files: [], cheating_flags: [],
+    file_actions: { deleted_prod_files: [], added_prod_files: [], modified_prod_files: d < 0 ? ["src/mock.ts"] : [], stubbed_prod_files: [], net_prod_files_delta: 0, line_only_removal_files: d < 0 ? ["src/mock.ts"] : [] },
   });
   for (const slot of SIMPLIFY_MODEL_SLOTS) {
     const route = FRONTIER_MODEL_ROUTES[slot], prov = "pinned_providers" in route ? route.pinned_providers[0] : undefined, isParticle = slot === "particle-1";

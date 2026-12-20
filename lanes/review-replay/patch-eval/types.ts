@@ -107,6 +107,10 @@ export interface ComplexityMetric {
   files_touched_delta: number;
   cyclomatic_delta: number;
   total_patch_churn_lines: number;
+  whole_files_deleted_delta?: number;
+  deleted_prod_files_delta?: number;
+  net_prod_files_delta?: number;
+  line_only_removal_files_delta?: number;
 }
 
 export interface CostMetric {
