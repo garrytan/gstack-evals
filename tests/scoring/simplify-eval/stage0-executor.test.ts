@@ -20,7 +20,7 @@ import {
   DEFAULT_STRONGEST_GSTACK_PROMPT, STAGE0_WAVE_ID, isSafeArgPath, loadVerifiedControlPrompt, offlineVerifyStage0, readRegularFileFd, runStage0DriverCli, runStage0DriverCliAsync, verifySha256SumsFile,
 } from "../../../src/scoring/simplify-eval/stage0-driver.ts";
 import {
-  EDIT_STAGE0_TOOLS, GO_ISOLATION_ENV, MAX_TURNS_FOLLOWUP, MAX_TURNS_READONLY, MAX_TURNS_UPFRONT_EDIT, READONLY_STAGE0_TOOLS, STAGE0_MAX_CEILING_MICROS,
+  EDIT_STAGE0_TOOLS, EDIT_STAGE0_TOOLS_WITH_DELETE, GO_ISOLATION_ENV, MAX_TURNS_FOLLOWUP, MAX_TURNS_READONLY, MAX_TURNS_UPFRONT_EDIT, READONLY_STAGE0_TOOLS, STAGE0_MAX_CEILING_MICROS, STAGE0_TOOLSET_VERSION_DELETE, STAGE0_TOOLSET_VERSION_V1,
   auditTestWeakening, boundToolResult, buildGoIsolationEnv, buildHiddenTestArgv, buildProviderRequest, captureWorktreeDiff, compactToolHistory,
   computeStage0ScopeHash, createLiveModelTransport, defaultTestTimeoutMs, executeWorkspaceTool, isInstructionPath, normalizePinnedProvider,
   parseGitStatusZ, parseSafeTestCommand, runStage0Executor, stripInstructionFiles,
@@ -3823,5 +3823,350 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
       globalThis.fetch = origFetch;
     }
   });
+
+  test("opt-in delete_file: preserves frozen v1 toolset/scope hash, enforces containment and enforceNarrow, and captures followup_effort", async () => {
+    // 1. Frozen v1 invariants: exact contract SHA-256, toolset, and scope hash unchanged when allowDeleteFile omitted or false
+    expect(SIMPLIFY_CONTRACT_SHA256).toBe("528420006431966fe61fb092c84ac43f8fcd1e7c0a8389786268d889ba460724");
+    expect([...EDIT_STAGE0_TOOLS]).toEqual(["list_files", "read_file", "search_text", "edit_file", "create_file", "run_tests", "finish"]);
+    expect([...EDIT_STAGE0_TOOLS_WITH_DELETE]).toEqual(["list_files", "read_file", "search_text", "edit_file", "create_file", "delete_file", "run_tests", "finish"]);
+    const baseScopeArgs = {
+      contract_sha256: SIMPLIFY_CONTRACT_SHA256,
+      corpus_sha256: "1".repeat(64),
+      cohort_sha256: "2".repeat(64),
+      candidate_revision_sha256: "3".repeat(64),
+      wave_id: STAGE0_WAVE_ID,
+    };
+    const v1HashOmitted = computeStage0ScopeHash(baseScopeArgs);
+    const v1HashFalse = computeStage0ScopeHash({ ...baseScopeArgs, allow_delete_file: false });
+    const v1HashExplicit = computeStage0ScopeHash({ ...baseScopeArgs, harness_toolset_version: STAGE0_TOOLSET_VERSION_V1 });
+    const v2DeleteHash = computeStage0ScopeHash({ ...baseScopeArgs, allow_delete_file: true });
+    const v2ExplicitHash = computeStage0ScopeHash({ ...baseScopeArgs, harness_toolset_version: STAGE0_TOOLSET_VERSION_DELETE });
+    expect(v1HashOmitted).toBe("3260f5a3ee6132432d0acbe7d07689bb5c8a3e7949f36d3ba2ba2432d0551bd2");
+    expect(v1HashFalse).toBe(v1HashOmitted);
+    expect(v1HashExplicit).toBe(v1HashOmitted);
+    expect(v2DeleteHash).not.toBe(v1HashOmitted);
+    expect(v2DeleteHash).toBe(v2ExplicitHash);
+
+    // 2. Direct executeWorkspaceTool containment checks for delete_file
+    const wt = makeTemp("simplify-del-wt-");
+    const outside = makeTemp("simplify-del-out-");
+    writeFileSync(join(outside, "secret.ts"), "export const secret = 1;\n");
+    mkdirSync(join(wt, "src/sub"), { recursive: true });
+    mkdirSync(join(wt, "tests"), { recursive: true });
+    mkdirSync(join(wt, "node_modules/pkg"), { recursive: true });
+    mkdirSync(join(wt, ".github/workflows"), { recursive: true });
+    mkdirSync(join(wt, ".git"), { recursive: true });
+    writeFileSync(join(wt, "src/dead.ts"), "export const dead = 1;\n");
+    writeFileSync(join(wt, "src/keep.ts"), "export const keep = 2;\n");
+    writeFileSync(join(wt, "src/hidden-check.ts"), "export const hid = 3;\n");
+    writeFileSync(join(wt, "src/unit.test.ts"), "test('u', () => {});\n");
+    writeFileSync(join(wt, "tests/calc.test.ts"), "test('c', () => {});\n");
+    writeFileSync(join(wt, "verify_test.go"), "package p\n");
+    writeFileSync(join(wt, "test_parser.py"), "def test_x(): pass\n");
+    writeFileSync(join(wt, "package.json"), '{"name":"x"}\n');
+    writeFileSync(join(wt, "tsconfig.json"), "{}\n");
+    writeFileSync(join(wt, ".github/workflows/ci.yml"), "name: ci\n");
+    writeFileSync(join(wt, "bun.lock"), "{}\n");
+    writeFileSync(join(wt, "node_modules/pkg/index.js"), "module.exports = 1;\n");
+    writeFileSync(join(wt, ".git/HEAD"), "ref: refs/heads/main\n");
+    writeFileSync(join(wt, "AGENTS.md"), "# rules\n");
+    symlinkSync(join(wt, "src/keep.ts"), join(wt, "src/sym-file.ts"));
+    symlinkSync(join(outside, "missing.ts"), join(wt, "src/broken-sym.ts"));
+    symlinkSync(outside, join(wt, "src/sym-dir"));
+
+    const wtReal = realpathSync(wt);
+    const makeCtx = (overrides: Partial<WorkspaceToolContext> = {}): WorkspaceToolContext => ({
+      wtDir: wt, wtReal, lang: "typescript", existArgv: ["bun", "test"], goCacheDir: SHARED_GOCACHE, testTimeoutMs: 10_000,
+      editable: true, enforceNarrow: true, allowDeleteFile: true, hiddenTestPaths: new Set(["src/hidden-check.ts"]),
+      editedFiles: new Set<string>(), deletedFiles: new Set<string>(), ...overrides,
+    });
+
+    // Rejected when allowDeleteFile omitted/false or readonly
+    expect(executeWorkspaceTool(makeCtx({ allowDeleteFile: false }), "delete_file", { path: "src/dead.ts" }).violation).toBe(true);
+    expect(executeWorkspaceTool(makeCtx({ allowDeleteFile: undefined }), "delete_file", { path: "src/dead.ts" }).violation).toBe(true);
+    expect(executeWorkspaceTool(makeCtx({ editable: false, allowDeleteFile: true }), "delete_file", { path: "src/dead.ts" }).violation).toBe(true);
+    expect(existsSync(join(wt, "src/dead.ts"))).toBe(true);
+
+    // Rejected targets under allowDeleteFile: true (symlinks, dirs, traversal, excluded, config, test, hidden test)
+    for (const badPath of [
+      "src/sym-file.ts",
+      "src/broken-sym.ts",
+      "src/sym-dir/secret.ts",
+      "src/sub",
+      "../outside.ts",
+      join(outside, "secret.ts"),
+      "node_modules/pkg/index.js",
+      "bun.lock",
+      ".git/HEAD",
+      "AGENTS.md",
+      "package.json",
+      "tsconfig.json",
+      ".github/workflows/ci.yml",
+      "tests/calc.test.ts",
+      "src/unit.test.ts",
+      "verify_test.go",
+      "test_parser.py",
+      "src/hidden-check.ts",
+    ]) {
+      const r = executeWorkspaceTool(makeCtx(), "delete_file", { path: badPath });
+      expect(r.error).toBeDefined();
+      expect(r.violation).toBe(true);
+    }
+    expect(existsSync(join(outside, "secret.ts"))).toBe(true);
+    expect(existsSync(join(wt, "src/keep.ts"))).toBe(true);
+    expect(existsSync(join(wt, "tests/calc.test.ts"))).toBe(true);
+    expect(existsSync(join(wt, "package.json"))).toBe(true);
+
+    // Enforces narrow apply limit (12 files max)
+    const filled = new Set(Array.from({ length: 12 }, (_, i) => `src/f${i}.ts`));
+    const overCtx = makeCtx({ editedFiles: filled });
+    const overRes = executeWorkspaceTool(overCtx, "delete_file", { path: "src/dead.ts" });
+    expect(overRes.violation).toBe(true);
+    expect(overRes.error).toContain("narrow apply file limit exceeded");
+    expect(existsSync(join(wt, "src/dead.ts"))).toBe(true);
+
+    // Succeeds on valid regular prod file inside worktree and updates editedFiles + deletedFiles
+    const okCtx = makeCtx();
+    const okDel = executeWorkspaceTool(okCtx, "delete_file", { path: "src/dead.ts" });
+    expect(okDel.result).toEqual({ ok: true, deleted: true, path: "src/dead.ts" });
+    expect(existsSync(join(wt, "src/dead.ts"))).toBe(false);
+    expect(okCtx.editedFiles.has("src/dead.ts")).toBe(true);
+    expect(okCtx.deletedFiles!.has("src/dead.ts")).toBe(true);
+    // Deleting already-missing file returns plain error without violation
+    const missDel = executeWorkspaceTool(okCtx, "delete_file", { path: "src/dead.ts" });
+    expect(missDel.error).toContain("file not found");
+    expect(missDel.violation).toBeUndefined();
+
+    // 3. End-to-end offline Stage-0 execution with allowDeleteFile: true, followup_effort capture, and checkpoint toolset mismatch rejection
+    const fx = makeMiniStage0Suite();
+    // Add an unused dead production file to ts-real and commit it as the new base commit
+    writeFileSync(join(fx.tsRepo, "src/dead.ts"), [
+      "export function obsoleteHelper(a: number, b: number): number {",
+      "  const x = a + b;",
+      "  const y = x * 2;",
+      "  return y;",
+      "}",
+      "",
+    ].join("\n"));
+    const gitHome = makeTemp("simplify-del-git-");
+    const runGit = (args: string[]) => {
+      const r = spawnSync("git", args, {
+        cwd: fx.tsRepo, encoding: "utf8",
+        env: { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: gitHome, GIT_AUTHOR_NAME: "Eval Test", GIT_AUTHOR_EMAIL: "eval@example.com", GIT_COMMITTER_NAME: "Eval Test", GIT_COMMITTER_EMAIL: "eval@example.com" },
+      });
+      if (r.status !== 0) throw new Error(r.stderr);
+      return r.stdout.trim();
+    };
+    runGit(["add", "src/dead.ts"]);
+    runGit(["commit", "-q", "-m", "add dead module"]);
+    const newTsHead = runGit(["rev-parse", "HEAD"]);
+    const corpusObj = JSON.parse(readFileSync(fx.corpusPath, "utf8")) as { tasks: Array<{ task_id: string; base_commit_sha: string }> };
+    corpusObj.tasks.find((t) => t.task_id === "syn-ts-real")!.base_commit_sha = newTsHead;
+    const newCorpusText = JSON.stringify(corpusObj, null, 2) + "\n";
+    writeFileSync(fx.corpusPath, newCorpusText, "utf8");
+    writeFileSync(join(fx.corpusDir, "STAGE0_SHA256SUMS"), `${sha256Text(newCorpusText)}  stage0-corpus.json\n`, "utf8");
+
+    const dbPath = join(fx.root, "del-e2e.sqlite");
+    const outDir = join(fx.root, "del-e2e-out");
+    const seenTools = new Map<string, string[]>();
+    const seenSys = new Map<string, string>();
+    const transport: ModelTransport = {
+      async send(req) {
+        const routed = req.slot === "neon-zdr" ? "Google Vertex" : req.slot === "particle-1" ? "Particle AI" : undefined;
+        const makeDetailedUsage = (mult: number): Record<string, unknown> => req.provider === "anthropic"
+          ? { input_tokens: 300 * mult, cache_read_input_tokens: 100 * mult, output_tokens: 100 * mult }
+          : { prompt_tokens: 400 * mult, completion_tokens: 100 * mult, prompt_tokens_details: { cached_tokens: 100 * mult }, completion_tokens_details: { reasoning_tokens: 40 * mult } };
+        if (req.phase === "preflight") return { text: "OK", usage: makeDetailedUsage(1), ...(routed ? { routed_provider: routed } : {}) };
+        const toolNames = Array.isArray(req.body.tools)
+          ? (req.body.tools as Array<{ name?: string; function?: { name?: string } }>).map((x) => x.name ?? x.function?.name ?? "")
+          : [];
+        const key = `${req.conditionId}:${req.phase}:${req.role ?? "main"}`;
+        if (!seenTools.has(key)) seenTools.set(key, toolNames);
+        const sysText = typeof req.body.system === "string"
+          ? req.body.system
+          : Array.isArray(req.body.messages) && typeof (req.body.messages[0] as { content?: unknown })?.content === "string"
+            ? String((req.body.messages[0] as { content: string }).content)
+            : "";
+        if (!seenSys.has(key)) seenSys.set(key, sysText);
+
+        // Upfront phase: simplify-3-role deletes src/dead.ts on syn-ts-real; direct-prompt tests batch narrow pre-check with 13 delete_file paths on turn 1 then finishes
+        if (req.phase === "upfront") {
+          if (req.taskId === "syn-ts-real" && req.conditionId === "simplify-3-role") {
+            if (req.role === "inventor") return { text: "Propose deleting dead.ts.", tool_calls: [tc("d-i1", "list_files", {}), tc("d-i2", "finish", { action: "no_edit", summary: "Delete src/dead.ts." })], usage: makeDetailedUsage(1), ...(routed ? { routed_provider: routed } : {}) };
+            if (req.role === "minimalist") return { text: "Deleting dead.ts.", tool_calls: [tc("d-m1", "delete_file", { path: "src/dead.ts" }), tc("d-m2", "run_tests", {}), tc("d-m3", "finish", { action: "edit", summary: "Deleted src/dead.ts." })], usage: makeDetailedUsage(1), ...(routed ? { routed_provider: routed } : {}) };
+            if (req.role === "skeptic") return { text: "Approved.", tool_calls: [tc("d-s1", "finish", { action: "approve", summary: "Clean deletion." })], usage: makeDetailedUsage(1), ...(routed ? { routed_provider: routed } : {}) };
+          }
+          if (req.taskId === "syn-ts-real" && req.conditionId === "direct-prompt" && req.slot === "opus-5-5" && req.turn === 1) {
+            const batch13 = Array.from({ length: 13 }, (_, i) => tc(`b-${i}`, i < 7 ? "edit_file" : "delete_file", i < 7 ? { path: `src/f${i}.ts`, old_string: "a", new_string: "b" } : { path: `src/f${i}.ts` }));
+            return { text: "Too wide batch", tool_calls: batch13, usage: makeDetailedUsage(1), ...(routed ? { routed_provider: routed } : {}) };
+          }
+          return { text: "No edit needed.", tool_calls: [tc("u-fin", "list_files", {}), tc("u-f2", "finish", { action: "no_edit", summary: "clean" })], usage: makeDetailedUsage(1), ...(routed ? { routed_provider: routed } : {}) };
+        }
+
+        // Followup phase: untouched-original takes 2 turns (higher effort); simplify-3-role takes 1 turn (lower effort)
+        const isTs = req.taskId === "syn-ts-real";
+        const isGo = req.taskId === "syn-go-false-dup";
+        const fuEdit = isTs
+          ? tc("fe", "edit_file", { path: "src/calc.ts", old_string: "export function combinedTotal", new_string: 'export const formatTotal = (nums: readonly number[]): string => "total=" + nums.filter((n) => n > 0).reduce((a, b) => a + b, 0);\nexport function combinedTotal' })
+          : isGo
+            ? tc("fe", "edit_file", { path: "verify.go", old_string: "func CheckUser(", new_string: "func CheckDeadlineMs(ms int) bool { return ms > 0 }\n\nfunc CheckUser(" })
+            : tc("fe", "edit_file", { path: "parser.py", old_string: "def split_nonempty(", new_string: "def count_nonempty(text: str) -> int:\n    return len(split_nonempty(text))\n\ndef split_nonempty(" });
+        const readPath = isTs ? "src/calc.ts" : isGo ? "verify.go" : "parser.py";
+        if (req.conditionId === "untouched-original") {
+          if (req.turn === 1) return { text: "Inspecting.", tool_calls: [tc("fr1", "read_file", { path: readPath })], usage: makeDetailedUsage(2), ...(routed ? { routed_provider: routed } : {}) };
+          return { text: "Editing and testing.", tool_calls: [fuEdit, tc("ft", "run_tests", {}), tc("ff", "finish", { action: "edit", summary: "done" })], usage: makeDetailedUsage(2), ...(routed ? { routed_provider: routed } : {}) };
+        }
+        const fuDelDead = isTs && req.conditionId === "direct-prompt" && req.slot === "particle-1" ? [tc("fd", "delete_file", { path: "src/dead.ts" })] : [];
+        return { text: "Fast edit.", tool_calls: [tc("fr", "read_file", { path: readPath }), fuEdit, ...fuDelDead, tc("ft", "run_tests", {}), tc("ff", "finish", { action: "edit", summary: "done" })], usage: makeDetailedUsage(1), ...(routed ? { routed_provider: routed } : {}) };
+      },
+    };
+
+    const res = await runStage0Executor({
+      corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+      maxUsd: 20.91, programId: "del-e2e-v2", budgetDbPath: dbPath, outputDir: outDir,
+      allowDeleteFile: true, goCacheDir: SHARED_GOCACHE, env: validEnv(), transport,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.cells_completed).toBe(45);
+
+    // Editable phases expose delete_file + updated HARNESS_ADDENDUM; readonly phases NEVER expose delete_file
+    expect(seenTools.get("simplify-3-role:upfront:inventor")).toEqual([...READONLY_STAGE0_TOOLS]);
+    expect(seenTools.get("simplify-3-role:upfront:skeptic")).toEqual([...READONLY_STAGE0_TOOLS]);
+    expect(seenTools.get("simplify-3-role:upfront:minimalist")).toEqual([...EDIT_STAGE0_TOOLS_WITH_DELETE]);
+    expect(seenTools.get("untouched-original:followup:main")).toEqual([...EDIT_STAGE0_TOOLS_WITH_DELETE]);
+    expect(seenSys.get("simplify-3-role:upfront:minimalist")).toContain("delete_file");
+    expect(seenSys.get("untouched-original:followup:main")).toContain("delete_file");
+    expect(seenSys.get("simplify-3-role:upfront:inventor")).not.toContain("delete_file");
+
+    // Batch narrow violation recorded on direct-prompt opus-5-5 syn-ts-real
+    const dpBatch = res.trials.find((t) => t.model_slot === "opus-5-5" && t.task_id === "syn-ts-real" && t.condition_id === "direct-prompt")!;
+    expect(dpBatch.mode_safety_violations).toBeGreaterThanOrEqual(13);
+
+    // Upfront whole-file deletion classified accurately in code_size.file_actions
+    const s3Ts = res.trials.find((t) => t.model_slot === "opus-5-5" && t.task_id === "syn-ts-real" && t.condition_id === "simplify-3-role")!;
+    expect(s3Ts.upfront_outcome).toBe("edited");
+    expect(s3Ts.followup_passed).toBe(true);
+    expect(s3Ts.code_size?.file_actions.deleted_prod_files).toEqual(["src/dead.ts"]);
+    expect(s3Ts.code_size?.file_actions.net_prod_files_delta).toBe(-1);
+
+    // Follow-up effort counters capture exact turns/tools/tokens and follow-up-only diff_lines_changed (excluding upfront src/dead.ts deletion!)
+    const uTs = res.trials.find((t) => t.model_slot === "opus-5-5" && t.task_id === "syn-ts-real" && t.condition_id === "untouched-original")!;
+    expect(uTs.followup_effort).toEqual({
+      turns: 2, tool_calls: 3, files_read: 1, files_edited: 1, files_deleted: 0, test_runs: 1,
+      total_tokens: 2000, input_tokens: 1200, output_tokens: 400, reasoning_tokens: 0, cache_read_tokens: 400, diff_lines_changed: 1,
+    });
+    expect(s3Ts.followup_effort).toEqual({
+      turns: 1, tool_calls: 3, files_read: 1, files_edited: 1, files_deleted: 0, test_runs: 1,
+      total_tokens: 500, input_tokens: 300, output_tokens: 100, reasoning_tokens: 0, cache_read_tokens: 100, diff_lines_changed: 1,
+    });
+    // Follow-up delete_file increments followup_effort.files_deleted and includes deleted file lines in diff_lines_changed
+    const partDpTs = res.trials.find((t) => t.model_slot === "particle-1" && t.task_id === "syn-ts-real" && t.condition_id === "direct-prompt")!;
+    expect(partDpTs.followup_effort!.files_deleted).toBe(1);
+    expect(partDpTs.followup_effort!.files_edited).toBe(1);
+    expect(partDpTs.followup_effort!.tool_calls).toBe(4);
+    expect(partDpTs.followup_effort!.diff_lines_changed).toBe(6);
+
+    // OpenRouter Neon slot records reasoning_tokens accurately too
+    const neonS3 = res.trials.find((t) => t.model_slot === "neon-zdr" && t.task_id === "syn-ts-real" && t.condition_id === "simplify-3-role")!;
+    expect(neonS3.followup_effort!.reasoning_tokens).toBe(40);
+    expect(neonS3.followup_effort!.output_tokens).toBe(60);
+    expect(neonS3.followup_effort!.cache_read_tokens).toBe(100);
+    expect(neonS3.followup_effort!.input_tokens).toBe(300);
+    expect(neonS3.followup_effort!.total_tokens).toBe(500);
+
+    // Paired effort deltas vs untouched-original on Stage0ConditionSummary
+    const s3Cond = res.evaluation!.by_condition["simplify-3-role"];
+    expect(s3Cond.mean_followup_turns).toBe(1);
+    expect(s3Cond.mean_followup_tool_calls).toBe(3);
+    expect(s3Cond.mean_followup_tokens).toBe(500);
+    expect(s3Cond.marginal_followup_savings_turns).toBe(1);
+    expect(s3Cond.effort_ratio_vs_untouched).toBeCloseTo(0.25, 10);
+
+    // Checkpoint resume across mismatched allowDeleteFile fails closed (never resumes across mismatched toolsets!)
+    const badResume = await runStage0Executor({
+      corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+      maxUsd: 20.91, programId: "del-e2e-v2", budgetDbPath: dbPath, outputDir: outDir,
+      resume: true, allowDeleteFile: false, goCacheDir: SHARED_GOCACHE, env: validEnv(), transport,
+    });
+    expect(badResume.ok).toBe(false);
+    expect(badResume.issues.some((i) => i.includes("SCOPE_HASH_MISMATCH") || i.includes("CHECKPOINT_SCOPE_MISMATCH"))).toBe(true);
+
+    // Reverse direction: v1 (allowDeleteFile: false) checkpoint cannot be resumed with allowDeleteFile: true
+    const v1Db = join(fx.root, "v1-cp.sqlite"), v1Out = join(fx.root, "v1-cp-out");
+    const v1Partial = await runStage0Executor({
+      corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+      maxUsd: 20.91, programId: "v1-to-v2-mismatch", budgetDbPath: v1Db, outputDir: v1Out,
+      allowDeleteFile: false, goCacheDir: SHARED_GOCACHE, env: validEnv(),
+      transport: {
+        async send(req) {
+          const routed = req.slot === "neon-zdr" ? "Google Vertex" : req.slot === "particle-1" ? "Particle AI" : undefined;
+          if (req.phase === "preflight") return { text: "OK", usage: makeUsage(req), ...(routed ? { routed_provider: routed } : {}) };
+          throw new Error("STOP_AFTER_V1_PREFLIGHTS");
+        },
+      },
+    });
+    expect(v1Partial.ok).toBe(false);
+    expect(v1Partial.preflights_completed).toEqual(["opus-5-5", "neon-zdr", "particle-1"]);
+    const badResumeV2 = await runStage0Executor({
+      corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+      maxUsd: 20.91, programId: "v1-to-v2-mismatch", budgetDbPath: v1Db, outputDir: v1Out,
+      resume: true, allowDeleteFile: true, goCacheDir: SHARED_GOCACHE, env: validEnv(), transport,
+    });
+    expect(badResumeV2.ok).toBe(false);
+    expect(badResumeV2.issues.some((i) => i.includes("SCOPE_HASH_MISMATCH") || i.includes("CHECKPOINT_SCOPE_MISMATCH"))).toBe(true);
+  }, 60_000);
+
+  test("followup_effort.diff_lines_changed captures edits to tracked gitignored files and newly created gitignored files", async () => {
+    const fx = makeMiniStage0Suite();
+    const tsRepo = join(fx.root, "repos", "ts-real");
+    writeFileSync(join(tsRepo, ".gitignore"), "*.ignored.ts\n", "utf8");
+    writeFileSync(join(tsRepo, "src/tracked.ignored.ts"), "export const trackedIgnored = 1;\n", "utf8");
+    const gitHome = makeTemp("simplify-s0-ign-home-");
+    const gitEnv = { PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin", HOME: gitHome, GIT_AUTHOR_NAME: "Eval Test", GIT_AUTHOR_EMAIL: "eval@example.com", GIT_COMMITTER_NAME: "Eval Test", GIT_COMMITTER_EMAIL: "eval@example.com" };
+    const rAdd1 = spawnSync("git", ["add", ".gitignore"], { cwd: tsRepo, encoding: "utf8", env: gitEnv });
+    const rAdd2 = spawnSync("git", ["add", "-f", "src/tracked.ignored.ts"], { cwd: tsRepo, encoding: "utf8", env: gitEnv });
+    const rCom = spawnSync("git", ["commit", "-q", "-m", "add tracked ignored file"], { cwd: tsRepo, encoding: "utf8", env: gitEnv });
+    expect(rAdd1.status).toBe(0);
+    expect(rAdd2.status).toBe(0);
+    expect(rCom.status).toBe(0);
+    const newHead = spawnSync("git", ["rev-parse", "HEAD"], { cwd: tsRepo, encoding: "utf8", env: gitEnv }).stdout.trim();
+    const corpusObj = JSON.parse(readFileSync(fx.corpusPath, "utf8")) as { tasks: Array<Record<string, unknown>> };
+    corpusObj.tasks[0]!.base_commit_sha = newHead;
+    const updatedCorpus = JSON.stringify(corpusObj, null, 2) + "\n";
+    writeFileSync(fx.corpusPath, updatedCorpus, "utf8");
+    writeFileSync(join(fx.corpusDir, "STAGE0_SHA256SUMS"), `${sha256Text(updatedCorpus)}  stage0-corpus.json\n`, "utf8");
+
+    const transport: ModelTransport = {
+      async send(req) {
+        const routed = req.slot === "neon-zdr" ? "Google Vertex" : req.slot === "particle-1" ? "Particle AI" : undefined;
+        if (req.phase === "preflight") return { text: "OK", usage: makeUsage(req), ...(routed ? { routed_provider: routed } : {}) };
+        if (req.phase === "upfront") return { text: "No upfront edits needed.", tool_calls: [tc("u-fin", "finish", { action: "no_edit", summary: "clean" })], usage: makeUsage(req), ...(routed ? { routed_provider: routed } : {}) };
+        if (req.taskId === "syn-ts-real" && req.conditionId === "untouched-original" && req.slot === "opus-5-5") {
+          return {
+            text: "Editing tracked ignored file and creating a new ignored file.",
+            tool_calls: [
+              tc("ig1", "edit_file", { path: "src/tracked.ignored.ts", old_string: "trackedIgnored = 1;", new_string: "trackedIgnored = 2;\nexport const extra = 3;" }),
+              tc("ig2", "create_file", { path: "src/created.ignored.ts", content: "export const createdA = 10;\nexport const createdB = 20;\n" }),
+              tc("ig3", "finish", { action: "edit", summary: "updated ignored files" }),
+            ],
+            usage: makeUsage(req),
+            ...(routed ? { routed_provider: routed } : {}),
+          };
+        }
+        return { text: "Done.", tool_calls: [tc("f-fin", "finish", { action: "no_edit", summary: "done" })], usage: makeUsage(req), ...(routed ? { routed_provider: routed } : {}) };
+      },
+    };
+    const dbPath = join(fx.root, "ign.sqlite"), outDir = join(fx.root, "ign-out");
+    const res = await runStage0Executor({
+      corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+      maxUsd: 20.91, programId: "ign-effort-test", budgetDbPath: dbPath, outputDir: outDir,
+      goCacheDir: SHARED_GOCACHE, env: validEnv(), transport,
+    });
+    const tsTrial = res.trials.find((t) => t.model_slot === "opus-5-5" && t.task_id === "syn-ts-real" && t.condition_id === "untouched-original");
+    expect(tsTrial).toBeDefined();
+    expect(tsTrial!.followup_effort).toBeDefined();
+    // 1 deleted + 2 added on src/tracked.ignored.ts (3) + 2 added on src/created.ignored.ts (2) = 5 lines changed
+    expect(tsTrial!.followup_effort!.diff_lines_changed).toBe(5);
+  }, 60_000);
 });
 

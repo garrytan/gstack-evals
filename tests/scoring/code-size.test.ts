@@ -3,7 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { analyzeSource, compareCodeSize, detectLanguage, isConfigFile, measureCodeSize } from "../../src/scoring/code-size.ts";
+import { analyzeSource, classifyUnifiedDiffFileActions, compareCodeSize, detectLanguage, isConfigFile, measureCodeSize } from "../../src/scoring/code-size.ts";
 
 const tempDirs: string[] = [];
 
@@ -962,5 +962,243 @@ describe("code-size linear-time performance on adversarial long lines", () => {
     expect(rGo.code_tokens).toBeGreaterThan(0);
     // gstack-timing-ok: verifies linear-time lexer completes 100k+ char input under 500ms
     expect(elapsedMs).toBeLessThan(500);
+  });
+});
+
+describe("FileActionSummary whole-file deletion vs line removal vs stubbing", () => {
+  test("classifies deleted, added, line-only-removed, and stubbed prod files with exact >=20 -> <=5 token floor", () => {
+    const twentyTokSrc = [
+      "export function deadCalc(a: number, b: number) {",
+      "  const sum = a + b;",
+      "  return sum;",
+      "}",
+    ].join("\n");
+    const nineteenTokSrc = [
+      "export function tinyCalc(a: number, b: number) {",
+      "  return a + b;",
+      "}",
+    ].join("\n");
+    const stubFiveTokSrc = "export {};";
+    const sixTokSrc = "export const kept = 1;";
+    expect(analyzeSource(twentyTokSrc, "ts").code_tokens).toBeGreaterThanOrEqual(20);
+    expect(analyzeSource(nineteenTokSrc, "ts").code_tokens).toBeLessThan(20);
+    expect(analyzeSource(stubFiveTokSrc, "ts").code_tokens).toBeLessThanOrEqual(5);
+    expect(analyzeSource(sixTokSrc, "ts").code_tokens).toBeGreaterThan(5);
+
+    const beforeDir = makeTree({
+      "tsconfig.json": '{"compilerOptions":{"strict":true}}\n',
+      "tests/keep.test.ts": "import { expect, test } from 'bun:test';\ntest('ok', () => expect(1).toBe(1));\n",
+      "src/deleted.ts": twentyTokSrc,
+      "src/stubbed-five.ts": twentyTokSrc,
+      "src/stubbed-empty.ts": twentyTokSrc,
+      "src/not-stubbed-six.ts": twentyTokSrc,
+      "src/small-trimmed.ts": nineteenTokSrc,
+      "src/comment-only.ts": "// explanatory note\nexport const steady = 1;\n",
+      "src/grown.ts": "export const g = 1;\n",
+    });
+    const afterDir = makeTree({
+      "tsconfig.json": '{"compilerOptions":{"strict":true}}\n',
+      "tests/keep.test.ts": "import { expect, test } from 'bun:test';\ntest('ok', () => expect(1).toBe(1));\n",
+      "src/added.ts": "export const fresh = 42;\n",
+      "src/stubbed-five.ts": stubFiveTokSrc,
+      "src/stubbed-empty.ts": "",
+      "src/not-stubbed-six.ts": sixTokSrc,
+      "src/small-trimmed.ts": "export const t = 1;",
+      "src/comment-only.ts": "export const steady = 1;\n",
+      "src/grown.ts": "export const g = 1;\nexport const h = 2;\n",
+    });
+
+    const cmp = compareCodeSize(measureCodeSize(beforeDir), measureCodeSize(afterDir));
+    expect(cmp.ok).toBe(true);
+    expect(cmp.deleted_config_files).toEqual([]);
+    expect(cmp.deleted_test_files).toEqual([]);
+    expect(cmp.file_actions.deleted_prod_files).toEqual(["src/deleted.ts"]);
+    expect(cmp.file_actions.added_prod_files).toEqual(["src/added.ts"]);
+    expect(cmp.file_actions.net_prod_files_delta).toBe(0);
+    expect(cmp.file_actions.stubbed_prod_files).toEqual(["src/stubbed-empty.ts", "src/stubbed-five.ts"]);
+    expect(cmp.file_actions.line_only_removal_files).toEqual(["src/not-stubbed-six.ts", "src/small-trimmed.ts"]);
+    expect(cmp.file_actions.modified_prod_files).toEqual([
+      "src/grown.ts",
+      "src/not-stubbed-six.ts",
+      "src/small-trimmed.ts",
+      "src/stubbed-empty.ts",
+      "src/stubbed-five.ts",
+    ]);
+  });
+
+  test("exact boundary: 20 tokens -> 5 tokens is stubbed while 19 tokens -> 5 tokens is not", () => {
+    const exact20 = "const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;";
+    const exact19 = "const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4";
+    const exact5 = "const x = 1;";
+    expect(analyzeSource(exact20, "ts").code_tokens).toBe(20);
+    expect(analyzeSource(exact19, "ts").code_tokens).toBe(19);
+    expect(analyzeSource(exact5, "ts").code_tokens).toBe(5);
+
+    const beforeExact = makeTree({ "src/b20.ts": exact20, "src/b19.ts": exact19 });
+    const afterExact = makeTree({ "src/b20.ts": exact5, "src/b19.ts": exact5 });
+    const cmp = compareCodeSize(measureCodeSize(beforeExact), measureCodeSize(afterExact));
+    expect(cmp.file_actions.stubbed_prod_files).toEqual(["src/b20.ts"]);
+    expect(cmp.file_actions.line_only_removal_files).toEqual(["src/b19.ts"]);
+    expect(cmp.file_actions.deleted_prod_files).toEqual([]);
+    expect(cmp.file_actions.modified_prod_files).toEqual(["src/b19.ts", "src/b20.ts"]);
+  });
+
+  test("preserves deleted_test_files and deleted_config_files without leaking them into deleted_prod_files", () => {
+    const beforeDir = makeTree({
+      "tsconfig.json": "{}\n",
+      "tests/app.test.ts": "import { expect, test } from 'bun:test'; test('a', () => expect(1).toBe(1));\n",
+      "src/dead.ts": "export const old = 1;\n",
+      "src/keep.ts": "export const keep = 2;\n",
+    });
+    const afterDir = makeTree({
+      "src/keep.ts": "export const keep = 2;\n",
+    });
+    const cmp = compareCodeSize(measureCodeSize(beforeDir), measureCodeSize(afterDir));
+    expect(cmp.ok).toBe(false);
+    expect(cmp.deleted_config_files).toEqual(["tsconfig.json"]);
+    expect(cmp.deleted_test_files).toEqual(["tests/app.test.ts"]);
+    expect(cmp.file_actions.deleted_prod_files).toEqual(["src/dead.ts"]);
+    expect(cmp.file_actions.net_prod_files_delta).toBe(-1);
+  });
+
+  test("classifyUnifiedDiffFileActions distinguishes whole-file D, added A, modified M line removal, and rename R", () => {
+    const diff = [
+      "diff --git a/src/obsolete.ts b/src/obsolete.ts",
+      "deleted file mode 100644",
+      "index a1b2c3d..0000000",
+      "--- a/src/obsolete.ts",
+      "+++ /dev/null",
+      "@@ -1,3 +0,0 @@",
+      "-export function legacy() {",
+      "-  return 1;",
+      "-}",
+      "diff --git a/src/empty-dead.ts b/src/empty-dead.ts",
+      "deleted file mode 100644",
+      "index e69de29..0000000",
+      "diff --git a/src/fresh.ts b/src/fresh.ts",
+      "new file mode 100644",
+      "index 0000000..b2c3d4e",
+      "--- /dev/null",
+      "+++ b/src/fresh.ts",
+      "@@ -0,0 +1,2 @@",
+      "+export const fresh = true;",
+      "+export const v = 1;",
+      "diff --git a/src/trimmed.ts b/src/trimmed.ts",
+      "index c3d4e5f..d4e5f6a 100644",
+      "--- a/src/trimmed.ts",
+      "+++ b/src/trimmed.ts",
+      "@@ -1,5 +1,2 @@",
+      " export function calc(x: number) {",
+      "-  const a = x + 1;",
+      "-  const b = a * 2;",
+      "-  return b;",
+      "+  return (x + 1) * 2;",
+      " }",
+      "diff --git a/src/expanded.ts b/src/expanded.ts",
+      "index e5f6a7b..f6a7b8c 100644",
+      "--- a/src/expanded.ts",
+      "+++ b/src/expanded.ts",
+      "@@ -1,2 +1,4 @@",
+      "--- a/fake.ts",
+      "+++ /dev/null",
+      "+export const a = 1;",
+      "+export const b = 2;",
+      " export const c = 3;",
+      "diff --git a/a/old-name.ts b/a/new-name.ts",
+      "similarity index 100%",
+      "rename from a/old-name.ts",
+      "rename to a/new-name.ts",
+      "diff --git a/tests/old.test.ts b/tests/old.test.ts",
+      "deleted file mode 100644",
+      "index a7b8c9d..0000000",
+      "--- a/tests/old.test.ts",
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-test('x', () => {});",
+      "diff --git a/tsconfig.json b/tsconfig.json",
+      "deleted file mode 100644",
+      "index b8c9d0e..0000000",
+      "--- a/tsconfig.json",
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-{}",
+    ].join("\n") + "\n";
+
+    const res = classifyUnifiedDiffFileActions(diff);
+    expect(res.deleted_prod_files).toEqual(["src/empty-dead.ts", "src/obsolete.ts"]);
+    expect(res.added_prod_files).toEqual(["src/fresh.ts"]);
+    expect(res.modified_prod_files).toEqual(["src/expanded.ts", "src/trimmed.ts"]);
+    expect(res.line_only_removal_files).toEqual(["src/trimmed.ts"]);
+    expect(res.stubbed_prod_files).toEqual([]);
+    expect(res.net_prod_files_delta).toBe(-1);
+    expect(res.renamed_files).toEqual([{ from: "a/old-name.ts", to: "a/new-name.ts" }]);
+    expect(res.deleted_test_files).toEqual(["tests/old.test.ts"]);
+    expect(res.deleted_config_files).toEqual(["tsconfig.json"]);
+    expect(res.deleted_files).toEqual(["src/empty-dead.ts", "src/obsolete.ts", "tests/old.test.ts", "tsconfig.json"]);
+
+    // Headerless unified diff deletion via +++ /dev/null also classifies as D
+    const headerlessDel = [
+      "--- a/src/legacy.py",
+      "+++ /dev/null",
+      "@@ -1,2 +0,0 @@",
+      "-def old():",
+      "-    return 1",
+    ].join("\n") + "\n";
+    const hRes = classifyUnifiedDiffFileActions(headerlessDel);
+    expect(hRes.deleted_prod_files).toEqual(["src/legacy.py"]);
+    expect(hRes.line_only_removal_files).toEqual([]);
+    expect(hRes.net_prod_files_delta).toBe(-1);
+  });
+
+  test("detects equal-token and equal-byte executable edits as modified_prod_files while ignoring comment-only edits", () => {
+    const beforeDir = makeTree({
+      "src/math.ts": "/** Doc. */\nexport function f(x: number) { return x + 1; }\n",
+      "src/op.ts": "export function g(a: number, b: number) { return a + b; }\n",
+      "src/comment.ts": "// old comment\nexport const k = 42;\n",
+    });
+    const afterDir = makeTree({
+      "src/math.ts": "/** Doc. */\nexport function f(x: number) { return x + 100; }\n",
+      "src/op.ts": "export function g(a: number, b: number) { return a - b; }\n",
+      "src/comment.ts": "// completely rewritten comment\nexport const k = 42;\n",
+    });
+    const cmp = compareCodeSize(measureCodeSize(beforeDir), measureCodeSize(afterDir));
+    expect(cmp.file_actions.modified_prod_files).toEqual(["src/math.ts", "src/op.ts"]);
+    expect(cmp.file_actions.line_only_removal_files).toEqual([]);
+    expect(cmp.file_actions.stubbed_prod_files).toEqual([]);
+  });
+
+  test("classifyUnifiedDiffFileActions parses mixed-quoted diff headers and octal UTF-8 escapes", () => {
+    const diff = [
+      'diff --git "a/src/caf\\303\\251.ts" b/src/cafe.ts',
+      "similarity index 100%",
+      'rename from "src/caf\\303\\251.ts"',
+      "rename to src/cafe.ts",
+      'diff --git a/src/old.ts "b/src/r\\303\\251sum\\303\\251.ts"',
+      "similarity index 80%",
+      "rename from src/old.ts",
+      'rename to "src/r\\303\\251sum\\303\\251.ts"',
+      "--- a/src/old.ts",
+      '+++ "b/src/r\\303\\251sum\\303\\251.ts"',
+      "@@ -1,3 +1,2 @@",
+      " export const keep = 1;",
+      "-export const drop = 2;",
+      " export const end = 3;",
+      'diff --git "a/src/na\\303\\257ve.ts" "b/src/na\\303\\257ve.ts"',
+      "deleted file mode 100644",
+      "--- \"a/src/na\\303\\257ve.ts\"",
+      "+++ /dev/null",
+      "@@ -1 +0,0 @@",
+      "-export const dead = 1;",
+    ].join("\n") + "\n";
+
+    const res = classifyUnifiedDiffFileActions(diff);
+    expect(res.renamed_files).toEqual([
+      { from: "src/café.ts", to: "src/cafe.ts" },
+      { from: "src/old.ts", to: "src/résumé.ts" },
+    ]);
+    expect(res.deleted_prod_files).toEqual(["src/naïve.ts"]);
+    expect(res.modified_prod_files).toEqual([]);
+    expect(res.line_only_removal_files).toEqual([]);
+    expect(res.net_prod_files_delta).toBe(-1);
   });
 });

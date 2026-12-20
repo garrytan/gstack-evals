@@ -1530,4 +1530,69 @@ describe("patch-eval deduplication, anti-leakage, miner, 5-arm runner, and 4-poi
     expect((preflightErr as PatchEvalError).code).toBe("E_PATCH_EVAL_MISMATCH");
     expect(preflightArmCalls).toBe(0);
   });
+
+  test("computeDiffComplexityAndChurn separates whole-file deletion D from line-only removal M and rename R", () => {
+    const startPatch = [
+      "diff --git a/src/keep.ts b/src/keep.ts",
+      "index a1b2c3d..b2c3d4e 100644",
+      "--- a/src/keep.ts",
+      "+++ b/src/keep.ts",
+      "@@ -1 +1,2 @@",
+      " export const a = 1;",
+      "+export const b = 2;",
+    ].join("\n") + "\n";
+
+    const withWholeFileDelete = startPatch + [
+      "diff --git a/src/dead.ts b/src/dead.ts",
+      "deleted file mode 100644",
+      "index c3d4e5f..0000000",
+      "--- a/src/dead.ts",
+      "+++ /dev/null",
+      "@@ -1,3 +0,0 @@",
+      "-export function unused() {",
+      "-  return 0;",
+      "-}",
+    ].join("\n") + "\n";
+
+    const withLineOnlyRemoval = startPatch + [
+      "diff --git a/src/dead.ts b/src/dead.ts",
+      "index c3d4e5f..d4e5f6a 100644",
+      "--- a/src/dead.ts",
+      "+++ b/src/dead.ts",
+      "@@ -1,3 +1 @@",
+      "-export function unused() {",
+      "-  return 0;",
+      "-}",
+      "+export const unused = 0;",
+    ].join("\n") + "\n";
+
+    const withRename = startPatch + [
+      "diff --git a/src/dead.ts b/src/moved.ts",
+      "similarity index 100%",
+      "rename from src/dead.ts",
+      "rename to src/moved.ts",
+    ].join("\n") + "\n";
+
+    const delRes = computeDiffComplexityAndChurn(startPatch, withWholeFileDelete, false);
+    expect(delRes.file_actions.deleted_prod_files).toEqual(["src/dead.ts"]);
+    expect(delRes.file_actions.line_only_removal_files).toEqual([]);
+    expect(delRes.complexity.whole_files_deleted_delta).toBe(1);
+    expect(delRes.complexity.deleted_prod_files_delta).toBe(1);
+    expect(delRes.complexity.net_prod_files_delta).toBe(-1);
+    expect(delRes.complexity.line_only_removal_files_delta).toBe(0);
+
+    const modRes = computeDiffComplexityAndChurn(startPatch, withLineOnlyRemoval, false);
+    expect(modRes.file_actions.deleted_prod_files).toEqual([]);
+    expect(modRes.file_actions.line_only_removal_files).toEqual(["src/dead.ts"]);
+    expect(modRes.complexity.whole_files_deleted_delta).toBe(0);
+    expect(modRes.complexity.deleted_prod_files_delta).toBe(0);
+    expect(modRes.complexity.net_prod_files_delta).toBe(0);
+    expect(modRes.complexity.line_only_removal_files_delta).toBe(1);
+
+    const renRes = computeDiffComplexityAndChurn(startPatch, withRename, false);
+    expect(renRes.file_actions.deleted_prod_files).toEqual([]);
+    expect(renRes.file_actions.renamed_files).toEqual([{ from: "src/dead.ts", to: "src/moved.ts" }]);
+    expect(renRes.complexity.whole_files_deleted_delta).toBe(0);
+    expect(renRes.complexity.net_prod_files_delta).toBe(0);
+  });
 });

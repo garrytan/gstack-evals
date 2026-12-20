@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { classifyUnifiedDiffFileActions, type UnifiedDiffFileActions } from "../../../src/scoring/code-size.ts";
 import { insideRepo, REPO_ROOT, sha256 } from "../../review-noloss/suite.ts";
 import { captureWorktreePatch, materializeIsolatedPreTaskWorktree } from "./anti-leakage.ts";
 import {
@@ -246,9 +247,11 @@ export function computeDiffComplexityAndChurn(
   startingPatchDiff: string,
   finalPatchDiff: string,
   isCleanControl: boolean,
-): { complexity: ComplexityMetric; clean_churn: CleanChurnMetric; patch_changed_from_start: boolean } {
+): { complexity: ComplexityMetric; clean_churn: CleanChurnMetric; patch_changed_from_start: boolean; file_actions: UnifiedDiffFileActions } {
   const s = parseUnifiedDiff(startingPatchDiff);
   const f = parseUnifiedDiff(finalPatchDiff);
+  const startActions = classifyUnifiedDiffFileActions(startingPatchDiff);
+  const finalActions = classifyUnifiedDiffFileActions(finalPatchDiff);
 
   const allFiles = new Set<string>([...s.files, ...f.files]);
   let changedFilesVsStart = 0;
@@ -276,11 +279,16 @@ export function computeDiffComplexityAndChurn(
   if (changedFilesVsStart === 0 && churnLinesVsStart === 0) {
     return {
       patch_changed_from_start: false,
+      file_actions: finalActions,
       complexity: {
         net_loc_delta: 0,
         files_touched_delta: 0,
         cyclomatic_delta: 0,
         total_patch_churn_lines: 0,
+        whole_files_deleted_delta: 0,
+        deleted_prod_files_delta: 0,
+        net_prod_files_delta: 0,
+        line_only_removal_files_delta: 0,
       },
       clean_churn: {
         edited_clean_control: false,
@@ -297,11 +305,16 @@ export function computeDiffComplexityAndChurn(
 
   return {
     patch_changed_from_start: true,
+    file_actions: finalActions,
     complexity: {
       net_loc_delta: finalNetLoc - startNetLoc,
       files_touched_delta: f.files.size - s.files.size,
       cyclomatic_delta: finalCyclo - startCyclo,
       total_patch_churn_lines: churnLinesVsStart,
+      whole_files_deleted_delta: finalActions.deleted_files.length - startActions.deleted_files.length,
+      deleted_prod_files_delta: finalActions.deleted_prod_files.length - startActions.deleted_prod_files.length,
+      net_prod_files_delta: finalActions.net_prod_files_delta - startActions.net_prod_files_delta,
+      line_only_removal_files_delta: finalActions.line_only_removal_files.length - startActions.line_only_removal_files.length,
     },
     clean_churn: isCleanControl
       ? {

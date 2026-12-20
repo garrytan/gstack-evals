@@ -43,6 +43,12 @@ function cleanCodeSize(tokensDelta = -40, linesDelta = -8): CodeSizeComparison {
     code_tokens_reduction_pct: tokensDelta < 0 ? 12 : 0, code_lines_reduction_pct: linesDelta < 0 ? 10 : 0,
     simplification_credit_pct: tokensDelta < 0 ? 12 : 0, comment_loss_pct: 0, docstring_loss_pct: 0,
     config_files_deleted: 0, deleted_config_files: [], deleted_test_files: [], cheating_flags: [],
+    file_actions: {
+      deleted_prod_files: [], added_prod_files: [],
+      modified_prod_files: tokensDelta !== 0 || linesDelta !== 0 ? ["src/mock.ts"] : [],
+      stubbed_prod_files: [], net_prod_files_delta: 0,
+      line_only_removal_files: linesDelta < 0 ? ["src/mock.ts"] : [],
+    },
   };
 }
 
@@ -313,5 +319,90 @@ describe("payback precision & Stage-0 fail-closed gate", () => {
     expect(rMissingGo.integrity_failures).toContain("STAGE0_LANGUAGE_MISSING:opus-5-5:go");
     expect(rMissingGo.integrity_failures).toContain("STAGE0_LANGUAGE_MISSING:neon-zdr:go");
     expect(rMissingGo.integrity_failures).toContain("STAGE0_LANGUAGE_MISSING:particle-1:go");
+  });
+
+  test("followup_effort optionality, paired summary deltas vs untouched-original, and malformed rejection", () => {
+    // Legacy trials without followup_effort stay valid with null effort aggregates
+    const legacyRes = evaluateStage0Pilot(makeStage0Trials(), { expectedRevisionSha256: PINNED_CAND_REV });
+    expect(legacyRes.verdict).toBe("PROCEED_TO_CALIBRATION");
+    expect(legacyRes.by_condition["untouched-original"].mean_followup_turns).toBeNull();
+    expect(legacyRes.by_condition["simplify-3-role"].marginal_followup_savings_turns).toBeNull();
+    expect(legacyRes.by_condition["simplify-3-role"].effort_ratio_vs_untouched).toBeNull();
+
+    // Populated followup_effort produces exact means and paired deltas vs untouched-original
+    const withEffort = makeStage0Trials();
+    for (const t of withEffort) {
+      if (t.condition_id === "untouched-original") {
+        t.followup_effort = {
+          turns: 6, tool_calls: 12, files_read: 4, files_edited: 2, files_deleted: 0, test_runs: 2,
+          total_tokens: 10_000, input_tokens: 6_000, output_tokens: 1_500, reasoning_tokens: 500, cache_read_tokens: 2_000, diff_lines_changed: 24,
+        };
+      } else if (t.condition_id === "simplify-3-role") {
+        t.followup_effort = {
+          turns: 3, tool_calls: 6, files_read: 2, files_edited: 1, files_deleted: 1, test_runs: 1,
+          total_tokens: 5_000, input_tokens: 3_000, output_tokens: 750, reasoning_tokens: 250, cache_read_tokens: 1_000, diff_lines_changed: 10,
+        };
+      } else if (t.condition_id === "direct-prompt") {
+        t.followup_effort = {
+          turns: 9, tool_calls: 18, files_read: 5, files_edited: 2, files_deleted: 0, test_runs: 3,
+          total_tokens: 15_000, input_tokens: 9_000, output_tokens: 2_000, reasoning_tokens: 1_000, cache_read_tokens: 3_000, diff_lines_changed: 30,
+        };
+      }
+    }
+    const effRes = evaluateStage0Pilot(withEffort, { expectedRevisionSha256: PINNED_CAND_REV });
+    expect(effRes.verdict).toBe("PROCEED_TO_CALIBRATION");
+    const uSum = effRes.by_condition["untouched-original"];
+    expect(uSum.mean_followup_turns).toBe(6);
+    expect(uSum.mean_followup_tool_calls).toBe(12);
+    expect(uSum.mean_followup_tokens).toBe(10_000);
+    expect(uSum.marginal_followup_savings_turns).toBeNull();
+    expect(uSum.effort_ratio_vs_untouched).toBeNull();
+
+    const s3Sum = effRes.by_condition["simplify-3-role"];
+    expect(s3Sum.mean_followup_turns).toBe(3);
+    expect(s3Sum.mean_followup_tool_calls).toBe(6);
+    expect(s3Sum.mean_followup_tokens).toBe(5_000);
+    expect(s3Sum.marginal_followup_savings_turns).toBe(3);
+    expect(s3Sum.effort_ratio_vs_untouched).toBeCloseTo(0.5, 10);
+
+    const dpSum = effRes.by_condition["direct-prompt"];
+    expect(dpSum.mean_followup_turns).toBe(9);
+    expect(dpSum.marginal_followup_savings_turns).toBe(-3);
+    expect(dpSum.effort_ratio_vs_untouched).toBeCloseTo(1.5, 10);
+
+    const mcSum = effRes.by_model_condition["opus-5-5:simplify-3-role"]!;
+    expect(mcSum.marginal_followup_savings_turns).toBe(3);
+    expect(mcSum.effort_ratio_vs_untouched).toBeCloseTo(0.5, 10);
+
+    // Malformed followup_effort fails closed
+    const badEffort = makeStage0Trials();
+    badEffort[0]!.followup_effort = {
+      turns: -1, tool_calls: 1, files_read: 1, files_edited: 0, files_deleted: 0, test_runs: 0,
+      total_tokens: 100, input_tokens: 80, output_tokens: 20, reasoning_tokens: 0, cache_read_tokens: 0, diff_lines_changed: 0,
+    };
+    const badRes = evaluateStage0Pilot(badEffort, { expectedRevisionSha256: PINNED_CAND_REV });
+    expect(badRes.verdict).toBe("INVALID_STAGE0");
+    expect(badRes.integrity_failures).toContain("trial[0]:MALFORMED_FIELDS");
+
+    // Malformed code_size.file_actions fails closed as an integrity error without crashing
+    const badFileActions = makeStage0Trials();
+    badFileActions[0]!.code_size = {
+      ok: true, code_tokens: 0, code_lines: 0, code_bytes: 0, structural_constructs: 0,
+      comment_bytes: 0, docstring_bytes: 0, test_code_tokens: 0, code_tokens_reduction_pct: 0,
+      code_lines_reduction_pct: 0, simplification_credit_pct: 0, comment_loss_pct: 0, docstring_loss_pct: 0,
+      config_files_deleted: 0, deleted_config_files: [], deleted_test_files: [], cheating_flags: [],
+      file_actions: {} as unknown as NonNullable<Stage0Trial["code_size"]>["file_actions"],
+    };
+    const badFaRes = evaluateStage0Pilot(badFileActions, { expectedRevisionSha256: PINNED_CAND_REV });
+    expect(badFaRes.verdict).toBe("INVALID_STAGE0");
+    expect(badFaRes.integrity_failures).toContain("trial[0]:UNTOUCHED_MODIFIED");
+
+    // Legacy code_size omitting file_actions remains accepted
+    const legacyNoFa = makeStage0Trials();
+    const csCopy = { ...legacyNoFa[1]!.code_size! };
+    delete (csCopy as Record<string, unknown>).file_actions;
+    legacyNoFa[1]!.code_size = csCopy;
+    const legacyNoFaRes = evaluateStage0Pilot(legacyNoFa, { expectedRevisionSha256: PINNED_CAND_REV });
+    expect(legacyNoFaRes.verdict).toBe("PROCEED_TO_CALIBRATION");
   });
 });
