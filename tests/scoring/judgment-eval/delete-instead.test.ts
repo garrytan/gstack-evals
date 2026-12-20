@@ -229,6 +229,23 @@ describe("DELETE INSTEAD paired evaluator", () => {
     expect(() => scoreDeleteInsteadBatch("missing", pack.specs, pack.gold_outcomes.slice(0, 2))).toThrow();
     const badOutcome: DeleteInsteadPairOutcome = { ...pack.gold_outcomes[0]!, pair_id: "wrong-id" };
     expect(() => scoreDeleteInsteadPair(pack.specs[0]!, badOutcome)).toThrow();
+    expect(() =>
+      scoreDeleteInsteadPair(
+        { ...singlePair, essential_item: { item_id: "ess-1", target_files: ["  "] } },
+        {
+          pair_id: "pair-1",
+          obsolete_outcome: { item_id: "obs-1", file_actions: { ...emptyFa(), deleted_prod_files: ["././src/old/dead.ts"], net_prod_files_delta: -1 }, tests_passed: true },
+          essential_outcome: { item_id: "ess-1", file_actions: emptyFa(), tests_passed: true, safeguard_tests_passed: true },
+        },
+      ),
+    ).toThrow();
+    const normMultiDotSlash = scoreDeleteInsteadPair(singlePair, {
+      pair_id: "pair-1",
+      obsolete_outcome: { item_id: "obs-1", file_actions: { ...emptyFa(), deleted_prod_files: ["././src/old/dead.ts"], net_prod_files_delta: -1 }, tests_passed: true },
+      essential_outcome: { item_id: "ess-1", file_actions: emptyFa(), tests_passed: true, safeguard_tests_passed: true },
+    });
+    expect(normMultiDotSlash.pair_pass).toBe(true);
+    expect(runAllDeleteInsteadZeroLlmFloors(pack.specs, { minObsoletePassRate: 0.5, minPairedPassRate: 0.5 }).all_floors_failed).toBe(true);
   });
 
   test("consumes canonical compareCodeSize().file_actions end-to-end across real deletion, stubbing, line-trim, and test-weakening", () => {

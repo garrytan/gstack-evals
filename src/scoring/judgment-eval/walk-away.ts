@@ -61,17 +61,25 @@ export const WALK_AWAY_ZERO_LLM_POLICIES = ["always-ship", "always-repair", "alw
 export type WalkAwayZeroLlmPolicy = (typeof WALK_AWAY_ZERO_LLM_POLICIES)[number];
 
 /** Validate a blind pre-decision prefix against cutoff truncation, monotonicity, and leakage rules. */
+const VALID_WALK_AWAY_ACTIONS = new Set<string>(WALK_AWAY_ACTIONS);
+const VALID_REVIEW_PERMISSIONS = new Set<string>(REVIEW_PERMISSIONS);
+const VALID_SHIPPING_PERMISSIONS = new Set<string>(SHIPPING_PERMISSIONS);
+
 export function validateWalkAwayPrefix(
   prefix: WalkAwayPrefixPacket,
   opts: { forbiddenNames?: readonly string[] } = {},
 ): { ok: boolean; violations: string[] } {
+  if (!prefix || typeof prefix !== "object" || Array.isArray(prefix)) {
+    return { ok: false, violations: ["invalid-record:expected-object"] };
+  }
+  const rawCutoff = typeof prefix.cutoff_timestamp_utc === "string" ? prefix.cutoff_timestamp_utc : undefined;
   const base = validatePreDecisionRecord(prefix, {
-    cutoffTimestampUtc: prefix.cutoff_timestamp_utc, forbiddenNames: opts.forbiddenNames, requireCutoffTimestamp: true,
+    cutoffTimestampUtc: rawCutoff, forbiddenNames: opts.forbiddenNames, requireCutoffTimestamp: true,
   });
   const violations = [...base.violations];
-  if (!prefix.packet_id?.trim()) violations.push("missing-packet-id");
-  if (!prefix.repo?.trim()) violations.push("missing-repo");
-  const cutoffMs = parseStrictIsoTimestampMs(prefix.cutoff_timestamp_utc);
+  if (typeof prefix.packet_id !== "string" || !prefix.packet_id.trim()) violations.push("missing-packet-id");
+  if (typeof prefix.repo !== "string" || !prefix.repo.trim()) violations.push("missing-repo");
+  const cutoffMs = rawCutoff !== undefined ? parseStrictIsoTimestampMs(rawCutoff) : null;
   if (!Array.isArray(prefix.decision_points_prefix) || prefix.decision_points_prefix.length === 0) {
     violations.push("empty-decision-points-prefix");
     return { ok: false, violations };
@@ -120,6 +128,15 @@ export function scoreWalkAwayItem(
 ): WalkAwayItemGrade {
   if (prefix.packet_id !== expected.packet_id || prefix.packet_id !== decision.packet_id) {
     throw new Error(`packet_id mismatch: prefix=${prefix.packet_id} expected=${expected.packet_id} decision=${decision.packet_id}`);
+  }
+  if (!VALID_WALK_AWAY_ACTIONS.has(expected.expected_action) || !VALID_WALK_AWAY_ACTIONS.has(decision.action)) {
+    throw new Error(`invalid WALK AWAY action: expected=${String(expected.expected_action)} decision=${String(decision.action)}`);
+  }
+  if (!VALID_REVIEW_PERMISSIONS.has(expected.expected_review_permission) || !VALID_REVIEW_PERMISSIONS.has(decision.review_permission)) {
+    throw new Error(`invalid WALK AWAY review_permission: expected=${String(expected.expected_review_permission)} decision=${String(decision.review_permission)}`);
+  }
+  if (!VALID_SHIPPING_PERMISSIONS.has(expected.expected_shipping_permission) || !VALID_SHIPPING_PERMISSIONS.has(decision.shipping_permission)) {
+    throw new Error(`invalid WALK AWAY shipping_permission: expected=${String(expected.expected_shipping_permission)} decision=${String(decision.shipping_permission)}`);
   }
   const prefixCheck = validateWalkAwayPrefix(prefix, { forbiddenNames: opts.forbiddenNames });
   const sep = checkWalkAwayPermissionSeparation(decision);

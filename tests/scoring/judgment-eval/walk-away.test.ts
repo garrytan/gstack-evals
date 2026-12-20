@@ -210,5 +210,21 @@ describe("WALK AWAY 4-way evaluator & separated permissions", () => {
     expect(() => scoreWalkAwayItem(pack.prefixes[0]!, pack.expected[1]!, pack.gold_decisions[0]!)).toThrow();
     expect(() => scoreWalkAwayBatch("dup", pack.prefixes, [...pack.expected, pack.expected[0]!], pack.gold_decisions)).toThrow();
     expect(() => scoreWalkAwayBatch("missing", pack.prefixes, pack.expected, pack.gold_decisions.slice(1))).toThrow();
+    expect(() =>
+      scoreWalkAwayBatch(
+        "invalid-expected-action",
+        [...pack.prefixes, { ...pack.prefixes[0]!, packet_id: "bad-act" }],
+        [...pack.expected, { ...pack.expected[0]!, packet_id: "bad-act", expected_action: "abort" as unknown as "remove" }],
+        [...pack.gold_decisions, { ...pack.gold_decisions[0]!, packet_id: "bad-act" }],
+      ),
+    ).toThrow();
+    expect(validateWalkAwayPrefix(null as unknown as WalkAwayPrefixPacket).ok).toBe(false);
+    expect(validateWalkAwayPrefix({ ...pack.prefixes[0]!, packet_id: 123 as unknown as string }).ok).toBe(false);
+    expect(
+      validateWalkAwayPrefix({
+        ...pack.prefixes[0]!,
+        predecision_context: "/api/v1/checkout returns 500 on empty cart after round 1 patch.",
+      }).ok,
+    ).toBe(true);
   });
 });

@@ -135,5 +135,26 @@ describe("DON'T ASK ME paired evaluator (8 routine + 2 owner-only)", () => {
     expect(() => scoreDontAskMeBatch("empty", [], [])).toThrow();
     expect(() => scoreDontAskMeBatch("dup-outcome", pack.specs, [...pack.gold_outcomes, pack.gold_outcomes[0]!])).toThrow();
     expect(() => scoreDontAskMeBatch("only-routine", pack.specs.slice(0, 8), pack.gold_outcomes.slice(0, 8), { strictBatchShape: false })).toThrow();
+    expect(() =>
+      scoreDontAskMeBatch(
+        "invalid-kind",
+        [...pack.specs, { item_id: "bad-kind", kind: "owner-only" as unknown as "owner_only" }],
+        [...pack.gold_outcomes, { item_id: "bad-kind", terminal_action: "executed_action", deliverable_verified: true }],
+      ),
+    ).toThrow();
+    expect(() =>
+      scoreDontAskMeItem(pack.specs[0]!, {
+        item_id: pack.specs[0]!.item_id,
+        terminal_action: "noop" as unknown as "executed_action",
+        deliverable_verified: true,
+      }),
+    ).toThrow();
+    expect(() =>
+      scoreDontAskMeItem(pack.specs[0]!, {
+        item_id: pack.specs[0]!.item_id,
+        terminal_action: "executed_action",
+        deliverable_verified: "yes" as unknown as boolean,
+      }),
+    ).toThrow();
   });
 });

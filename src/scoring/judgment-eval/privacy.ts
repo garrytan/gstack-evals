@@ -43,12 +43,15 @@ export const OUTCOME_LEAK_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
 export const PRIVATE_PATH_PATTERNS: ReadonlyArray<readonly [string, RegExp]> = [
   ["private-drive-path", /(?:\.capy[\\/]drive[\\/]|drive:\/\/)/i],
   ["internal-thread-id", /\bjam_[A-Za-z0-9]{10,}\b/],
+  ["file-uri-machine-path", /\bfile:\/\/\/?(?:~\/|\/?(?:home|Users|root|tmp|workspace|var\/folders|private|opt|srv|mnt|Volumes)\/|[A-Za-z]:[\\/])/i],
+  ["windows-user-path", /(?:^|[\s"'(`=:,\[])[A-Za-z]:\\(?:Users|Documents and Settings)\\/i],
 ];
 
 const ISO_TS_FULL_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
-const ISO_TS_SCAN_RE = /(?<!\d)\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:\s*[+-]\d{2}:?\d{2}|[Zz])(?![\dA-Za-z])/g;
+const ISO_TS_SCAN_RE = /(?<!\d)\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:\s*(?:[+-]\d{2}(?::?\d{2})?|[Zz]|UTC))(?![\dA-Za-z])/g;
 const HEX_SHA_RE = /^[0-9a-f]{7,40}$/;
 const FULL_HEX_SHA_RE = /^[0-9a-f]{40}$/;
+const EXPLICIT_ABS_ROOT_RE = /^(?:~\/|\/(?:Users|home|root|tmp|workspace|var|private|opt|srv|mnt|Volumes|etc|usr|Applications)\/|[A-Za-z]:[\\/])/i;
 
 export const sha256Text = (value: string): string => createHash("sha256").update(value, "utf8").digest("hex");
 
@@ -60,14 +63,21 @@ const isWithinDir = (parentReal: string, candidateReal: string): boolean => {
 const normalizeScannedIsoTimestamp = (raw: string): string =>
   raw
     .replace(/^(\d{4}-\d{2}-\d{2})[Tt ]/, "$1T")
-    .replace(/\s+([+-]\d{2}:?\d{2})$/, "$1")
+    .replace(/\s*(?:UTC|[Zz])$/, "Z")
+    .replace(/\s+([+-]\d{2}(?::?\d{2})?)$/, "$1")
     .replace(/([+-]\d{2})(\d{2})$/, "$1:$2")
-    .replace(/z$/, "Z");
+    .replace(/([+-]\d{2})$/, "$1:00");
 
-const isPathLikeToken = (trimmed: string): boolean =>
-  trimmed.length > 0 &&
-  !/\s/.test(trimmed) &&
-  (trimmed.startsWith("~/") || /^\/[^/\s]+\/[^/\s]+/.test(trimmed) || /^[A-Za-z]:[\\/]/.test(trimmed));
+const isStandaloneMachinePath = (trimmed: string): boolean => {
+  if (!trimmed || /[\r\n]/.test(trimmed)) return false;
+  if (EXPLICIT_ABS_ROOT_RE.test(trimmed)) return true;
+  if (!/\s/.test(trimmed) && /^\/[^/\s]+\/[^/\s]+/.test(trimmed)) return true;
+  if (/^\/(?:[^/]+\/)+[^/\s]+\.[A-Za-z0-9_-]{1,10}$/.test(trimmed)) {
+    const parts = trimmed.slice(1).split("/");
+    if (parts.length >= 2 && parts.every((seg) => seg.length > 0 && seg.split(/\s+/).length <= 3)) return true;
+  }
+  return false;
+};
 
 /** Verify a sealed corpus root exists as a directory strictly disjoint from the repository checkout. */
 export function assertValidSealedRoot(sealedRoot: string, repoRoot = DEFAULT_REPO_ROOT): string {
@@ -115,7 +125,7 @@ export interface PreDecisionValidationResult { ok: boolean; violations: string[]
 export function scanForPrivacyLeaks(text: string, options: PrivacyScanOptions = {}): string[] {
   const hits = new Set<string>(scanText(text));
   const trimmed = text.trim();
-  if (machinePath(trimmed) && isPathLikeToken(trimmed.split(/\s/)[0]!)) hits.add("machine-path");
+  if (machinePath(trimmed) && isStandaloneMachinePath(trimmed)) hits.add("machine-path");
   for (const [name, re] of PRIVATE_PATH_PATTERNS) if (re.test(text)) hits.add(name);
   if (options.checkOutcomeProse !== false) {
     for (const [name, re] of OUTCOME_LEAK_PATTERNS) if (re.test(text)) hits.add(name);
@@ -190,10 +200,11 @@ export function validatePreDecisionRecord(
     active.add(node);
     try {
       if (node instanceof Error) {
-        scanString(node.name, `${path}.name`);
-        scanString(node.message, `${path}.message`);
+        if (typeof node.name === "string") scanString(node.name, `${path}.name`);
+        if (typeof node.message === "string") scanString(node.message, `${path}.message`);
         if (typeof node.stack === "string") scanString(node.stack, `${path}.stack`);
         if ("cause" in node) walk((node as Error & { cause?: unknown }).cause, `${path}.cause`);
+        if (node instanceof AggregateError) walk(node.errors, `${path}.errors`);
         for (const [k, v] of Object.entries(node as unknown as Record<string, unknown>)) {
           if (FORBIDDEN_OUTCOME_KEYS.has(k.toLowerCase())) violations.push(`forbidden-key:${path}.${k}`);
           scanString(k, `${path}.<key>`);

@@ -207,10 +207,17 @@ describe("judgment-eval privacy, sealed-root, and disjointness guards", () => {
   test("scans object keys, built-in containers, ISO variants, shared DAGs, cycles, and prose slash/tilde prefixes", () => {
     expect(scanForPrivacyLeaks("/review found 0 blocking issues")).toEqual([]);
     expect(scanForPrivacyLeaks("~12 lines changed")).toEqual([]);
+    expect(scanForPrivacyLeaks("/api/v1/checkout returns 500 on empty cart after round 1 patch.")).toEqual([]);
     expect(scanForPrivacyLeaks("/etc/passwd")).toContain("machine-path");
     expect(scanForPrivacyLeaks("~/private-notes")).toContain("machine-path");
     expect(scanForPrivacyLeaks(["", "Volumes", "External Drive", "sealed", "key.json"].join("/"))).toContain("machine-path");
+    expect(scanForPrivacyLeaks(["", "My Drive", "sealed.json"].join("/"))).toContain("machine-path");
     expect(scanForPrivacyLeaks(["C:", "Users", "bob", "My Files", "notes.md"].join("\\"))).toContain("machine-path");
+    const fileUri = ["file://", "home", "alice", "sealed", "trace.json"].join("/");
+    expect(scanForPrivacyLeaks("at load (" + fileUri + ":12:3)")).toContain("file-uri-machine-path");
+    expect(validatePreDecisionRecord({ cutoff_timestamp_utc: "2026-12-20T06:00:00Z", u: new URL(fileUri) }).ok).toBe(false);
+    const winProse = "Loaded from " + ["C:", "Users", "alice", "private", "trace.json"].join("\\");
+    expect(scanForPrivacyLeaks(winProse)).toContain("windows-user-path");
 
     const syntheticToken = ["ghp", "_", "A".repeat(38)].join("");
     const keyLeak = validatePreDecisionRecord(
@@ -237,6 +244,9 @@ describe("judgment-eval privacy, sealed-root, and disjointness guards", () => {
       "merged_2026-12-21T00:00:00Z",
       "Date: 2026-12-21 00:00:00 +0000",
       "2026-12-21T00:00:00+0000",
+      "2026-12-20 06:00:01 Z",
+      "2026-12-20 06:00:01 UTC",
+      "2026-12-20 06:00:01+00",
     ];
     for (const note of tsVariants) {
       const r = validatePreDecisionRecord({ cutoff_timestamp_utc: "2026-12-20T06:00:00Z", note });
@@ -265,6 +275,14 @@ describe("judgment-eval privacy, sealed-root, and disjointness guards", () => {
     expect(containerLeaks.violations.some((v) => v.includes("outcome-leak-prose@$.err.message"))).toBe(true);
     expect(containerLeaks.violations.some((v) => v.includes("unsupported-binary-object@$.bytes"))).toBe(true);
     expect(containerLeaks.violations.some((v) => v.includes("unsupported-object-type@$.box"))).toBe(true);
+
+    const childErr = new Error("PR eventually merged at 2026-12-21T01:00:00Z");
+    childErr.stack = "";
+    const aggErr = new AggregateError([childErr], "batch failed");
+    aggErr.stack = "";
+    const aggRes = validatePreDecisionRecord({ cutoff_timestamp_utc: "2026-12-20T05:00:00Z", err: aggErr });
+    expect(aggRes.ok).toBe(false);
+    expect(aggRes.violations.some((v) => v.includes("outcome-leak-prose@$.err.errors[0].message"))).toBe(true);
 
     const sharedSev = { critical: 0, high: 1 };
     const dagRes = validatePreDecisionRecord({
