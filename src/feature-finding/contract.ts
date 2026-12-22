@@ -315,8 +315,7 @@ export interface LocalGapRecord {
   reason: string;
   at_utc: string;
   audience_scopes?: string[];
-  /** All three are set when the line has no claim to take them from. */
-  run_id?: string;
+  /** Both are set when the line has no claim to take them from. */
   producer_id?: string;
   scope_source?: ScopeSource;
 }
@@ -633,6 +632,12 @@ export function buildClaimKey(scope: string, suite: SuiteId, runId: string, rev:
   return `${scope}::claim::${suite}::${runId}::${rev}`;
 }
 
+/** The run a claim key was built for, or null when the key could stand for more than one. */
+export function claimKeyRun(claimKey: string): string | null {
+  const parts = claimKey.split("::");
+  return parts.length === 5 ? parts[3]! : null;
+}
+
 export function buildContributionKey(claimKey: string, generation: string, findingId: string): string {
   return `${claimKey}::gen=${generation}::finding=${findingId}`;
 }
@@ -675,7 +680,7 @@ export function canonicalLockOrder(ids: readonly string[]): string[] {
 
 /** A program's id as the first part of a run id. One a run id cannot hold is rewritten and gets a digest of the original, so two ids never read as one. */
 export function runIdPart(id: string): string {
-  if (id.length <= 100 && SAFE_ID_RE.test(id) && !hasPathTraversalOrUnsafePointer(id)) return id;
+  if (id.length <= 100 && SAFE_ID_RE.test(id) && isKeyPart(id) && !hasPathTraversalOrUnsafePointer(id)) return id;
   return `${id.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 87)}-${sha256Hex(id).slice(0, 12)}`;
 }
 
@@ -725,6 +730,9 @@ export function extractActionMechanismSignature(input: {
   return { mechanism_digest, normalized_actions };
 }
 
+/** Claim keys join their parts with "::", so a part that holds or touches one would let two runs share a key. */
+const isKeyPart = (part: string): boolean => !part.includes("::") && !part.startsWith(":") && !part.endsWith(":");
+
 export function validateTriggerEnvelope(
   env: TriggerEnvelope,
   auth: AuthPolicy,
@@ -735,11 +743,11 @@ export function validateTriggerEnvelope(
   if (!VALID_SUITES.has(env.suite)) return { ok: false, reason: "invalid_suite" };
   if (!isValidScope(env.scope)) return { ok: false, reason: "invalid_scope" };
   if (!getScopeAcl(auth, env.scope)) return { ok: false, reason: "scope_acl_unavailable" };
-  if (!SAFE_ID_RE.test(env.run_id) || hasPathTraversalOrUnsafePointer(env.run_id)) {
+  if (!SAFE_ID_RE.test(env.run_id) || !isKeyPart(env.run_id) || hasPathTraversalOrUnsafePointer(env.run_id)) {
     return { ok: false, reason: "malformed_run_id" };
   }
   if (containsSealedOrSecretMaterial(env.run_id)) return { ok: false, reason: "sealed_or_secret_disclosure_blocked" };
-  if (!REV_RE.test(env.authoritative_revision) || hasPathTraversalOrUnsafePointer(env.authoritative_revision)) {
+  if (!REV_RE.test(env.authoritative_revision) || !isKeyPart(env.authoritative_revision) || hasPathTraversalOrUnsafePointer(env.authoritative_revision)) {
     return { ok: false, reason: "malformed_revision" };
   }
   if (!VALID_TRIGGERS.has(env.trigger_kind)) return { ok: false, reason: "invalid_trigger_kind" };

@@ -847,14 +847,16 @@ describe("a recorded run becomes one receipt", () => {
       expect([shown("factory-evals"), shown("eng-leads")]).toEqual([[0, false, false], [0, false, true]]);
     }
 
-    // A version before the limits wrote the line without its run. It stays hidden, and reconcile writes one that names the run
-    rmSync(store);
-    reconcile(all, gap);
-    FeatureFindingStore.mutateFile(store, (s) => void delete s.localGaps[0]!.run_id);
-    expect([shown("factory-evals"), shown("eng-leads")]).toEqual([[0, false, false], [0, false, false]]);
-    reconcile(only, gap);
-    expect([load().localGaps.map((g) => [g.run_id, g.audience_scopes]), shown("factory-evals"), shown("eng-leads")]).toEqual([[[undefined, only], ["run-a", only]], [0, false, false], [0, false, true]]);
-    FeatureFindingStore.mutateFile(store, (s) => void (s.localGaps[1]!.run_id = ""));
+    // Only this run's lines are narrowed, also by a run named like another part of the key
+    for (const run of ["claim", envelope.suite, "run"]) {
+      const s = load();
+      s.localGaps[0]!.audience_scopes = all;
+      s.limitRun(SCOPE, run, [], both, nowUtc);
+      expect(s.localGaps[0]!.audience_scopes).toEqual(all);
+    }
+
+    // A line whose key could stand for two runs, which an older version could write, is shown to nobody
+    FeatureFindingStore.mutateFile(store, (s) => s.localGaps.forEach((g) => (g.claim_key = `${SCOPE}::claim::${envelope.suite}::run-a::x::1234567`)));
     expect([shown("factory-evals"), shown("eng-leads")]).toEqual([[0, false, false], [0, false, false]]);
 
     // A run both groups were cleared for is read, one delivery is made, and then the run is limited to one group
@@ -945,22 +947,34 @@ describe("a recorded run becomes one receipt", () => {
     };
     expect(loaded().runLimit(SCOPE, "run-a")).toEqual(["eng-leads"]);
     expect(loaded({ run_id: "run-a", audience_scopes: ["eng-leads", "factory-evals"] }).runLimit(SCOPE, "run-a")).toEqual(["eng-leads"]);
-    for (const audience_scopes of [undefined, null, "eng-leads"]) expect(loaded({ run_id: "run-b", audience_scopes }).runLimit(SCOPE, "run-b")).toEqual([]);
+    for (const audience_scopes of [undefined, null, "eng-leads", ["eng-leads", 1]]) expect(loaded({ run_id: "run-b", audience_scopes }).runLimit(SCOPE, "run-b")).toEqual([]);
   });
 
-  test("a gap line belongs to the run that wrote it, also when another run's name and revision spell the same key", () => {
+  test("a store whose limit doesn't say which run, or whose revocation doesn't say who, is not opened", () => {
+    const entry = { seq: 1, at_utc: "2026-12-22T00:00:00Z", scope: SCOPE }, open = (over: object) => {
+      const path = join(dir, "damaged.json");
+      writeFileSync(path, JSON.stringify({ ...new FeatureFindingStore().serialize(), historyLog: [{ ...entry, ...over }] }));
+      return () => FeatureFindingStore.loadFromFile(path);
+    };
+    for (const event of ["run_limited", "audience_revoked"]) {
+      for (const detail of [null, {}, { run_id: "", removed_audience: "" }, { run_id: 1, removed_audience: ["a"] }]) expect(open({ event, detail })).toThrow(`E_USAGE the store file has a damaged ${event} entry`);
+      expect(open({ event, scope: undefined, detail: { run_id: "run-a", removed_audience: "a" } })).toThrow("damaged");
+      expect(open({ event, detail: { run_id: "run-a", removed_audience: "a" } })).not.toThrow();
+    }
+  });
+
+  test("two runs can't share a key: a name or revision that holds or touches the separator is refused", () => {
     skillEval("run-a", "0");
     const { envelope } = FeatureFindingStore.loadFromFile(store).pendingReferences[0]!, nowUtc = envelope.enqueued_at_utc;
-    const both = { ...auth, allowedAudiencesByScope: { [SCOPE]: new Set(["factory-evals", "eng-leads"]) } };
-    const gap = (run_id: string, authoritative_revision: string, audience_scopes: string[]) => ({ envelope: { ...envelope, run_id, authoritative_revision }, authoritative_order: 1, eligible: false, gap_reason: "no_budget", audience_scopes, scope_source: "set" as const });
-    const lines = (s: FeatureFindingStore, audience: string) => runWeeklyCrossSuiteSynthesis({ store: s, scope: SCOPE, requiredCommonAudience: audience, nowUtc, auth: both }).evidence_gaps.length;
-    const s = new FeatureFindingStore();
-    s.claimRun({ ...envelope, run_id: "1::2", authoritative_revision: "1234567" }, both, nowUtc, 1, "set");
-    const [claim] = [...s.claims.values()];
-    s.localGaps.push({ claim_key: claim!.claim_key, scope: SCOPE, reason: "no_budget", at_utc: nowUtc, audience_scopes: ["factory-evals", "eng-leads"] });
-    reconcileMissingResults({ store: s, manifests: [gap("1::2", "1234567", ["eng-leads"]), gap("1", "2::1234567", ["eng-leads", "factory-evals"])], auth: both, nowUtc });
-    expect(s.localGaps.map((g) => [g.run_id, g.audience_scopes])).toEqual([[undefined, ["eng-leads"]], ["1", ["eng-leads", "factory-evals"]]]);
-    expect([lines(s, "factory-evals"), lines(s, "eng-leads")]).toEqual([1, 2]);
+    const refused = (run_id: string, authoritative_revision: string) => {
+      const s = new FeatureFindingStore(), r = reconcileMissingResults({ store: s, manifests: [{ envelope: { ...envelope, run_id, authoritative_revision }, authoritative_order: 1, eligible: false, audience_scopes: ["factory-evals"] }], auth, nowUtc });
+      return [r.skipped_stale_or_invalid, s.localGaps.length, s.historyLog.length];
+    };
+    for (const [run, rev] of [["1", "2::1234567"], ["1::2", "1234567"], ["1", ":1234567"], ["1:", "1234567"], [":1", "1234567"], ["1", "1234567:"]] as const) expect([run, rev, refused(run, rev)]).toEqual([run, rev, [1, 0, 0]]);
+    expect(refused("1:2", "123:4567")).toEqual([0, 1, 1]);
+    // A runner's own record of such a run is kept, waits and says why
+    expect(record(join(dir, "run-a", "verdict.json"), { run_id: "1::2" }).enqueued).toBe(true);
+    expect(process_(store).waiting.map((w) => w.reason)).toEqual(["malformed_run_id"]);
   });
 
   test("limiting a run leaves a finding alone that another run held last before it was withdrawn", () => {
@@ -985,7 +999,11 @@ describe("a recorded run becomes one receipt", () => {
     const reconcile = () => FeatureFindingStore.mutateFile(store, (s) => reconcileMissingResults({ store: s, manifests: [{ envelope, authoritative_order: 1, eligible: true, scope_source: "set", runner: "skill-eval", verdict_path: path, audience_scopes: ["factory-evals", "eng-leads"] }], auth: both, nowUtc }));
     const read = (audience: string) => processPendingRuns({ storePath: store, scope: SCOPE, audiences: [audience], auth: both, skillPath: "stub", verifySkillPin });
     reconcile();
-    FeatureFindingStore.mutateFile(store, (s) => s.revokeAudience(SCOPE, "factory-evals", both, nowUtc));
+    const now = FeatureFindingStore.mutateFile(store, (s) => {
+      s.revokeAudience(SCOPE, "factory-evals", both, nowUtc);
+      return s.runLimit(SCOPE, "run-a");
+    });
+    expect([now, FeatureFindingStore.loadFromFile(store).runLimit(SCOPE, "run-a")]).toEqual([["eng-leads"], ["eng-leads"]]);
     reconcile();
     expect([read("factory-evals").waiting_withheld, read("eng-leads").processed]).toEqual([1, 1]);
   });

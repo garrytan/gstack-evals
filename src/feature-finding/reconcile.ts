@@ -87,7 +87,7 @@ export function reconcileMissingResults(opts: {
       const clearedGapAudiences = entry.audience_scopes && scopeAcl
         ? (store.runLimit(env.scope, env.run_id) ?? []).filter((a) => scopeAcl.has(a))
         : [];
-      const alreadyGap = store.localGaps.some((g) => g.claim_key === claimKey && g.reason === reason && (g.run_id ?? store.claims.get(claimKey)?.run_id) === env.run_id);
+      const alreadyGap = store.localGaps.some((g) => g.claim_key === claimKey && g.reason === reason);
       if (!alreadyGap) {
         store.localGaps.push({
           claim_key: claimKey,
@@ -95,7 +95,6 @@ export function reconcileMissingResults(opts: {
           reason,
           at_utc: nowUtc,
           audience_scopes: clearedGapAudiences,
-          run_id: env.run_id,
           producer_id: env.producer_id,
           scope_source: entry.scope_source,
         });

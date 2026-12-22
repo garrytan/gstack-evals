@@ -2,7 +2,7 @@
 // What one reader may see in a store, and how much of it. feature-finding:run and feature-finding:weekly print and save
 // nothing else.
 
-import { getScopeAcl, isNamedScope, type AuthPolicy, type CanonicalFindingState, type LocalGapRecord, type PendingReference, type RunReceipt, type RunStanding, type ScopeSource } from "./contract.ts";
+import { claimKeyRun, getScopeAcl, isNamedScope, type AuthPolicy, type CanonicalFindingState, type LocalGapRecord, type PendingReference, type RunReceipt, type RunStanding, type ScopeSource } from "./contract.ts";
 import type { ProcessRunResult } from "./adapter.ts";
 import { EVAL_STATES, RUNNERS } from "./outcome.ts";
 import type { FeatureFindingStore } from "./store.ts";
@@ -53,12 +53,12 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
   // The one rule: the policy lists the producer today, the run is not limited to other readers, and its first receipt and
   // the item itself were written for this reader. Whoever recorded the run then decides, by naming a scope or not,
   // whether its details are shown.
-  const access = (item: { scope: string; run_id?: string }, producer: string | undefined, source: ScopeSource | undefined, writtenFor: readonly string[]): Access => {
+  const access = (item: { scope: string; run_id: string | null }, producer: string | undefined, source: ScopeSource | undefined, writtenFor: readonly string[]): Access => {
     if (refused || item.scope !== scope) return "audience";
     if (producer === undefined || !auth.allowedProducers.has(producer)) return "producer";
     const run = item.run_id;
-    // A line that names no run may belong to a limited one
-    if (!run || !covers(store.runLimit(scope, run) ?? audiences) || !covers(firstReaders.get(run) ?? audiences) || !covers(writtenFor)) return "audience";
+    // A line whose run can't be told may belong to a limited one
+    if (run === null || !covers(store.runLimit(scope, run) ?? audiences) || !covers(firstReaders.get(run) ?? audiences) || !covers(writtenFor)) return "audience";
     return source === "set" ? "details" : "outline";
   };
   return {
@@ -69,7 +69,7 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
     unread: ({ envelope, scope_source }) => access(envelope, envelope.producer_id, scope_source, audiences),
     gap(g) {
       const claim = store.claims.get(g.claim_key);
-      return access({ scope: g.scope, run_id: g.run_id ?? claim?.run_id }, g.producer_id ?? claim?.producer_id, g.scope_source ?? claim?.scope_source, g.audience_scopes ?? []);
+      return access({ scope: g.scope, run_id: claimKeyRun(g.claim_key) }, g.producer_id ?? claim?.producer_id, g.scope_source ?? claim?.scope_source, g.audience_scopes ?? []);
     },
     finding(f) {
       const parts = f.supporting_keys.map((k) => {

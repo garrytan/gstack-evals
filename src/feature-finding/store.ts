@@ -12,6 +12,7 @@ import {
   buildContributionKey,
   canonicalJson,
   canonicalLockOrder,
+  claimKeyRun,
   compareAnalysisGeneration,
   getScopeAcl,
   sanitizeUntrustedText,
@@ -212,9 +213,12 @@ export class FeatureFindingStore {
     store.historyLog = raw.historyLog;
     store.receipts = (raw.receipts ?? []).map((r) => ({ ...r, audience_scopes: r.audience_scopes ?? [] }));
     for (const { event, scope, detail } of store.historyLog) {
-      // An entry nobody can read lets nobody in
-      if (event === "run_limited") store.narrowLimit(scope, String(detail?.run_id), Array.isArray(detail?.audience_scopes) ? detail.audience_scopes : []);
-      else if (event === "audience_revoked") store.takeOffLimits(scope, String(detail?.removed_audience));
+      if (event !== "run_limited" && event !== "audience_revoked") continue;
+      const about = event === "run_limited" ? detail?.run_id : detail?.removed_audience, to = detail?.audience_scopes;
+      // Without its run or audience the entry limits something nobody can name, so nothing in the store can be shown
+      if (typeof scope !== "string" || !scope || typeof about !== "string" || !about) throw new Error(`E_USAGE the store file has a damaged ${event} entry`);
+      if (event === "audience_revoked") store.takeOffLimits(scope, about);
+      else store.narrowLimit(scope, about, Array.isArray(to) && to.every((a) => typeof a === "string") ? to : []);
     }
     return store;
   }
@@ -981,8 +985,7 @@ export class FeatureFindingStore {
     // An older version knows no limits and goes by the audiences on each record
     for (const r of this.receipts) if (r.scope === scope && r.run_id === runId) r.audience_scopes = r.audience_scopes.filter((a) => kept.includes(a));
     for (const g of this.localGaps) {
-      const run = g.run_id ?? this.claims.get(g.claim_key)?.run_id;
-      if (g.scope === scope && (run === undefined ? g.claim_key.includes(`::${runId}::`) : run === runId)) g.audience_scopes = (g.audience_scopes ?? []).filter((a) => kept.includes(a));
+      if (g.scope === scope && claimKeyRun(g.claim_key) === runId) g.audience_scopes = (g.audience_scopes ?? []).filter((a) => kept.includes(a));
     }
     const affected = new Set<string>();
     for (const c of this.contributions.values()) {
