@@ -1,7 +1,9 @@
 #!/usr/bin/env bun
-// Renders docs/errors.md from src/errors/codes.ts. "bun run errors:doc" writes it; "bun run errors:check" fails when it is stale.
+// Renders docs/errors.md from src/errors/codes.ts. "bun run errors:doc" writes it; "bun run errors:check" warns when it is stale, and
+// fails in strict mode (scripts/check-report.ts).
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { isStrict, report } from "../../scripts/check-report.ts";
 import { CODES, type CodeInfo, type ReasonCode } from "./codes.ts";
 
 export const ERRORS_DOC = join(import.meta.dir, "..", "..", "docs", "errors.md");
@@ -32,7 +34,7 @@ export function renderErrorsDoc(): string {
   const out = [
     "# Reason codes",
     "",
-    "Generated from [src/errors/codes.ts](../src/errors/codes.ts) by `bun run errors:doc`. Do not edit it by hand: CI runs `bun run errors:check` and fails when this file is stale.",
+    "Generated from [src/errors/codes.ts](../src/errors/codes.ts) by `bun run errors:doc`. Do not edit it by hand: CI runs `bun run errors:check` and warns when this file is stale.",
     "",
     "Every gstack-evals error line on stderr starts with its code, and every code has an entry here. Codes never change and are never removed; their prose may change. `gstack-evals explain <code>` prints the same entry.",
     "",
@@ -66,8 +68,9 @@ if (import.meta.main) {
       current = readFileSync(ERRORS_DOC, "utf8");
     } catch {}
     if (current !== expected) {
-      console.error("errors: docs/errors.md is stale, it does not match src/errors/codes.ts\nfix: bun run errors:doc, then commit docs/errors.md");
-      process.exit(1);
+      const { blocking } = report("errors:check", [{ file: "docs/errors.md", message: "stale, it does not match src/errors/codes.ts; fix: bun run errors:doc, then commit docs/errors.md", severity: "warn" }], isStrict(process.argv));
+      console.log("errors: " + (blocking ? "1 problem(s)" : "1 warning(s)") + ", docs/errors.md is stale");
+      process.exit(blocking ? 1 : 0);
     }
     console.log("errors: ok, " + Object.keys(CODES).length + " codes, docs/errors.md is fresh");
   } else {

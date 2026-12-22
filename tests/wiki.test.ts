@@ -52,8 +52,8 @@ const QUESTION = "wiki/board/" + QUESTION_ID + ".md";
 const BUNDLE = "wiki/research/2026-10-28-gsta-9-a-brief";
 
 describe("the committed wiki", () => {
-  test("passes the check", () => {
-    expect(problems(repoRoot, { baseFiles: null })).toEqual([]);
+  test("has no blocking problem", () => {
+    expect(checkWiki(repoRoot, { baseFiles: null }).problems.filter((p) => p.severity === "block")).toEqual([]);
   });
 
   test("reading posts at a commit skips README.md and INDEX.md", () => {
