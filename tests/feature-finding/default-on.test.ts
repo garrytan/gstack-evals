@@ -951,8 +951,8 @@ describe("a recorded run becomes one receipt", () => {
       return FeatureFindingStore.loadFromFile(path);
     };
     expect(loaded().runLimit(SCOPE, "run-a")).toEqual(["eng-leads"]);
-    expect(loaded({ run_id: "run-a", audience_scopes: ["eng-leads", "factory-evals"] }).runLimit(SCOPE, "run-a")).toEqual(["eng-leads"]);
-    for (const audience_scopes of [undefined, null, "eng-leads", ["eng-leads", 1]]) expect(loaded({ run_id: "run-b", audience_scopes }).runLimit(SCOPE, "run-b")).toEqual([]);
+    expect(loaded({ run_id: "run-a", audience_scopes: ["eng-leads", "factory-evals"], verdict_digests: [] }).runLimit(SCOPE, "run-a")).toEqual(["eng-leads"]);
+    for (const audience_scopes of [undefined, null, "eng-leads", ["eng-leads", 1]]) expect(loaded({ run_id: "run-b", audience_scopes, verdict_digests: [] }).runLimit(SCOPE, "run-b")).toEqual([]);
   });
 
   test("a store that limits a run can't be opened by an older version, which would show the run to anyone", () => {
@@ -991,10 +991,10 @@ describe("a recorded run becomes one receipt", () => {
     };
     for (const event of ["run_limited", "audience_revoked"]) {
       for (const detail of [null, {}, { run_id: "", removed_audience: "" }, { run_id: 1, removed_audience: ["a"] }]) expect(open({ event, detail })).toThrow(`E_USAGE the store file has a damaged ${event} entry`);
-      expect(open({ event, detail: { run_id: "run-a", removed_audience: "a", verdict_digests: ["d", 1] } })).toThrow("damaged");
       expect(open({ event, scope: undefined, detail: { run_id: "run-a", removed_audience: "a" } })).toThrow("damaged");
-      expect(open({ event, detail: { run_id: "run-a", removed_audience: "a" } })).not.toThrow();
+      expect(open({ event, detail: { run_id: "run-a", removed_audience: "a", verdict_digests: ["d"] } })).not.toThrow();
     }
+    for (const verdict_digests of [undefined, null, "d", ["d", 1], [""]]) expect(open({ event: "run_limited", detail: { run_id: "run-a", audience_scopes: ["a"], verdict_digests } })).toThrow("damaged");
   });
 
   test("two runs can't share a key: a name or revision that holds or touches the separator is refused", () => {
@@ -1181,6 +1181,46 @@ describe("a recorded run becomes one receipt", () => {
       const { envelope } = load().pendingReferences[0]!;
       FeatureFindingStore.mutateFile(store, (s) => s.limitRun(SCOPE, "run-two", ["aud-a"], two, now, envelope.verdict_digest));
       expect([read("aud-b"), read("aud-a")[0]]).toEqual([[[], 2, 0], ["run-one"]]);
+    });
+
+    test("limited to two groups is written only for the group that reads it", () => {
+      for (const limited of ["run-one", "run-two"]) {
+        const { path } = skillEval("run-one", "0"), { verdict_digest } = load().pendingReferences[0]!.envelope;
+        if (limited === "run-two") same(path);
+        FeatureFindingStore.mutateFile(store, (s) => s.limitRun(SCOPE, limited, ["aud-a", "aud-b"], two, now, verdict_digest));
+        read("aud-a");
+        expect([limited, new Set(load().receipts.flatMap((r) => r.audience_scopes)), new Set(load().outbox.map((o) => o.audience)), weekly("aud-b")]).toEqual([limited, new Set(["aud-a"]), new Set(["aud-a"]), [[], false]]);
+        rmSync(store);
+      }
+    });
+
+    test("recorded by a limited run is limited under every name until somebody has read it", () => {
+      const { path } = skillEval("run-two", "1");
+      FeatureFindingStore.mutateFile(store, (s) => {
+        s.limitRun(SCOPE, "run-one", ["aud-a"], two, now);
+        s.enqueuePendingReference({ ...s.pendingReferences[0]!.envelope, run_id: "run-one" }, 1, now, { runner: "skill-eval", verdict_path: path, scope_source: "set" });
+      });
+      expect(read("aud-b")).toEqual([[], 2, 0]);
+      // The same refusal without the worker, for a caller that commits on its own
+      const s = load(), { envelope } = s.pendingReferences[0]!, { claim_key } = s.claimRun(envelope, two, now);
+      const commit = (audience: string) => s.commitAnalysis({ claim_key: claim_key!, analysis_generation: formatAnalysisGeneration(), skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: envelope.verdict_digest, contributions: [], trace_available: true, gap_audiences: [audience], auth: two, nowUtc: now });
+      expect([commit("aud-b").reason, commit("aud-a").ok]).toEqual(["unauthorized_audience_scope", true]);
+      // Limiting the run again never opens a result further than the run
+      s.limitRun(SCOPE, "run-one", ["aud-a", "aud-b"], two, now);
+      expect(s.runLimit(SCOPE, "run-two", [envelope.verdict_digest])).toEqual(["aud-a"]);
+    });
+
+    test("keeps its readers when it is recorded again where another result expired unread", () => {
+      const { path } = skillEval("run-one", "0");
+      FeatureFindingStore.mutateFile(store, (s) => void Object.assign(s.pendingReferences[0]!, { verdict_path: null, envelope: { ...s.pendingReferences[0]!.envelope, retention_expires_at_utc: "2020-01-01T00:00:00Z" } }));
+      read("aud-a");
+      skillEval("run-two", "1");
+      read("aud-b");
+      FeatureFindingStore.mutateFile(store, (s) => {
+        const [one, two] = s.pendingReferences.map((r) => r.envelope), { verdict_digest, evidence_digest } = two!;
+        s.enqueuePendingReference({ ...one!, verdict_digest, evidence_digest }, 1, now, { runner: "skill-eval", verdict_path: path, scope_source: "set" });
+      });
+      expect(read("aud-b")).toEqual([["run-two"], 1, 1]);
     });
 
     test("takes its limit to another run and leaves that run's other results with their readers", () => {
