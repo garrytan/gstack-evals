@@ -48,6 +48,13 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
   const firstReaders = new Map<string, readonly string[]>();
   for (const r of store.receipts) if (r.scope === scope && !firstReaders.has(r.run_id)) firstReaders.set(r.run_id, r.audience_scopes);
   const refs = new Map(store.pendingReferences.map((r) => [r.ref_id, r]));
+  // The same result under another run's name stays with whoever it was first read for
+  const index = store.resultIndex(scope), firstReadersOf = new Map<string, readonly string[]>();
+  for (const r of store.receipts) {
+    const ref = refs.get(r.ref_id)?.envelope;
+    if (r.scope === scope && ref && ref.trigger_kind !== "invalidation" && !firstReadersOf.has(ref.verdict_digest)) firstReadersOf.set(ref.verdict_digest, r.audience_scopes);
+  }
+  const first = (run: string) => [firstReaders.get(run), ...index.results(run).map((result) => firstReadersOf.get(result))].filter((l) => l !== undefined);
   const claimOf = new Map([...store.claims.values()].flatMap((c) => c.active_contribution_keys.map((k) => [k, c] as const)));
 
   // The one rule: the policy lists the producer today, the run is not limited to other readers, and its first receipt and
@@ -58,7 +65,7 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
     if (producer === undefined || !auth.allowedProducers.has(producer)) return "producer";
     const run = item.run_id;
     // A line whose run can't be told may belong to a limited one
-    if (run === null || !covers(store.runLimit(scope, run) ?? audiences) || !covers(firstReaders.get(run) ?? audiences) || !covers(writtenFor)) return "audience";
+    if (run === null || !covers(store.runLimit(scope, run, index) ?? audiences) || !first(run).every(covers) || !covers(writtenFor)) return "audience";
     return source === "set" ? "details" : "outline";
   };
   return {
@@ -82,8 +89,8 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
       return { access: hidden ?? (open ? "details" : "outline"), status: from.status ?? f.summary_fields.status ?? "unknown", proposed_change: from.proposed_change ?? "", owner: from.owner ?? WITHHELD };
     },
     receiptAudiences(run_id) {
-      const acl = getScopeAcl(auth, scope), first = firstReaders.get(run_id);
-      return first ? first.filter((a) => acl?.has(a) && (store.runLimit(scope, run_id)?.includes(a) ?? true)) : [...audiences];
+      const acl = getScopeAcl(auth, scope), limit = store.runLimit(scope, run_id, index), [readers, ...others] = first(run_id);
+      return readers ? readers.filter((a) => acl?.has(a) && (limit?.includes(a) ?? true) && others.every((l) => l.includes(a))) : [...audiences];
     },
   };
 }

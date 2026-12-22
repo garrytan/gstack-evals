@@ -39,6 +39,7 @@ const WAITING = {
   late: "it was recorded while this command was running; run the command again",
   otherReader: "it was first read for another audience",
   noFile: "the record names no result file, and a missed run cannot be added later yet",
+  noRunner: "the record names no runner, so its result cannot be read until one is named",
   gone: "its result file is missing",
   changed: "its result file changed after the run was recorded",
   unreadable: "its result file, or the store, could not be read or written",
@@ -177,6 +178,8 @@ function processReference(
     store.recordReceipt(receipt("evidence_expired", null, { outcome: receiptOutcome(failure === null, null), evidence: "expired", outcome_reason: failure ?? `nobody read the run in time: ${missing}` }));
     return null;
   }
+
+  if (needsEvidence && !ref.runner) return WAITING.noRunner;
 
   // Each call of the command is one deliberate retry, so an earlier dead letter must not hide the real reason
   store.clearDeadLetter(claimKey, opts.nowUtc);

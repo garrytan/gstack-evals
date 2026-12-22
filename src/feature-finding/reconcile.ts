@@ -75,7 +75,7 @@ export function reconcileMissingResults(opts: {
     }
 
     // Every way on from here can leave an earlier record of this run in place, or none, so its readers are limited first
-    if (entry.audience_scopes && !store.limitRun(env.scope, env.run_id, entry.audience_scopes, auth, nowUtc)) {
+    if (entry.audience_scopes && !store.limitRun(env.scope, env.run_id, entry.audience_scopes, auth, nowUtc, env.verdict_digest)) {
       skippedInvalid += 1;
       continue;
     }
@@ -135,6 +135,7 @@ export function reconcileMissingResults(opts: {
         alreadyPending.verdict_path = resolve(entry.verdict_path);
         if (entry.runner) alreadyPending.runner = entry.runner;
       }
+      if (entry.runner) alreadyPending.runner ??= entry.runner;
       continue;
     }
     const nightlyEnv: TriggerEnvelope = { ...env, trigger_kind: preservedKind };

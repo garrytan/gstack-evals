@@ -731,7 +731,7 @@ export function extractActionMechanismSignature(input: {
 }
 
 /** Claim keys join their parts with "::", so a part that holds or touches one would let two runs share a key. */
-const isKeyPart = (part: string): boolean => part !== "" && !part.includes("::") && !part.startsWith(":") && !part.endsWith(":");
+const isKeyPart = (part: string | undefined): boolean => !!part && !part.includes("::") && !part.startsWith(":") && !part.endsWith(":");
 
 export function validateTriggerEnvelope(
   env: TriggerEnvelope,
