@@ -66,13 +66,13 @@ export function runScorer(params: {
 }): CliRunOutput {
   const { cases, casesSha256 } = loadCasesFromPaths(params.casesPaths);
   const generatedAt = params.generatedAt ?? new Date().toISOString();
-  const repoRoot = resolve(dirname(import.meta.path), "..", "..");
+  const moduleDir = dirname(import.meta.path);
 
   let v1Card: VersionedScorecard | undefined;
   let v2Card: VersionedScorecard | undefined;
 
   if (params.scorer === "v1" || params.scorer === "both") {
-    const v1Sha = sha256File(resolve(repoRoot, V1_FILE));
+    const v1Sha = sha256File(resolve(moduleDir, "scorers", "v1.ts"));
     v1Card = buildScorecard({
       scorerVersion: V1_VERSION,
       scorerFile: V1_FILE,
@@ -86,7 +86,7 @@ export function runScorer(params: {
   }
 
   if (params.scorer === "v2" || params.scorer === "both") {
-    const v2Sha = sha256File(resolve(repoRoot, V2_FILE));
+    const v2Sha = sha256File(resolve(moduleDir, "scorers", "v2.ts"));
     v2Card = buildScorecard({
       scorerVersion: V2_VERSION,
       scorerFile: V2_FILE,
