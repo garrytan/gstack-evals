@@ -4266,7 +4266,7 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
       const res = await runStage0Executor({
         corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256, programId: "team/pilot",
         maxUsd: 20.91, budgetDbPath: join(fx.root, "budget.sqlite"), outputDir: join(fx.root, "out"),
-        goCacheDir: SHARED_GOCACHE, env: { ...validEnv(), GSTACK_EVALS_FEATURE_FINDING_STORE: store }, transport: makeStubTransport().transport,
+        goCacheDir: SHARED_GOCACHE, env: { ...validEnv(), GSTACK_EVALS_FEATURE_FINDING_STORE: store, GSTACK_EVALS_FEATURE_FINDING_SCOPE: "org-internal" }, transport: makeStubTransport().transport,
       });
       expect([res.ok, res.status, res.program_id]).toEqual([true, "completed", "team/pilot"]);
     } finally {
