@@ -2,7 +2,7 @@
 // Shared CLI handler for feature-finding:run, feature-finding:reconcile, and feature-finding:weekly.
 
 import { readFileSync, writeFileSync } from "node:fs";
-import { isValidScope, type AuthPolicy } from "./contract.ts";
+import { getScopeAcl, isValidScope, type AuthPolicy } from "./contract.ts";
 import {
   GSTACK_EVALS_SUITE_INVENTORY,
   loadSkillEvalVerdictSnapshot,
@@ -133,6 +133,11 @@ export async function runFeatureFindingCli(
     };
 
     if (mode === "run") {
+      const scopeAcl = getScopeAcl(auth, scope);
+      if (!scopeAcl || audiences.some((a) => !scopeAcl.has(a))) {
+        io.err("E_FF_AUTH_FAIL_CLOSED " + (!scopeAcl ? "scope_acl_unavailable" : "unauthorized_audience_scope"));
+        return 2;
+      }
       const skillPath = flag(argv, "--skill");
       if (!skillPath) {
         io.err("E_FF_SKILL_PIN --skill <SKILL.md> is required to verify the canonical skill pin");

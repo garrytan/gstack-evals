@@ -648,7 +648,7 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
       writeAtomicText(manifestPath, Object.entries(custody).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([f, h]) => `${h}  ${f}`).join("\n") + "\n");
       enqueuePostResultHook({
         suite_id: "simplify-eval",
-        scope: opts.env?.GSTACK_EVALS_FEATURE_FINDING_SCOPE ?? "org-internal",
+        scope: (opts.env ?? process.env).GSTACK_EVALS_FEATURE_FINDING_SCOPE ?? "org-internal",
         run_id: programId,
         authoritative_revision: (offline.pinned_revision_sha256 ?? SIMPLIFY_CONTRACT_SHA256).slice(0, 12),
         trigger_kind: "durable_completion",

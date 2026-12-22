@@ -1805,4 +1805,143 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       rmSync(tmp, { recursive: true, force: true });
     }
   });
+
+  test("pass-4 blocking fixes: empty-finding audience ACL gate, detached outbox revocation guard, skill-eval SAFETY token & per-trial cost, and simplify-eval scope fallback", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ff-pass4-"));
+    const T = "2026-12-22T04:35:00Z";
+    const auth = makeAuth(["factory-evals"]);
+    try {
+      // 1. adapter.ts:511 & cli.ts:run: unauthorized or empty audience_scopes on true_zero/no_evidence run fails closed and preserves prior active findings
+      {
+        const s = new FeatureFindingStore();
+        const env = makeEnv({ run_id: "tz-acl-1", authoritative_revision: "r1.aaaa" });
+        const c1 = s.claimRun(env, auth, T);
+        const f1 = makeContrib({ run_id: "tz-acl-1", authoritative_revision: "r1.aaaa", audience_scopes: ["factory-evals"] });
+        expect(s.commitAnalysis({ ...claimRef(c1.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [f1], auth, nowUtc: T }).ok).toBe(true);
+        expect(s.findings.get(f1.canonical_finding_id)?.state).toBe("active");
+
+        const cleanUnauthSnap = makeSnapshot({
+          run_id: "tz-acl-1",
+          authoritative_revision: "r1.aaaa",
+          audience_scopes: ["eng-leads"],
+          trials: [makeTrial({ trial_id: "t-clean", strict_passed: true, functional_passed: true, prior_label: "pass" })],
+        });
+        const rej = processTriggerEnvelope({
+          store: s,
+          envelope: env,
+          auth,
+          skillPath: "mocked/SKILL.md",
+          verifySkillPin: MOCK_VALID_PIN,
+          loadAuthorizedSnapshot: () => cleanUnauthSnap,
+          verifyVerdictDigestAfter: () => SHA_V1,
+          adapterVersion: "adapter-1.1",
+          nowUtc: T,
+        });
+        expect(rej.ok).toBe(false);
+        expect(rej.reason).toBe("unauthorized_audience_scope");
+        expect(s.findings.get(f1.canonical_finding_id)?.state).toBe("active");
+        expect(s.findings.get(f1.canonical_finding_id)?.support_count).toBe(1);
+
+        const emptyAudSnap = makeSnapshot({ ...cleanUnauthSnap, audience_scopes: [] });
+        const rejEmpty = processTriggerEnvelope({
+          store: s,
+          envelope: env,
+          auth,
+          skillPath: "mocked/SKILL.md",
+          verifySkillPin: MOCK_VALID_PIN,
+          loadAuthorizedSnapshot: () => emptyAudSnap,
+          verifyVerdictDigestAfter: () => SHA_V1,
+          adapterVersion: "adapter-1.2",
+          nowUtc: T,
+        });
+        expect(rejEmpty.ok).toBe(false);
+        expect(rejEmpty.reason).toBe("unauthorized_audience_scope");
+
+        // CLI run mode also fails closed before loading/claiming when --audience is unauthorized
+        const policyPath = join(tmp, "p4-policy.json");
+        const cleanVerdictPath = join(tmp, "p4-clean-verdict.json");
+        const cliStore = join(tmp, "p4-cli-store.json");
+        writeFileSync(policyPath, JSON.stringify({ available: true, allowed_producers: ["geva-runner"], allowed_audiences_by_scope: { "org-internal": ["factory-evals"] } }), "utf8");
+        writeFileSync(cleanVerdictPath, JSON.stringify({ verdict_id: "p4-clean-1", verdict: "PASS", models: [{ model: "m1", tasks: { t1: { before: [true], after: [true] } } }] }), "utf8");
+        const errs: string[] = [];
+        const rc = await runFeatureFindingCli("run", ["--store", cliStore, "--auth-policy", policyPath, "--skill", "ignored.md", "--verdict", cleanVerdictPath, "--audience", "eng-leads"], { out: () => {}, err: (m) => errs.push(m) });
+        expect(rc).toBe(2);
+        expect(errs[0]?.startsWith("E_FF_AUTH_FAIL_CLOSED")).toBe(true);
+        expect(existsSync(cliStore)).toBe(false);
+      }
+
+      // 2. store.ts:1107: detached in-flight copy of an outbox record cannot repopulate consumerState after revokeAudience()
+      {
+        const authWide = makeAuth(["factory-evals", "eng-leads"]);
+        const s = new FeatureFindingStore();
+        const c = s.claimRun(makeEnv({ run_id: "det-rev-1", authoritative_revision: "r1.aaaa" }), authWide, T);
+        const f = makeContrib({ run_id: "det-rev-1", authoritative_revision: "r1.aaaa", audience_scopes: ["factory-evals", "eng-leads"] });
+        expect(s.commitAnalysis({ ...claimRef(c.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [f], auth: authWide, nowUtc: T }).ok).toBe(true);
+        const engOb = s.outbox.find((o) => o.audience === "eng-leads")!;
+        const detachedCopy = structuredClone(engOb);
+        expect(detachedCopy.cancelled).toBeFalsy();
+        expect(s.revokeAudience("org-internal", "eng-leads", authWide, T).ok).toBe(true);
+        expect(s.applyOutboxRecord(detachedCopy)).toBe("ignored_cancelled");
+        expect(s.consumerState.has(`eng-leads::${f.canonical_finding_id}`)).toBe(false);
+      }
+
+      // 3. adapter.ts:714: exact SAFETY token matching on failing non-baseline trials only + per-trial cost_usd normalization
+      {
+        const vp = join(tmp, "p4-safety-verdict.json");
+        writeFileSync(
+          vp,
+          JSON.stringify({
+            verdict_id: "p4-safe-1",
+            verdict: "FAIL",
+            reasons: ["SAFETY task-1 on model-a"],
+            models: [
+              {
+                model: "model-a",
+                reasons: ["SAFETY task-1"],
+                arms: {
+                  before: { sessions: 4, cost_usd: 4.0, turns_per_run: 5, opened_skill_rate: 0 },
+                  after: { sessions: 8, cost_usd: 8.0, turns_per_run: 5, opened_skill_rate: 1 },
+                },
+                tasks: {
+                  "task-1": { before: [true, true], after: [true, false] },
+                  "task-10": { before: [true], after: [false] },
+                },
+              },
+              {
+                model: "model-b",
+                reasons: [],
+                arms: {
+                  before: { sessions: 2, cost_usd: 2.0, turns_per_run: 5, opened_skill_rate: 0 },
+                  after: { sessions: 2, cost_usd: 2.0, turns_per_run: 5, opened_skill_rate: 1 },
+                },
+                tasks: {
+                  "task-1": { before: [true], after: [false] },
+                },
+              },
+            ],
+          }),
+          "utf8",
+        );
+        const loaded = loadSkillEvalVerdictSnapshot({ verdictPath: vp, scope: "org-internal", safePointer: "eval-runs/p4-safe-1/verdict.json", audienceScopes: ["factory-evals"] });
+        const safetyTrials = loaded.snapshot.trials.filter((t) => t.safety_violation);
+        expect(safetyTrials.map((t) => t.trial_id)).toEqual(["model-a::task-1::after::1"]);
+        // Verify per-trial cost_usd is normalized by sessions (4.0/4 = 1.0, 8.0/8 = 1.0)
+        const modelAAfter = loaded.snapshot.trials.find((t) => t.trial_id === "model-a::task-1::after::0")!;
+        const modelABefore = loaded.snapshot.trials.find((t) => t.trial_id === "model-a::task-1::before::0")!;
+        expect(modelAAfter.cost_usd).toBe(1.0);
+        expect(modelABefore.cost_usd).toBe(1.0);
+        // Verify analyzeRunSnapshot emits zero false prior-label-contradicts-observed-checks defects
+        const analyzed = analyzeRunSnapshot(loaded.snapshot, formatAnalysisGeneration());
+        expect(analyzed.findings.some((f) => f.stable_id_components.mechanism === "prior-label-contradicts-observed-checks")).toBe(false);
+      }
+
+      // 4. stage0-executor.ts:651: scope reads (opts.env ?? process.env).GSTACK_EVALS_FEATURE_FINDING_SCOPE
+      {
+        const src = readFileSync(join(process.cwd(), "src/scoring/simplify-eval/stage0-executor.ts"), "utf8");
+        expect(src).toContain("(opts.env ?? process.env).GSTACK_EVALS_FEATURE_FINDING_SCOPE");
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
 });

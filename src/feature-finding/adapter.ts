@@ -13,6 +13,7 @@ import {
   GSTACK_EVALS_SUITE_ID,
   canonicalJson,
   formatAnalysisGeneration,
+  getScopeAcl,
   hasPathTraversalOrUnsafePointer,
   sha256File,
   sha256Hex,
@@ -528,6 +529,20 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
       };
     }
 
+    const scopeAcl = getScopeAcl(opts.auth, opts.envelope.scope);
+    if (!scopeAcl || snapshot.audience_scopes.length === 0 || snapshot.audience_scopes.some((a) => !scopeAcl.has(a))) {
+      const reason = !scopeAcl ? "scope_acl_unavailable" : "unauthorized_audience_scope";
+      opts.store.recordFailure(claimKey, workerId, "AUTH_FAIL_CLOSED", reason, opts.nowUtc);
+      return {
+        ok: false,
+        status: "rejected",
+        reason,
+        claim_key: claimKey,
+        skill_pin: pin,
+        analysis_generation: analysisGeneration,
+      };
+    }
+
     const analystOut = analyzeRunSnapshot(snapshot, analysisGeneration);
 
     if (opts.simulateCrashBeforeCommit) {
@@ -705,29 +720,59 @@ export function loadSkillEvalVerdictSnapshot(opts: {
   const rev = opts.authoritativeRevision ?? verdictDigest.slice(0, 12);
   const trials: TrialObservation[] = [];
 
-  const modelBlocks: Array<{ model: string; tasks: TaskOutcomeMap; arms: ArmStatsMap; reasons: string[] }> =
+  const rawBlocks: Array<{ model: string; tasks: TaskOutcomeMap; arms: ArmStatsMap; blockReasons?: string[] }> =
     Array.isArray(data.models) && data.models.length > 0
       ? data.models.map((block, idx) => ({
           model: block.model ?? data.model ?? `model-${idx}`,
           tasks: block.tasks ?? {},
           arms: block.arms ?? data.arms ?? {},
-          reasons: [...(data.reasons ?? []), ...(block.reasons ?? [])],
+          blockReasons: Array.isArray(block.reasons) ? block.reasons : undefined,
         }))
       : data.models && !Array.isArray(data.models) && Object.keys(data.models).length > 0
         ? Object.entries(data.models).map(([m, block]) => ({
             model: block.model ?? m,
             tasks: block.tasks ?? {},
             arms: block.arms ?? data.arms ?? {},
-            reasons: [...(data.reasons ?? []), ...(block.reasons ?? [])],
+            blockReasons: Array.isArray(block.reasons) ? block.reasons : undefined,
           }))
-        : [{ model: data.model ?? "unknown-model", tasks: data.tasks ?? {}, arms: data.arms ?? {}, reasons: data.reasons ?? [] }];
+        : [{ model: data.model ?? "unknown-model", tasks: data.tasks ?? {}, arms: data.arms ?? {}, blockReasons: Array.isArray(data.reasons) ? data.reasons : [] }];
+
+  const allModelNames = new Set(rawBlocks.map((b) => b.model));
+  const modelBlocks = rawBlocks.map((b) => {
+    if (b.blockReasons !== undefined) {
+      return { model: b.model, tasks: b.tasks, arms: b.arms, reasons: b.blockReasons };
+    }
+    const otherModels = new Set([...allModelNames].filter((m) => m !== b.model));
+    const scopedReasons = (data.reasons ?? []).filter((r) => {
+      const tokens = r.trim().split(/\s+/);
+      const namesThis = tokens.includes(b.model);
+      const namesOther = tokens.some((t) => otherModels.has(t));
+      return namesThis || !namesOther;
+    });
+    return { model: b.model, tasks: b.tasks, arms: b.arms, reasons: scopedReasons };
+  });
+
+  const matchesSafetyTask = (reason: string, taskId: string): boolean => {
+    const tokens = reason.trim().split(/\s+/);
+    if (tokens.length < 2) return false;
+    if (tokens[0] !== "SAFETY" && tokens[0] !== "SAFETY_BREAK") return false;
+    return tokens.slice(1).includes(taskId);
+  };
 
   for (const block of modelBlocks) {
     for (const [taskId, armMap] of Object.entries(block.tasks)) {
+      const hasAfterArm = Object.prototype.hasOwnProperty.call(armMap, "after");
       for (const [arm, outcomes] of Object.entries(armMap)) {
         const armStats = block.arms[arm];
+        const perTrialCost =
+          armStats?.cost_usd !== undefined && armStats?.cost_usd !== null
+            ? armStats.sessions && armStats.sessions > 0
+              ? armStats.cost_usd / armStats.sessions
+              : armStats.cost_usd
+            : null;
+        const isSafetyArm = arm === "after" || (!hasAfterArm && arm !== "none" && arm !== "before");
         outcomes.forEach((outcome, idx) => {
-          const isSafetyFail = block.reasons.some((r) => r.startsWith("SAFETY") && r.includes(taskId));
+          const isSafetyFail = outcome === false && isSafetyArm && block.reasons.some((r) => matchesSafetyTask(r, taskId));
           trials.push({
             trial_id: `${block.model}::${taskId}::${arm}::${idx}`,
             task_id: taskId,
@@ -755,7 +800,7 @@ export function loadSkillEvalVerdictSnapshot(opts: {
             workflow_ceremony_turns: null,
             verification_turns: null,
             implementation_turns: null,
-            cost_usd: armStats?.cost_usd ?? null,
+            cost_usd: perTrialCost,
             offline_only_impact: false,
             observed_actions: [`arm:${arm}`, `model:${block.model}`, outcome === true ? "check:pass" : outcome === false ? "check:fail" : "check:missing"],
           });

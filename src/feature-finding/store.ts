@@ -1109,6 +1109,12 @@ export class FeatureFindingStore {
   ): "applied" | "ignored_stale_or_duplicate" | "ignored_cancelled" | "consumer_disabled" {
     if (!this.consumerEnabled) return "consumer_disabled";
     if (rec.cancelled) return "ignored_cancelled";
+    const authoritative = this.outbox.find((o) => o.outbox_id === rec.outbox_id);
+    if (!authoritative || authoritative.cancelled) return "ignored_cancelled";
+    if (rec.event_kind === "upsert") {
+      const finding = this.findings.get(rec.canonical_finding_id);
+      if (!finding || !finding.audiences.includes(rec.audience)) return "ignored_cancelled";
+    }
     const key = `${rec.audience}::${rec.canonical_finding_id}`;
     const last = this.consumerAppliedVersion.get(key) ?? 0;
     if (rec.finding_version <= last) return "ignored_stale_or_duplicate";
