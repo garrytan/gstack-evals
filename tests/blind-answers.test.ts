@@ -170,6 +170,27 @@ describe("the pre-push hook", () => {
     expect([setup.initialize, setup.refresh]).toEqual([install, install]);
   }, 60_000);
 
+  test("bun install finishes and says why when the hook can't go in, and leaves the setting and the other hook alone", () => {
+    const { prepare } = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).scripts;
+    const install = (setup: (repo: string) => void) => {
+      const repo = fixture();
+      sh(repo, "rm .git/hooks/pre-push");
+      writeFileSync(join(repo, "package.json"), JSON.stringify({ name: "made-up", private: true, scripts: { prepare } }));
+      setup(repo);
+      const r = run(repo, "bun install");
+      return { repo, status: r.status, out: r.stdout + r.stderr };
+    };
+    const hook = (repo: string) => join(repo, ".git", "hooks", "pre-push");
+    const plain = install(() => {});
+    expect([plain.status, existsSync(hook(plain.repo))]).toEqual([0, true]);
+    const set = install((repo) => sh(repo, "git config core.hooksPath .husky"));
+    expect(set.out).toContain("E_BLIND_SCAN the hook was not installed: core.hooksPath is set");
+    expect([set.status, sh(set.repo, "git config core.hooksPath"), existsSync(hook(set.repo))]).toEqual([0, ".husky", false]);
+    const own = install((repo) => writeFileSync(hook(repo), "#!/bin/sh\nexit 0\n"));
+    expect(own.out).toContain("E_BLIND_SCAN the hook was not installed: ");
+    expect([own.status, readFileSync(hook(own.repo), "utf8")]).toEqual([0, "#!/bin/sh\nexit 0\n"]);
+  }, 60_000);
+
   test("fails closed when git cannot list the commits", () => {
     const r = run(fixture(), "bun scripts/blind-answers.ts --range nope..HEAD");
     expect([r.status, r.stderr.startsWith("E_BLIND_SCAN ")]).toEqual([2, true]);
