@@ -34,7 +34,7 @@ export interface PendingRunReport {
   /** Pending runs this call finished. */
   processed: number;
   waiting: WaitingRun[];
-  /** Every receipt the store holds for this scope, so a report lost to a crash is complete on the next call. */
+  /** Every receipt the store holds for this scope that every named audience may read, so a report lost to a crash is complete on the next call. */
   receipts: RunReceipt[];
 }
 
@@ -89,6 +89,7 @@ function processReference(
     ref_id: ref.ref_id,
     runner: ref.runner ?? "unknown-runner",
     scope: env.scope,
+    audience_scopes: [...opts.audiences],
     run_id: env.run_id,
     authoritative_revision: env.authoritative_revision,
     claim_key: claimKey,
@@ -124,6 +125,8 @@ function processReference(
     return null;
   }
 
+  // Each call of the command is one deliberate retry, so an earlier dead letter must not hide the real reason
+  store.clearDeadLetter(claimKey, opts.nowUtc);
   const res = processTriggerEnvelope({
     store,
     envelope: env,
@@ -187,6 +190,6 @@ export function processPendingRuns(opts: {
     consumer_enabled: final.consumerEnabled,
     processed,
     waiting,
-    receipts: final.receipts.filter((r) => r.scope === opts.scope),
+    receipts: final.receipts.filter((r) => r.scope === opts.scope && opts.audiences.every((a) => r.audience_scopes.includes(a))),
   };
 }

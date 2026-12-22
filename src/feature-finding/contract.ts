@@ -244,6 +244,8 @@ export interface RunReceipt {
   ref_id: string;
   runner: string;
   scope: string;
+  /** Who may read it. A reader who is not listed never sees the receipt. */
+  audience_scopes: string[];
   run_id: string;
   authoritative_revision: string;
   claim_key: string;

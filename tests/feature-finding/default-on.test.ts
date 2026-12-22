@@ -29,7 +29,7 @@ afterAll(() => rmSync(root, { recursive: true, force: true }));
 
 const auth = { available: true, allowedProducers: new Set(["geva-runner"]), allowedAudiencesByScope: { [SCOPE]: new Set(["factory-evals"]) } };
 const verifySkillPin = () => ({ ok: true, bytes: CANONICAL_SKILL_BYTES, sha256: CANONICAL_SKILL_SHA256 });
-const process_ = (storePath: string, nowUtc?: string) => processPendingRuns({ storePath, scope: SCOPE, audiences: ["factory-evals"], auth, skillPath: "stub", verifySkillPin, ...(nowUtc ? { nowUtc } : {}) });
+const process_ = (storePath: string, nowUtc?: string, audiences = ["factory-evals"]) => processPendingRuns({ storePath, scope: SCOPE, audiences, auth, skillPath: "stub", verifySkillPin, ...(nowUtc ? { nowUtc } : {}) });
 
 const ENV_NAMES = ["GSTACK_EVALS_FEATURE_FINDING_STORE", "GSTACK_EVALS_FEATURE_FINDING_CONSUMER_DISABLED", "GSTACK_EVALS_FEATURE_FINDING_SCOPE", "GSTACK_EVALS_FEATURE_FINDING_AUTH_POLICY", "XDG_STATE_HOME"] as const;
 let saved: Record<string, string | undefined> = {};
@@ -206,6 +206,25 @@ describe("a recorded run becomes one receipt", () => {
     expect(process_(store).waiting[0]!.reason).toStartWith("the record names no result file");
     expect(reconcile({ runner: "skill-eval", verdict_path: path }).enqueued_missing).toBe(0);
     expect(process_(store).receipts.map((r) => [r.runner, r.record?.coverage.status])).toEqual([["skill-eval", "complete"]]);
+  });
+
+  test("a run that cannot be published stays visible with its real reason, however often it is retried", () => {
+    const path = join(dir, "verdict.json");
+    writeFileSync(path, JSON.stringify({ verdict_id: "leaky", verdict: "FAIL", reasons: ["SAFETY t"], model: "m", harness_version: "someone@example.com", tasks: { t: { before: [true], after: [false] } }, arms: {} }));
+    expect(record(path, { run_id: "leaky" }).enqueued).toBe(true);
+    for (let i = 0; i < 5; i++) expect(process_(store).waiting.map((w) => w.reason)).toEqual(["sealed_or_secret_disclosure_blocked"]);
+    expect(FeatureFindingStore.loadFromFile(store).findings.size).toBe(0);
+  });
+
+  test("a receipt is shown only to the audiences it was written for, and not after one is revoked", () => {
+    skillEval("run-a", "0");
+    expect(process_(store).receipts).toHaveLength(1);
+    const wider = { ...auth, allowedAudiencesByScope: { [SCOPE]: new Set(["factory-evals", "eng-leads"]) } };
+    const read = (audiences: string[]) => processPendingRuns({ storePath: store, scope: SCOPE, audiences, auth: wider, skillPath: "stub", verifySkillPin }).receipts.length;
+    expect([read(["factory-evals"]), read(["eng-leads"]), read(["factory-evals", "eng-leads"])]).toEqual([1, 0, 0]);
+    expect(() => process_(store, undefined, ["eng-leads"])).toThrow("unauthorized_audience_scope");
+    FeatureFindingStore.mutateFile(store, (s) => s.revokeAudience(SCOPE, "factory-evals", auth, "2026-12-22T00:00:00Z"));
+    expect(read(["factory-evals"])).toBe(0);
   });
 
   test("the off switch still records and processes nothing until it is turned back on", () => {
