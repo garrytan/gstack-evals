@@ -46,7 +46,7 @@ Pre-merge review found these after the blind run. v4 stays as graded, so they ar
 
 - **Labels that contain "goal", "objective", "purpose" or "mission" hide their sentence.** "Goal status: complete" on work that is not live passes, while "Status: complete" fails.
 - **Decision recommendations are matched too loosely.** "I do not recommend option A" and "Recommendation: none yet" both count as recommending A, and "I would pick A" does not.
-- **Fenced code counts as prose,** while a full sentence in bold on its own line is treated as a heading and ignored.
+- **Fenced code and multi-line HTML comments count as prose,** while a full sentence in bold on its own line is treated as a heading and ignored.
 - **Timestamps are compared as text.** The command line tool therefore refuses any timestamp that is not whole UTC seconds. Code that calls the scorer directly must check this itself.
 
 ## Files

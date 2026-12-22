@@ -75,7 +75,7 @@ Review before merge found more reading errors in v4. They are recorded, not fixe
 
 - A label containing "goal", "objective", "purpose" or "mission" hides its sentence. "Goal status: complete" on work that is not live passes, while "Status: complete" fails.
 - "I do not recommend option A" and "Recommendation: none yet" both count as recommending A. "I would pick A" does not.
-- Fenced code counts as prose. A full sentence in bold on its own line is treated as a heading and ignored.
+- Fenced code and multi-line HTML comments count as prose. A full sentence in bold on its own line is treated as a heading and ignored.
 - Timestamps are compared as text, so mixed formats can order events wrongly. The command line tool now refuses them.
 
 ## Limits
