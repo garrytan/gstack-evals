@@ -653,6 +653,8 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
         authoritative_revision: (offline.pinned_revision_sha256 ?? SIMPLIFY_CONTRACT_SHA256).slice(0, 12),
         trigger_kind: "durable_completion",
         verdict_path: reportPath,
+        // A finished run exits 0 even when its verdict is a hold or invalid
+        decision: { passed: evaluation.verdict === "PROCEED_TO_CALIBRATION", verdict: evaluation.verdict, reasons: [...evaluation.integrity_failures, ...evaluation.stop_reasons] },
         producer_id: "geva-runner",
         env: { ...process.env, ...opts.env },
       });

@@ -18,7 +18,7 @@ import {
   type SkillPinCheck,
 } from "./contract.ts";
 import { loadSkillEvalVerdictSnapshot, processTriggerEnvelope } from "./adapter.ts";
-import { readEvalOutcome } from "./outcome.ts";
+import { settleEvalOutcome } from "./outcome.ts";
 import { FeatureFindingStore } from "./store.ts";
 
 export interface WaitingRun {
@@ -53,7 +53,7 @@ function loadSnapshot(ref: PendingReference, audiences: string[]): RunEvidenceSn
   const runner = ref.runner ?? "unknown-runner";
   const pointer = `${runner}/${basename(ref.verdict_path!)}`;
   if (runner === "skill-eval") {
-    return loadSkillEvalVerdictSnapshot({
+    const { snapshot } = loadSkillEvalVerdictSnapshot({
       verdictPath: ref.verdict_path!,
       scope: env.scope,
       runId: env.run_id,
@@ -61,7 +61,8 @@ function loadSnapshot(ref: PendingReference, audiences: string[]): RunEvidenceSn
       authoritativeOrder: ref.authoritative_order,
       safePointer: pointer,
       audienceScopes: audiences,
-    }).snapshot;
+    });
+    return { ...snapshot, eval_outcome: settleEvalOutcome(runner, readResult(ref.verdict_path!), ref.decision) };
   }
   return {
     suite: env.suite,
@@ -79,7 +80,7 @@ function loadSnapshot(ref: PendingReference, audiences: string[]): RunEvidenceSn
     stopped_or_censored: env.trigger_kind === "early_stop",
     trace_available: false,
     integration_available: false,
-    eval_outcome: readEvalOutcome(runner, readResult(ref.verdict_path!)),
+    eval_outcome: settleEvalOutcome(runner, readResult(ref.verdict_path!), ref.decision),
     integration_gap_reason: `no_trial_loader: a ${runner} result file holds aggregates only, so no trial was read and nothing is known about this run`,
     trials: [],
   };
@@ -123,7 +124,7 @@ function processReference(
   const missing = !needsEvidence
     ? null
     : !ref.verdict_path
-      ? "the record names no result file; record it again from the run, or reconcile it with runner and verdict_path in its manifest entry"
+      ? "the record names no result file, and a missed run cannot be added later yet"
       : !existsSync(ref.verdict_path)
         ? "its result file is missing"
         : sha256File(ref.verdict_path) !== env.verdict_digest

@@ -26,6 +26,7 @@ import {
   computeAttemptAllowanceMicros,
   computeUnnecessaryWork,
   evaluateLiveStage0Gates,
+  stage0Decision,
   formatAttemptPrompt,
   initObservationalLedger,
   isAllowedStagedHelperPath,
@@ -2743,6 +2744,11 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       expect(scalarV2.hold_reasons.some((r) => r.includes("cryptographically verified live A/A"))).toBe(true);
       expect(stage0ExitCode(scalarV2, "harder")).toBe(1);
       expect(stage0ExitCode(scalarV2, "compact")).toBe(0);
+      const end = { aborted_early_reason: null };
+      expect(stage0Decision({ gates: scalarV2, ...end }, "harder")).toEqual({ passed: false, verdict: "STAGE0_V2_STOP_HOLD", reasons: scalarV2.hold_reasons });
+      // The compact tasks run without --suite compact: the default suite's verdict sets the exit code, and no gate says why
+      const unnamed = { gates: { ...scalarV2, hold_reasons: [] }, ...end };
+      expect([stage0ExitCode(unnamed.gates, "harder"), stage0Decision(unnamed, "harder").reasons]).toEqual([1, ["the run was not a full harder run, so its other verdict, STAGE0_AUTO_GATES_PASS_PENDING_HAND_CHECK, does not count"]]);
 
       // Exact 4 harder tasks + verified live A/A SHA -> STAGE0_V2_AUTO_GATES_PASS_PENDING_HAND_CHECK (never STAGE0_V2_GO)
       const verifiedV2 = evaluateLiveStage0Gates({
@@ -2759,6 +2765,7 @@ describe("shipping-effectiveness live Codex 0.170.0 runner and Stage-0 tasks ($0
       });
       expect(verifiedV2.v2_verdict).toBe("STAGE0_V2_AUTO_GATES_PASS_PENDING_HAND_CHECK");
       expect(stage0ExitCode(verifiedV2, "harder")).toBe(0);
+      expect(stage0Decision({ gates: verifiedV2, ...end }, "harder")).toEqual({ passed: false, verdict: "STAGE0_V2_AUTO_GATES_PASS_PENDING_HAND_CHECK", reasons: ["the hand check of 5 sessions is still pending"] });
 
       // 15. Pass 2 fixes: empty claim released on E_KEY_MISSING, and CLI verify-aa/verify-bundle exit 2 on failure (matching CODES.E_VERIFIER)
       const emptyKeyDir = join(root, "empty-key-retry");

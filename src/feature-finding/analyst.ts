@@ -174,6 +174,10 @@ export function analyzeRunSnapshot(
     evidenceGaps.push(sanitizeUntrustedText(`eval_not_passed: the eval ended ${outcome.verdict}: ${outcome.reasons.join("; ") || "no reason given"}`, 8_000));
   }
 
+  if (snapshot.work_is_arm_average) {
+    evidenceGaps.push("cost_not_checked: the result holds one average cost and turn count per arm, so this receipt says nothing about whether the skill costs more");
+  }
+
   // Case 1: Unavailable, missing, or empty trial/trace evidence -> unknown (no_evidence), NEVER true zero
   if (!snapshot.trace_available || inspectedTrials.length === 0) {
     evidenceGaps.push(
@@ -455,7 +459,7 @@ export function analyzeRunSnapshot(
     if (!control || !treatment) continue;
     if (control.strict_passed && treatment.strict_passed) {
       matchedBothStrictPass += 1;
-      const measured = !control.work_is_arm_average && !treatment.work_is_arm_average;
+      const measured = !snapshot.work_is_arm_average;
       const cTurns = measured ? (control.assistant_turns ?? 0) : 0;
       const tTurns = measured ? (treatment.assistant_turns ?? 0) : 0;
       const ceremony = treatment.workflow_ceremony_turns ?? 0;

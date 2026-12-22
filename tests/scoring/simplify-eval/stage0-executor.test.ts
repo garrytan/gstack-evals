@@ -4199,4 +4199,23 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     expect(failed.lines.filter((l) => l.startsWith("E_FF_RECORD_FAILED simplify-eval run ff-default"))).toHaveLength(1);
     expect(failed.report).toBe(ok.report);
   }, 120_000);
+
+  test("a Stage-0 run that finishes with a hold exits as completed, and its record says it did not pass", async () => {
+    const fx = makeMiniStage0Suite(), state = join(fx.root, "state"), stub = makeStubTransport().transport, original = console.error;
+    console.error = () => {};
+    try {
+      const res = await runStage0Executor({
+        corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+        maxUsd: 20.91, programId: "ff-hold", budgetDbPath: join(fx.root, "ff.sqlite"), outputDir: join(fx.root, "ff-out"),
+        goCacheDir: SHARED_GOCACHE, env: { ...validEnv(), GSTACK_EVALS_FEATURE_FINDING_STORE: "", XDG_STATE_HOME: state },
+        // The untouched arm now passes every follow-up, which is over the bare ceiling
+        transport: { send: (req) => stub.send(req.phase === "followup" && req.taskId === "syn-go-false-dup" ? { ...req, conditionId: "direct-prompt" } : req) },
+      });
+      expect([res.ok, res.status, res.evaluation?.verdict]).toEqual([true, "completed", "STAGE0_STOP_HOLD"]);
+      const store = JSON.parse(readFileSync(join(state, "gstack-evals", "feature-finding", "store.json"), "utf8")) as { pendingReferences: { decision: unknown }[] };
+      expect(store.pendingReferences.map((r) => r.decision)).toEqual([{ passed: false, verdict: "STAGE0_STOP_HOLD", reasons: res.evaluation!.stop_reasons }]);
+    } finally {
+      console.error = original;
+    }
+  }, 120_000);
 });

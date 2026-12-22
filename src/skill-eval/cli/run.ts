@@ -86,6 +86,7 @@ export function finishRun(run: FakeRun, context: VerdictContext, out: string, io
     // Default authoritative_revision to verdict SHA-256 prefix (matches loadSkillEvalVerdictSnapshot)
     trigger_kind: run.stopped ? "early_stop" : "durable_completion",
     verdict_path: path,
+    decision: { passed: decision.exit_code === 0, verdict: decision.verdict, reasons: decision.reasons },
     producer_id: "geva-runner",
   }, (line) => io.err(line));
   if (run.stopped && context.spend && !json) io.out("STOP: reason=budget_exhausted spent=" + usd(run.spent) + " reserved=" + usd(context.spend.reserved) + " unknown=" + context.spend.unknown + " cap=" + usd(context.spend.cap));

@@ -295,7 +295,7 @@ export class FeatureFindingStore {
     envelope: TriggerEnvelope,
     authoritativeOrder = 1,
     nowUtc: string = envelope.enqueued_at_utc,
-    source: { runner?: string; verdict_path?: string } = {},
+    source: Pick<PendingReference, "runner" | "verdict_path" | "decision"> = {},
   ): { ok: true; ref: PendingReference; duplicate: boolean } | { ok: false; reason: string } {
     if (envelope.is_discovery_output !== false) {
       return { ok: false, reason: "recursive_discovery_output_forbidden" };
@@ -344,7 +344,7 @@ export class FeatureFindingStore {
   recordRun(
     envelope: TriggerEnvelope,
     nowUtc: string,
-    source: { runner: string; verdict_path: string },
+    source: Pick<PendingReference, "runner" | "verdict_path" | "decision">,
   ): { ok: true; ref: PendingReference; duplicate: boolean } | { ok: false; reason: string } {
     const latest = this.pendingReferences.findLast(
       (r) => r.envelope.scope === envelope.scope && r.envelope.suite === envelope.suite && r.envelope.run_id === envelope.run_id,
@@ -355,8 +355,10 @@ export class FeatureFindingStore {
         const { authoritative_revision, trigger_kind } = latest.envelope;
         return this.enqueuePendingReference({ ...envelope, authoritative_revision, trigger_kind }, latest.authoritative_order, nowUtc, source);
       }
-      if (!latest.processed && latest.verdict_path !== source.verdict_path) {
-        Object.assign(latest, source);
+      // The same bytes with two decisions: a recorded failure is never lifted by a later pass
+      const decision = latest.decision?.passed === false ? latest.decision : (source.decision ?? latest.decision);
+      if (!latest.processed && (latest.verdict_path !== source.verdict_path || latest.decision !== decision)) {
+        Object.assign(latest, source, decision ? { decision } : {});
         this.save();
       }
       return { ok: true, ref: latest, duplicate: true };
@@ -840,6 +842,24 @@ export class FeatureFindingStore {
     return { ok: true, status: contributions.length === 0 ? emptyStatus : "committed" };
   }
 
+  /**
+   * Keeps one eval_not_passed line per run, from its newest reading, so a summary over the store can name every eval that
+   * did not pass. null means the run now passes or was withdrawn.
+   */
+  noteEvalNotPassed(claimKey: string, line: string | null, audiences: string[], nowUtc: string): void {
+    const claim = this.claims.get(claimKey);
+    if (!claim) return;
+    const held = this.localGaps.filter((g) => {
+      const c = g.reason.startsWith("eval_not_passed: ") ? this.claims.get(g.claim_key) : undefined;
+      return c !== undefined && c.scope === claim.scope && c.suite === claim.suite && c.run_id === claim.run_id;
+    });
+    if (held.length === 0 && line === null) return;
+    const readers = held.filter((g) => g.claim_key === claimKey && g.reason === line).flatMap((g) => g.audience_scopes ?? []);
+    this.localGaps = this.localGaps.filter((g) => !held.includes(g));
+    if (line !== null) this.localGaps.push({ claim_key: claimKey, scope: claim.scope, reason: line, at_utc: nowUtc, audience_scopes: [...new Set([...readers, ...audiences])].sort() });
+    this.save();
+  }
+
   invalidateSource(
     claimKey: string,
     reason: string,
@@ -890,6 +910,7 @@ export class FeatureFindingStore {
       claim_key: claimKey,
       detail: { reason, affected_findings: locks },
     });
+    this.noteEvalNotPassed(claimKey, null, [], nowUtc);
     this.save();
     return { ok: true, affected: locks };
   }

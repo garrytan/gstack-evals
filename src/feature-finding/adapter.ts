@@ -12,9 +12,11 @@ import {
   GSTACK_EVALS_ADAPTER_VERSION,
   GSTACK_EVALS_SUITE_ID,
   canonicalJson,
+  containsSealedOrSecretMaterial,
   formatAnalysisGeneration,
   getScopeAcl,
   hasPathTraversalOrUnsafePointer,
+  sanitizeUntrustedText,
   sha256File,
   sha256Hex,
   validateRunDiscoveryRecord,
@@ -22,6 +24,7 @@ import {
   type AuthPolicy,
   type RunDiscoveryRecord,
   type RunEvidenceSnapshot,
+  type RunnerDecision,
   type SkillPinCheck,
   type TriggerEnvelope,
   type TriggerKind,
@@ -292,6 +295,7 @@ export interface PostResultHookInput {
   authoritative_order?: number;
   trigger_kind: TriggerKind;
   verdict_path: string;
+  decision?: RunnerDecision;
   manifest_digest?: string;
   evidence_digest?: string;
   producer_id: string;
@@ -333,6 +337,9 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
     }
     const env = input.env ?? process.env;
     const queuePath = input.queue_store_path ?? featureFindingStorePath(env);
+    if (containsSealedOrSecretMaterial(input.run_id)) {
+      return { enqueued: false, skipped_reason: "sealed_or_secret_disclosure_blocked" };
+    }
     if (!existsSync(input.verdict_path)) {
       return { enqueued: false, skipped_reason: "verdict_file_missing" };
     }
@@ -360,7 +367,8 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
 
     const tx = FeatureFindingStore.mutateFile(queuePath, (store) => {
       store.applyConsumerSwitch(env.GSTACK_EVALS_FEATURE_FINDING_CONSUMER_DISABLED, nowUtc);
-      const source = { runner: input.suite_id, verdict_path: resolve(input.verdict_path) };
+      const d = input.decision;
+      const source = { runner: input.suite_id, verdict_path: resolve(input.verdict_path), ...(d ? { decision: { ...d, verdict: sanitizeUntrustedText(d.verdict), reasons: d.reasons.map((r) => sanitizeUntrustedText(r, 2_000)) } } : {}) };
       const explicit = input.authoritative_order !== undefined || input.trigger_kind === "correction" || input.trigger_kind === "invalidation";
       const res = explicit
         ? store.enqueuePendingReference(envelope, input.authoritative_order ?? 1, nowUtc, source)
@@ -396,10 +404,10 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
   }
 }
 
-/** What every runner calls after it writes its result: records the run, then says on stderr what happened. */
-export function recordFinishedRun(input: PostResultHookInput, err: (line: string) => void = (line) => console.error(line)): PostResultHookOutcome {
+/** What every runner calls after it writes its result: records the run and the runner's decision, then says on stderr what happened. */
+export function recordFinishedRun(input: PostResultHookInput & { decision: RunnerDecision }, err: (line: string) => void = (line) => console.error(line)): PostResultHookOutcome {
   const res = enqueuePostResultHook(input);
-  const run = `${input.suite_id} run ${input.run_id}`;
+  const run = `${input.suite_id} run ${sanitizeUntrustedText(input.run_id)}`;
   if (!res.enqueued) {
     err(`E_FF_RECORD_FAILED ${run} was not recorded for feature finding: ${res.skipped_reason ?? "unknown"}. The eval's own result is unaffected.`);
   } else {
@@ -691,6 +699,9 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
         analysis_generation: analysisGeneration,
       };
     }
+    if (commitRes.status !== "ignored_stale_generation") {
+      opts.store.noteEvalNotPassed(claimKey, analystOut.evidence_gaps.find((g) => g.startsWith("eval_not_passed: ")) ?? null, snapshot.audience_scopes, opts.nowUtc);
+    }
 
     return {
       ok: true,
@@ -704,6 +715,15 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
     if (!opts.simulateCrashBeforeCommit) {
       opts.store.releaseLease(claimKey, fenceToken);
     }
+  }
+}
+
+/** The parser's own message repeats a word of the file, so it is not passed on. */
+function parseVerdict(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error("E_USAGE the verdict file is not valid JSON");
   }
 }
 
@@ -729,7 +749,7 @@ export function loadSkillEvalVerdictSnapshot(opts: {
   type ArmStatsMap = Record<string, { turns_per_run?: number | null; cost_usd?: number | null; sessions?: number; opened_skill_rate?: number | null }>;
   type TaskOutcomeMap = Record<string, Record<string, Array<boolean | null>>>;
   type ModelBlockRaw = { model?: string; tasks?: TaskOutcomeMap; arms?: ArmStatsMap; reasons?: string[] };
-  const data = JSON.parse(rawText) as {
+  const data = parseVerdict(rawText) as {
     verdict_id?: string;
     verdict?: string;
     reasons?: string[];
@@ -825,7 +845,6 @@ export function loadSkillEvalVerdictSnapshot(opts: {
             verification_turns: null,
             implementation_turns: null,
             cost_usd: perTrialCost,
-            work_is_arm_average: true,
             offline_only_impact: false,
             observed_actions: [`arm:${arm}`, `model:${block.model}`, outcome === true ? "check:pass" : outcome === false ? "check:fail" : "check:missing"],
           });
@@ -853,6 +872,7 @@ export function loadSkillEvalVerdictSnapshot(opts: {
     trace_available: trials.some((t) => t.trace_available),
     integration_available: true,
     eval_outcome: readEvalOutcome("skill-eval", data),
+    work_is_arm_average: true,
     trials,
   };
 

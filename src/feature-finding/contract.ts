@@ -235,6 +235,8 @@ export interface PendingReference {
   runner?: string;
   /** The absolute path of the result file on the machine that ran it. Local to the store. */
   verdict_path?: string;
+  /** What the runner decided. Local to the store. A record without one never reads as passed. */
+  decision?: RunnerDecision;
   outcome?: "receipt" | "superseded" | "evidence_expired";
 }
 
@@ -322,11 +324,17 @@ export interface TrialObservation {
   verification_turns: number | null;
   implementation_turns: number | null;
   cost_usd: number | null;
-  /** assistant_turns and cost_usd are the arm's average over all its tasks, so they say nothing about this task. */
-  work_is_arm_average?: boolean;
   offline_only_impact: boolean;
   observed_actions: string[];
   untrusted_trace_notes?: string[];
+}
+
+/** A runner's own answer, taken from the value that sets its exit code, or from the verdict it publishes when the exit code does not carry it. */
+export interface RunnerDecision {
+  /** True only for an explicit pass that nothing is still waiting on. */
+  passed: boolean;
+  verdict: string;
+  reasons: string[];
 }
 
 export interface EvalOutcome {
@@ -356,6 +364,8 @@ export interface RunEvidenceSnapshot {
   integration_gap_reason?: string | null;
   current_pin_snapshot?: Record<string, string>;
   existing_owners?: Record<string, string>;
+  /** Every trial's assistant_turns and cost_usd are its arm's average, so they say nothing about one task. */
+  work_is_arm_average?: boolean;
   /** The eval's own decision, when its result file carries one. */
   eval_outcome?: EvalOutcome;
   trials: TrialObservation[];
@@ -676,6 +686,7 @@ export function validateTriggerEnvelope(
   if (!SAFE_ID_RE.test(env.run_id) || hasPathTraversalOrUnsafePointer(env.run_id)) {
     return { ok: false, reason: "malformed_run_id" };
   }
+  if (containsSealedOrSecretMaterial(env.run_id)) return { ok: false, reason: "sealed_or_secret_disclosure_blocked" };
   if (!REV_RE.test(env.authoritative_revision) || hasPathTraversalOrUnsafePointer(env.authoritative_revision)) {
     return { ok: false, reason: "malformed_revision" };
   }

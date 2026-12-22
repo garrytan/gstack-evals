@@ -22,6 +22,7 @@ import {
   type ProviderFailureKind,
 } from "../../rig/preflight-gate.ts";
 import { recordFinishedRun } from "../../feature-finding/adapter.ts";
+import type { RunnerDecision } from "../../feature-finding/contract.ts";
 import { auditSandboxRepo } from "../../rig/sandbox-hygiene.ts";
 import { openLease, recordApproval, settleLease } from "../../runner/ledger/ledger.ts";
 import { openLocalLedger } from "../../runner/ledger/local.ts";
@@ -4360,6 +4361,48 @@ export function isExactCalibrationCohort(tasks: readonly Stage0CalibrationTask[]
   return matches(harderIds) || matches(compactIds) || isValidRealHistoryCohort(tasks);
 }
 
+export type Stage0Suite = "harder" | "compact" | "real-history";
+type Stage0Verdicts = { automated_verdict: string; v2_verdict?: string; v3_verdict?: string };
+
+/** The verdict for the task set that ran: v3 for real-history, v2 for harder, the automated one for compact. */
+export function stage0Verdict(gates: Stage0Verdicts, suite: Stage0Suite): { verdict: string; auto_gates_passed: boolean } {
+  const [verdict, pass] =
+    suite === "real-history"
+      ? [gates.v3_verdict, "STAGE0_V3_AUTO_GATES_PASS_PENDING_HAND_CHECK"]
+      : suite === "harder"
+        ? [gates.v2_verdict, "STAGE0_V2_AUTO_GATES_PASS_PENDING_HAND_CHECK"]
+        : [gates.automated_verdict, "STAGE0_AUTO_GATES_PASS_PENDING_HAND_CHECK"];
+  return { verdict: verdict ?? "no verdict for the " + suite + " suite", auto_gates_passed: verdict === pass };
+}
+
+/** What a Stage-0 run may claim. Never a pass: when every automatic gate passes, a person still has to check its sessions. */
+export function stage0Decision(
+  o: { gates: Stage0Verdicts & { hold_reasons: string[]; gate4_manual_hand_check_required: number }; aborted_early_reason: string | null; partial_crash?: object | null },
+  suite: Stage0Suite,
+): RunnerDecision {
+  const { verdict, auto_gates_passed } = stage0Verdict(o.gates, suite);
+  const reasons = [
+    ...o.gates.hold_reasons,
+    ...(o.aborted_early_reason ? [o.aborted_early_reason] : []),
+    ...(o.partial_crash ? ["a trial crashed or its spend was never settled"] : []),
+    ...(auto_gates_passed ? ["the hand check of " + o.gates.gate4_manual_hand_check_required + " sessions is still pending"] : []),
+  ];
+  return { passed: false, verdict, reasons: reasons.length > 0 ? reasons : ["the run was not a full " + suite + " run, so its other verdict, " + o.gates.automated_verdict + ", does not count"] };
+}
+
+/** What an A/A run may claim: its Gate 3 result, unless the run stopped or crashed. */
+export function aaDecision(r: Pick<LiveAANoiseReport, "gate3_passed" | "aborted_early_reason" | "partial_crash" | "aa_noise_delta" | "task_disagreement_rate" | "meters_complete" | "zero_invalid_runs">): RunnerDecision {
+  const stops = [...(r.aborted_early_reason ? [r.aborted_early_reason] : []), ...(r.partial_crash ? ["a trial crashed or its spend was never settled"] : [])];
+  return {
+    passed: r.gate3_passed && stops.length === 0,
+    verdict: r.gate3_passed ? "AA_GATE_PASSED" : "AA_GATE_FAILED",
+    reasons: [
+      ...stops,
+      ...(r.gate3_passed ? [] : ["Gate 3 failed: noise delta " + r.aa_noise_delta + ", task disagreement " + String(r.task_disagreement_rate) + ", complete meters " + String(r.meters_complete) + ", no invalid runs " + String(r.zero_invalid_runs)]),
+    ],
+  };
+}
+
 /** The last step of a Stage-0 or A/A run: its summary, the bundle's SHA256SUMS, then the feature-finding record. */
 export function writeTerminalSummary(o: {
   outDir: string;
@@ -4368,6 +4411,7 @@ export function writeTerminalSummary(o: {
   runId: string;
   gstackSha: string;
   stoppedEarly: boolean;
+  decision: RunnerDecision;
 }): void {
   writeFileSync(o.summaryPath, JSON.stringify(o.summary, null, 2) + "\n", "utf8");
   writeSha256Sums(o.outDir);
@@ -4378,6 +4422,7 @@ export function writeTerminalSummary(o: {
     authoritative_revision: o.gstackSha.slice(0, 12),
     trigger_kind: o.stoppedEarly ? "early_stop" : "durable_completion",
     verdict_path: o.summaryPath,
+    decision: o.decision,
     producer_id: "geva-runner",
   });
 }
@@ -4387,6 +4432,8 @@ export async function runLiveShippingStage0(opts: {
   repoRoot?: string;
   gstackSource?: string;
   tasks?: readonly Stage0CalibrationTask[];
+  /** The task set whose verdict sets the exit code. Defaults to harder, as tasks does. */
+  suite?: Stage0Suite;
   candidateArm?: LiveExecutionArmId;
   retryBudgetUsd?: number;
   seed?: number;
@@ -4933,6 +4980,7 @@ export async function runLiveShippingStage0(opts: {
     runId: "shipping-eff-stage0-" + summary.run_id,
     gstackSha: summary.gstack_pin.commit_sha,
     stoppedEarly: caughtLoopError !== null || abortedEarlyReason !== null,
+    decision: stage0Decision(summary, opts.suite ?? "harder"),
   });
   if (caughtLoopError !== null) {
     throw caughtLoopError;
@@ -5291,6 +5339,7 @@ export async function runLiveShippingAA(opts: {
     runId: "shipping-eff-aa-" + report.run_id,
     gstackSha: prepared.gstack_commit_sha,
     stoppedEarly: caughtErr !== null || abortedEarlyReason !== null,
+    decision: aaDecision(report),
   });
   if (caughtErr !== null) throw caughtErr;
   return report;

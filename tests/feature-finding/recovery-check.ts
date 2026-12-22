@@ -62,7 +62,7 @@ export async function recoveryCheck(o: { runs: number; seed: number; skill?: str
       mkdirSync(dir, { recursive: true });
       writeFileSync(path, verdict(i));
       digests.set(path, sha256File(path));
-      const hook = enqueuePostResultHook({ suite_id: "skill-eval", scope: SCOPE, run_id: JSON.parse(verdict(i)).verdict_id, trigger_kind: "durable_completion", verdict_path: path, producer_id: "geva-runner", queue_store_path: store });
+      const hook = enqueuePostResultHook({ suite_id: "skill-eval", scope: SCOPE, run_id: JSON.parse(verdict(i)).verdict_id, trigger_kind: "durable_completion", verdict_path: path, producer_id: "geva-runner", decision: { passed: false, verdict: "FAIL", reasons: ["SAFETY keep-the-guard"] }, queue_store_path: store });
       if (!hook.enqueued) problems.push("not recorded: " + hook.skipped_reason);
     }
     const argv = o.skill

@@ -14,7 +14,13 @@ feature-finding: skill-eval run <id> recorded as ref_1 in <store>; gstack-evals 
 
 If recording fails, the line starts with [E_FF_RECORD_FAILED](errors.md#e_ff_record_failed) and gives the reason. The eval's result, output and exit code stay the same. A runner waits at most three seconds for a busy store.
 
-A run on the fake host is not recorded, because its results are scripted. A Stage 0 run that stops before it writes a report is not recorded, because there is no result file.
+A run is recorded only when its runner writes a final result, so these leave no record and no receipt:
+
+- **skill-eval:** a killed process, a corrupt run journal (`E_JOURNAL_CORRUPT`), a stale cache (`E_CACHE_STALE`), an unexpected error (`E_INTERNAL`), `--calibrate`, and any run on the fake host, whose results are scripted.
+- **weekly-stable:** a killed process, and a report the lane refuses to write.
+- **simplify-eval Stage 0 and shipping-effectiveness:** a killed process, and a run that stops before it writes its report. A Stage 0 run given no output directory writes no report.
+
+No receipt is not a pass. It means nothing was recorded.
 
 The same result recorded twice counts once. A changed result for the same run is recorded as a correction and replaces the first.
 
@@ -42,7 +48,11 @@ Only skill-eval's verdict file lists its trials. The other three runners' result
 
 A receipt says `true_zero`, nothing found, only when every trial was read and the eval passed. When an eval failed, was held, was stopped or never reached a decision, its receipt has an `eval_not_passed` line with the eval's own verdict and reasons, for all four runners. A failed skill-eval also gets a finding that lists what failed.
 
-A skill-eval result holds one average cost and turn count per arm, not one per task, so its receipts make no claim about what a task cost.
+The runner decides whether its eval passed and records that decision with the run. Anything but an explicit pass counts as not passed: a verdict nobody knows, a model without one, a record with no decision, or a result file that says something else than the runner did, in which case the line shows both. A shipping-effectiveness Stage 0 run never counts as passed, because a person still has to check its sessions.
+
+`gstack-evals feature-finding:weekly` repeats every `eval_not_passed` line it may show in `evidence_gaps`. It still exits 0, so read the list.
+
+**Cost is not checked for skill-eval.** Its result holds one average cost and turn count per arm, not one per task. A new skill that costs five times as much gets the same receipt as one that costs the same, so each skill-eval receipt has a `cost_not_checked` line. Read the costs in `verdict.json`.
 
 `--out` and `--store` may not name a file the command reads. It stops with [E_FF_OUTPUT_IS_INPUT](errors.md#e_ff_output_is_input) before it writes anything.
 
