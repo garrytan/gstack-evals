@@ -968,4 +968,61 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     expect(r2.enqueued_missing).toBe(0);
     expect(store.pendingReferences.length).toBe(1);
   });
+
+  test("prevents corrected-run double-count, bumps version on observed/expected/kind edits, and blocks older-generation-last clobber", () => {
+    const auth = makeAuth(["factory-evals"]);
+    const T = "2026-12-22T02:18:00Z";
+    const baseF = makeContrib({ audience_scopes: ["factory-evals"] });
+
+    // 1. Corrected run with equal default authoritative order must replace support (support_count === 1, never 2)
+    {
+      const s = new FeatureFindingStore();
+      const a = s.claimRun(makeEnv({ run_id: "corr-x", authoritative_revision: "r1.aaaa", trigger_kind: "correction", evidence_digest: SHA_A }), auth, T);
+      const b = s.claimRun(makeEnv({ run_id: "corr-x", authoritative_revision: "r2.aaaa", trigger_kind: "correction", evidence_digest: SHA_B }), auth, T);
+      expect(a.status).toBe("claimed");
+      expect(b.status).toBe("claimed");
+      // Committing older revision a AFTER b was claimed is rejected as superseded
+      expect(s.commitAnalysis({ claim_key: a.claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ run_id: "corr-x", authoritative_revision: "r1.aaaa", audience_scopes: ["factory-evals"] })], auth, nowUtc: T }).ok).toBe(false);
+      expect(s.commitAnalysis({ claim_key: b.claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ run_id: "corr-x", authoritative_revision: "r2.aaaa", audience_scopes: ["factory-evals"] })], auth, nowUtc: T }).ok).toBe(true);
+      expect(s.findings.get(baseF.canonical_finding_id)?.support_count).toBe(1);
+
+      // Also verify sequential commit a -> then claim b -> commit b keeps support_count === 1
+      const s2 = new FeatureFindingStore();
+      const a2 = s2.claimRun(makeEnv({ run_id: "corr-y", authoritative_revision: "r1.aaaa", trigger_kind: "correction", evidence_digest: SHA_A }), auth, T);
+      expect(s2.commitAnalysis({ claim_key: a2.claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ run_id: "corr-y", authoritative_revision: "r1.aaaa", audience_scopes: ["factory-evals"] })], auth, nowUtc: T }).ok).toBe(true);
+      const b2 = s2.claimRun(makeEnv({ run_id: "corr-y", authoritative_revision: "r2.aaaa", trigger_kind: "correction", evidence_digest: SHA_B }), auth, T);
+      expect(s2.commitAnalysis({ claim_key: b2.claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ run_id: "corr-y", authoritative_revision: "r2.aaaa", audience_scopes: ["factory-evals"] })], auth, nowUtc: T }).ok).toBe(true);
+      expect(s2.findings.get(baseF.canonical_finding_id)?.support_count).toBe(1);
+    }
+
+    // 2. Updating observed, expected, or kind increments finding version, field versions, and emits outbox record
+    {
+      const s = new FeatureFindingStore();
+      const a = s.claimRun(makeEnv({ run_id: "fld-x", authoritative_revision: "r1.aaaa" }), auth, T);
+      expect(s.commitAnalysis({ claim_key: a.claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [baseF], auth, nowUtc: T }).ok).toBe(true);
+      expect(s.findings.get(baseF.canonical_finding_id)?.version).toBe(1);
+      expect(s.outbox.length).toBe(1);
+
+      expect(s.commitAnalysis({ claim_key: a.claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ audience_scopes: ["factory-evals"], observed: "updated observed mechanism", expected: "updated expected state", kind: "defect", red_green_regression: "Red/green proof" })], auth, nowUtc: T }).ok).toBe(true);
+      const f = s.findings.get(baseF.canonical_finding_id)!;
+      expect(f.version).toBe(2);
+      expect(f.delivered_fields_version.observed).toBe(2);
+      expect(f.delivered_fields_version.expected).toBe(2);
+      expect(f.delivered_fields_version.kind).toBe(2);
+      expect(s.outbox.length).toBe(2);
+    }
+
+    // 3. Older generation finishing last MUST NOT clobber newer generation's support or active_generation
+    {
+      const s = new FeatureFindingStore();
+      const a = s.claimRun(makeEnv({ run_id: "gen-x", authoritative_revision: "r1.aaaa" }), auth, T);
+      expect(s.commitAnalysis({ claim_key: a.claim_key!, analysis_generation: "g2", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [baseF], auth, nowUtc: T }).ok).toBe(true);
+      const stale = s.commitAnalysis({ claim_key: a.claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [], auth, nowUtc: T });
+      expect(stale.ok).toBe(false);
+      expect(stale.status).toBe("stale_generation_rejected");
+      expect(s.claims.get(a.claim_key!)?.active_generation).toBe("g2");
+      expect(s.findings.get(baseF.canonical_finding_id)?.state).toBe("active");
+      expect(s.findings.get(baseF.canonical_finding_id)?.support_count).toBe(1);
+    }
+  });
 });

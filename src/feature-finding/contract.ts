@@ -184,6 +184,7 @@ export interface ClaimRecord {
   verdict_digest: string;
   trigger_kind: TriggerKind;
   active_generation: string | null;
+  active_generation_order: number;
   active_contribution_keys: string[];
   invalidated: boolean;
   invalidation_reason: string | null;
@@ -448,6 +449,31 @@ export function formatAnalysisGeneration(
   skillSha: string = CANONICAL_SKILL_SHA256,
 ): string {
   return `${CANONICAL_SKILL_VERSION}+${skillSha.slice(0, 12)}+${adapterVersion}`;
+}
+
+/** Natural numeric-aware comparator for analysis generations (e.g. g1 < g2, adapter-1.2 < adapter-1.10). */
+export function compareAnalysisGeneration(a: string, b: string): number {
+  if (a === b) return 0;
+  const re = /(\d+|\D+)/g;
+  const pa = a.match(re) ?? [a];
+  const pb = b.match(re) ?? [b];
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const sa = pa[i];
+    const sb = pb[i];
+    if (sa === undefined) return -1;
+    if (sb === undefined) return 1;
+    if (sa === sb) continue;
+    const na = /^\d+$/.test(sa);
+    const nb = /^\d+$/.test(sb);
+    if (na && nb) {
+      const da = BigInt(sa);
+      const db = BigInt(sb);
+      if (da !== db) return da < db ? -1 : 1;
+    }
+    return sa < sb ? -1 : 1;
+  }
+  return 0;
 }
 
 export function canonicalLockOrder(ids: readonly string[]): string[] {

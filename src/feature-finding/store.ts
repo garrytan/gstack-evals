@@ -10,7 +10,9 @@ import {
   CANONICAL_SKILL_SHA256,
   buildClaimKey,
   buildContributionKey,
+  canonicalJson,
   canonicalLockOrder,
+  compareAnalysisGeneration,
   sha256Hex,
   validateFindingContribution,
   validateTriggerEnvelope,
@@ -48,6 +50,7 @@ export interface CommitAnalysisParams {
   nowUtc: string;
   fence_token?: number;
   nowMs?: number;
+  generation_order?: number;
   budget_or_permission_gap?: string | null;
 }
 
@@ -379,26 +382,31 @@ export class FeatureFindingStore {
     const existing = this.claims.get(claimKey);
     if (!existing) {
       const supersededKey = latestForRun && latestForRun.claim_key !== claimKey ? latestForRun.claim_key : null;
+      const effectiveOrder =
+        latestForRun && latestForRun.claim_key !== claimKey && authoritativeOrder === latestForRun.authoritative_order && env.trigger_kind === "correction"
+          ? latestForRun.authoritative_order + 1
+          : authoritativeOrder;
       this.claims.set(claimKey, {
         claim_key: claimKey,
         scope: env.scope,
         suite: env.suite,
         run_id: env.run_id,
         authoritative_revision: env.authoritative_revision,
-        authoritative_order: authoritativeOrder,
+        authoritative_order: effectiveOrder,
         manifest_digest: env.manifest_digest,
         evidence_digest: env.evidence_digest,
         verdict_digest: env.verdict_digest,
         trigger_kind: env.trigger_kind,
         active_generation: null,
+        active_generation_order: 0,
         active_contribution_keys: [],
         invalidated: false,
         invalidation_reason: null,
         superseded_by_claim_key: null,
         unknown_generations: [],
       });
-      if (!latestForRun || authoritativeOrder >= latestForRun.authoritative_order) {
-        this.latestClaimByRun.set(rKey, { claim_key: claimKey, authoritative_order: authoritativeOrder });
+      if (!latestForRun || effectiveOrder >= latestForRun.authoritative_order) {
+        this.latestClaimByRun.set(rKey, { claim_key: claimKey, authoritative_order: effectiveOrder });
       }
       this.appendHistory({
         at_utc: nowUtc,
@@ -450,6 +458,7 @@ export class FeatureFindingStore {
       nowUtc,
       fence_token,
       nowMs,
+      generation_order,
       budget_or_permission_gap,
     } = params;
 
@@ -489,6 +498,27 @@ export class FeatureFindingStore {
 
     if (claim.invalidated) {
       return { ok: false, status: "rejected", reason: "source_explicitly_invalidated" };
+    }
+
+    // Guard against older-generation-finishing-last clobber
+    if (claim.active_generation !== null) {
+      const incomingGenOrder = generation_order ?? claim.active_generation_order;
+      const olderByExplicitOrder = generation_order !== undefined && incomingGenOrder < claim.active_generation_order;
+      const olderByName = incomingGenOrder === claim.active_generation_order && compareAnalysisGeneration(analysis_generation, claim.active_generation) < 0;
+      if (olderByExplicitOrder || olderByName) {
+        this.appendHistory({
+          at_utc: nowUtc,
+          event: "stale_generation_rejected",
+          scope: claim.scope,
+          claim_key,
+          detail: {
+            incoming_generation: analysis_generation,
+            active_generation: claim.active_generation,
+          },
+        });
+        this.save();
+        return { ok: false, status: "stale_generation_rejected", reason: "stale_analysis_generation_cannot_clobber_newer" };
+      }
     }
 
     if (!trace_available) {
@@ -568,6 +598,7 @@ export class FeatureFindingStore {
       newKeys.push(k);
     }
     claim.active_generation = analysis_generation;
+    if (generation_order !== undefined) claim.active_generation_order = generation_order;
     claim.active_contribution_keys = newKeys;
 
     for (const fid of locks) {
@@ -738,9 +769,19 @@ export class FeatureFindingStore {
     const supportingKeys = surviving.map(([k]) => k).sort();
     const first = surviving[0]![1];
     const summaryFields: Record<string, string> = {
+      kind: first.kind,
       status: first.status,
+      expected: first.expected,
+      observed: first.observed,
       proposed_change: first.proposed_change,
+      falsifying_control: first.falsifying_control,
+      synthetic_disproof: first.synthetic_disproof ?? "",
+      red_green_regression: first.red_green_regression ?? "",
+      alternatives: canonicalJson(first.alternatives),
+      affected_pins: canonicalJson(first.affected_pins),
+      safe_source_pointers: canonicalJson(first.safe_source_pointers),
       owner: first.owner,
+      next_decision: first.next_decision,
       support_count: String(surviving.length),
       state: anyUncertain ? "triage" : "active",
     };
