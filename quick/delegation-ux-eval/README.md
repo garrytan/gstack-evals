@@ -12,7 +12,7 @@ Timing, ownership, duplicates, digests and score weights follow v3.
 
 ## Advisory only
 
-**Do not use v4 to gate or rank messages, or to fix them automatically.** No more wording rules are planned after v4. An independent verifier graded all four versions once on 45 unseen cases:
+**Do not use v4 to gate or rank messages, or to fix them automatically.** No more wording rules are planned after v4. An independent verifier graded all four versions once on 45 cases that were unseen at the time (answers since made public, so those cases are retired for good):
 
 | | v1 | v2 | v3 | v4 |
 | --- | --- | --- | --- | --- |

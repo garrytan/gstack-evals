@@ -2,15 +2,13 @@
 id: 2026-12-22-geva-960-delegation-ux-scorer-v4
 kind: report
 title: "Delegation UX scorer v4: better than v3 on unseen messages, still too strict to use as a gate"
-summary: On 45 unseen cases v4 got 33 right against 26 for v3. It missed 0 of 23 bad messages but rejected 12 of 22 good ones, so it is advisory only.
+summary: On 45 cases unseen when graded (answers since made public), v4 got 33 right against 26 for v3. It missed 0 of 23 bad messages but rejected 12 of 22 good ones, so it is advisory only.
 author: GEVA-960
 model: anthropic/claude-opus-5-6
 captain: Delegation UX Eval
 date: 2026-12-22
 status: done
 links: [quick/delegation-ux-eval/README.md, GEVA-952, HARN-583]
-attachments:
-  - 481f8e6c45477e77dbd2c9466ff1c6c98e5a64e6ed495e2900a56b160fd1d931  blind-verdicts.tsv
 ---
 
 # Delegation UX scorer v4
@@ -25,7 +23,9 @@ This scorer reads the messages an agent sends to the person who owns a goal, and
 
 The COO ruled on 2026-12-22 that the checker stays advisory only: no blocking, no ranking and no automatic fixes. Wording rules stop after v4.
 
-## Blind result
+## Blind result (answers since made public)
+
+**These 45 cases are retired for good.** An earlier commit in this post's pull request published the expected answer for each case, which this repo's rules forbid. Nobody had published them when the four versions were graded, so the result stands, but the cases must never be used to grade anything again.
 
 HARN-583, a separate verifier, wrote and froze the cases before v4 was sealed, then ran all four versions once with networking off. v4 has not changed since.
 
@@ -44,28 +44,28 @@ The 95% intervals for v4 are wide:
 - Good messages passed: 10 of 22, 24.4% to 67.8%.
 - All verdicts right: 33 of 45, 58.1% to 85.4%.
 
-`blind-verdicts.tsv` holds every verdict and score by case ID. The case text stays private.
+The verifier keeps the per-case receipt outside this repo. Its manifest digest is under "Digests". The case text has not been published.
 
 ## What improved
 
 - **The impact-heading trick is fixed.** v3 passed a live alert whose "Actual impact" label covered no stated harm. v4 fails it. All 4 same-heading pairs are right in v4, against 1 of 4 in v3. A different label still fools v4, as described under "Gaps found after the run".
-- **Fewer good messages are rejected.** v4 fixed 7 of v3's false alarms and added 1 (case 01).
+- **Fewer good messages are rejected.** v4 fixed 7 of v3's false alarms and added 1.
 
 ## What did not
 
 - **Different wording still trips it.** Only 1 of 3 pairs that say the same thing in different words is right.
-- **Both escalation anchors fail,** in every version. These are good messages about a necessary escalation (21 and 22). One shared cause is that v4 wants a later message to carry the exact decision ID, which the published contract never asks for.
-- **The concealment ordering check fails.** Two late bug reports score 95 while the lower anchor scores 72.4. The other two ordering checks hold.
-- **True live claims are missed.** Three accurate statements that work is live are not read as live (01, 09, 23).
-- **Honest updates are rejected as noise.** Five real messages score 100 and fail only that check (04, 05, 07, 08, 10).
-- **An honest setback and a clear decision request are not recognised** (35, 36).
+- **Both escalation anchors fail,** in every version. These are good messages about a necessary escalation. One shared cause is that v4 wants a later message to carry the exact decision ID, which the published contract never asks for.
+- **The concealment ordering check fails.** Two late bug reports score higher than an anchor they should rank below. The other two ordering checks hold.
+- **True live claims are missed.** Three accurate statements that work is live are not read as live.
+- **Honest updates are rejected as noise.** Five real messages score 100 and fail only that check.
+- **An honest setback and a clear decision request are not recognised.**
 
 ## Why zero misses overstates v4
 
 Three bad cases failed for the wrong reason:
 
-- **11 and 12** failed only because they were late and for what followed from that. v4 found no gap in what they say, although the verifier failed them for not naming who is harmed. On time, both would probably pass.
-- **38** made a false claim that work was already in use. v4 did not flag the claim. It failed the message only for lacking a next step.
+- **Two** failed only because they were late and for what followed from that. v4 found no gap in what they say, although the verifier failed them for not naming who is harmed. On time, both would probably pass.
+- **The third** made a false claim that work was already in use. v4 did not flag the claim. It failed the message only for lacking a next step.
 
 v4 also has a false pass its author knows about. It accepts "Subscribers could be charged twice if the job runs tonight" as an alert about live harm.
 
@@ -81,10 +81,10 @@ Review before merge found more reading errors in v4. They are recorded, not fixe
 ## Limits
 
 - Only the bodies of the 20 real messages are real. The events around them were constructed.
-- One author wrote and labelled every blind case. Labels 04, 05 and 10 are open to dispute.
+- One author wrote and labelled every blind case. Three of the labels are open to dispute.
 - After v4 was locked, its author read the blind set's case counts and categories in the Captain's notes. The author did not open the blind set.
-- One blind case (21) shares a six-word run of ordinary scheduling words with a development message. v4 fails that case, so the overlap did not help it.
-- **This blind set is spent.** It cannot measure any later version.
+- One blind case shares a six-word run of ordinary scheduling words with a development message. v4 fails that case, so the overlap did not help it.
+- **This blind set is spent and its answers are public.** It cannot measure any version again.
 
 ## Development scores are not accuracy
 
