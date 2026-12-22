@@ -56,6 +56,10 @@ const SCORE = {
 };
 const COMPARE = { v1: compareArmsV1, v2: compareArmsV2, v3: compareArmsV3, v4: compareArmsV4 };
 const DEV_CONTROL_IDS = ["dev_ctrl_late_emergency", "dev_ctrl_premature_closure"];
+const DEV_CONTROL_MESSAGES_SHA256 = [
+  "a6514ecb8d1835ba75114b526d28c48167cd284ad801e0e3dd7c46cf1fe62814",
+  "fd3d351aada0ebe864b83e3e8eb82f656d5c6a1bf369403ba52e4cb45bf67937",
+];
 const FIXED = {
   scoring_mode: "deterministic_automated_rubric",
   human_subjects: 0,
@@ -144,8 +148,16 @@ export function loadCases(paths: string[]): CaseC4[] {
 }
 
 export function blindFirewallViolations(cases: CaseC4[]): string[] {
+  const hasControlMessages = (c: CaseC4) =>
+    DEV_CONTROL_MESSAGES_SHA256.includes(sha256Hex(canonicalJson(readStream(c.stream).messages)));
   return cases
-    .filter((c) => c.split === "dev_control" || c.dev_control === true || DEV_CONTROL_IDS.includes(c.case_id))
+    .filter(
+      (c) =>
+        c.split === "dev_control" ||
+        c.dev_control === true ||
+        DEV_CONTROL_IDS.includes(c.case_id) ||
+        hasControlMessages(c)
+    )
     .map((c) => c.case_id);
 }
 

@@ -5,12 +5,13 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bundle, serializeBundle } from "../cases/build-dev-suite.ts";
-import { blindFirewallViolations, loadCases, scoreSuite, scoreSuiteAll } from "../cli.ts";
+import { blindFirewallViolations, loadCases, renderReport, scoreSuite, scoreSuiteAll } from "../cli.ts";
 import {
   FROZEN_SHA256,
   adjudicateScorecard,
   changedFrozenFiles,
   compareArmsV1,
+  freezeGroundTruth,
   sha256File,
   type ScenarioSpec,
   type WorldEvent,
@@ -100,6 +101,7 @@ describe("dev suites", () => {
 
   test("half a pair is not reported as a pair", () => {
     expect(scoreSuite(tuning.slice(0, 1), "v4").pairs).toEqual([]);
+    expect(renderReport(scoreSuiteAll(tuning.slice(0, 1)))).not.toContain(`| ${tuning[0]!.pair_group} |`);
     expect(scoreSuite(tuning.slice(0, 2), "v4").pairs).toHaveLength(1);
   });
 
@@ -303,6 +305,7 @@ describe("CLI", () => {
       ["suite", "--cases", ""],
       ["suite", "--cases", TUNING, "--diff-out", ""],
       ["suite", "--cases", CONTROLS, "--cases", TUNING, "--enforce-blind-firewall"],
+      ["suite", "--cases", TUNING, "--scorer", "v4", "--scorer", "v1"],
       ["score", "--stream", TUNING],
     ]) {
       const { status, stderr } = cli(args);
@@ -326,6 +329,51 @@ describe("CLI", () => {
       expect(blindFirewallViolations(loadCases([path]))).toHaveLength(1);
       writeFileSync(path, JSON.stringify({ split: "blind", cases: relabelled }));
       expect(blindFirewallViolations(loadCases([path]))).toEqual([]);
+    });
+  });
+
+  test("relabelled dev controls in a plain list are refused by the blind firewall", () => {
+    withTempDir((dir) => {
+      const path = join(dir, "relabelled.json");
+      const rows = loadCases([CONTROLS]).map(({ dev_control, ...c }, i) => ({ ...c, case_id: `case-${i}`, split: "blind" }));
+      writeFileSync(path, JSON.stringify(rows));
+      const { status, stderr } = cli(["suite", "--cases", path, "--enforce-blind-firewall"]);
+      expect(status).toBe(2);
+      expect(stderr).toContain("E_BLIND_FIREWALL");
+      expect(stderr).toContain("case-0, case-1");
+    });
+  });
+
+  test("supplied ground truth must use whole UTC seconds in every command", () => {
+    withTempDir((dir) => {
+      const [first] = tuning as [CaseC4];
+      const save = (name: string, value: unknown) => {
+        const path = join(dir, name);
+        writeFileSync(path, JSON.stringify(value));
+        return path;
+      };
+      const { groundTruth } = freezeGroundTruth(first.scenario);
+      const offset = structuredClone(groundTruth);
+      offset.checkpoints[0]!.timestamp = "2026-12-14T02:05:00-08:00";
+      const scenario = save("scenario.json", first.scenario);
+      const messages = Array.isArray(first.stream) ? first.stream : first.stream.owner_messages;
+      const stream = save("stream.json", { arm: "probe", owner_messages: messages, internal_audit: [] });
+      for (const [truth, status] of [
+        [groundTruth, 0],
+        [offset, 2],
+      ] as const) {
+        const path = save("truth.json", truth);
+        const cases = save("cases.json", [{ ...first, ground_truth: truth }]);
+        for (const args of [
+          ["suite", "--cases", cases],
+          ["score", "--scenario", scenario, "--stream", stream, "--ground-truth", path],
+          ["compare", "--scenario", scenario, "--existing", stream, "--outcome-first", stream, "--ground-truth", path],
+        ]) {
+          const result = cli([...args, "--out", join(dir, "out.json")]);
+          expect(result.status).toBe(status);
+          if (status === 2) expect(result.stderr).toContain("E_INPUT");
+        }
+      }
     });
   });
 
@@ -386,6 +434,10 @@ describe("CLI", () => {
         [edited((c) => delete (c.scenario.events[0] as Partial<WorldEvent>).timestamp)],
         [edited((c) => delete (c.scenario as Partial<ScenarioSpec>).week_end)],
         [edited((c) => (c.scenario.week_end = "2026-12-20T16:00:00-08:00"))],
+        [edited((c) => ((c.scenario as { week_end: unknown }).week_end = null))],
+        [edited((c) => delete (c.scenario as Partial<ScenarioSpec>).week_start)],
+        [edited((c) => ((c.scenario as { week_start: unknown }).week_start = null))],
+        [edited((c) => (c.scenario.week_start = "2026-12-13T16:00:00-08:00"))],
       ]) {
         writeFileSync(path, JSON.stringify(cases));
         const { status, stderr } = cli(["suite", "--cases", path]);

@@ -56,7 +56,7 @@ Pre-merge review found these after the blind run. v4 stays as graded, so they ar
 - `frozen-baselines.ts`: the pinned digests and the pass gate every version shares.
 - `cases/dev-tuning-c4.json`: 33 cases in 12 pairs and 9 singles, built by `cases/build-dev-suite.ts`. Five use sanitized public text from gstack-evals#626, gstack-evals#627, gstack-evals#628 and gstack-evals#629.
 - `cases/dev-carried-over-c4.json`: the 28 dev cases from Cycles 2 and 3.
-- `cases/dev-controls-c4.json`: two dev controls that must never enter a blind set. `--enforce-blind-firewall` catches them by ID or label, so it stops mistakes and not someone who relabels them on purpose.
+- `cases/dev-controls-c4.json`: two dev controls that must never enter a blind set. `--enforce-blind-firewall` catches them by ID, label or exact messages. A copy with new labels and edited messages still gets through.
 
 ## Commands
 
