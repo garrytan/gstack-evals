@@ -6,6 +6,7 @@ import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdt
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { recordFinishedRun } from "../../feature-finding/adapter.ts";
+import { runIdPart } from "../../feature-finding/contract.ts";
 import type { TripwireRunnerKind } from "../../grade/runner-tripwire.ts";
 import { ProgramBudgetLedger, ProgramBudgetRemoteClient, type OpenProgramBudgetOptions, type ProgramBudgetStatus } from "../../runner/budget/program-budget.ts";
 import { LedgerError } from "../../runner/ledger/record.ts";
@@ -651,7 +652,7 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
         suite_id: "simplify-eval",
         scope: (opts.env ?? process.env).GSTACK_EVALS_FEATURE_FINDING_SCOPE ?? "org-internal",
         // Runs share a program id by default, so the report's own digest tells them apart. A record's id holds 128 characters.
-        run_id: `${programId.slice(0, 100)}-${candidateRevision}-${custody["stage0-report.json"]!.slice(0, 12)}`,
+        run_id: `${runIdPart(programId)}-${candidateRevision}-${custody["stage0-report.json"]!.slice(0, 12)}`,
         authoritative_revision: candidateRevision,
         trigger_kind: "durable_completion",
         verdict_path: reportPath,

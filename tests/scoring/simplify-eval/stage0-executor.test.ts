@@ -11,6 +11,8 @@ import { join } from "node:path";
 import {
   ProgramBudgetLedger, ProgramBudgetRemoteClient, startProgramBudgetServer,
 } from "../../../src/runner/budget/program-budget.ts";
+import { CANONICAL_SKILL_BYTES, CANONICAL_SKILL_SHA256, runIdPart } from "../../../src/feature-finding/contract.ts";
+import { processPendingRuns } from "../../../src/feature-finding/worker.ts";
 import { priceRequest, reservationMicros, warmReservationMicros } from "../../../src/runner/pricing/prices.ts";
 import {
   FRONTIER_MODEL_ROUTES, SIMPLIFY_CONTRACT_SHA256, SIMPLIFY_MODEL_SLOTS, SIMPLIFY_SCHEMA_VERSION,
@@ -4246,5 +4248,31 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     } finally {
       console.error = original;
     }
+  }, 240_000);
+
+  test("a Stage-0 run whose program id a run id cannot hold still gets a receipt, and no two program ids read as one", async () => {
+    const plain = ["simplify-279402-stage0", "a".repeat(100)], rewritten = ["team/pilot", "team_pilot/", "team@pilot", "team:pilot", "team..pilot", "a".repeat(101), "a".repeat(102)];
+    expect(plain.map(runIdPart)).toEqual(plain);
+    const parts = rewritten.map(runIdPart);
+    expect(parts.filter((p, i) => !/^[A-Za-z0-9_-]{1,100}$/.test(p) || p === rewritten[i])).toEqual([]);
+    expect(new Set([...plain, ...parts, runIdPart("team_pilot")]).size).toBe(10);
+
+    const fx = makeMiniStage0Suite(), store = join(fx.root, "ff", "store.json"), original = console.error;
+    console.error = () => {};
+    try {
+      const res = await runStage0Executor({
+        corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256, programId: "team/pilot",
+        maxUsd: 20.91, budgetDbPath: join(fx.root, "budget.sqlite"), outputDir: join(fx.root, "out"),
+        goCacheDir: SHARED_GOCACHE, env: { ...validEnv(), GSTACK_EVALS_FEATURE_FINDING_STORE: store }, transport: makeStubTransport().transport,
+      });
+      expect([res.ok, res.status, res.program_id]).toEqual([true, "completed", "team/pilot"]);
+    } finally {
+      console.error = original;
+    }
+    const report = processPendingRuns({
+      storePath: store, scope: "org-internal", audiences: ["factory-evals"], skillPath: "stub", verifySkillPin: () => ({ ok: true, bytes: CANONICAL_SKILL_BYTES, sha256: CANONICAL_SKILL_SHA256 }),
+      auth: { available: true, allowedProducers: new Set(["geva-runner"]), allowedAudiencesByScope: { "org-internal": new Set(["factory-evals"]) } },
+    });
+    expect([report.processed, report.waiting, report.receipts.map((r) => r.run_id.startsWith(runIdPart("team/pilot") + "-"))]).toEqual([1, [], [true]]);
   }, 240_000);
 });

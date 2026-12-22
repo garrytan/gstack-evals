@@ -388,7 +388,7 @@ export interface RunEvidenceSnapshot {
   integration_gap_reason?: string | null;
   current_pin_snapshot?: Record<string, string>;
   existing_owners?: Record<string, string>;
-  /** Every trial's assistant_turns and cost_usd are its arm's average, so they say nothing about one task. */
+  /** Every trial's assistant_turns and cost_usd are worked out from its whole arm, so they say nothing about one task. */
   work_is_arm_average?: boolean;
   /** The eval's own decision, when its result file carries one. */
   eval_outcome?: EvalOutcome;
@@ -653,6 +653,12 @@ export function compareAnalysisGeneration(a: string, b: string): number {
 
 export function canonicalLockOrder(ids: readonly string[]): string[] {
   return [...new Set(ids)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+/** A program's id as the first part of a run id. One a run id cannot hold is rewritten and gets a digest of the original, so two ids never read as one. */
+export function runIdPart(id: string): string {
+  if (id.length <= 100 && SAFE_ID_RE.test(id) && !hasPathTraversalOrUnsafePointer(id)) return id;
+  return `${id.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 87)}-${sha256Hex(id).slice(0, 12)}`;
 }
 
 export function hasPathTraversalOrUnsafePointer(s: string): boolean {

@@ -15,6 +15,7 @@ import { runFeatureFindingCli } from "../../src/feature-finding/cli.ts";
 import { main as reconcileMain } from "../../src/feature-finding/cli-reconcile.ts";
 import { main as runMain } from "../../src/feature-finding/cli-run.ts";
 import { main as weeklyMain } from "../../src/feature-finding/cli-weekly.ts";
+import * as contract from "../../src/feature-finding/contract.ts";
 import { CANONICAL_SKILL_BYTES, CANONICAL_SKILL_SHA256, formatAnalysisGeneration, sha256File, type RunReceipt, type RunnerDecision } from "../../src/feature-finding/contract.ts";
 import { EVAL_STATES, receiptOutcome, verdictFields } from "../../src/feature-finding/outcome.ts";
 import { reconcileMissingResults, runWeeklyCrossSuiteSynthesis } from "../../src/feature-finding/reconcile.ts";
@@ -615,6 +616,27 @@ describe("a recorded run becomes one receipt", () => {
     expect(said).toEqual([["skill-eval", "complete", 1], ["skill-eval", "true_zero", 1], ["weekly-stable", "no_evidence", 0]]);
   });
 
+  test("a trial that skill-eval's result leaves out, or grades with anything but true or false, was not read", () => {
+    const read = (tasks: object, over: object = {}): unknown[] => {
+      const path = join(dir, "verdict.json"), id = "gap-" + ++n;
+      writeFileSync(path, JSON.stringify({ verdict_id: id, verdict: "PASS", trials: 3, reasons: [], models: [{ model: "m", verdict: "PASS", reasons: [], tasks, arms: {} }], ...over }));
+      const { snapshot } = loadSkillEvalVerdictSnapshot({ verdictPath: path, scope: SCOPE, safePointer: "eval-runs/verdict.json", audienceScopes: ["factory-evals"] });
+      record(path, { run_id: id, decision: { passed: true, verdict: "PASS", reasons: [] } });
+      const r = process_(store).receipts.find((x) => x.run_id === id)!, c = analyzeRunSnapshot(snapshot, formatAnalysisGeneration()).coverage;
+      return [r.outcome, r.evidence, c.eligible_trials, c.missing_evidence];
+    };
+    const full = [true, true, true], clean = ["no_findings", "full"], gap = ["no_evidence", "insufficient"];
+    expect(read({ t: { before: full, after: full } })).toEqual([...clean, 6, 0]);
+    expect(read({ t: { before: [...full, true], after: [...full, true] } })).toEqual([...clean, 8, 0]);
+    expect(read({ t: { before: full, after: [] } })).toEqual([...gap, 6, 3]);
+    expect(read({ t: { before: [true], after: [true] } })).toEqual([...gap, 6, 4]);
+    expect(read({ t: { before: full, after: [true, "true", 1] } })).toEqual([...gap, 6, 2]);
+    expect(read({ t: { before: full, after: full }, u: { before: full } })).toEqual([...gap, 12, 3]);
+    expect(read({ t: { before: full, after: [] } }, { trials: undefined })).toEqual([...gap, 6, 3]);
+    const model = (name: string, tasks: object) => ({ model: name, verdict: "PASS", reasons: [], tasks, arms: {} });
+    expect(read({}, { models: [model("a", { t: { before: full, after: full } }), model("b", {})] })).toEqual([...gap, 12, 6]);
+  });
+
   test("a week with no candidate gets its receipt", async () => {
     const week = await weeklyRecord("week", "");
     expect(week.stderr.filter((l) => l.includes("recorded as ref_1"))).toHaveLength(1);
@@ -694,6 +716,45 @@ describe("a recorded run becomes one receipt", () => {
     expect(record(path, { run_id: "leaky" }).enqueued).toBe(true);
     for (let i = 0; i < 5; i++) expect(process_(store).waiting.map((w) => w.reason)).toEqual(["sealed_or_secret_disclosure_blocked"]);
     expect(FeatureFindingStore.loadFromFile(store).findings.size).toBe(0);
+  });
+
+  test("a record from a producer the policy does not list never gets a receipt: not while its file exists, not after it expired, not for an invalidation or a duplicate", () => {
+    const { path } = skillEval("run-a", "0"), bytes = readFileSync(path), late = new Date(Date.now() + 8 * 86_400_000).toISOString();
+    const refused = (nowUtc?: string) => {
+      const report = processPendingRuns({ storePath: store, scope: SCOPE, audiences: ["factory-evals"], auth: { ...auth, allowedProducers: new Set<string>() }, skillPath: "stub", verifySkillPin, ...(nowUtc ? { nowUtc } : {}) });
+      const kept = FeatureFindingStore.loadFromFile(store);
+      return [report.processed, report.waiting.map((w) => w.reason), kept.receipts.length, kept.pendingReferences.filter((r) => !r.processed).length];
+    };
+    expect(refused()).toEqual([0, ["unauthorized_producer"], 0, 1]);
+    writeFileSync(path, "{}");
+    expect(refused(late)).toEqual([0, ["unauthorized_producer"], 0, 1]);
+    rmSync(path);
+    expect(refused(late)).toEqual([0, ["unauthorized_producer"], 0, 1]);
+    // The same record gets its receipt once the policy lists its producer
+    writeFileSync(path, bytes);
+    expect(process_(store).receipts).toHaveLength(1);
+    const done = FeatureFindingStore.loadFromFile(store).pendingReferences[0]!;
+    for (const trigger_kind of ["nightly_reconcile", "invalidation"] as const) FeatureFindingStore.mutateFile(store, (s) => s.enqueuePendingReference({ ...done.envelope, trigger_kind }));
+    expect(refused(late)).toEqual([0, ["unauthorized_producer", "unauthorized_producer"], 1, 2]);
+  });
+
+  test("a run corrected or recorded while --pending works is reported as waiting, and the next call reads it", () => {
+    const { path } = skillEval("run-a", "0"), load = FeatureFindingStore.loadFromFile.bind(FeatureFindingStore);
+    const first = spyOn(FeatureFindingStore, "loadFromFile").mockImplementationOnce((file) => {
+      const before = load(file);
+      skillEval("run-a", "1", join(path, ".."), "2.0.0");
+      skillEval("run-b", "1");
+      return before;
+    });
+    try {
+      const report = process_(store);
+      expect([report.processed, report.waiting.map((w) => w.run_id), report.receipts.length]).toEqual([0, ["run-a", "run-b"], 0]);
+      expect(report.waiting[0]!.reason).toContain("run the command again");
+    } finally {
+      first.mockRestore();
+    }
+    const next = process_(store);
+    expect([next.processed, next.waiting, next.receipts.map((r) => r.run_id)]).toEqual([2, [], ["run-a", "run-b"]]);
   });
 
   test("a receipt is shown only to the audiences it was written for, and not after one is revoked", () => {
@@ -824,6 +885,25 @@ describe("command output", () => {
     expect(files.map((f) => sha256File(f))).toEqual(before);
   });
 
+  test("an input that is the store's temporary file is refused and kept, even with a wrong skill file", async () => {
+    const policy = policyFile(), skill = join(dir, "SKILL.md"), own = join(dir, "own.json"), stage1 = join(dir, "stage1"), err: string[] = [];
+    mkdirSync(stage1);
+    const verdict = own + ".tmp", cell = join(stage1, "cell1-cases-results-v1.jsonl.tmp");
+    for (const f of [skill, verdict, cell]) writeFileSync(f, "kept");
+    const refused = [
+      ["--store", own, "--verdict", verdict, "--skill", skill],
+      ["--store", own, "--verdict", policy, "--skill", verdict],
+      ["--store", cell.slice(0, -4), "--stage1-dir", stage1, "--skill", skill],
+      ["--store", own, "--verdict", policy, "--skill", skill, "--out", verdict],
+    ];
+    for (const args of refused) {
+      expect(await runFeatureFindingCli("run", [...args, "--auth-policy", policy], { out: () => {}, err: (l) => err.push(l) })).toBe(2);
+      expect(err.at(-1)).toStartWith("E_FF_OUTPUT_IS_INPUT");
+    }
+    expect([skill, verdict, cell].map((f) => readFileSync(f, "utf8"))).toEqual(["kept", "kept", "kept"]);
+    expect(readdirSync(dir).filter((f) => f.startsWith("own.json"))).toEqual(["own.json.tmp"]);
+  });
+
   test("a run result holds the checked record and nothing that skipped the checks", () => {
     const { path } = skillEval("run-a", "0"), body = JSON.parse(readFileSync(path, "utf8")), name = "someone@example.com";
     const verdict = join(dir, "named.json");
@@ -884,6 +964,32 @@ describe("changed instruction files in Stage 1 rows", () => {
       const loaded = load([{ harness_instruction_files_intact_post_run: intact }]);
       const res = processTriggerEnvelope({ store: new FeatureFindingStore(), envelope: loaded.envelope, auth, skillPath: "stub", verifySkillPin, loadAuthorizedSnapshot: () => loaded.snapshot, verifyVerdictDigestAfter: () => loaded.verdictDigest, nowUtc: loaded.envelope.enqueued_at_utc });
       expect([res.outcome, res.eval_state, res.eval_verdict, res.record!.evidence_gaps.filter((g) => g.startsWith("eval_verdict_unknown: ")).length]).toEqual([outcome, "unknown", null, 1]);
+    }
+  });
+
+  test("a Stage 1 file that changes between the two reads saves nothing, and the next read of the new files is accepted", async () => {
+    const policy = join(dir, "policy.json"), own = join(dir, "own", "store.json");
+    writeFileSync(policy, JSON.stringify({ available: true, allowed_producers: ["geva-runner"], allowed_audiences_by_scope: { [SCOPE]: ["factory-evals"] } }));
+    const pin = spyOn(contract, "verifyCanonicalSkillPin").mockImplementation(verifySkillPin), mutate = FeatureFindingStore.mutateFile.bind(FeatureFindingStore);
+    const run = async () => {
+      const out: string[] = [], err: string[] = [];
+      const exit = await runFeatureFindingCli("run", ["--store", own, "--stage1-dir", dir, "--skill", "stub", "--auth-policy", policy], { out: (l) => out.push(l), err: (l) => err.push(l) });
+      return { exit, out: out.join(""), err: err.join("") };
+    };
+    try {
+      for (const file of ["stage1-2x2-summary-v1.json", "stage1-trace-phase-breakdown-v1.json", "cell1-cases-results-v1.jsonl", "cell4-cases-results-v1.jsonl"]) {
+        load([{ harness_instruction_files_intact_post_run: true }]);
+        const late = spyOn(FeatureFindingStore, "mutateFile").mockImplementationOnce((path, fn, opts) => {
+          writeFileSync(join(dir, file), readFileSync(join(dir, file), "utf8") + "\n");
+          return mutate(path, fn, opts);
+        });
+        const res = await run();
+        late.mockRestore();
+        expect([file, res.exit, res.out, res.err.split(" ")[0], existsSync(own)]).toEqual([file, 2, "", "E_FF_VERDICT_MUTATED", false]);
+      }
+      expect((await run()).exit).toBe(0);
+    } finally {
+      pin.mockRestore();
     }
   });
 

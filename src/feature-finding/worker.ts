@@ -10,6 +10,7 @@ import {
   getScopeAcl,
   sha256File,
   sha256Hex,
+  validateTriggerEnvelope,
   verifyCanonicalSkillPin,
   type AuthPolicy,
   type PendingReference,
@@ -93,6 +94,9 @@ function processReference(
   opts: { audiences: string[]; auth: AuthPolicy; skillPath: string; nowUtc: string; verifySkillPin?: (path: string) => SkillPinCheck },
 ): string | null {
   const env = ref.envelope;
+  // Every path below can close the record or publish its reasons, so a record the policy refuses goes no further
+  const allowed = validateTriggerEnvelope(env, opts.auth);
+  if (!allowed.ok) return allowed.reason;
   const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
   const generation = formatAnalysisGeneration();
   const recorded = recordedVerdictFields(ref.runner ?? "unknown-runner", ref.decision);
@@ -183,15 +187,15 @@ export function processPendingRuns(opts: {
     throw new Error("E_FF_AUTH_FAIL_CLOSED " + (acl ? "unauthorized_audience_scope" : "scope_acl_unavailable"));
   }
 
-  const waiting: WaitingRun[] = [];
+  const reasons = new Map<string, string>();
   let processed = 0;
-  const pending = FeatureFindingStore.loadFromFile(opts.storePath).pendingReferences.filter((r) => !r.processed && r.envelope.scope === opts.scope);
-  for (const { ref_id, runner = "unknown-runner", envelope } of pending) {
+  const unread = (store: FeatureFindingStore) => store.pendingReferences.filter((r) => !r.processed && r.envelope.scope === opts.scope);
+  for (const { ref_id } of unread(FeatureFindingStore.loadFromFile(opts.storePath))) {
     let reason: string | null;
     try {
       reason = FeatureFindingStore.mutateFile(opts.storePath, (store) => {
         const ref = store.pendingReferences.find((r) => r.ref_id === ref_id);
-        if (!ref || ref.processed) return null;
+        if (!ref || ref.processed) return "another process closed it";
         store.applyConsumerSwitch(process.env.GSTACK_EVALS_FEATURE_FINDING_CONSUMER_DISABLED, new Date().toISOString());
         if (!store.consumerEnabled) return "processing is switched off";
         return processReference(store, ref, { ...opts, nowUtc: opts.nowUtc ?? new Date().toISOString() });
@@ -200,10 +204,14 @@ export function processPendingRuns(opts: {
       reason = err instanceof Error ? err.message : String(err);
     }
     if (reason === null) processed += 1;
-    else waiting.push({ ref_id, runner, run_id: envelope.run_id, reason });
+    else reasons.set(ref_id, reason);
   }
 
+  // A runner can record or correct a run while this call works, so what is left comes from the store as it is now
   const final = FeatureFindingStore.loadFromFile(opts.storePath);
+  const waiting: WaitingRun[] = unread(final).map(({ ref_id, runner = "unknown-runner", envelope }) => ({
+    ref_id, runner, run_id: envelope.run_id, reason: reasons.get(ref_id) ?? "it was recorded while this command was running; run the command again",
+  }));
   return {
     store_path: opts.storePath,
     scope: opts.scope,

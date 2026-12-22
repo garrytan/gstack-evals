@@ -178,7 +178,7 @@ export function analyzeRunSnapshot(
   }
 
   if (snapshot.work_is_arm_average) {
-    evidenceGaps.push("cost_not_checked: the result holds one average cost and turn count per arm, so this receipt says nothing about whether the skill costs more");
+    evidenceGaps.push("cost_not_checked: the result holds one total cost and one average turn count per arm, so this receipt says nothing about whether the skill costs more");
   }
 
   // Case 1: Unavailable, missing, or empty trial/trace evidence -> unknown (no_evidence), NEVER true zero

@@ -757,6 +757,7 @@ export function loadSkillEvalVerdictSnapshot(opts: {
   const data = parseVerdict(rawText) as {
     verdict_id?: string;
     verdict?: string;
+    trials?: number;
     reasons?: string[];
     model?: string;
     harness_version?: string;
@@ -808,10 +809,18 @@ export function loadSkillEvalVerdictSnapshot(opts: {
     return tokens.slice(1).includes(taskId);
   };
 
+  // The runner writes every task and arm for every model, so one that any model lists is owed by all of them
+  const taskIds = [...new Set(modelBlocks.flatMap((b) => Object.keys(b.tasks)))];
+  const arms = [...new Set(modelBlocks.flatMap((b) => [...Object.keys(b.arms), ...Object.values(b.tasks).flatMap((armMap) => Object.keys(armMap))]))];
   for (const block of modelBlocks) {
-    for (const [taskId, armMap] of Object.entries(block.tasks)) {
+    for (const taskId of taskIds) {
+      const armMap = Object.hasOwn(block.tasks, taskId) ? block.tasks[taskId]! : {};
       const hasAfterArm = Object.prototype.hasOwnProperty.call(armMap, "after");
-      for (const [arm, outcomes] of Object.entries(armMap)) {
+      // Every arm owes the declared number of trials, or as many as its task's fullest arm. One the file leaves out was not read.
+      const scheduled = Math.max(1, Number.isInteger(data.trials) ? data.trials! : 0, ...Object.values(armMap).map((o) => (Array.isArray(o) ? o.length : 0)));
+      for (const arm of arms) {
+        const listed = armMap[arm];
+        const outcomes = Array.from({ length: scheduled }, (_, i) => (Array.isArray(listed) && typeof listed[i] === "boolean" ? listed[i] : null));
         const armStats = block.arms[arm];
         const perTrialCost =
           armStats?.cost_usd !== undefined && armStats?.cost_usd !== null

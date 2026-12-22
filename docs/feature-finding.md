@@ -24,7 +24,7 @@ No receipt is not a pass. Either nothing was recorded, or nobody has read the re
 
 The same result recorded twice counts once. A changed result for the same run is recorded as a correction and replaces the first.
 
-simplify-eval's Stage 0 runs share one program id by default, so each is recorded under the program id, the candidate revision and the start of its report's sha256. A resumed run that writes a different report is a new run, not a correction.
+simplify-eval's Stage 0 runs share one program id by default, so each is recorded under the program id, the candidate revision and the start of its report's sha256. A program id with characters a run id cannot hold, such as `/`, or with more than 100 characters, is rewritten and gets the start of its own sha256. A resumed run that writes a different report is a new run, not a correction.
 
 ## 2. From a record to a receipt
 
@@ -44,7 +44,9 @@ Nothing runs this for you. No daemon and no schedule comes with it, so add it af
 }
 ```
 
-The command exits 0 when every recorded run has a receipt, and 2 when one is still waiting. Each waiting run prints [E_FF_PENDING_LEFT](errors.md#e_ff_pending_left) with its reason.
+The command exits 0 when every recorded run has a receipt, and 2 when one is still waiting. Each waiting run prints [E_FF_PENDING_LEFT](errors.md#e_ff_pending_left) with its reason. A run recorded or corrected while the command works counts as waiting, so run it again.
+
+A record from a producer the policy does not list stays waiting. It never gets a receipt, even after its result file expires.
 
 ### What a receipt says
 
@@ -98,9 +100,9 @@ The command exits 0 even when a run did not pass, so read the list.
 
 ### Limits
 
-**Cost is not checked for skill-eval.** Its result holds one average cost and turn count per arm, not one per task. A new skill that costs five times as much gets the same receipt as one that costs the same, so each skill-eval receipt has a `cost_not_checked` line. Read the costs in `verdict.json`.
+**Cost is not checked for skill-eval.** Its result holds one total cost and one average turn count per arm, not one of each per task. A new skill that costs five times as much gets the same receipt as one that costs the same, so each skill-eval receipt has a `cost_not_checked` line. Read the costs in `verdict.json`.
 
-`--out` and `--store` may not name a file the command reads. It stops with [E_FF_OUTPUT_IS_INPUT](errors.md#e_ff_output_is_input) before it writes anything.
+`--out` and `--store` may not name a file the command reads, and no input may be the store's own `.tmp`, `.history.jsonl` or `.lockdb` file. It stops with [E_FF_OUTPUT_IS_INPUT](errors.md#e_ff_output_is_input) before it writes anything.
 
 `gstack-evals feature-finding:reconcile` is meant to add runs that were missed when they finished. It is not ready and is switched off: it exits 2 with [E_FF_RECONCILE_OFF](errors.md#e_ff_reconcile_off) and opens no store. Until it works, a missed run cannot be added later.
 

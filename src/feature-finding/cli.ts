@@ -85,6 +85,9 @@ function sameFile(a: string, b: string): boolean {
   return x !== undefined && y !== undefined && x.dev === y.dev && x.ino === y.ino;
 }
 
+/** Every file a save of the store writes, including the temporary one it renames into place. */
+const storeFiles = (store: string): string[] => [store, store + ".tmp", store + ".history.jsonl", store + ".lockdb"];
+
 /** Refuses an --out or --store that would replace a file this command reads. */
 function refuseOverwrite(argv: string[], storePath: string | null): void {
   const stage1Dir = flag(argv, "--stage1-dir");
@@ -98,11 +101,11 @@ function refuseOverwrite(argv: string[], storePath: string | null): void {
     const hit = kept.find((k) => sameFile(path, k));
     if (hit) throw new Error(`E_FF_OUTPUT_IS_INPUT ${name} ${path} is ${hit === path ? "a file this command reads" : hit + ", which this command reads"}; nothing was written`);
   };
-  if (storePath) for (const p of [storePath, storePath + ".history.jsonl", storePath + ".lockdb"]) refuse("--store", p, inputs);
+  if (storePath) for (const p of storeFiles(storePath)) refuse("--store", p, inputs);
   const outPath = flag(argv, "--out");
   if (!outPath) return;
   const store = storePath ?? featureFindingStorePath();
-  refuse("--out", outPath, [...inputs, store, store + ".history.jsonl", store + ".lockdb"]);
+  refuse("--out", outPath, [...inputs, ...storeFiles(store)]);
   refuse("--out", outPath, FeatureFindingStore.loadFromFile(store).pendingReferences.flatMap((r) => (r.verdict_path ? [r.verdict_path] : [])));
 }
 
@@ -229,6 +232,8 @@ export async function runFeatureFindingCli(
                 audienceScopes: audiences,
                 nowUtc,
               });
+              // The error leaves the transaction before anything is saved, so the next read starts clean
+              if (after.envelope.manifest_digest !== loaded.envelope.manifest_digest) throw new Error("E_FF_VERDICT_MUTATED a Stage 1 file changed while it was being read; nothing was saved, so run the command again");
               return after.verdictDigest;
             },
             nowUtc,
