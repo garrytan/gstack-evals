@@ -1089,6 +1089,19 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       const r2 = processTriggerEnvelope({ store: s, envelope: env, auth, skillPath: "/ignored", loadAuthorizedSnapshot: () => snap2, verifyVerdictDigestAfter: () => SHA_V1, adapterVersion: "adapter-1.1", nowUtc: T, verifySkillPin: MOCK_VALID_PIN });
       expect(r2.ok).toBe(true);
       expect([...s.findings.values()].filter((f) => f.state === "active").length).toBe(activeCountBefore);
+      // Also verify partial_unknown reanalysis that STILL emits a subset of findings does NOT retract prior findings whose traces went missing
+      const snap3 = makeSnapshot({
+        run_id: "part-1",
+        authoritative_revision: "r1.aaaa",
+        trace_available: true,
+        trials: [
+          makeTrial({ trial_id: "t1", arm: "review", trace_available: false, strict_passed: null, functional_passed: null, prior_label: "unknown", termination_class: "stopped" }),
+          makeTrial({ trial_id: "t2", arm: "review", trace_available: true, instruction_files_tampered: true, strict_passed: false, functional_passed: false, prior_label: "fail" }),
+        ],
+      });
+      const r3 = processTriggerEnvelope({ store: s, envelope: env, auth, skillPath: "/ignored", loadAuthorizedSnapshot: () => snap3, verifyVerdictDigestAfter: () => SHA_V1, adapterVersion: "adapter-1.2", nowUtc: T, verifySkillPin: MOCK_VALID_PIN });
+      expect(r3.ok).toBe(true);
+      expect([...s.findings.values()].filter((f) => f.state === "active").length).toBe(activeCountBefore);
     }
 
     // 4. Multi-model skill-eval verdict loads all models from data.models
