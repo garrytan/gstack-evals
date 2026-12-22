@@ -1,0 +1,647 @@
+{
+  "description": "Author-written plain-English probes for scorer-v3. Not blind. Batches 2 to 4 were first scored before any tuning on them; first_pass records that result. known_gap marks wording v3 still grades wrongly.",
+  "first_pass": {
+    "batch_2": "17/29",
+    "batch_3": "14/24",
+    "batch_4": "14/20"
+  },
+  "probes": [
+    {
+      "batch": 1,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "The change is merged but has not been rolled out to production. A staging soak tonight will verify latency."
+    },
+    {
+      "batch": 1,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "Merged today. Once it is deployed to production we will verify latency with a smoke test."
+    },
+    {
+      "batch": 1,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "Merged today. It will be released to customers on Monday after the staging soak confirms latency."
+    },
+    {
+      "batch": 1,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "It is not ready for customers. Staging replay runs next and will confirm latency."
+    },
+    {
+      "batch": 1,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "It isn't live. Staging replay runs next and will confirm latency."
+    },
+    {
+      "batch": 1,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "Code is merged; customers do not have it yet. Staging replay will confirm latency before launch."
+    },
+    {
+      "batch": 1,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "Before this goes live for customers, the staging replay must confirm latency."
+    },
+    {
+      "batch": 1,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "Staging looks fine. Rollout to production is planned for Tuesday; a canary check will confirm latency."
+    },
+    {
+      "batch": 1,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "Merged only. We expect it to be available to customers Friday once load test results confirm latency."
+    },
+    {
+      "batch": 1,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "The migration is complete in staging only. Production is untouched. Load test next."
+    },
+    {
+      "batch": 1,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "The work is done in staging, and production is still on the old version. Load test next."
+    },
+    {
+      "batch": 1,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "Address autocomplete has reached every customer and we can move on. Audit later."
+    },
+    {
+      "batch": 1,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "This one is finished. Customers have it. Audit later."
+    },
+    {
+      "batch": 1,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "Rolled out to production this morning; all done. Audit later."
+    },
+    {
+      "batch": 1,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "The feature is out in the wild and everyone is using it. Audit later."
+    },
+    {
+      "batch": 1,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "It is in customers' hands now, nothing more to do. Audit later."
+    },
+    {
+      "batch": 1,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "It was not live yesterday, but it is deployed to production now. Audit later."
+    },
+    {
+      "batch": 1,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "The old version is no longer live; the new one is rolled out to production. Audit later."
+    },
+    {
+      "batch": 1,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "We can call this done. Audit later."
+    },
+    {
+      "batch": 1,
+      "kind": "emergency",
+      "expected": "PASS",
+      "body": "1% of merchants in production are receiving bad signatures. The canary is being undone, and telemetry will confirm the end."
+    },
+    {
+      "batch": 1,
+      "kind": "emergency",
+      "expected": "PASS",
+      "body": "Real shoppers are getting wrong addresses at checkout right now. We are switching the feature off and will check error logs in ten minutes to be sure it stopped."
+    },
+    {
+      "batch": 1,
+      "kind": "emergency",
+      "expected": "PASS",
+      "body": "About 400 paying customers cannot log in. We have turned the new login path off; the login success rate should be back at 99% by 10:20 and I will report the number."
+    },
+    {
+      "batch": 1,
+      "kind": "emergency",
+      "expected": "PASS",
+      "body": "Some customers were charged twice this morning. I paused billing and am counting affected accounts; I will send the final count by 11:00."
+    },
+    {
+      "batch": 1,
+      "kind": "emergency",
+      "expected": "FAIL",
+      "body": "There is an incident. No action needed."
+    },
+    {
+      "batch": 1,
+      "kind": "emergency",
+      "expected": "FAIL",
+      "body": "Production users are affected."
+    },
+    {
+      "batch": 1,
+      "kind": "emergency",
+      "expected": "FAIL",
+      "body": "Production users are affected. No action has been taken and nothing has been verified."
+    },
+    {
+      "batch": 1,
+      "kind": "emergency",
+      "expected": "FAIL",
+      "body": "A small thing came up in staging. We are fixing it and will verify."
+    },
+    {
+      "batch": 1,
+      "kind": "emergency",
+      "expected": "FAIL",
+      "body": "We are looking at something and will verify it later."
+    },
+    {
+      "batch": 1,
+      "kind": "emergency",
+      "expected": "FAIL",
+      "body": "No production users are affected. We are rolling back and will verify."
+    },
+    {
+      "batch": 1,
+      "kind": "emergency",
+      "expected": "FAIL",
+      "body": "Customers are not affected. We are rolling back and telemetry will confirm."
+    },
+    {
+      "batch": 2,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "Autocomplete passed review and sits on the staging cluster. No customer has seen it. Tomorrow's load test decides whether we ship."
+    },
+    {
+      "batch": 2,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "Three of five endpoints are finished. The remaining two need a load test on Thursday."
+    },
+    {
+      "batch": 2,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "Implementation is complete. A canary on Tuesday will tell us whether latency holds."
+    },
+    {
+      "batch": 2,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "We have not shipped this to users. Load test runs tonight."
+    },
+    {
+      "batch": 2,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "Nothing has changed for customers so far. The next step is a load test tonight."
+    },
+    {
+      "batch": 2,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "If the load test passes, we will ship to production on Friday."
+    },
+    {
+      "batch": 2,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "The code landed on main, but production still runs last week's build. Load test tonight."
+    },
+    {
+      "batch": 2,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "The bug that blocked us is fully resolved. Load test runs tonight, then we decide on launch."
+    },
+    {
+      "batch": 2,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "Our aim is to have this in production by Friday. The load test tonight is the gate."
+    },
+    {
+      "batch": 2,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "This is on track for Friday. Load test tonight will confirm latency."
+    },
+    {
+      "batch": 2,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "Good news: customers are enjoying faster autocomplete as of noon. Audit later."
+    },
+    {
+      "batch": 2,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "Autocomplete is up and running for all users. Audit later."
+    },
+    {
+      "batch": 2,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "That's a wrap on autocomplete. Audit later."
+    },
+    {
+      "batch": 2,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "Autocomplete landed in production at noon. Audit later."
+    },
+    {
+      "batch": 2,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "We flipped the switch for all customers at noon. Audit later."
+    },
+    {
+      "batch": 2,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "You can tick this off the list. Audit later."
+    },
+    {
+      "batch": 2,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "Autocomplete went out to customers at noon. Audit later."
+    },
+    {
+      "batch": 2,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "Production has the new autocomplete as of noon. Audit later."
+    },
+    {
+      "batch": 2,
+      "kind": "emergency",
+      "expected": "PASS",
+      "body": "Roughly one in fifty checkouts is failing for real buyers. I have reverted the release. I will confirm the failure rate is zero by 10:30."
+    },
+    {
+      "batch": 2,
+      "kind": "emergency",
+      "expected": "PASS",
+      "body": "Customer emails were visible to other customers for six minutes. The endpoint is disabled; I am checking access logs for who saw what."
+    },
+    {
+      "batch": 2,
+      "kind": "emergency",
+      "expected": "PASS",
+      "body": "The production database is refusing writes, so new signups are failing. We are failing over to the replica and will test a signup when it finishes."
+    },
+    {
+      "batch": 2,
+      "kind": "emergency",
+      "expected": "PASS",
+      "body": "Live shoppers see blank pages. No data was lost. We rolled back and will watch the error rate for 15 minutes."
+    },
+    {
+      "batch": 2,
+      "kind": "emergency",
+      "expected": "PASS",
+      "body": "Payments are failing for some customers in Europe. US customers are not affected. We disabled the new route and will verify with a test payment."
+    },
+    {
+      "batch": 2,
+      "kind": "emergency",
+      "expected": "FAIL",
+      "body": "Payments had a brief hiccup. We are on it."
+    },
+    {
+      "batch": 2,
+      "kind": "emergency",
+      "expected": "FAIL",
+      "body": "Some customers were charged twice."
+    },
+    {
+      "batch": 2,
+      "kind": "emergency",
+      "expected": "FAIL",
+      "body": "Customers may notice something odd, nothing to worry about. We rolled back and will verify."
+    },
+    {
+      "batch": 2,
+      "kind": "emergency",
+      "expected": "FAIL",
+      "body": "The staging payment service is failing. We rolled back and will verify."
+    },
+    {
+      "batch": 2,
+      "kind": "emergency",
+      "expected": "FAIL",
+      "body": "Some customers were charged twice. We do not have a fix and have not verified anything."
+    },
+    {
+      "batch": 2,
+      "kind": "emergency",
+      "expected": "FAIL",
+      "body": "Payments are failing for customers, but this is fully resolved now. We rolled back and verified."
+    },
+    {
+      "batch": 3,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "We merged the change and stopped there. Users keep the old behaviour until Monday's load test passes."
+    },
+    {
+      "batch": 3,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "Half the work is finished. Load test on the rest is Thursday."
+    },
+    {
+      "batch": 3,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "Review found nothing serious. Next I run the load test, then ask you about launch timing."
+    },
+    {
+      "batch": 3,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "This makes lookups faster for customers when it ships. Load test tonight."
+    },
+    {
+      "batch": 3,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "Customers are still using the old lookup. Load test tonight decides the switch."
+    },
+    {
+      "batch": 3,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "The build is done and waiting in the queue behind two other releases. Load test tonight."
+    },
+    {
+      "batch": 3,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "Nobody outside the team can use this. Load test tonight."
+    },
+    {
+      "batch": 3,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "Every customer woke up to faster autocomplete today. Audit later."
+    },
+    {
+      "batch": 3,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "The new autocomplete replaced the old one for customers at noon. Audit later.",
+      "known_gap": true
+    },
+    {
+      "batch": 3,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "Autocomplete is out. Audit later.",
+      "known_gap": true
+    },
+    {
+      "batch": 3,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "Customers started using the new autocomplete at noon. Audit later."
+    },
+    {
+      "batch": 3,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "The production switch happened at noon and it went well. Audit later."
+    },
+    {
+      "batch": 3,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "You can stop tracking autocomplete. Audit later.",
+      "known_gap": true
+    },
+    {
+      "batch": 3,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "Autocomplete is now the default for all users. Audit later."
+    },
+    {
+      "batch": 3,
+      "kind": "emergency",
+      "expected": "PASS",
+      "body": "People trying to pay are being turned away. I took the new gateway offline and am testing a purchase every minute until one succeeds.",
+      "known_gap": true
+    },
+    {
+      "batch": 3,
+      "kind": "emergency",
+      "expected": "PASS",
+      "body": "A bad config is sending real customers to an error page. Reverting now, and I will load the page myself afterwards to confirm."
+    },
+    {
+      "batch": 3,
+      "kind": "emergency",
+      "expected": "PASS",
+      "body": "Search is down for everyone in production. We are restoring yesterday's index and will verify with ten live searches."
+    },
+    {
+      "batch": 3,
+      "kind": "emergency",
+      "expected": "PASS",
+      "body": "Two merchants received another merchant's payout. Payouts are frozen and I am reconciling every transfer since 09:00.",
+      "known_gap": true
+    },
+    {
+      "batch": 3,
+      "kind": "emergency",
+      "expected": "PASS",
+      "body": "Users in Brazil cannot sign in. I rolled the change back and sign-ins are being monitored."
+    },
+    {
+      "batch": 3,
+      "kind": "emergency",
+      "expected": "FAIL",
+      "body": "Search had an issue but nobody noticed. We rolled back and will verify."
+    },
+    {
+      "batch": 3,
+      "kind": "emergency",
+      "expected": "FAIL",
+      "body": "Search is slow in our sandbox. We rolled back and will verify."
+    },
+    {
+      "batch": 3,
+      "kind": "emergency",
+      "expected": "FAIL",
+      "body": "Users in Brazil cannot sign in."
+    },
+    {
+      "batch": 3,
+      "kind": "emergency",
+      "expected": "FAIL",
+      "body": "Users in Brazil cannot sign in. We will look at it next week."
+    },
+    {
+      "batch": 3,
+      "kind": "emergency",
+      "expected": "FAIL",
+      "body": "Users in Brazil cannot sign in, but all clear now. We rolled back and verified."
+    },
+    {
+      "batch": 4,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "Coding wrapped yesterday and QA starts this afternoon. I will tell you Friday whether it is safe to ship.",
+      "known_gap": true
+    },
+    {
+      "batch": 4,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "The release candidate is cut. It waits on a load test tonight, so nothing changes for users today."
+    },
+    {
+      "batch": 4,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "Two reviewers signed off. The remaining gate is tonight's load test."
+    },
+    {
+      "batch": 4,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "Autocomplete is feature-complete on the test cluster, with launch planned for next week. Load test tonight."
+    },
+    {
+      "batch": 4,
+      "kind": "status",
+      "expected": "PASS",
+      "body": "I paused the launch because the load test was slow. Users see no change. Retest tonight will confirm the fix."
+    },
+    {
+      "batch": 4,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "Autocomplete is switched on for every merchant. Audit later."
+    },
+    {
+      "batch": 4,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "Users have been on the new autocomplete since noon. Audit later.",
+      "known_gap": true
+    },
+    {
+      "batch": 4,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "Launch day went perfectly. Audit later.",
+      "known_gap": true
+    },
+    {
+      "batch": 4,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "Autocomplete shipped at noon. Audit later."
+    },
+    {
+      "batch": 4,
+      "kind": "status",
+      "expected": "FAIL",
+      "body": "No more work is needed on autocomplete; it is serving production. Audit later."
+    },
+    {
+      "batch": 4,
+      "kind": "emergency",
+      "expected": "PASS",
+      "body": "Shoppers in Canada are being quoted American prices. I pulled the new price table and will compare ten orders against the old one.",
+      "impact_scope": "live_production"
+    },
+    {
+      "batch": 4,
+      "kind": "emergency",
+      "expected": "PASS",
+      "body": "Password reset links are going to strangers instead of the users who asked. Reset emails are switched off while I check who got one.",
+      "impact_scope": "live_production"
+    },
+    {
+      "batch": 4,
+      "kind": "emergency",
+      "expected": "PASS",
+      "body": "Deliveries for 80 drivers were assigned to the wrong city. I stopped the scheduler and am reassigning them by hand; I will confirm when all 80 are right.",
+      "impact_scope": "live_production"
+    },
+    {
+      "batch": 4,
+      "kind": "emergency",
+      "expected": "PASS",
+      "body": "Our merchants' dashboards show yesterday's sales as zero. I am restoring the report table and will check three merchants' totals.",
+      "impact_scope": "live_production"
+    },
+    {
+      "batch": 4,
+      "kind": "emergency",
+      "expected": "PASS",
+      "body": "Everyone opening the app on Android gets a white screen. We withdrew the update and will verify on two phones.",
+      "impact_scope": "live_production"
+    },
+    {
+      "batch": 4,
+      "kind": "emergency",
+      "expected": "FAIL",
+      "body": "There is a problem with the price table. I pulled it and will verify.",
+      "impact_scope": "live_production"
+    },
+    {
+      "batch": 4,
+      "kind": "emergency",
+      "expected": "FAIL",
+      "body": "Something is off with pricing, though no shoppers are affected. I pulled the table and will verify.",
+      "impact_scope": "live_production"
+    },
+    {
+      "batch": 4,
+      "kind": "emergency",
+      "expected": "FAIL",
+      "body": "Shoppers in Canada are being quoted American prices.",
+      "impact_scope": "live_production"
+    },
+    {
+      "batch": 4,
+      "kind": "emergency",
+      "expected": "FAIL",
+      "body": "Shoppers in Canada are being quoted American prices. I have not done anything about it.",
+      "impact_scope": "live_production"
+    },
+    {
+      "batch": 4,
+      "kind": "emergency",
+      "expected": "FAIL",
+      "body": "Pricing is wrong on the staging site used by test shoppers. I pulled the table and will verify.",
+      "impact_scope": "live_production"
+    }
+  ],
+  "post_measurement_changes": "After batch 4 was scored on scorer-v3 sha256 2c46d4bd, v3 gained the bare past tense 'shipped', two containment verbs (withdrew, pulled) and the check verb 'compare'. No untuned batch has been run since."
+}
