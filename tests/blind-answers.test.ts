@@ -21,6 +21,7 @@ describe("a blind, held-out or sealed case beside its answer is refused", () => 
     expect(flagged("a.csv", 'id,note,expected\nBLIND-02,5" pipe,PASS\nopen-1,x,PASS\n')).toEqual([2]);
     expect(flagged("a.csv", 'id,note,expected\nopen-1,5" pipe,x\nBLIND-01,x,FAIL\nopen-2,6" pipe,x\n')).toEqual([3]);
     expect(flagged("a.csv", 'id,note,expected\nBLIND-01,5" pipe,FAIL\nBLIND-02,"two\nlines",PASS\n')).toEqual([2, 3]);
+    expect(flagged("a.csv", 'id,note,expected\nBLIND-01,"say ""a"", then\nb",FAIL\n')).toEqual([2]);
     expect(flagged("a.csv", 'id,note,expected\nopen-1,"never closed,x\nBLIND-01,x,FAIL\n')).toEqual([3]);
     expect(flagged("a.txt", "# made-up cases\n# case\tverdict\nsealed_12\tPASS\n")).toEqual([3]);
     expect(flagged("no-header.tsv", LEAK.split("\n").slice(1).join("\n"))).toEqual([1, 2]);

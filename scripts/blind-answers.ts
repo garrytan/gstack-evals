@@ -116,14 +116,16 @@ function lineFinder(text: string, first: number): (id: string) => number {
 type Row = { line: number; cells: string[] };
 
 /** CSV records, each at the line it starts on. A quote opens a cell only at its start, and a quoted cell may hold commas and line breaks. */
-function csvRows(text: string, first: number): Row[] {
+export function csvRows(text: string, first: number): Row[] {
   const rows: Row[] = [];
   let line = first;
   let row: Row = { line, cells: [""] };
   let quoted = false;
-  for (const ch of text) {
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
     if (ch === "\n") line++;
-    if (ch === '"' && (quoted || !row.cells.at(-1)!.trim())) quoted = !quoted;
+    if (quoted && ch === '"' && text[i + 1] === '"') row.cells[row.cells.length - 1] += text[i++];
+    else if (ch === '"' && (quoted || !row.cells.at(-1))) quoted = !quoted;
     else if (quoted || (ch !== "," && ch !== "\n")) row.cells[row.cells.length - 1] += ch;
     else if (ch === ",") row.cells.push("");
     else {
