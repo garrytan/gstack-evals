@@ -212,8 +212,9 @@ export class FeatureFindingStore {
     store.historyLog = raw.historyLog;
     store.receipts = (raw.receipts ?? []).map((r) => ({ ...r, audience_scopes: r.audience_scopes ?? [] }));
     for (const { event, scope, detail } of store.historyLog) {
-      if (event === "run_limited") store.runLimits.set(`${scope}::${detail.run_id}`, detail.audience_scopes as string[]);
-      else if (event === "audience_revoked") store.takeOffLimits(scope, detail.removed_audience as string);
+      // An entry nobody can read lets nobody in
+      if (event === "run_limited") store.narrowLimit(scope, String(detail?.run_id), Array.isArray(detail?.audience_scopes) ? detail.audience_scopes : []);
+      else if (event === "audience_revoked") store.takeOffLimits(scope, String(detail?.removed_audience));
     }
     return store;
   }
@@ -952,6 +953,12 @@ export class FeatureFindingStore {
     return { ok: true, affected: locks };
   }
 
+  private narrowLimit(scope: string, runId: string, audiences: readonly string[]): readonly string[] {
+    const held = this.runLimit(scope, runId), kept = [...new Set(audiences)].filter((a) => held?.includes(a) ?? true).sort();
+    this.runLimits.set(`${scope}::${runId}`, kept);
+    return kept;
+  }
+
   private takeOffLimits(scope: string, audience: string): void {
     for (const [run, limit] of this.runLimits) if (run.startsWith(`${scope}::`)) this.runLimits.set(run, limit.filter((a) => a !== audience));
   }
@@ -969,10 +976,13 @@ export class FeatureFindingStore {
   limitRun(scope: string, runId: string, audiences: readonly string[], auth: AuthPolicy, nowUtc: string): boolean {
     const acl = getScopeAcl(auth, scope);
     if (!acl) return false;
-    const held = this.runLimit(scope, runId), kept = [...new Set(audiences)].filter((a) => held?.includes(a) ?? true).sort();
-    if (kept.length !== held?.length) {
-      this.runLimits.set(`${scope}::${runId}`, kept);
-      this.appendHistory({ at_utc: nowUtc, event: "run_limited", scope, detail: { run_id: runId, audience_scopes: kept } });
+    const held = this.runLimit(scope, runId), kept = this.narrowLimit(scope, runId, audiences);
+    if (kept.length !== held?.length) this.appendHistory({ at_utc: nowUtc, event: "run_limited", scope, detail: { run_id: runId, audience_scopes: [...kept] } });
+    // An older version knows no limits and goes by the audiences on each record
+    for (const r of this.receipts) if (r.scope === scope && r.run_id === runId) r.audience_scopes = r.audience_scopes.filter((a) => kept.includes(a));
+    for (const g of this.localGaps) {
+      const run = g.run_id ?? this.claims.get(g.claim_key)?.run_id;
+      if (g.scope === scope && (run === undefined ? g.claim_key.includes(`::${runId}::`) : run === runId)) g.audience_scopes = (g.audience_scopes ?? []).filter((a) => kept.includes(a));
     }
     const affected = new Set<string>();
     for (const c of this.contributions.values()) {

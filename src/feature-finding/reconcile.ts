@@ -85,11 +85,10 @@ export function reconcileMissingResults(opts: {
       const reason = sanitizeUntrustedText(entry.gap_reason ?? "ineligible_or_missing_permission", 240);
       const scopeAcl = getScopeAcl(auth, env.scope);
       const clearedGapAudiences = entry.audience_scopes && scopeAcl
-        ? [...new Set(entry.audience_scopes.filter((a) => scopeAcl.has(a)))].sort()
+        ? (store.runLimit(env.scope, env.run_id) ?? []).filter((a) => scopeAcl.has(a))
         : [];
-      const known = store.localGaps.find((g) => g.claim_key === claimKey && g.reason === reason);
-      if (known) known.run_id ??= env.run_id;
-      else {
+      const alreadyGap = store.localGaps.some((g) => g.claim_key === claimKey && g.reason === reason && (g.run_id ?? store.claims.get(claimKey)?.run_id) === env.run_id);
+      if (!alreadyGap) {
         store.localGaps.push({
           claim_key: claimKey,
           scope: env.scope,

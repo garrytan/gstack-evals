@@ -58,7 +58,7 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
     if (producer === undefined || !auth.allowedProducers.has(producer)) return "producer";
     const run = item.run_id;
     // A line that names no run may belong to a limited one
-    if (run === undefined || !covers(store.runLimit(scope, run) ?? audiences) || !covers(firstReaders.get(run) ?? audiences) || !covers(writtenFor)) return "audience";
+    if (!run || !covers(store.runLimit(scope, run) ?? audiences) || !covers(firstReaders.get(run) ?? audiences) || !covers(writtenFor)) return "audience";
     return source === "set" ? "details" : "outline";
   };
   return {
