@@ -129,6 +129,18 @@ describe("recording is on by default", () => {
     expect(existsSync(store)).toBe(false);
   });
 
+  test("bun test never records in the user's own store: tests/support/feature-finding-store.ts picks a temporary one, or keeps the caller's", () => {
+    expect(readFileSync(join(REPO, "bunfig.toml"), "utf8")).toContain('preload = ["./tests/support/feature-finding-store.ts"]');
+    const preload = join(REPO, "tests", "support", "feature-finding-store.ts");
+    const chosen = (value: string) => {
+      const env = { ...process.env, TMPDIR: dir, GSTACK_EVALS_FEATURE_FINDING_STORE: value };
+      return spawnSync(process.execPath, ["-e", `await import(${JSON.stringify(preload)}); process.stdout.write(process.env.GSTACK_EVALS_FEATURE_FINDING_STORE)`], { env, encoding: "utf8" }).stdout;
+    };
+    expect(chosen("")).toStartWith(join(dir, "ff-test-store-"));
+    expect(existsSync(join(chosen(""), ".."))).toBe(false);
+    expect(chosen("/mine/store.json")).toBe("/mine/store.json");
+  });
+
   test("a runner gives up on a locked store within seconds and says so", () => {
     const path = skillEval("run-a", "0").path;
     FeatureFindingStore.mutateFile(store, () => {
