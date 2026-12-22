@@ -104,15 +104,6 @@ function runIndexKey(scope: string, suite: SuiteId, runId: string): string {
  */
 const LIMITS_LINE = "// This store limits who may see some runs. Update gstack-evals to open it.\n";
 
-export interface ResultIndex {
-  /** Every reading of a result, oldest first, with the receipt its claim has now. */
-  reads: Array<{ receipt: RunReceipt; result: string }>;
-  /** Every run that has held this result. */
-  runs(result: string): string[];
-  /** The results a claim's records were made from, or every result of its run when nothing says which. */
-  madeFrom(claimKey: string, run: string): string[];
-}
-
 export class FeatureFindingStore {
   public claims = new Map<string, ClaimRecord>();
   public latestClaimByRun = new Map<string, { claim_key: string; authoritative_order: number }>();
@@ -132,7 +123,7 @@ export class FeatureFindingStore {
   public historyLog: HistoryEntry[] = [];
   public receipts: RunReceipt[] = [];
   /** Kept in the file as history entries. */
-  private runLimits = new Map<string, { audiences: readonly string[]; results: Set<string> }>();
+  private limits = new Map<string, readonly string[]>();
   public maxRetries: number;
 
   private outboxSeq = 0;
@@ -228,15 +219,16 @@ export class FeatureFindingStore {
     store.localGaps = raw.localGaps;
     store.historyLog = raw.historyLog;
     store.receipts = (raw.receipts ?? []).map((r) => ({ ...r, audience_scopes: r.audience_scopes ?? [] }));
+    const isStrings = (x: unknown): x is string[] => Array.isArray(x) && x.every((a) => typeof a === "string");
     for (const { event, scope, detail } of store.historyLog) {
       if (event !== "run_limited" && event !== "audience_revoked") continue;
       const about = event === "run_limited" ? detail?.run_id : detail?.removed_audience, to = detail?.audience_scopes;
       // Without its run, audience or result the entry limits something nobody can name, so nothing in the store can be shown
-      if (typeof scope !== "string" || !scope || typeof about !== "string" || !about || !["string", "undefined"].includes(typeof detail?.verdict_digest)) throw new Error(`E_USAGE the store file has a damaged ${event} entry`);
+      if (typeof scope !== "string" || !scope || typeof about !== "string" || !about || !isStrings(detail?.verdict_digests ?? [])) throw new Error(`E_USAGE the store file has a damaged ${event} entry`);
       if (event === "audience_revoked") store.takeOffLimits(scope, about);
-      else store.narrowLimit(scope, about, Array.isArray(to) && to.every((a) => typeof a === "string") ? to : [], detail.verdict_digest as string | undefined);
+      else store.narrowLimits(scope, about, (detail?.verdict_digests ?? []) as string[], isStrings(to) ? to : []);
     }
-    if (limited && store.runLimits.size === 0) throw new Error("E_USAGE the store file says it limits a run and holds no limit");
+    if (limited && store.limits.size === 0) throw new Error("E_USAGE the store file says it limits a run and holds no limit");
     return store;
   }
 
@@ -270,7 +262,7 @@ export class FeatureFindingStore {
 
   private writeState(): void {
     if (!this.filePath) return;
-    const tmp = this.filePath + ".tmp", text = (this.runLimits.size > 0 ? LIMITS_LINE : "") + JSON.stringify(this.serialize(), null, 2) + "\n";
+    const tmp = this.filePath + ".tmp", text = (this.limits.size > 0 ? LIMITS_LINE : "") + JSON.stringify(this.serialize(), null, 2) + "\n";
     const fd = openSync(tmp, "w", 0o600);
     try {
       writeFileSync(fd, text, "utf8");
@@ -373,7 +365,6 @@ export class FeatureFindingStore {
       ...source,
     };
     this.pendingReferences.push(ref);
-    this.applyLimits(envelope.scope, nowUtc);
     this.appendHistory({
       at_utc: nowUtc,
       event: "reference_enqueued",
@@ -594,36 +585,31 @@ export class FeatureFindingStore {
       return { status: "existing", claim_key: claimKey, superseded_claim_key: null };
     }
 
-    if (latestForRun && latestForRun.claim_key !== claimKey) {
-      if (authoritativeOrder < latestForRun.authoritative_order) {
-        this.appendHistory({
-          at_utc: nowUtc,
-          event: "stale_revision_rejected",
-          scope: env.scope,
-          claim_key: claimKey,
-          detail: {
-            incoming_order: authoritativeOrder,
-            latest_order: latestForRun.authoritative_order,
-            latest_claim_key: latestForRun.claim_key,
-          },
-        });
-        this.save();
-        return { status: "stale_rejected", claim_key: claimKey, reason: "stale_authoritative_revision" };
-      }
-      if (
-        authoritativeOrder === latestForRun.authoritative_order &&
-        env.trigger_kind !== "correction" &&
-        env.trigger_kind !== "invalidation"
-      ) {
-        this.quarantine.push({
-          claim_key: claimKey,
-          scope: env.scope,
-          reason: "ambiguous_equal_order_revision_conflict",
-          recorded_at_utc: nowUtc,
-        });
-        this.save();
-        return { status: "quarantined", claim_key: claimKey, reason: "ambiguous_equal_order_revision_conflict" };
-      }
+    const refusal = this.claimRefusal(env, authoritativeOrder);
+    if (latestForRun && refusal === "stale_authoritative_revision") {
+      this.appendHistory({
+        at_utc: nowUtc,
+        event: "stale_revision_rejected",
+        scope: env.scope,
+        claim_key: claimKey,
+        detail: {
+          incoming_order: authoritativeOrder,
+          latest_order: latestForRun.authoritative_order,
+          latest_claim_key: latestForRun.claim_key,
+        },
+      });
+      this.save();
+      return { status: "stale_rejected", claim_key: claimKey, reason: refusal };
+    }
+    if (refusal === "ambiguous_equal_order_revision_conflict") {
+      this.quarantine.push({
+        claim_key: claimKey,
+        scope: env.scope,
+        reason: refusal,
+        recorded_at_utc: nowUtc,
+      });
+      this.save();
+      return { status: "quarantined", claim_key: claimKey, reason: refusal };
     }
 
     if (!existing) {
@@ -656,7 +642,6 @@ export class FeatureFindingStore {
         superseded_by: null,
         unknown_generations: [],
       });
-      this.applyLimits(env.scope, nowUtc);
       if (!latestForRun || effectiveOrder >= latestForRun.authoritative_order) {
         this.latestClaimByRun.set(rKey, { claim_key: claimKey, authoritative_order: effectiveOrder });
       }
@@ -679,11 +664,7 @@ export class FeatureFindingStore {
       return { status: "existing", claim_key: claimKey, superseded_claim_key: null };
     }
 
-    if (
-      existing.evidence_digest !== env.evidence_digest ||
-      existing.verdict_digest !== env.verdict_digest ||
-      existing.manifest_digest !== env.manifest_digest
-    ) {
+    if (refusal === "conflicting_evidence_digest") {
       this.quarantine.push({
         claim_key: claimKey,
         scope: env.scope,
@@ -705,6 +686,19 @@ export class FeatureFindingStore {
 
     if (scopeSource === "set") existing.scope_source = "set";
     return { status: "existing", claim_key: claimKey, superseded_claim_key: null };
+  }
+
+  /** Why a claim turns this record away, or null when it can be read. */
+  private claimRefusal(env: TriggerEnvelope, order: number): "stale_authoritative_revision" | "ambiguous_equal_order_revision_conflict" | "conflicting_evidence_digest" | null {
+    const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
+    const existing = this.claims.get(claimKey), latest = this.latestClaimByRun.get(runIndexKey(env.scope, env.suite, env.run_id));
+    if (env.trigger_kind === "invalidation" && existing) return null;
+    if (latest && latest.claim_key !== claimKey) {
+      if (order < latest.authoritative_order) return "stale_authoritative_revision";
+      if (order === latest.authoritative_order && env.trigger_kind !== "correction" && env.trigger_kind !== "invalidation") return "ambiguous_equal_order_revision_conflict";
+    }
+    const same = !existing || (existing.evidence_digest === env.evidence_digest && existing.verdict_digest === env.verdict_digest && existing.manifest_digest === env.manifest_digest);
+    return same ? null : "conflicting_evidence_digest";
   }
 
   commitAnalysis(params: CommitAnalysisParams): CommitAnalysisResult {
@@ -983,75 +977,60 @@ export class FeatureFindingStore {
     return { ok: true, affected: locks };
   }
 
-  /** Returns the limit as it now is, or null when this changed nothing. */
-  private narrowLimit(scope: string, runId: string, audiences: readonly string[], result?: string): readonly string[] | null {
-    const key = `${scope}::${runId}`, held = this.runLimits.get(key), results = new Set(held?.results);
-    const kept = [...new Set(audiences)].filter((a) => held?.audiences.includes(a) ?? true).sort();
-    if (result !== undefined) results.add(result);
-    this.runLimits.set(key, { audiences: kept, results });
-    return held?.audiences.length === kept.length && held.results.size === results.size ? null : kept;
+  /** False when this changed nothing. A limit only gets narrower. */
+  private narrowLimits(scope: string, runId: string, results: readonly string[], audiences: readonly string[]): boolean {
+    let changed = false;
+    for (const key of [`${scope}::run::${runId}`, ...results.map((d) => `${scope}::result::${d}`)]) {
+      const held = this.limits.get(key), kept = [...new Set(audiences)].filter((a) => held?.includes(a) ?? true).sort();
+      if (held?.length !== kept.length) changed = true;
+      this.limits.set(key, kept);
+    }
+    return changed;
   }
 
   private takeOffLimits(scope: string, audience: string): void {
-    for (const [run, limit] of this.runLimits) if (run.startsWith(`${scope}::`)) limit.audiences = limit.audiences.filter((a) => a !== audience);
+    for (const [key, kept] of this.limits) if (key.startsWith(`${scope}::`)) this.limits.set(key, kept.filter((a) => a !== audience));
   }
 
-  /** One result file can be recorded under several run names, and one run can hold several results. */
-  resultIndex(scope: string): ResultIndex {
-    const results = new Map<string, Set<string>>(), runs = new Map<string, Set<string>>(), madeFrom = new Map<string, Set<string>>();
-    const add = (to: Map<string, Set<string>>, key: string, value: string) => void to.set(key, (to.get(key) ?? new Set()).add(value));
-    const link = (run: string, result: string) => (add(results, run, result), add(runs, result, run));
-    for (const { envelope: e } of this.pendingReferences) if (e.scope === scope && e.trigger_kind !== "invalidation") link(e.run_id, e.verdict_digest);
-    for (const c of this.claims.values()) if (c.scope === scope && c.trigger_kind !== "invalidation") link(c.run_id, c.verdict_digest), add(madeFrom, c.claim_key, c.verdict_digest);
-    for (const [key, limit] of this.runLimits) if (key.startsWith(`${scope}::`)) for (const result of limit.results) link(key.slice(scope.length + 2), result);
-    // A withdrawal's receipt replaces the one it takes back, so only the history still says which results were read
-    const refs = new Map(this.pendingReferences.map((r) => [r.ref_id, r.envelope])), receipts = new Map(this.receipts.map((r) => [r.receipt_id, r]));
-    const reads: ResultIndex["reads"] = [];
-    for (const { event, detail } of this.historyLog) {
-      const receipt = event === "receipt_recorded" ? receipts.get(detail.receipt_id as string) : undefined, read = refs.get(detail.ref_id as string);
-      if (receipt?.scope !== scope || !read || read.trigger_kind === "invalidation") continue;
-      reads.push({ receipt, result: read.verdict_digest });
-      add(madeFrom, receipt.claim_key, read.verdict_digest);
+  /** The only audiences what this run holds of these results may reach, or undefined when neither the run nor a result is limited. */
+  runLimit(scope: string, runId: string, results: readonly string[] = []): readonly string[] | undefined {
+    const limits = [this.limits.get(`${scope}::run::${runId}`), ...results.map((d) => this.limits.get(`${scope}::result::${d}`))].filter((l) => l !== undefined);
+    return limits[0]?.filter((a) => limits.every((l) => l.includes(a)));
+  }
+
+  /** The records that hold a result its run may be shown with, and the result each claim's receipts, findings and gap lines were made from. */
+  heldResults(scope: string, auth: AuthPolicy): { records: PendingReference[]; madeFrom(claimKey: string): string[] } {
+    const records = this.pendingReferences.filter(({ envelope: e, processed, authoritative_order }) =>
+      e.scope === scope && e.trigger_kind !== "invalidation" && validateTriggerEnvelope(e, auth).ok && (processed || this.claimRefusal(e, authoritative_order) === null));
+    const waiting = new Map<string, string[]>();
+    for (const { envelope: e } of records) {
+      const key = buildClaimKey(e.scope, e.suite, e.run_id, e.authoritative_revision);
+      waiting.set(key, [...(waiting.get(key) ?? []), e.verdict_digest]);
     }
-    return { reads, runs: (result) => [...(runs.get(result) ?? [])], madeFrom: (claimKey, run) => [...(madeFrom.get(claimKey) ?? results.get(run) ?? [])] };
-  }
-
-  /** The only audiences what this run holds of these results may reach, or undefined when nobody limited the run or another one with such a result. */
-  runLimit(scope: string, runId: string, results: readonly string[] = [], index?: ResultIndex): readonly string[] | undefined {
-    if (this.runLimits.size === 0) return undefined;
-    const { runs } = index ?? this.resultIndex(scope);
-    const limits = [runId, ...results.flatMap(runs)].flatMap((run) => this.runLimits.get(`${scope}::${run}`) ?? []);
-    return limits[0]?.audiences.filter((a) => limits.every((l) => l.audiences.includes(a)));
-  }
-
-  /** True for a waiting record its claim turns away: other bytes under a revision already claimed, or one older than the run's latest. */
-  isRefused({ envelope: e, authoritative_order, processed }: PendingReference): boolean {
-    const key = buildClaimKey(e.scope, e.suite, e.run_id, e.authoritative_revision), claim = this.claims.get(key), latest = this.latestClaimByRun.get(runIndexKey(e.scope, e.suite, e.run_id));
-    if (processed || e.trigger_kind === "invalidation") return false;
-    if (claim) return claim.verdict_digest !== e.verdict_digest || claim.evidence_digest !== e.evidence_digest || claim.manifest_digest !== e.manifest_digest;
-    return latest !== undefined && authoritative_order < latest.authoritative_order;
+    const madeFrom = (key: string) => {
+      const claim = this.claims.get(key);
+      return claim && claim.trigger_kind !== "invalidation" ? [claim.verdict_digest] : (waiting.get(key) ?? []);
+    };
+    return { records, madeFrom };
   }
 
   /**
-   * Keeps one run to these audiences from now on, and takes what is already recorded about it away from everyone else.
-   * Under another name it also holds for each result this run holds, and for the result named here. A later call can narrow
-   * the limit and never widen it. False, with nothing changed, when the policy can't be read or no run is named. The caller
-   * saves.
+   * Keeps one run, and every result it holds, to these audiences from now on, and takes what is already recorded about
+   * them away from everyone else, also under another run's name. The result named here counts as one it holds. A later call
+   * can narrow the limit and never widen it. False, with nothing changed, when the policy can't be read or no run is named.
+   * The caller saves.
    */
   limitRun(scope: string, runId: string, audiences: readonly string[], auth: AuthPolicy, nowUtc: string, result?: string): boolean {
     const acl = getScopeAcl(auth, scope);
     if (!acl || !scope || !runId) return false;
-    const kept = this.narrowLimit(scope, runId, audiences.filter((a) => acl.has(a)), result);
-    if (kept) this.appendHistory({ at_utc: nowUtc, event: "run_limited", scope, detail: { run_id: runId, audience_scopes: [...kept], ...(result === undefined ? {} : { verdict_digest: result }) } });
-    this.applyLimits(scope, nowUtc);
-    return true;
-  }
-
-  /** Takes every record in the scope away from the audiences that its run's limit, or a limit on its result, leaves out. */
-  private applyLimits(scope: string, nowUtc: string): void {
-    if (this.runLimits.size === 0) return;
-    const index = this.resultIndex(scope);
-    const limitOf = (run: string, claimKey: string) => this.runLimit(scope, run, index.madeFrom(claimKey, run), index);
+    const { records, madeFrom } = this.heldResults(scope, auth);
+    const claimed = [...this.claims.values()].filter((c) => c.scope === scope && c.run_id === runId).flatMap((c) => madeFrom(c.claim_key));
+    const results = [...new Set([...(result === undefined ? [] : [result]), ...claimed, ...records.filter((r) => r.envelope.run_id === runId).map((r) => r.envelope.verdict_digest)])].sort();
+    const allowed = [...new Set(audiences)].filter((a) => acl.has(a)).sort();
+    if (this.narrowLimits(scope, runId, results, allowed)) {
+      this.appendHistory({ at_utc: nowUtc, event: "run_limited", scope, detail: { run_id: runId, audience_scopes: allowed, ...(results.length ? { verdict_digests: results } : {}) } });
+    }
+    const limitOf = (run: string, claimKey: string) => this.runLimit(scope, run, madeFrom(claimKey));
     const narrow = (item: { audience_scopes?: string[] }, kept: readonly string[] | undefined) => {
       if (kept) item.audience_scopes = (item.audience_scopes ?? []).filter((a) => kept.includes(a));
     };
@@ -1075,6 +1054,7 @@ export class FeatureFindingStore {
       const claim = this.claims.get(last?.claim_key ?? ""), kept = claim && limitOf(claim.run_id, claim.claim_key);
       if (kept && !f.audiences.every((a) => kept.includes(a))) this.recomputeFinding(f.canonical_finding_id, scope, new Set(kept), nowUtc);
     }
+    return true;
   }
 
   revokeAudience(

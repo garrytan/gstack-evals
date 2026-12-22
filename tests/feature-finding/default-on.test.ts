@@ -991,7 +991,7 @@ describe("a recorded run becomes one receipt", () => {
     };
     for (const event of ["run_limited", "audience_revoked"]) {
       for (const detail of [null, {}, { run_id: "", removed_audience: "" }, { run_id: 1, removed_audience: ["a"] }]) expect(open({ event, detail })).toThrow(`E_USAGE the store file has a damaged ${event} entry`);
-      expect(open({ event, detail: { run_id: "run-a", removed_audience: "a", verdict_digest: 1 } })).toThrow("damaged");
+      expect(open({ event, detail: { run_id: "run-a", removed_audience: "a", verdict_digests: ["d", 1] } })).toThrow("damaged");
       expect(open({ event, scope: undefined, detail: { run_id: "run-a", removed_audience: "a" } })).toThrow("damaged");
       expect(open({ event, detail: { run_id: "run-a", removed_audience: "a" } })).not.toThrow();
     }
@@ -1151,17 +1151,36 @@ describe("a recorded run becomes one receipt", () => {
     });
 
     test("is held back by no record that is refused", () => {
-      for (const over of [{}, { authoritative_revision: "b".repeat(40), producer_id: "someone-else" }, { authoritative_revision: "b".repeat(40) }]) {
+      for (const [order, over] of [[0, {}], [0, { authoritative_revision: "b".repeat(40) }], [1, { authoritative_revision: "b".repeat(40) }], [2, { authoritative_revision: "b".repeat(40), producer_id: "someone-else" }]] as const) {
         skillEval("run-one", "0");
         read("aud-a");
         const { path } = skillEval("run-two", "1");
         FeatureFindingStore.mutateFile(store, (s) => {
           const [one, two] = s.pendingReferences.map((r) => r.envelope), { verdict_digest, evidence_digest } = two!;
-          s.enqueuePendingReference({ ...one!, verdict_digest, evidence_digest, ...over }, "producer_id" in over ? 2 : 0, now, { runner: "skill-eval", verdict_path: path, scope_source: "set" });
+          s.enqueuePendingReference({ ...one!, verdict_digest, evidence_digest, ...over }, order, now, { runner: "skill-eval", verdict_path: path, scope_source: "set" });
         });
-        expect([over, read("aud-b"), read("aud-a")]).toEqual([over, [["run-two"], 1, 1], [["run-one"], 1, 1]]);
+        expect([order, over, read("aud-b"), read("aud-a")]).toEqual([order, over, [["run-two"], 1, 1], [["run-one"], 1, 1]]);
         rmSync(store);
       }
+    });
+
+    test("keeps its readers when a limited run records it later", () => {
+      skillEval("run-one", "0");
+      read("aud-a");
+      const { path } = skillEval("run-two", "1");
+      read("aud-b");
+      FeatureFindingStore.mutateFile(store, (s) => s.limitRun(SCOPE, "run-one", ["aud-a"], two, now));
+      const was = [load().receipts, load().outbox];
+      same(path, "run-one");
+      expect([[load().receipts, load().outbox], read("aud-b")]).toEqual([was, [["run-two"], 1, 1]]);
+    });
+
+    test("limited under one name lets nobody else read or withdraw it under another", () => {
+      const { path } = skillEval("run-one", "0");
+      record(path, { run_id: "run-one", scope: SCOPE, trigger_kind: "invalidation" });
+      const { envelope } = load().pendingReferences[0]!;
+      FeatureFindingStore.mutateFile(store, (s) => s.limitRun(SCOPE, "run-two", ["aud-a"], two, now, envelope.verdict_digest));
+      expect([read("aud-b"), read("aud-a")[0]]).toEqual([[[], 2, 0], ["run-one"]]);
     });
 
     test("takes its limit to another run and leaves that run's other results with their readers", () => {
@@ -1192,18 +1211,12 @@ describe("a recorded run becomes one receipt", () => {
         const limit = () => FeatureFindingStore.mutateFile(store, (s) => reconcileMissingResults({ store: s, manifests: [{ envelope: { ...envelope, run_id: "run-two" }, authoritative_order: 1, eligible: false, gap_reason: "no_budget", audience_scopes: ["aud-b"] }], auth: two, nowUtc: now }));
         if (order === "read first") read("aud-a", "aud-b");
         if (order === "limit before the second name is recorded") {
-          // The limit names another result, so only the second record ties the two names together
           FeatureFindingStore.mutateFile(store, (s) => s.limitRun(SCOPE, "run-two", ["aud-b"], two, now));
-          read("aud-a", "aud-b");
-          expect(weekly("aud-a")).toEqual([["run-one"], true]);
-          const claimed = load();
-          claimed.claimRun({ ...envelope, run_id: "run-two" }, two, now);
-          expect(claimed.outbox.filter((o) => o.audience === "aud-a" && !o.cancelled)).toEqual([]);
-          rmSync(store);
-          FeatureFindingStore.mutateFile(store, (s) => s.limitRun(SCOPE, "run-two", ["aud-b"], two, now));
-          skillEval("run-one", "0", join(path, ".."));
           read("aud-a", "aud-b");
           same(path);
+          // The first name's readers keep what they were shown until the limit is set again, now that the second name holds the result
+          expect([read("aud-a"), weekly("aud-a")]).toEqual([[["run-one"], 1, 0], [["run-one"], true]]);
+          FeatureFindingStore.mutateFile(store, (s) => s.limitRun(SCOPE, "run-two", ["aud-b"], two, now));
         } else limit();
         expect([order, read("aud-a")[0], weekly("aud-a")]).toEqual([order, [], [[], false]]);
         const s = load();
