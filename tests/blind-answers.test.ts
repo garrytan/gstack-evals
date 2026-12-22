@@ -154,6 +154,27 @@ describe("the pre-push hook", () => {
     expect(run(repo, "git push origin work").status).not.toBe(0);
   }, 60_000);
 
+  test("a waiver covers neither one changed byte nor the same bytes at another path", () => {
+    const repo = fixture();
+    commit(repo, { "cases.tsv": LEAK });
+    const row = ["sealed.blind_answers", "cases.tsv", sh(repo, "git rev-parse HEAD:cases.tsv"), "made up"].join("\t") + "\n";
+    sh(repo, "git checkout -q main");
+    commit(repo, { ".gstack/sealed-allow.tsv": row });
+    sh(repo, "git push -q origin main");
+    const push = (branch: string, path: string, body: string) => {
+      sh(repo, "git checkout -qb " + branch + " main");
+      commit(repo, { [path]: body });
+      return run(repo, "git push origin " + branch);
+    };
+    const changed = push("changed", "cases.tsv", LEAK.replace("90", "91"));
+    expect(changed.status).not.toBe(0);
+    expect(changed.stderr).toContain("E_BLIND_ANSWERS cases.tsv:2: ");
+    const moved = push("moved", "copy.tsv", LEAK);
+    expect(moved.status).not.toBe(0);
+    expect(moved.stderr).toContain("E_BLIND_ANSWERS copy.tsv:2: ");
+    expect(push("same", "cases.tsv", LEAK).status).toBe(0);
+  }, 60_000);
+
   test("installs beside gstack's hook, never over someone else's, and bun install and Capy's setup both install it", () => {
     const repo = fixture();
     const hook = (name: string) => join(repo, ".git", "hooks", name);
