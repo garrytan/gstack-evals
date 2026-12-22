@@ -12,6 +12,7 @@ import {
   changedFrozenFiles,
   compareArmsV1,
   sha256File,
+  type ScenarioSpec,
   type WorldEvent,
 } from "../frozen-baselines.ts";
 import { compareArmsV2 } from "../frozen-v2/scorer-v2.ts";
@@ -95,6 +96,11 @@ describe("dev suites", () => {
 
   test("v4 gets both halves of all 12 pairs right", () => {
     expect(tuned.versions.v4.pairs.map((p) => p.both_correct)).toEqual(Array(12).fill(true));
+  });
+
+  test("half a pair is not reported as a pair", () => {
+    expect(scoreSuite(tuning.slice(0, 1), "v4").pairs).toEqual([]);
+    expect(scoreSuite(tuning.slice(0, 2), "v4").pairs).toHaveLength(1);
   });
 
   test("renaming every worker and sender changes no v4 result", () => {
@@ -312,6 +318,15 @@ describe("CLI", () => {
       expect(blindFirewallViolations([{ ...first, ...change } as CaseC4])).toHaveLength(1);
     }
     expect(blindFirewallViolations([first])).toEqual([]);
+
+    withTempDir((dir) => {
+      const path = join(dir, "controls.json");
+      const relabelled = [{ ...first, split: "blind" }];
+      writeFileSync(path, JSON.stringify({ split: "dev_control", cases: relabelled }));
+      expect(blindFirewallViolations(loadCases([path]))).toHaveLength(1);
+      writeFileSync(path, JSON.stringify({ split: "blind", cases: relabelled }));
+      expect(blindFirewallViolations(loadCases([path]))).toEqual([]);
+    });
   });
 
   test("score and compare grade streams with every scorer", () => {
@@ -369,6 +384,7 @@ describe("CLI", () => {
         [sentAt("2026-12-14T02:05:00-08:00")],
         [sentAt("2026-12-14T10:00:00.500Z")],
         [edited((c) => delete (c.scenario.events[0] as Partial<WorldEvent>).timestamp)],
+        [edited((c) => delete (c.scenario as Partial<ScenarioSpec>).week_end)],
         [edited((c) => (c.scenario.week_end = "2026-12-20T16:00:00-08:00"))],
       ]) {
         writeFileSync(path, JSON.stringify(cases));

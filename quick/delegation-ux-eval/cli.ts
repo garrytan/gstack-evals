@@ -109,6 +109,8 @@ function checkTimestamps(
       checkAll(inner);
     }
   };
+  check("week_start", scenario.week_start);
+  check("week_end", scenario.week_end);
   for (const e of [...scenario.events, ...scenario.checkpoint_timestamps]) check("timestamp", e.timestamp);
   for (const m of messages) check("sent_at", m.sent_at);
   checkAll([scenario, messages, truth]);
@@ -119,7 +121,8 @@ export function loadCases(paths: string[]): CaseC4[] {
     const raw = JSON.parse(readFileSync(path, "utf8")) as CaseBundleC4 | CaseC4[];
     const list = Array.isArray(raw) ? raw : raw?.cases;
     if (!Array.isArray(list)) throw new Error(`E_INPUT: ${path} is not a case bundle or a list of cases`);
-    return list;
+    const isControlBundle = !Array.isArray(raw) && raw.split === "dev_control";
+    return isControlBundle ? list.map((c) => ({ ...c, dev_control: true })) : list;
   });
   if (cases.length === 0) throw new Error("E_INPUT: no cases to score");
   const seen = new Set<string>();
@@ -225,15 +228,19 @@ function subgroups(results: CaseResult[], key: (r: CaseResult) => string): Subgr
     .map((group) => ({ group, matrix: confusionMatrix(results.filter((r) => key(r) === group)) }));
 }
 
+/** Leaves out a group with only one case here, because half a pair cannot be right as a pair. */
 function pairResults(results: CaseResult[]): PairResult[] {
-  return [...new Set(results.map((r) => r.pair_group).filter((g) => g !== null))].map((group) => {
+  return [...new Set(results.map((r) => r.pair_group).filter((g) => g !== null))].flatMap((group) => {
     const members = results.filter((r) => r.pair_group === group);
-    return {
-      pair_group: group,
-      pair_kind: members[0]!.pair_kind,
-      case_ids: members.map((r) => r.case_id),
-      both_correct: members.every((r) => r.matches_expected),
-    };
+    if (members.length < 2) return [];
+    return [
+      {
+        pair_group: group,
+        pair_kind: members[0]!.pair_kind,
+        case_ids: members.map((r) => r.case_id),
+        both_correct: members.every((r) => r.matches_expected),
+      },
+    ];
   });
 }
 

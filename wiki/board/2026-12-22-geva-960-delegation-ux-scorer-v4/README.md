@@ -21,6 +21,10 @@ This scorer reads the messages an agent sends to the person who owns a goal, and
 
 **v4 is advisory only. It must not gate or rank messages.**
 
+## Decision
+
+The COO ruled on 2026-12-22 that the checker stays advisory only: no blocking, no ranking and no automatic fixes. Wording rules stop after v4.
+
 ## Blind result
 
 HARN-583, a separate verifier, wrote and froze the cases before v4 was sealed, then ran all four versions once with networking off. v4 has not changed since.
@@ -80,7 +84,7 @@ Review before merge found more reading errors in v4. They are recorded, not fixe
 - One author wrote and labelled every blind case. Labels 04, 05 and 10 are open to dispute.
 - After v4 was locked, its author read the blind set's case counts and categories in the Captain's notes. The author did not open the blind set.
 - One blind case (21) shares a six-word run of ordinary scheduling words with a development message. v4 fails that case, so the overlap did not help it.
-- **This blind set is spent.** A later version needs new unseen cases.
+- **This blind set is spent.** It cannot measure any later version.
 
 ## Development scores are not accuracy
 
