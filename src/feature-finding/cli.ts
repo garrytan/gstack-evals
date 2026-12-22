@@ -80,14 +80,15 @@ export async function runFeatureFindingCli(
     const withStore = <T>(fn: (s: FeatureFindingStore) => T): T =>
       storePath ? FeatureFindingStore.mutateFile(storePath, fn) : fn(new FeatureFindingStore());
     const mapErrorCode = (reason?: string): string => {
-      if (!reason) return "E_FF_SKILL_PIN";
+      if (!reason) return "E_USAGE";
+      if (reason.includes("skill_sha256_mismatch") || reason.includes("skill_read_failed") || reason.includes("bytes mismatch") || reason.includes("sha256 mismatch")) return "E_FF_SKILL_PIN";
       if (reason.includes("verdict_mutated")) return "E_FF_VERDICT_MUTATED";
       if (reason.includes("conflicting_evidence_digest")) return "E_FF_DIGEST_CONFLICT";
-      if (reason.includes("sealed_or_secret") || reason.includes("validation_failed")) return "E_FF_SEALED_REDACTION";
+      if (reason.includes("sealed_or_secret") || reason.includes("sealed or secret")) return "E_FF_SEALED_REDACTION";
       if (reason.includes("recursive_discovery")) return "E_FF_RECURSIVE_TRIGGER";
       if (reason.includes("unsafe_source_pointer")) return "E_FF_UNSAFE_POINTER";
       if (reason.includes("auth_") || reason.includes("unauthorized") || reason.includes("scope_acl")) return "E_FF_AUTH_FAIL_CLOSED";
-      return "E_FF_SKILL_PIN";
+      return "E_USAGE";
     };
 
     if (mode === "run") {
@@ -191,6 +192,7 @@ export async function runFeatureFindingCli(
       scope,
       requiredCommonAudience: primaryAudience,
       nowUtc,
+      auth,
     });
     const json = JSON.stringify(report, null, 2) + "\n";
     if (outPath) writeFileSync(outPath, json, "utf8");

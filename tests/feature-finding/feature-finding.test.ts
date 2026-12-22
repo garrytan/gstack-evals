@@ -578,8 +578,10 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       });
       expect(staleCommit.ok).toBe(false);
 
-      // Bounded retries mark dead_letter on reaching maxRetries
-      const f2 = store2.recordFailure(claimKey, "worker-x", "TRANSIENT", "second failure", "2026-12-22T02:02:12Z");
+      // Bounded retries reset on successful commit and mark dead_letter on reaching maxRetries consecutive failures
+      const f1AfterRecovery = store2.recordFailure(claimKey, "worker-x", "TRANSIENT", "first post-recovery failure", "2026-12-22T02:02:12Z");
+      expect(f1AfterRecovery.dead_letter).toBe(false);
+      const f2 = store2.recordFailure(claimKey, "worker-x", "TRANSIENT", "second consecutive failure", "2026-12-22T02:02:13Z");
       expect(f2.dead_letter).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
@@ -1419,6 +1421,183 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       }
     } finally {
       rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("pass-2 security & integrity fixes: prototype-safe ACLs, colon scopes, retraction ACL cleanup, snapshot-envelope binding, missed invalidation reconcile, integration gap non-drop, and weekly auth fail-closed", () => {
+    const T = "2026-12-22T03:30:00Z";
+    const auth = makeAuth(["factory-evals", "eng-leads"]);
+
+    // 1. Prototype-chain scope name "constructor" fails closed everywhere (specialist-batched#1)
+    {
+      const s = new FeatureFindingStore();
+      const protoEnv = makeEnv({ scope: "constructor", run_id: "proto-1" });
+      expect(validateTriggerEnvelope(protoEnv, auth)).toEqual({ ok: false, reason: "scope_acl_unavailable" });
+      expect(s.claimRun(protoEnv, auth, T).status).toBe("rejected");
+      expect(s.revokeAudience("constructor", "factory-evals", auth, T).reason).toBe("scope_acl_unavailable");
+    }
+
+    // 2. Colon-delimited scopes preserve ":" without colliding with "-" scopes and reject "::" (red-team#2)
+    {
+      const colonAuth: AuthPolicy = {
+        available: true,
+        allowedProducers: new Set(["geva-runner"]),
+        allowedAudiencesByScope: { "org:internal": new Set(["factory-evals"]), "org-internal": new Set(["factory-evals"]) },
+      };
+      const idColon = buildScopeNamespacedFindingId({ scope: "org:internal", normalized_job: "j", mechanism: "m", boundary: "b" });
+      const idDash = buildScopeNamespacedFindingId({ scope: "org-internal", normalized_job: "j", mechanism: "m", boundary: "b" });
+      expect(idColon.startsWith("org:internal::")).toBe(true);
+      expect(idColon).not.toBe(idDash);
+      expect(validateTriggerEnvelope(makeEnv({ scope: "org::bad", run_id: "c1" }), colonAuth).ok).toBe(false);
+      const s = new FeatureFindingStore();
+      const c = s.claimRun(makeEnv({ scope: "org:internal", run_id: "colon-1" }), colonAuth, T);
+      expect(c.status).toBe("claimed");
+      const colonStable = { scope: "org:internal", normalized_job: "j", mechanism: "m", boundary: "b" };
+      const contrib = makeContrib({ scope: "org:internal", run_id: "colon-1", stable_id_components: colonStable, canonical_finding_id: buildScopeNamespacedFindingId(colonStable), audience_scopes: ["factory-evals"] });
+      expect(s.commitAnalysis({ ...claimRef(c.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [contrib], auth: colonAuth, nowUtc: T }).ok).toBe(true);
+    }
+
+    // 3. ACL revocation on finding retraction (surviving.length === 0) cancels pending upserts, evicts consumerState, strips retracted.audiences, and emits content-free revocation (red-team#1)
+    {
+      const s = new FeatureFindingStore();
+      const c = s.claimRun(makeEnv({ run_id: "ret-acl-1" }), auth, T);
+      const f = makeContrib({ run_id: "ret-acl-1", audience_scopes: ["factory-evals", "eng-leads"] });
+      expect(s.commitAnalysis({ ...claimRef(c.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [f], auth, nowUtc: T }).ok).toBe(true);
+      for (const ob of s.outbox) if (ob.audience === "eng-leads") s.applyOutboxRecord(ob);
+      expect(s.consumerState.has(`eng-leads::${f.canonical_finding_id}`)).toBe(true);
+      // Invalidate under narrowed auth where eng-leads was removed
+      const narrowedAuth = makeAuth(["factory-evals"]);
+      const inv = s.invalidateSource(c.claim_key!, "post_audit_retract", narrowedAuth, "2026-12-22T03:30:05Z");
+      expect(inv.ok).toBe(true);
+      expect(s.findings.get(f.canonical_finding_id)?.state).toBe("retracted");
+      expect(s.findings.get(f.canonical_finding_id)?.audiences).toEqual(["factory-evals"]);
+      expect(s.consumerState.has(`eng-leads::${f.canonical_finding_id}`)).toBe(false);
+      expect(s.outbox.filter((o) => o.audience === "eng-leads" && !o.cancelled).length).toBe(0);
+      expect(s.accessControllerRevocations.some((r) => r.audience === "eng-leads" && r.finding_id === f.canonical_finding_id && r.content_free)).toBe(true);
+    }
+
+    // 4. processTriggerEnvelope rejects snapshot whose run_id or digest disagrees with envelope, preserving prior support (targeted#2)
+    {
+      const s = new FeatureFindingStore();
+      const env1 = makeEnv({ run_id: "snap-1", authoritative_revision: "r1.aaaa" });
+      const c1 = s.claimRun(env1, auth, T);
+      const f1 = makeContrib({ run_id: "snap-1", authoritative_revision: "r1.aaaa", audience_scopes: ["factory-evals"] });
+      expect(s.commitAnalysis({ ...claimRef(c1.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [f1], auth, nowUtc: T }).ok).toBe(true);
+      const wrongSnap = makeSnapshot({ run_id: "snap-OTHER", authoritative_revision: "r1.aaaa", trials: [makeTrial()] });
+      const res = processTriggerEnvelope({
+        store: s,
+        envelope: env1,
+        auth,
+        skillPath: "mocked/SKILL.md",
+        verifySkillPin: MOCK_VALID_PIN,
+        loadAuthorizedSnapshot: () => wrongSnap,
+        verifyVerdictDigestAfter: () => SHA_V1,
+        nowUtc: "2026-12-22T03:30:10Z",
+      });
+      expect(res.ok).toBe(false);
+      expect(res.reason).toBe("snapshot_envelope_mismatch");
+      expect(s.findings.get(f1.canonical_finding_id)?.state).toBe("active");
+      expect(s.findings.get(f1.canonical_finding_id)?.support_count).toBe(1);
+    }
+
+    // 5. reconcileMissingResults enqueues missed invalidations even on already-committed or dead-lettered claims (targeted#1)
+    {
+      const s = new FeatureFindingStore({ maxRetries: 1 });
+      const env1 = makeEnv({ run_id: "rec-inv-1", authoritative_revision: "r1.aaaa" });
+      const c1 = s.claimRun(env1, auth, T);
+      const f1 = makeContrib({ run_id: "rec-inv-1", authoritative_revision: "r1.aaaa", audience_scopes: ["factory-evals"] });
+      expect(s.commitAnalysis({ ...claimRef(c1.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [f1], auth, nowUtc: T }).ok).toBe(true);
+      s.recordFailure(c1.claim_key!, "w1", "BOOM", "fatal", T);
+      expect(s.isDeadLettered(c1.claim_key!)).toBe(true);
+      const invEnv = makeEnv({ run_id: "rec-inv-1", authoritative_revision: "r1.aaaa", trigger_kind: "invalidation", explicit_invalidation_reason: "reconciled_contamination" });
+      const rec = reconcileMissingResults({ store: s, manifests: [{ envelope: invEnv, authoritative_order: 1, eligible: true }], auth, nowUtc: T });
+      expect(rec.enqueued_missing).toBe(1);
+      expect(s.pendingReferences.some((r) => !r.processed && r.envelope.trigger_kind === "invalidation" && r.envelope.run_id === "rec-inv-1")).toBe(true);
+    }
+
+    // 6. Optional integration gap records localGap WITHOUT dropping analyzed findings/urgent flags, and enforces invalidated/ACL first (red-team#3)
+    {
+      const s = new FeatureFindingStore();
+      const env = makeEnv({ run_id: "gap-keep-1", authoritative_revision: "r1.aaaa" });
+      const snap = makeSnapshot({
+        run_id: "gap-keep-1",
+        authoritative_revision: "r1.aaaa",
+        integration_available: false,
+        integration_gap_reason: "linear_tracker_unconfigured",
+        trials: [makeTrial({ trial_id: "t-urg", safety_violation: true })],
+      });
+      const res = processTriggerEnvelope({
+        store: s,
+        envelope: env,
+        auth,
+        skillPath: "mocked/SKILL.md",
+        verifySkillPin: MOCK_VALID_PIN,
+        loadAuthorizedSnapshot: () => snap,
+        verifyVerdictDigestAfter: () => SHA_V1,
+        nowUtc: T,
+      });
+      expect(res.ok).toBe(true);
+      expect(s.findings.size).toBeGreaterThan(0);
+      expect(s.outbox.length).toBeGreaterThan(0);
+      expect(s.localGaps.some((g) => g.reason === "linear_tracker_unconfigured")).toBe(true);
+      // Invalidated claim cannot write localGaps
+      s.invalidateSource(res.claim_key!, "invalidated", auth, T);
+      const afterInv = s.commitAnalysis({ ...claimRef(res.claim_key!), analysis_generation: "g2", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [], auth, nowUtc: T, budget_or_permission_gap: "should_not_record" });
+      expect(afterInv.ok).toBe(false);
+      expect(afterInv.reason).toBe("source_explicitly_invalidated");
+      expect(s.localGaps.some((g) => g.reason === "should_not_record")).toBe(false);
+    }
+
+    // 7. Reconcile validates auth/envelope BEFORE recording !eligible localGaps, and weekly synthesis fails closed on auth/audience & filters audience-tagged gaps (red-team#4)
+    {
+      const s = new FeatureFindingStore();
+      const authDown: AuthPolicy = { available: false, allowedProducers: new Set(), allowedAudiencesByScope: {} };
+      const recDown = reconcileMissingResults({
+        store: s,
+        manifests: [{ envelope: makeEnv({ run_id: "unauth-gap" }), authoritative_order: 1, eligible: false, gap_reason: "secret_reason" }],
+        auth: authDown,
+        nowUtc: T,
+      });
+      expect(recDown.local_gaps_recorded).toBe(0);
+      expect(recDown.skipped_stale_or_invalid).toBe(1);
+      expect(s.localGaps.length).toBe(0);
+
+      // Authorized audience-tagged gap is hidden from non-cleared audience in weekly synthesis
+      const recOk = reconcileMissingResults({
+        store: s,
+        manifests: [{ envelope: makeEnv({ run_id: "aud-gap" }), authoritative_order: 1, eligible: false, gap_reason: "eng_only_gap", audience_scopes: ["eng-leads"] }],
+        auth,
+        nowUtc: T,
+      });
+      expect(recOk.local_gaps_recorded).toBe(1);
+      const wFactory = runWeeklyCrossSuiteSynthesis({ store: s, scope: "org-internal", requiredCommonAudience: "factory-evals", nowUtc: T, auth });
+      expect(wFactory.evidence_gaps).toEqual([]);
+      const wEng = runWeeklyCrossSuiteSynthesis({ store: s, scope: "org-internal", requiredCommonAudience: "eng-leads", nowUtc: T, auth });
+      expect(wEng.evidence_gaps.some((g) => g.includes("eng_only_gap"))).toBe(true);
+      // Auth unavailable or unauthorized audience fails closed
+      const wDown = runWeeklyCrossSuiteSynthesis({ store: s, scope: "org-internal", requiredCommonAudience: "eng-leads", nowUtc: T, auth: authDown });
+      expect(wDown.cross_suite_clusters).toEqual([]);
+      expect(wDown.evidence_gaps).toEqual(["auth_unavailable_fail_closed"]);
+    }
+
+    // 8. Consecutive failure reset on commit, LEASE_CONFLICT non-dead-lettering, and explicit clearDeadLetter
+    {
+      const s = new FeatureFindingStore({ maxRetries: 2 });
+      const env = makeEnv({ run_id: "dl-reset-1", authoritative_revision: "r1.aaaa" });
+      const c = s.claimRun(env, auth, T);
+      s.recordFailure(c.claim_key!, "w1", "LEASE_CONFLICT", "held", T);
+      s.recordFailure(c.claim_key!, "w2", "LEASE_CONFLICT", "held", T);
+      expect(s.isDeadLettered(c.claim_key!)).toBe(false);
+      s.recordFailure(c.claim_key!, "w1", "WORKER_CRASH", "boom-1", T);
+      expect(s.isDeadLettered(c.claim_key!)).toBe(false);
+      // Successful commit clears prior failure streak so future generation upgrades remain eligible
+      expect(s.commitAnalysis({ ...claimRef(c.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [], auth, nowUtc: T }).ok).toBe(true);
+      s.recordFailure(c.claim_key!, "w1", "WORKER_CRASH", "boom-after-commit", T);
+      expect(s.isDeadLettered(c.claim_key!)).toBe(false);
+      s.recordFailure(c.claim_key!, "w1", "WORKER_CRASH", "boom-2", T);
+      expect(s.isDeadLettered(c.claim_key!)).toBe(true);
+      expect(s.clearDeadLetter(c.claim_key!, T)).toBe(2);
+      expect(s.isDeadLettered(c.claim_key!)).toBe(false);
     }
   });
 });

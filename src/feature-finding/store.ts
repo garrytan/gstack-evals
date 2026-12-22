@@ -13,6 +13,8 @@ import {
   canonicalJson,
   canonicalLockOrder,
   compareAnalysisGeneration,
+  getScopeAcl,
+  sanitizeUntrustedText,
   sha256Hex,
   validateFindingContribution,
   validateTriggerEnvelope,
@@ -296,6 +298,7 @@ export class FeatureFindingStore {
     }
     const existing = this.pendingReferences.find(
       (r) =>
+        !r.processed &&
         r.envelope.scope === envelope.scope &&
         r.envelope.suite === envelope.suite &&
         r.envelope.run_id === envelope.run_id &&
@@ -338,7 +341,28 @@ export class FeatureFindingStore {
   }
 
   isDeadLettered(claimKey: string): boolean {
-    return this.failures.some((f) => f.claim_key === claimKey && f.dead_letter);
+    return this.failures.some((f) => f.claim_key === claimKey && !f.cleared && f.dead_letter);
+  }
+
+  clearDeadLetter(claimKey: string, nowUtc: string): number {
+    let cleared = 0;
+    for (const f of this.failures) {
+      if (f.claim_key === claimKey && !f.cleared) {
+        f.cleared = true;
+        cleared += 1;
+      }
+    }
+    if (cleared > 0) {
+      this.appendHistory({
+        at_utc: nowUtc,
+        event: "dead_letter_cleared",
+        scope: this.claims.get(claimKey)?.scope ?? "unknown",
+        claim_key: claimKey,
+        detail: { cleared_failures: cleared },
+      });
+      this.save();
+    }
+    return cleared;
   }
 
   acquireLease(
@@ -391,14 +415,15 @@ export class FeatureFindingStore {
     message: string,
     nowUtc: string,
   ): FailureRecord {
-    const prior = this.failures.filter((f) => f.claim_key === claimKey).length;
-    const attempt = prior + 1;
+    const prior = this.failures.filter((f) => f.claim_key === claimKey && !f.cleared && f.error_code !== "LEASE_CONFLICT").length;
+    const countsTowardDeadLetter = errorCode !== "LEASE_CONFLICT";
+    const attempt = countsTowardDeadLetter ? prior + 1 : prior;
     const rec: FailureRecord = {
       claim_key: claimKey,
       worker_id: workerId,
       attempt,
       max_retries: this.maxRetries,
-      dead_letter: attempt >= this.maxRetries,
+      dead_letter: countsTowardDeadLetter && attempt >= this.maxRetries,
       error_code: errorCode,
       message,
       recorded_at_utc: nowUtc,
@@ -584,21 +609,37 @@ export class FeatureFindingStore {
       return { ok: false, status: "rejected", reason: "verdict_mutated_forbidden" };
     }
 
-    if (budget_or_permission_gap) {
-      this.localGaps.push({ claim_key, scope: claim.scope, reason: budget_or_permission_gap, at_utc: nowUtc });
-      this.appendHistory({
-        at_utc: nowUtc,
-        event: "local_gap_recorded",
-        scope: claim.scope,
-        claim_key,
-        detail: { reason: budget_or_permission_gap },
-      });
-      this.save();
-      return { ok: true, status: "gap_recorded_local" };
-    }
-
     if (claim.invalidated) {
       return { ok: false, status: "rejected", reason: "source_explicitly_invalidated" };
+    }
+
+    const allowedAudiences = getScopeAcl(auth, claim.scope);
+    if (!allowedAudiences) return { ok: false, status: "failed_closed", reason: "scope_acl_unavailable" };
+
+    if (budget_or_permission_gap) {
+      const cleanGap = sanitizeUntrustedText(budget_or_permission_gap, 240);
+      const gapAudiences = [...new Set(contributions.flatMap((c) => c.audience_scopes.filter((a) => allowedAudiences.has(a))))].sort();
+      const alreadyGap = this.localGaps.some((g) => g.claim_key === claim_key && g.reason === cleanGap);
+      if (!alreadyGap) {
+        this.localGaps.push({
+          claim_key,
+          scope: claim.scope,
+          reason: cleanGap,
+          at_utc: nowUtc,
+          ...(gapAudiences.length > 0 ? { audience_scopes: gapAudiences } : {}),
+        });
+        this.appendHistory({
+          at_utc: nowUtc,
+          event: "local_gap_recorded",
+          scope: claim.scope,
+          claim_key,
+          detail: { reason: cleanGap },
+        });
+      }
+      if (contributions.length === 0) {
+        this.save();
+        return { ok: true, status: "gap_recorded_local" };
+      }
     }
 
     // Guard against older-generation-finishing-last clobber
@@ -634,9 +675,6 @@ export class FeatureFindingStore {
       this.save();
       return { ok: true, status: "unknown_trace_preserved_prior_support" };
     }
-
-    const allowedAudiences = auth.allowedAudiencesByScope[claim.scope];
-    if (!allowedAudiences) return { ok: false, status: "failed_closed", reason: "scope_acl_unavailable" };
 
     for (const c of contributions) {
       if (c.scope !== claim.scope || !c.canonical_finding_id.startsWith(`${claim.scope}::`)) {
@@ -721,6 +759,9 @@ export class FeatureFindingStore {
         superseded_revisions: supersededClaims.map((s) => s.claim_key),
       },
     });
+    for (const f of this.failures) {
+      if (f.claim_key === claim_key && !f.cleared) f.cleared = true;
+    }
     this.save();
     return { ok: true, status: contributions.length === 0 ? "committed_true_zero" : "committed" };
   }
@@ -734,7 +775,7 @@ export class FeatureFindingStore {
     if (!auth.available) return { ok: false, affected: [], reason: "auth_unavailable_fail_closed" };
     const claim = this.claims.get(claimKey);
     if (!claim) return { ok: false, affected: [], reason: "unknown_claim" };
-    const allowedAudiences = auth.allowedAudiencesByScope[claim.scope];
+    const allowedAudiences = getScopeAcl(auth, claim.scope);
     if (!allowedAudiences) return { ok: false, affected: [], reason: "scope_acl_unavailable" };
 
     const targets: ClaimRecord[] = [claim];
@@ -788,7 +829,7 @@ export class FeatureFindingStore {
     if (!auth.available) {
       return { ok: false, revoked_findings: [], cancelled_deliveries: 0, reason: "auth_unavailable_fail_closed" };
     }
-    const scopeAcl = auth.allowedAudiencesByScope[scope];
+    const scopeAcl = getScopeAcl(auth, scope);
     if (!scopeAcl) {
       return { ok: false, revoked_findings: [], cancelled_deliveries: 0, reason: "scope_acl_unavailable" };
     }
@@ -871,8 +912,11 @@ export class FeatureFindingStore {
         state: (prev.delivered_fields_version.state ?? 0) + 1,
         support_count: (prev.delivered_fields_version.support_count ?? 0) + 1,
       };
+      const survivingAudiences = prev.audiences.filter((a) => allowedAudiences.has(a));
+      const droppedAudiences = prev.audiences.filter((a) => !allowedAudiences.has(a));
       const retracted: CanonicalFindingState = {
         ...prev,
+        audiences: survivingAudiences,
         version: nextVersion,
         state: "retracted",
         support_count: 0,
@@ -882,8 +926,33 @@ export class FeatureFindingStore {
         retracted_at_utc: nowUtc,
       };
       this.findings.set(findingId, retracted);
-      for (const aud of prev.audiences) {
-        if (!allowedAudiences.has(aud)) continue;
+      for (const dropped of droppedAudiences) {
+        for (const ob of this.outbox) {
+          if (
+            ob.scope === scope &&
+            ob.canonical_finding_id === findingId &&
+            ob.audience === dropped &&
+            ob.event_kind !== "content_free_revocation" &&
+            !ob.cancelled
+          ) {
+            ob.cancelled = true;
+          }
+        }
+        this.consumerState.delete(`${dropped}::${findingId}`);
+        const alreadyRevoked = this.accessControllerRevocations.some(
+          (r) => r.scope === scope && r.finding_id === findingId && r.audience === dropped && r.at_utc === nowUtc,
+        );
+        if (!alreadyRevoked) {
+          this.accessControllerRevocations.push({
+            scope,
+            finding_id: findingId,
+            audience: dropped,
+            content_free: true,
+            at_utc: nowUtc,
+          });
+        }
+      }
+      for (const aud of survivingAudiences) {
         this.outbox.push({
           outbox_id: `ob_${++this.outboxSeq}`,
           canonical_finding_id: findingId,

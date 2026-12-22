@@ -3,6 +3,8 @@
 
 import {
   buildClaimKey,
+  getScopeAcl,
+  sanitizeUntrustedText,
   validateTriggerEnvelope,
   type AuthPolicy,
   type SuiteId,
@@ -15,6 +17,7 @@ export interface TerminalManifestEntry {
   authoritative_order: number;
   eligible: boolean;
   gap_reason?: string | null;
+  audience_scopes?: string[];
 }
 
 export interface ReconcileReport {
@@ -54,22 +57,6 @@ export function reconcileMissingResults(opts: {
       skippedDiscovery += 1;
       continue;
     }
-    if (!entry.eligible) {
-      const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
-      const reason = entry.gap_reason ?? "ineligible_or_missing_permission";
-      const alreadyGap = store.localGaps.some((g) => g.claim_key === claimKey && g.reason === reason);
-      if (!alreadyGap) {
-        store.localGaps.push({
-          claim_key: claimKey,
-          scope: env.scope,
-          reason,
-          at_utc: nowUtc,
-        });
-        localGaps += 1;
-      }
-      continue;
-    }
-
     const validEnv = validateTriggerEnvelope(env, auth);
     if (!validEnv.ok) {
       skippedInvalid += 1;
@@ -77,12 +64,42 @@ export function reconcileMissingResults(opts: {
     }
 
     const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
+    if (!entry.eligible) {
+      const reason = sanitizeUntrustedText(entry.gap_reason ?? "ineligible_or_missing_permission", 240);
+      const scopeAcl = getScopeAcl(auth, env.scope);
+      const clearedGapAudiences = entry.audience_scopes && scopeAcl
+        ? [...new Set(entry.audience_scopes.filter((a) => scopeAcl.has(a)))].sort()
+        : undefined;
+      const alreadyGap = store.localGaps.some((g) => g.claim_key === claimKey && g.reason === reason);
+      if (!alreadyGap) {
+        store.localGaps.push({
+          claim_key: claimKey,
+          scope: env.scope,
+          reason,
+          at_utc: nowUtc,
+          ...(clearedGapAudiences ? { audience_scopes: clearedGapAudiences } : {}),
+        });
+        localGaps += 1;
+      }
+      continue;
+    }
+
+    const isInvalidation = env.trigger_kind === "invalidation";
     const existing = store.claims.get(claimKey);
-    if (existing && (existing.active_generation !== null || existing.invalidated)) {
+    if (
+      existing &&
+      (isInvalidation
+        ? existing.invalidated
+        : existing.invalidated ||
+          (existing.active_generation !== null &&
+            existing.evidence_digest === env.evidence_digest &&
+            existing.verdict_digest === env.verdict_digest &&
+            existing.manifest_digest === env.manifest_digest))
+    ) {
       alreadyCommitted += 1;
       continue;
     }
-    if (store.isDeadLettered(claimKey)) {
+    if (!isInvalidation && store.isDeadLettered(claimKey)) {
       skippedInvalid += 1;
       continue;
     }
@@ -158,8 +175,24 @@ export function runWeeklyCrossSuiteSynthesis(opts: {
   scope: string;
   requiredCommonAudience: string;
   nowUtc: string;
+  auth?: AuthPolicy;
 }): WeeklySynthesisReport {
-  const { store, scope, requiredCommonAudience, nowUtc } = opts;
+  const { store, scope, requiredCommonAudience, nowUtc, auth } = opts;
+  if (auth) {
+    const scopeAcl = getScopeAcl(auth, scope);
+    if (!auth.available || !scopeAcl || !scopeAcl.has(requiredCommonAudience)) {
+      return {
+        generated_at_utc: nowUtc,
+        scope,
+        required_common_audience: requiredCommonAudience,
+        active_findings_inspected: 0,
+        cross_suite_clusters: [],
+        excluded_single_suite: 0,
+        excluded_missing_audience_clearance: 0,
+        evidence_gaps: [!auth.available ? "auth_unavailable_fail_closed" : "audience_not_authorized_for_scope"],
+      };
+    }
+  }
   const clusters: WeeklyCrossSuiteCluster[] = [];
   let activeInspected = 0;
   let excludedSingleSuite = 0;
@@ -209,7 +242,7 @@ export function runWeeklyCrossSuiteSynthesis(opts: {
   });
 
   const gaps = store.localGaps
-    .filter((g) => g.scope === scope)
+    .filter((g) => g.scope === scope && (!g.audience_scopes || g.audience_scopes.includes(requiredCommonAudience)))
     .map((g) => `${g.claim_key}: ${g.reason}`);
 
   return {

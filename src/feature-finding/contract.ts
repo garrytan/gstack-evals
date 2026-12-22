@@ -221,6 +221,7 @@ export interface FailureRecord {
   error_code: string;
   message: string;
   recorded_at_utc: string;
+  cleared?: boolean;
 }
 
 export interface PendingReference {
@@ -255,6 +256,7 @@ export interface LocalGapRecord {
   scope: string;
   reason: string;
   at_utc: string;
+  audience_scopes?: string[];
 }
 
 export type TrialTerminationClass =
@@ -496,6 +498,26 @@ export function verifyCanonicalSkillPin(skillPath: string): SkillPinCheck {
   return { ok: true, bytes: buf.length, sha256 };
 }
 
+export function isValidScope(scope: string): boolean {
+  return SCOPE_RE.test(scope) && !scope.includes("::") && !scope.endsWith(":");
+}
+
+export function getScopeAcl(auth: AuthPolicy, scope: string): ReadonlySet<string> | null {
+  if (!auth.available || !auth.allowedAudiencesByScope) return null;
+  if (!Object.hasOwn(auth.allowedAudiencesByScope, scope)) return null;
+  const acl = auth.allowedAudiencesByScope[scope];
+  return acl instanceof Set ? acl : null;
+}
+
+function normScope(s: string): string {
+  return s
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9.:_-]+/g, "-")
+    .replace(/:{2,}/g, ":")
+    .replace(/^[-:]+|[-:]+$/g, "");
+}
+
 function normComponent(s: string): string {
   return s
     .trim()
@@ -505,7 +527,7 @@ function normComponent(s: string): string {
 }
 
 export function buildScopeNamespacedFindingId(c: StableIdComponents): string {
-  const scope = normComponent(c.scope);
+  const scope = normScope(c.scope);
   const job = normComponent(c.normalized_job);
   const mech = normComponent(c.mechanism);
   const bnd = normComponent(c.boundary);
@@ -611,8 +633,8 @@ export function validateTriggerEnvelope(
   if (env.contract_version !== CONTRACT_VERSION) return { ok: false, reason: "unsupported_contract_version" };
   if (env.is_discovery_output !== false) return { ok: false, reason: "recursive_discovery_output_forbidden" };
   if (!VALID_SUITES.has(env.suite)) return { ok: false, reason: "invalid_suite" };
-  if (!SCOPE_RE.test(env.scope)) return { ok: false, reason: "invalid_scope" };
-  if (!auth.allowedAudiencesByScope[env.scope]) return { ok: false, reason: "scope_acl_unavailable" };
+  if (!isValidScope(env.scope)) return { ok: false, reason: "invalid_scope" };
+  if (!getScopeAcl(auth, env.scope)) return { ok: false, reason: "scope_acl_unavailable" };
   if (!SAFE_ID_RE.test(env.run_id) || hasPathTraversalOrUnsafePointer(env.run_id)) {
     return { ok: false, reason: "malformed_run_id" };
   }
@@ -633,7 +655,7 @@ export function validateTriggerEnvelope(
 }
 
 export function validateFindingContribution(c: FindingContribution): { ok: true } | { ok: false; reason: string } {
-  if (!SCOPE_RE.test(c.scope)) return { ok: false, reason: "invalid_scope" };
+  if (!isValidScope(c.scope)) return { ok: false, reason: "invalid_scope" };
   if (!VALID_SUITES.has(c.suite)) return { ok: false, reason: "invalid_suite" };
   if (!VALID_KINDS.has(c.kind)) return { ok: false, reason: "invalid_finding_kind" };
   if (!VALID_STATUSES.has(c.status)) return { ok: false, reason: "invalid_finding_status" };

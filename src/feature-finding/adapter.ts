@@ -470,7 +470,6 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
 
   const leaseRes = opts.store.acquireLease(claimKey, workerId, opts.leaseTtlMs ?? 60_000, nowMs);
   if (!leaseRes.ok) {
-    opts.store.recordFailure(claimKey, workerId, "LEASE_CONFLICT", leaseRes.reason, opts.nowUtc);
     return {
       ok: false,
       status: "lease_rejected",
@@ -503,6 +502,26 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
         ok: commitMissing.ok,
         status: commitMissing.status,
         reason: commitMissing.reason,
+        claim_key: claimKey,
+        skill_pin: pin,
+        analysis_generation: analysisGeneration,
+      };
+    }
+
+    if (
+      snapshot.suite !== opts.envelope.suite ||
+      snapshot.scope !== opts.envelope.scope ||
+      snapshot.run_id !== opts.envelope.run_id ||
+      snapshot.authoritative_revision !== opts.envelope.authoritative_revision ||
+      snapshot.manifest_digest !== opts.envelope.manifest_digest ||
+      snapshot.evidence_digest !== opts.envelope.evidence_digest ||
+      snapshot.verdict_digest !== opts.envelope.verdict_digest
+    ) {
+      opts.store.recordFailure(claimKey, workerId, "SNAPSHOT_MISMATCH", "snapshot_envelope_mismatch", opts.nowUtc);
+      return {
+        ok: false,
+        status: "rejected",
+        reason: "snapshot_envelope_mismatch",
         claim_key: claimKey,
         skill_pin: pin,
         analysis_generation: analysisGeneration,
