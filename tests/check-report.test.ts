@@ -93,6 +93,14 @@ describe("a problem a later change can fix", () => {
     expect(out.status).toBe(0);
   });
 
+  test("a committed INDEX.md warns, and is still scanned", () => {
+    const r = repo({ "wiki/INDEX.md": "# Wiki index\n" });
+    expect(r.wiki()).toMatchObject({ status: 0, stderr: expect.stringContaining("warning: wiki/INDEX.md: generated, so it must not be committed"), stdout: expect.stringMatching(/^wiki: 1 warning/) });
+    expect(r.wiki(["--strict"]).status).toBe(1);
+    r.write("wiki/INDEX.md", SECRET);
+    expect(r.wiki()).toMatchObject({ status: 1, stderr: expect.stringContaining("possible secret") });
+  });
+
   test("in GitHub Actions a warning is an annotation on the file, with the count and the list in the job summary", () => {
     const r = repo();
     r.write(NEW, BAD_FRONT_MATTER);
@@ -207,7 +215,7 @@ describe("harm that cannot be undone still fails", () => {
     expect(waive(BAD_FRONT_MATTER, good).wiki()).toMatchObject({ status: 0, stderr: "" });
   });
 
-  test("a new eval plan without its required sections, however its front matter or place is broken", () => {
+  test("a new eval plan with no budget, however its front matter or place is broken", () => {
     const id = "2026-12-20-gsta-9-hook-prereg";
     const plain = "wiki/plans/2026-12-20-gsta-9-hook";
     const files: Record<string, string>[] = [
@@ -223,7 +231,31 @@ describe("harm that cannot be undone still fails", () => {
     for (const f of files) {
       const r = repo();
       for (const [path, text] of Object.entries(f)) r.write(path, text);
-      blocked(r, "practice 1: ");
+      blocked(r, 'practice 3: no "## Pilots" section');
+    }
+  });
+
+  test("a plan with no budget inside a folder that has no README, known only by its own name or its folder's", () => {
+    const id = "2026-12-20-gsta-9-hook-prereg";
+    for (const path of ["wiki/plans/drafts/" + id + ".md", "wiki/plans/drafts/deep/" + id + ".md", "wiki/plans/drafts/" + id + "/plan.md", "wiki/plans/drafts/" + id + "/README.md", "wiki/notes/drafts/" + id + "/plan.md"]) {
+      const r = repo();
+      r.write("wiki/plans/drafts/a-note.md", "A note.\n");
+      r.write(path, "Plain text.\n");
+      blocked(r, id + '[^:]*: practice 3: no "## Pilots" section');
+    }
+    const other = repo();
+    other.write("wiki/plans/drafts/a-note.md", "A note.\n");
+    expect(other.wiki().status).toBe(0);
+  });
+
+  test("a plan whose dates are not real calendar dates gets the newest rules", () => {
+    const body = "## Judge check\n\nJudge: openai/gpt-6.3-astra scores anthropic/claude-opus-5-5\nLabelled outputs: 40\nKappa at least: 0.6\n";
+    for (const date of ["2026-00-00", "2026-02-30", "2026-11-00"]) {
+      const path = "wiki/plans/" + date + "-gsta-9-hook-prereg.md";
+      const r = repo();
+      r.write(path, post(path, [], body));
+      blocked(r, "at least 100 labelled outputs");
+      expect(r.wiki().stderr).toContain('no "## Pilots" section');
     }
   });
 

@@ -134,7 +134,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
-      CHECK_STRICT: "false" # "true" makes the wiki formatting and stale docs/errors.md warnings fail this job (scripts/check-report.ts)
+      CHECK_STRICT: "false" # "true" makes every wiki:check and errors:check warning fail this job (scripts/check-report.ts)
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

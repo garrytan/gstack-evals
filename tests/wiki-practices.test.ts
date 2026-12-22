@@ -597,6 +597,81 @@ describe("old posts stay closed", () => {
   });
 });
 
+describe("which plan rules block", () => {
+  const ID = "2026-12-20-geva-9-hook-prereg";
+  const LOOK = "2026-12-20-geva-9-hook-quick-look";
+  const CALL = "2026-12-20-geva-9-hook-results";
+  const PLAN = PASSING_PREREG.replace("Labelled outputs: 40", "Labelled outputs: 100");
+  const PANEL_PLAN = PLAN.replace("Labels by: people", "Labels by: panel\nPanel: gemini-4-neon, gemini-4-carbon, claude-opus-5-5, grok-4.7\nPanel vote: family-weighted majority");
+  const severities = (id: string, body: string, title?: string) => {
+    const root = mkdtempSync(join(tmpdir(), "wiki-split-"));
+    roots.push(root);
+    const path = (id === CALL ? "wiki/board/" : "wiki/plans/") + id + ".md";
+    mkdirSync(dirname(join(root, path)), { recursive: true });
+    writeFileSync(join(root, "wiki/README.md"), "# rules\n");
+    writeFileSync(join(root, path), post(id, id === CALL ? "finding" : "plan", body, title));
+    return [...new Set(checkWiki(root, { baseFiles: new Map(), markers: [] }).problems.map((p) => p.severity))];
+  };
+  const swap = (body: string, from: string | RegExp, to: string) => {
+    const out = body.replace(from, to);
+    expect(out).not.toBe(body);
+    return out;
+  };
+  const without = (name: string) => swap(PLAN, new RegExp("## " + name + "\\n[\\s\\S]*?(?=\\n## |$)"), "");
+
+  test("complete plans have no problem", () => {
+    expect([severities(ID, PLAN), severities(ID, PANEL_PLAN), severities(LOOK, PASSING_QUICK), severities(CALL, PASSING_RESULTS)]).toEqual([[], [], [], []]);
+  });
+
+  test.each<[string, string, string]>([
+    ["no Pilots section", ID, without("Pilots")],
+    ["no pilot rows", ID, swap(PLAN, /^\| (?:hook on|no gstack).*\n/gm, "")],
+    ["no budget", ID, swap(PLAN, "| $400 |", "| some |")],
+    ["no pilot cap", ID, swap(PLAN, "| $40 |", "| |")],
+    ["a pilot cap over a tenth", ID, swap(PLAN, "| $40 |", "| $41 |")],
+    ["a row too malformed to read", ID, swap(PLAN, "| hook on | $400 |", "| hook on $400 |")],
+    ["a short row with a pilot cap over a tenth", ID, swap(PLAN, /^\| hook on.*$/m, "| hook on | $400 | $90 |")],
+    ["no Interim look section", ID, without("Interim look")],
+    ["no planned paid spend", ID, swap(PLAN, "Planned paid spend: $700\n", "")],
+    ["a judge from the lab it scores", ID, swap(PLAN, "openai/gpt-6-astra scores", "anthropic/claude-opus-5-6 scores")],
+    ["a judge under the wrong lab", ID, swap(PLAN, "openai/gpt-6-astra scores", "acme/claude-opus-5-5 scores")],
+    ["an unreadable judge line", ID, swap(PLAN, /^Judge: .*$/m, "Judge: Astra")],
+    ["an unreadable scored model", ID, swap(PLAN, "scores anthropic/claude-opus-5-5", "scores Opus")],
+    ["no Judge line", ID, swap(PLAN, /^Judge: .*\n/m, "")],
+    ["no Judge check section", ID, without("Judge check")],
+    ["too few labelled outputs", ID, swap(PLAN, "Labelled outputs: 100", "Labelled outputs: 99")],
+    ["too low a kappa", ID, swap(PLAN, "Kappa at least: 0.6", "Kappa at least: 0.5")],
+    ["a quick look with no section", LOOK, "# Quick look\n"],
+    ["a quick look with no paid cap", LOOK, swap(PASSING_QUICK, "Paid cap: $60\n", "")],
+    ["a quick look above $100", LOOK, swap(PASSING_QUICK, "Paid cap: $60", "Paid cap: $101")],
+  ])("%s blocks", (_, id, body) => {
+    expect(severities(id, body)).toContain("block");
+  });
+
+  test.each<[string, string, string]>([
+    ["no Decision section", ID, without("Decision")],
+    ["one outcome", ID, swap(PLAN, "- If the interval includes 0: it ships off by default.\n", "")],
+    ["no part ran", ID, swap(PLAN, "the hook log shows the line in every pilot session", "")],
+    ["no supply", ID, swap(PLAN, "6 tasks build and grade, 6 at once", "")],
+    ["no judge cell", ID, swap(PLAN, "10 pilot outputs hand-labelled; the judge agrees on this arm", "")],
+    ["a short row whose dollars still read", ID, swap(PLAN, /^\| hook on.*$/m, "| hook on | $400 | $40 |")],
+    ["pooled errors", ID, swap(PLAN, "Errors read: per arm", "Errors read: pooled")],
+    ["no labeller", ID, swap(PLAN, "Labels by: people\n", "")],
+    ["a model labeller with no label kind", ID, swap(PLAN, "Labels by: people", "Labels by: gemini-4-neon")],
+    ["a panel with the wrong members", ID, swap(PANEL_PLAN, ", grok-4.7", "")],
+    ["a panel with no vote", ID, swap(PANEL_PLAN, "Panel vote: family-weighted majority\n", "")],
+    ["no half-way look", ID, swap(PLAN, /^At: .*\n/m, "")],
+    ["no stop bounds", ID, swap(PLAN, /^Stop bounds: .*\n/m, "")],
+    ["other looks", ID, swap(PLAN, "Other looks: none", "Other looks: weekly")],
+    ["a quick look with no question", LOOK, swap(PASSING_QUICK, /^Question: .*\n/m, "")],
+    ["a quick look with no stop rule", LOOK, swap(PASSING_QUICK, /^Stop rule: .*\n/m, "")],
+    ["a quick look longer than a day", LOOK, swap(PASSING_QUICK, "Days: 1", "Days: 3")],
+    ["no Call settled line", CALL, swap(PASSING_RESULTS, /^Call settled: .*\n/m, "")],
+  ])("%s only warns", (_, id, body) => {
+    expect(severities(id, body)).toEqual(["warn"]);
+  });
+});
+
 describe("tighter parsing", () => {
   const spend = (v: string) => swap("Planned paid spend: $700", "Planned paid spend: " + v);
 

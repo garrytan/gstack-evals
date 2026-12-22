@@ -55,7 +55,7 @@ Notes on checks:
 - `bun run test:core` runs the core and active-lane test suite that PR-blocking CI executes.
 - `bun test` runs the full suite including historical frozen lanes (run in CI on path triggers, nightly schedule, and manual dispatch).
 - `bun run wiki:index` generates `wiki/INDEX.md` locally from post front matter; the index is never committed.
-- `bun run wiki:check` enforces front matter schemas, attachment SHA-256 checksums, immutability of merged wiki posts, secret scanning, and sealed-data guards.
+- `bun run wiki:check` fails on possible secrets, sealed data, edited merged posts, and new eval plans that break the spending or judge rules. It warns about front matter, attachment checksums, links and the other plan rules.
 
 ## Repository layout
 
