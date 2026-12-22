@@ -29,7 +29,7 @@ import {
 import { FeatureFindingStore } from "./store.ts";
 
 export interface SuiteLineageEntry {
-  suite_key: string;
+  suite_id: string;
   category: "core_runner" | "scoring_evaluator" | "active_lane" | "quick_look" | "frozen_lane" | "archive";
   status: "active" | "frozen_historical" | "archive_readonly";
   entrypoints: string[];
@@ -41,7 +41,7 @@ export interface SuiteLineageEntry {
 
 export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
   {
-    suite_key: "skill-eval",
+    suite_id: "skill-eval",
     category: "core_runner",
     status: "active",
     entrypoints: ["src/skill-eval/cli/skill-eval.ts", "src/skill-eval/cli/run.ts", "src/skill-eval/verdict/verdict.ts"],
@@ -51,7 +51,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     default_auto_hook_wired: true,
   },
   {
-    suite_key: "judgment-eval",
+    suite_id: "judgment-eval",
     category: "scoring_evaluator",
     status: "active",
     entrypoints: [
@@ -66,7 +66,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     default_auto_hook_wired: true,
   },
   {
-    suite_key: "review-patch-eval",
+    suite_id: "review-patch-eval",
     category: "active_lane",
     status: "active",
     entrypoints: [
@@ -80,7 +80,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     default_auto_hook_wired: true,
   },
   {
-    suite_key: "simplify-eval",
+    suite_id: "simplify-eval",
     category: "scoring_evaluator",
     status: "active",
     entrypoints: [
@@ -94,7 +94,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     default_auto_hook_wired: true,
   },
   {
-    suite_key: "ship-ablation",
+    suite_id: "ship-ablation",
     category: "scoring_evaluator",
     status: "active",
     entrypoints: ["src/scoring/ship-ablation/index.ts"],
@@ -104,7 +104,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     default_auto_hook_wired: true,
   },
   {
-    suite_key: "compiler-matrix",
+    suite_id: "compiler-matrix",
     category: "scoring_evaluator",
     status: "active",
     entrypoints: ["src/scoring/compiler-matrix/live-runner.ts", "src/scoring/compiler-matrix/index.ts"],
@@ -114,7 +114,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     default_auto_hook_wired: true,
   },
   {
-    suite_key: "shipping-effectiveness",
+    suite_id: "shipping-effectiveness",
     category: "scoring_evaluator",
     status: "active",
     entrypoints: ["src/scoring/shipping-effectiveness/cli.ts", "src/scoring/shipping-effectiveness/live-runner.ts"],
@@ -124,7 +124,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     default_auto_hook_wired: true,
   },
   {
-    suite_key: "review-calibration",
+    suite_id: "review-calibration",
     category: "scoring_evaluator",
     status: "active",
     entrypoints: ["src/scoring/review-calibration/scorer.ts", "src/scoring/review-calibration/selftest.ts"],
@@ -134,7 +134,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     default_auto_hook_wired: true,
   },
   {
-    suite_key: "weekly-stable",
+    suite_id: "weekly-stable",
     category: "active_lane",
     status: "active",
     entrypoints: ["lanes/weekly-stable/cli.ts", "lanes/weekly-stable/read.ts", "lanes/weekly-stable/resolve.ts"],
@@ -144,7 +144,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     default_auto_hook_wired: true,
   },
   {
-    suite_key: "dtu-e2e",
+    suite_id: "dtu-e2e",
     category: "active_lane",
     status: "active",
     entrypoints: ["lanes/dtu-e2e/cli.ts", "src/scoring/dtu/stage0.ts", "src/scoring/dtu/stage-b.ts"],
@@ -154,7 +154,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     default_auto_hook_wired: true,
   },
   {
-    suite_key: "epochal-eval",
+    suite_id: "epochal-eval",
     category: "active_lane",
     status: "active",
     entrypoints: ["lanes/epochal-eval/run-trial.ts", "lanes/epochal-eval/three-mode.ts", "quick/epochal-cat1-investigate/score.ts"],
@@ -164,7 +164,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     default_auto_hook_wired: true,
   },
   {
-    suite_key: "workbench-compare-smoke",
+    suite_id: "workbench-compare-smoke",
     category: "core_runner",
     status: "active",
     entrypoints: ["src/runner/compare.ts", "src/workbench/loop.ts", "src/smoke/cli.ts", "src/judge/cli.ts"],
@@ -174,7 +174,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     default_auto_hook_wired: true,
   },
   {
-    suite_key: "multisession-stage0",
+    suite_id: "multisession-stage0",
     category: "quick_look",
     status: "active",
     entrypoints: ["quick/multisession-stage0/run-stage0.ts", "quick/multisession-stage0/score.ts"],
@@ -184,7 +184,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     default_auto_hook_wired: true,
   },
   {
-    suite_key: "fastci-replay",
+    suite_id: "fastci-replay",
     category: "scoring_evaluator",
     status: "active",
     entrypoints: ["src/scoring/fastci-replay/index.ts"],
@@ -194,7 +194,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     default_auto_hook_wired: true,
   },
   {
-    suite_key: "eng-build",
+    suite_id: "eng-build",
     category: "active_lane",
     status: "active",
     entrypoints: ["lanes/eng-build/cli.ts", "lanes/eng-build/pipeline.ts"],
@@ -204,7 +204,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     default_auto_hook_wired: true,
   },
   {
-    suite_key: "eng-planted",
+    suite_id: "eng-planted",
     category: "active_lane",
     status: "active",
     entrypoints: ["lanes/eng-planted/cli.ts", "lanes/eng-planted/readings/verdicts.ts"],
@@ -214,7 +214,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     default_auto_hook_wired: true,
   },
   {
-    suite_key: "harness-mechanics",
+    suite_id: "harness-mechanics",
     category: "active_lane",
     status: "active",
     entrypoints: ["lanes/harness-mechanics/cli.ts", "lanes/harness-mechanics/analyze.ts"],
@@ -224,7 +224,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     default_auto_hook_wired: true,
   },
   {
-    suite_key: "outcome-skills",
+    suite_id: "outcome-skills",
     category: "active_lane",
     status: "active",
     entrypoints: ["lanes/outcome-skills/cli.ts", "lanes/outcome-skills/h2h/cli.ts", "lanes/outcome-skills/cso/cli.ts"],
@@ -234,7 +234,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     default_auto_hook_wired: true,
   },
   {
-    suite_key: "tbv-and-review-units",
+    suite_id: "tbv-and-review-units",
     category: "active_lane",
     status: "active",
     entrypoints: ["lanes/tbv/cli.ts", "src/trial/review/cli.ts", "src/trial/review/ceo-cli.ts"],
@@ -244,7 +244,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     default_auto_hook_wired: true,
   },
   {
-    suite_key: "frozen-historical-lanes",
+    suite_id: "frozen-historical-lanes",
     category: "frozen_lane",
     status: "frozen_historical",
     entrypoints: [
@@ -270,7 +270,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     default_auto_hook_wired: false,
   },
   {
-    suite_key: "historical-archives-and-board",
+    suite_id: "historical-archives-and-board",
     category: "archive",
     status: "archive_readonly",
     entrypoints: ["wiki/board/", "quick/lanea-quick/", "quick/laneb/", "quick/replay/", "src/archive/cli.ts"],
@@ -282,7 +282,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
 ];
 
 export interface PostResultHookInput {
-  suite_key: string;
+  suite_id: string;
   scope: string;
   run_id: string;
   authoritative_revision: string;

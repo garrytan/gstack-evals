@@ -4907,7 +4907,7 @@ export async function runLiveShippingStage0(opts: {
   writeFileSync(summaryPath, JSON.stringify(summary, null, 2) + "\n", "utf8");
   writeSha256Sums(outDir);
   enqueuePostResultHook({
-    suite_key: "shipping-effectiveness",
+    suite_id: "shipping-effectiveness",
     scope: process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE ?? "org-internal",
     run_id: "shipping-eff-stage0-" + summary.run_id,
     authoritative_revision: summary.gstack_pin.commit_sha.slice(0, 12),
@@ -5268,7 +5268,7 @@ export async function runLiveShippingAA(opts: {
   writeFileSync(summaryPath, JSON.stringify(report, null, 2) + "\n", "utf8");
   writeSha256Sums(outDir);
   enqueuePostResultHook({
-    suite_key: "shipping-effectiveness",
+    suite_id: "shipping-effectiveness",
     scope: process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE ?? "org-internal",
     run_id: "shipping-eff-aa-" + report.run_id,
     authoritative_revision: prepared.gstack_commit_sha.slice(0, 12),

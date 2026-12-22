@@ -345,10 +345,11 @@ export class FeatureFindingStore {
     if (existing && existing.active && existing.expires_at_ms > nowMs && existing.worker_id !== workerId) {
       return { ok: false, reason: "lease_held_by_other_worker" };
     }
+    const fence_token = ++this.fenceSeq;
     const lease: LeaseRecord = {
       claim_key: claimKey,
       worker_id: workerId,
-      fence_token: ++this.fenceSeq,
+      fence_token,
       acquired_at_ms: nowMs,
       expires_at_ms: nowMs + ttlMs,
       active: true,
@@ -413,8 +414,9 @@ export class FeatureFindingStore {
   ): ClaimRunResult {
     const v = validateTriggerEnvelope(env, auth);
     if (!v.ok) {
+      const rejectedKey = `${env.scope || "invalid"}::rejected`;
       this.quarantine.push({
-        claim_key: `${env.scope || "invalid"}::rejected`,
+        claim_key: rejectedKey,
         scope: env.scope || "invalid",
         reason: v.reason,
         recorded_at_utc: nowUtc,
@@ -484,7 +486,7 @@ export class FeatureFindingStore {
         active_contribution_keys: [],
         invalidated: false,
         invalidation_reason: null,
-        superseded_by_claim_key: null,
+        superseded_by: null,
         unknown_generations: [],
       });
       if (!latestForRun || effectiveOrder >= latestForRun.authoritative_order) {
@@ -670,7 +672,7 @@ export class FeatureFindingStore {
         this.contributions.delete(oldKey);
       }
       oldClaim.active_contribution_keys = [];
-      oldClaim.superseded_by_claim_key = claim_key;
+      oldClaim.superseded_by = claim_key;
     }
 
     const newKeys: string[] = [];

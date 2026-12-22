@@ -80,7 +80,7 @@ export function finishRun(run: FakeRun, context: VerdictContext, out: string, io
   const verdict = buildVerdict(run.input, decision, context, options);
   const path = writeVerdict(out, verdict);
   enqueuePostResultHook({
-    suite_key: "skill-eval",
+    suite_id: "skill-eval",
     scope: process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE ?? "org-internal",
     run_id: context.verdict_id,
     authoritative_revision: context.harness_version.length >= 7 ? context.harness_version : "skill-eval-v1",

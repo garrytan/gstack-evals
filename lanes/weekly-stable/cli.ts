@@ -1165,7 +1165,7 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
     }
     writeJson(join(out, RECORD.asset), rec);
     enqueuePostResultHook({
-      suite_key: "weekly-stable",
+      suite_id: "weekly-stable",
       scope: process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE ?? "org-internal",
       run_id: "weekly-" + rec.week,
       authoritative_revision: w.candidate.slice(0, 12),

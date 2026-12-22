@@ -193,7 +193,7 @@ export interface ClaimRecord {
   active_contribution_keys: string[];
   invalidated: boolean;
   invalidation_reason: string | null;
-  superseded_by_claim_key: string | null;
+  superseded_by: string | null;
   unknown_generations: string[];
 }
 

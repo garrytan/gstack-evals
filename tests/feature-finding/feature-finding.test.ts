@@ -50,6 +50,8 @@ const MOCK_VALID_PIN = (): SkillPinCheck => ({
   sha256: CANONICAL_SKILL_SHA256,
 });
 
+const claimRef = (k: string) => ({ claim_key: k });
+
 function makeAuth(audiences: string[] = ["factory-evals", "eng-leads"]): AuthPolicy {
   return {
     available: true,
@@ -208,7 +210,7 @@ function makeVerdictContext(verdictId: string): VerdictContext {
 
 describe("eval-feature-finding: suite inventory, CLI, and skill pin verification", () => {
   test("suite inventory covers active runners, scoring evaluators, weekly, and frozen archives", () => {
-    const keys = new Set(GSTACK_EVALS_SUITE_INVENTORY.map((s) => s.suite_key));
+    const keys = new Set(GSTACK_EVALS_SUITE_INVENTORY.map((s) => s.suite_id));
     for (const required of [
       "skill-eval",
       "judgment-eval",
@@ -223,7 +225,7 @@ describe("eval-feature-finding: suite inventory, CLI, and skill pin verification
     ]) {
       expect(keys.has(required)).toBe(true);
     }
-    const frozen = GSTACK_EVALS_SUITE_INVENTORY.find((s) => s.suite_key === "frozen-historical-lanes");
+    const frozen = GSTACK_EVALS_SUITE_INVENTORY.find((s) => s.suite_id === "frozen-historical-lanes");
     expect(frozen?.default_auto_hook_wired).toBe(false);
   });
 
@@ -348,7 +350,7 @@ describe("eval-feature-finding: real runner auto-hook, unchanged verdict hash, a
 
       // Zero recursive wakes: discovery output trigger is refused
       const recursive = enqueuePostResultHook({
-        suite_key: "skill-eval",
+        suite_id: "skill-eval",
         scope: "org-internal",
         run_id: "discovery-output-run",
         authoritative_revision: "rev123456789",
@@ -404,7 +406,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     });
     expect(
       store.commitAnalysis({
-        claim_key: c1.claim_key!,
+        ...claimRef(c1.claim_key!),
         analysis_generation: formatAnalysisGeneration("adapter-1.0"),
         skill_sha256: CANONICAL_SKILL_SHA256,
         verdict_digest_after: SHA_V1,
@@ -435,7 +437,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     });
     expect(
       store.commitAnalysis({
-        claim_key: c2.claim_key!,
+        ...claimRef(c2.claim_key!),
         analysis_generation: formatAnalysisGeneration("adapter-1.0"),
         skill_sha256: CANONICAL_SKILL_SHA256,
         verdict_digest_after: SHA_V1,
@@ -451,7 +453,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     expect(finding.version).toBe(2);
     expect(finding.summary_fields.proposed_change).toBe("Corrected hypothesis v2");
     expect(finding.delivered_fields_version.proposed_change).toBe(2);
-    expect(store.claims.get(c1.claim_key!)?.superseded_by_claim_key).toBe(c2.claim_key!);
+    expect(store.claims.get(c1.claim_key!)?.superseded_by).toBe(c2.claim_key!);
   });
 
   test("duplicated delivery, reordered outbox events, and unchanged re-commits produce zero extra effects", () => {
@@ -465,7 +467,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
 
     const f = makeContrib({ audience_scopes: ["factory-evals"] });
     store.commitAnalysis({
-      claim_key: c1.claim_key!,
+      ...claimRef(c1.claim_key!),
       analysis_generation: formatAnalysisGeneration("a-1.0"),
       skill_sha256: CANONICAL_SKILL_SHA256,
       verdict_digest_after: SHA_V1,
@@ -477,7 +479,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     const outboxBefore = store.outbox.length;
     // Unchanged input re-commit emits ZERO extra versions or outbox records
     store.commitAnalysis({
-      claim_key: c1.claim_key!,
+      ...claimRef(c1.claim_key!),
       analysis_generation: formatAnalysisGeneration("a-1.0"),
       skill_sha256: CANONICAL_SKILL_SHA256,
       verdict_digest_after: SHA_V1,
@@ -593,7 +595,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     // Verdict mutation refused
     expect(
       store.commitAnalysis({
-        claim_key: claim.claim_key!,
+        ...claimRef(claim.claim_key!),
         analysis_generation: formatAnalysisGeneration(),
         skill_sha256: CANONICAL_SKILL_SHA256,
         verdict_digest_after: SHA_V2,
@@ -607,7 +609,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     // Sealed ground-truth / secret leakage blocked fail-closed
     expect(
       store.commitAnalysis({
-        claim_key: claim.claim_key!,
+        ...claimRef(claim.claim_key!),
         analysis_generation: formatAnalysisGeneration(),
         skill_sha256: CANONICAL_SKILL_SHA256,
         verdict_digest_after: SHA_V1,
@@ -641,7 +643,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     const claim = store.claimRun(makeEnv({ run_id: "run-acl" }), authBefore, "2026-12-22T02:04:00Z");
     const f = makeContrib({ run_id: "run-acl", audience_scopes: ["factory-evals", "eng-leads"] });
     store.commitAnalysis({
-      claim_key: claim.claim_key!,
+      ...claimRef(claim.claim_key!),
       analysis_generation: formatAnalysisGeneration(),
       skill_sha256: CANONICAL_SKILL_SHA256,
       verdict_digest_after: SHA_V1,
@@ -689,7 +691,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     // Absent integration: records local gap and continues cleanly
     const c = store.claimRun(makeEnv({ run_id: "run-gap" }), auth, "2026-12-22T02:05:00Z");
     const gapRes = store.commitAnalysis({
-      claim_key: c.claim_key!,
+      ...claimRef(c.claim_key!),
       analysis_generation: formatAnalysisGeneration(),
       skill_sha256: CANONICAL_SKILL_SHA256,
       verdict_digest_after: SHA_V1,
@@ -712,7 +714,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
 
     // 0 -> 1
     store.commitAnalysis({
-      claim_key: c1.claim_key!,
+      ...claimRef(c1.claim_key!),
       analysis_generation: formatAnalysisGeneration("geva-1.0"),
       skill_sha256: CANONICAL_SKILL_SHA256,
       verdict_digest_after: SHA_V1,
@@ -726,7 +728,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
 
     // 1 -> 2
     store.commitAnalysis({
-      claim_key: c2.claim_key!,
+      ...claimRef(c2.claim_key!),
       analysis_generation: formatAnalysisGeneration("harn-1.0"),
       skill_sha256: CANONICAL_SKILL_SHA256,
       verdict_digest_after: SHA_V1,
@@ -767,7 +769,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     const f = makeContrib({ run_id: "run-gen" });
 
     store.commitAnalysis({
-      claim_key: c.claim_key!,
+      ...claimRef(c.claim_key!),
       analysis_generation: formatAnalysisGeneration("adapter-1.0"),
       skill_sha256: CANONICAL_SKILL_SHA256,
       verdict_digest_after: SHA_V1,
@@ -780,7 +782,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
 
     // New generation with expired/missing trace stays unknown and NEVER withdraws valid gen1 support
     const missingGen = store.commitAnalysis({
-      claim_key: c.claim_key!,
+      ...claimRef(c.claim_key!),
       analysis_generation: formatAnalysisGeneration("adapter-1.1"),
       skill_sha256: CANONICAL_SKILL_SHA256,
       verdict_digest_after: SHA_V1,
@@ -794,7 +796,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
 
     // Completed valid gen2 replaces gen1 atomically (support stays 1, never 2!)
     store.commitAnalysis({
-      claim_key: c.claim_key!,
+      ...claimRef(c.claim_key!),
       analysis_generation: formatAnalysisGeneration("adapter-1.2"),
       skill_sha256: CANONICAL_SKILL_SHA256,
       verdict_digest_after: SHA_V1,
@@ -827,7 +829,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     });
     expect(
       store.commitAnalysis({
-        claim_key: c1.claim_key!,
+        ...claimRef(c1.claim_key!),
         analysis_generation: formatAnalysisGeneration(),
         skill_sha256: CANONICAL_SKILL_SHA256,
         verdict_digest_after: SHA_V1,
@@ -841,7 +843,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     // Opportunity without synthetic disproof & defect without red/green regression rejected
     expect(
       store.commitAnalysis({
-        claim_key: c1.claim_key!,
+        ...claimRef(c1.claim_key!),
         analysis_generation: formatAnalysisGeneration(),
         skill_sha256: CANONICAL_SKILL_SHA256,
         verdict_digest_after: SHA_V1,
@@ -853,7 +855,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     ).toBe("opportunity_missing_synthetic_disproof");
     expect(
       store.commitAnalysis({
-        claim_key: c1.claim_key!,
+        ...claimRef(c1.claim_key!),
         analysis_generation: formatAnalysisGeneration(),
         skill_sha256: CANONICAL_SKILL_SHA256,
         verdict_digest_after: SHA_V1,
@@ -906,7 +908,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       const storePath = join(dir, "store.json");
 
       const hook = enqueuePostResultHook({
-        suite_key: "skill-eval",
+        suite_id: "skill-eval",
         scope: "org-internal",
         run_id: "run-rollback",
         authoritative_revision: "rev123456789",
@@ -939,7 +941,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     const envCommitted = makeEnv({ run_id: "run-committed" });
     const c = store.claimRun(envCommitted, auth, "2026-12-22T02:09:00Z");
     store.commitAnalysis({
-      claim_key: c.claim_key!,
+      ...claimRef(c.claim_key!),
       analysis_generation: formatAnalysisGeneration(),
       skill_sha256: CANONICAL_SKILL_SHA256,
       verdict_digest_after: SHA_V1,
@@ -982,16 +984,16 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       expect(a.status).toBe("claimed");
       expect(b.status).toBe("claimed");
       // Committing older revision a AFTER b was claimed is rejected as superseded
-      expect(s.commitAnalysis({ claim_key: a.claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ run_id: "corr-x", authoritative_revision: "r1.aaaa", audience_scopes: ["factory-evals"] })], auth, nowUtc: T }).ok).toBe(false);
-      expect(s.commitAnalysis({ claim_key: b.claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ run_id: "corr-x", authoritative_revision: "r2.aaaa", audience_scopes: ["factory-evals"] })], auth, nowUtc: T }).ok).toBe(true);
+      expect(s.commitAnalysis({ ...claimRef(a.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ run_id: "corr-x", authoritative_revision: "r1.aaaa", audience_scopes: ["factory-evals"] })], auth, nowUtc: T }).ok).toBe(false);
+      expect(s.commitAnalysis({ ...claimRef(b.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ run_id: "corr-x", authoritative_revision: "r2.aaaa", audience_scopes: ["factory-evals"] })], auth, nowUtc: T }).ok).toBe(true);
       expect(s.findings.get(baseF.canonical_finding_id)?.support_count).toBe(1);
 
       // Also verify sequential commit a -> then claim b -> commit b keeps support_count === 1
       const s2 = new FeatureFindingStore();
       const a2 = s2.claimRun(makeEnv({ run_id: "corr-y", authoritative_revision: "r1.aaaa", trigger_kind: "correction", evidence_digest: SHA_A }), auth, T);
-      expect(s2.commitAnalysis({ claim_key: a2.claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ run_id: "corr-y", authoritative_revision: "r1.aaaa", audience_scopes: ["factory-evals"] })], auth, nowUtc: T }).ok).toBe(true);
+      expect(s2.commitAnalysis({ ...claimRef(a2.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ run_id: "corr-y", authoritative_revision: "r1.aaaa", audience_scopes: ["factory-evals"] })], auth, nowUtc: T }).ok).toBe(true);
       const b2 = s2.claimRun(makeEnv({ run_id: "corr-y", authoritative_revision: "r2.aaaa", trigger_kind: "correction", evidence_digest: SHA_B }), auth, T);
-      expect(s2.commitAnalysis({ claim_key: b2.claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ run_id: "corr-y", authoritative_revision: "r2.aaaa", audience_scopes: ["factory-evals"] })], auth, nowUtc: T }).ok).toBe(true);
+      expect(s2.commitAnalysis({ ...claimRef(b2.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ run_id: "corr-y", authoritative_revision: "r2.aaaa", audience_scopes: ["factory-evals"] })], auth, nowUtc: T }).ok).toBe(true);
       expect(s2.findings.get(baseF.canonical_finding_id)?.support_count).toBe(1);
     }
 
@@ -999,11 +1001,11 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     {
       const s = new FeatureFindingStore();
       const a = s.claimRun(makeEnv({ run_id: "fld-x", authoritative_revision: "r1.aaaa" }), auth, T);
-      expect(s.commitAnalysis({ claim_key: a.claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [baseF], auth, nowUtc: T }).ok).toBe(true);
+      expect(s.commitAnalysis({ ...claimRef(a.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [baseF], auth, nowUtc: T }).ok).toBe(true);
       expect(s.findings.get(baseF.canonical_finding_id)?.version).toBe(1);
       expect(s.outbox.length).toBe(1);
 
-      expect(s.commitAnalysis({ claim_key: a.claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ audience_scopes: ["factory-evals"], observed: "updated observed mechanism", expected: "updated expected state", kind: "defect", red_green_regression: "Red/green proof" })], auth, nowUtc: T }).ok).toBe(true);
+      expect(s.commitAnalysis({ ...claimRef(a.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ audience_scopes: ["factory-evals"], observed: "updated observed mechanism", expected: "updated expected state", kind: "defect", red_green_regression: "Red/green proof" })], auth, nowUtc: T }).ok).toBe(true);
       const f = s.findings.get(baseF.canonical_finding_id)!;
       expect(f.version).toBe(2);
       expect(f.delivered_fields_version.observed).toBe(2);
@@ -1016,8 +1018,8 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     {
       const s = new FeatureFindingStore();
       const a = s.claimRun(makeEnv({ run_id: "gen-x", authoritative_revision: "r1.aaaa" }), auth, T);
-      expect(s.commitAnalysis({ claim_key: a.claim_key!, analysis_generation: "g2", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [baseF], auth, nowUtc: T }).ok).toBe(true);
-      const stale = s.commitAnalysis({ claim_key: a.claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [], auth, nowUtc: T });
+      expect(s.commitAnalysis({ ...claimRef(a.claim_key!), analysis_generation: "g2", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [baseF], auth, nowUtc: T }).ok).toBe(true);
+      const stale = s.commitAnalysis({ ...claimRef(a.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [], auth, nowUtc: T });
       expect(stale.ok).toBe(true);
       expect(stale.status).toBe("ignored_stale_generation");
       expect(s.claims.get(a.claim_key!)?.active_generation).toBe("g2");
@@ -1035,8 +1037,8 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       const s = new FeatureFindingStore();
       const c1 = s.claimRun(makeEnv({ suite: "gstack-evals", run_id: "iso-1" }), auth, T);
       const c2 = s.claimRun(makeEnv({ suite: "gbrain-evals", run_id: "iso-2" }), auth, T);
-      s.commitAnalysis({ claim_key: c1.claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ suite: "gstack-evals", run_id: "iso-1", audience_scopes: ["eng-leads"] })], auth, nowUtc: T });
-      s.commitAnalysis({ claim_key: c2.claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ suite: "gbrain-evals", run_id: "iso-2", audience_scopes: ["factory-evals"] })], auth, nowUtc: T });
+      s.commitAnalysis({ ...claimRef(c1.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ suite: "gstack-evals", run_id: "iso-1", audience_scopes: ["eng-leads"] })], auth, nowUtc: T });
+      s.commitAnalysis({ ...claimRef(c2.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ suite: "gbrain-evals", run_id: "iso-2", audience_scopes: ["factory-evals"] })], auth, nowUtc: T });
       expect(s.findings.get(makeContrib().canonical_finding_id)?.audiences).toEqual([]);
       const weekly = runWeeklyCrossSuiteSynthesis({ store: s, scope: "org-internal", requiredCommonAudience: "factory-evals", nowUtc: T });
       expect(weekly.cross_suite_clusters.length).toBe(0);
@@ -1138,7 +1140,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       const s = new FeatureFindingStore();
       const orig = makeEnv({ run_id: "rec-corr", authoritative_revision: "r1.aaaa", evidence_digest: SHA_A });
       const c1 = s.claimRun(orig, auth, T);
-      s.commitAnalysis({ claim_key: c1.claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ run_id: "rec-corr", authoritative_revision: "r1.aaaa" })], auth, nowUtc: T });
+      s.commitAnalysis({ ...claimRef(c1.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ run_id: "rec-corr", authoritative_revision: "r1.aaaa" })], auth, nowUtc: T });
       const corrEnv = makeEnv({ run_id: "rec-corr", authoritative_revision: "r2.aaaa", evidence_digest: SHA_B, trigger_kind: "correction" });
       const rec = reconcileMissingResults({ store: s, manifests: [{ envelope: corrEnv, authoritative_order: 1, eligible: true }], auth, nowUtc: T });
       expect(rec.enqueued_missing).toBe(1);
@@ -1166,14 +1168,14 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       const gen1 = "1.0.0+23f4e1c51e07+adapter-1.0";
       const gen2 = "1.0.1+23f4e1c51e07+adapter-1.1";
       const gen3 = "1.0.1+23f4e1c51e07+adapter-1.2";
-      expect(store.commitAnalysis({ claim_key: c1.claim_key!, analysis_generation: gen1, skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: sha256File(verdictPath), trace_available: true, contributions: [baseC], auth, nowUtc: T }).status).toBe("committed");
-      expect(store.commitAnalysis({ claim_key: c1.claim_key!, analysis_generation: gen2, skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: sha256File(verdictPath), trace_available: true, contributions: [makeContrib({ ...baseC, observed: "updated mechanism detail in gen2" })], auth, nowUtc: T }).status).toBe("committed");
+      expect(store.commitAnalysis({ ...claimRef(c1.claim_key!), analysis_generation: gen1, skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: sha256File(verdictPath), trace_available: true, contributions: [baseC], auth, nowUtc: T }).status).toBe("committed");
+      expect(store.commitAnalysis({ ...claimRef(c1.claim_key!), analysis_generation: gen2, skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: sha256File(verdictPath), trace_available: true, contributions: [makeContrib({ ...baseC, observed: "updated mechanism detail in gen2" })], auth, nowUtc: T }).status).toBe("committed");
       expect(store.findings.get(fid)?.support_count).toBe(1);
       expect(store.findings.get(fid)?.version).toBe(2);
       expect(store.claims.get(c1.claim_key!)?.active_generation).toBe(gen2);
 
       // 2. Out-of-order older generation arriving after newer returns ignored_stale_generation without clobbering
-      const stale = store.commitAnalysis({ claim_key: c1.claim_key!, analysis_generation: gen1, skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: sha256File(verdictPath), trace_available: true, contributions: [], auth, nowUtc: T });
+      const stale = store.commitAnalysis({ ...claimRef(c1.claim_key!), analysis_generation: gen1, skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: sha256File(verdictPath), trace_available: true, contributions: [], auth, nowUtc: T });
       expect(stale.ok).toBe(true);
       expect(stale.status).toBe("ignored_stale_generation");
       expect(store.claims.get(c1.claim_key!)?.active_generation).toBe(gen2);
@@ -1181,7 +1183,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       expect(store.findings.get(fid)?.support_count).toBe(1);
 
       // 3. Expired/missing trace on newer generation records unknown without withdrawing valid prior support
-      const missing = store.commitAnalysis({ claim_key: c1.claim_key!, analysis_generation: gen3, skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: sha256File(verdictPath), trace_available: false, contributions: [], auth, nowUtc: T });
+      const missing = store.commitAnalysis({ ...claimRef(c1.claim_key!), analysis_generation: gen3, skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: sha256File(verdictPath), trace_available: false, contributions: [], auth, nowUtc: T });
       expect(missing.ok).toBe(true);
       expect(missing.status).toBe("unknown_trace_preserved_prior_support");
       expect(store.claims.get(c1.claim_key!)?.unknown_generations).toContain(gen3);
@@ -1192,7 +1194,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       const outboxBeforeEdit = store.outbox.length;
       const c2 = store.claimRun(makeEnv({ run_id: "sem-gen-001", authoritative_revision: "r2.bbbb", evidence_digest: SHA_B, verdict_digest: verdictDigestBefore, trigger_kind: "correction" }), auth, T);
       expect(c2.status).toBe("claimed");
-      expect(store.commitAnalysis({ claim_key: c2.claim_key!, analysis_generation: gen2, skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: sha256File(verdictPath), trace_available: true, contributions: [makeContrib({ ...baseC, authoritative_revision: "r2.bbbb", expected: "revised expected contract", kind: "defect", red_green_regression: "Red/green proof for corrected run" })], auth, nowUtc: T }).status).toBe("committed");
+      expect(store.commitAnalysis({ ...claimRef(c2.claim_key!), analysis_generation: gen2, skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: sha256File(verdictPath), trace_available: true, contributions: [makeContrib({ ...baseC, authoritative_revision: "r2.bbbb", expected: "revised expected contract", kind: "defect", red_green_regression: "Red/green proof for corrected run" })], auth, nowUtc: T }).status).toBe("committed");
       expect(store.findings.get(fid)?.support_count).toBe(1);
       expect(store.findings.get(fid)?.version).toBe(3);
       expect(store.findings.get(fid)?.delivered_fields_version.expected).toBe(2);
