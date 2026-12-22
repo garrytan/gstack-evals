@@ -1063,10 +1063,10 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     // 3. partial_unknown coverage preserves prior valid support instead of retracting
     {
       const s = new FeatureFindingStore();
-      const env = makeEnv({ run_id: "part-1", authoritative_revision: "r1" });
+      const env = makeEnv({ run_id: "part-1", authoritative_revision: "r1.aaaa" });
       const snap1 = makeSnapshot({
         run_id: "part-1",
-        authoritative_revision: "r1",
+        authoritative_revision: "r1.aaaa",
         trials: [
           makeTrial({ trial_id: "t1", arm: "review", safety_violation: true, strict_passed: false, functional_passed: false, functional_unrecovered: false, prior_label: "fail", trace_available: true }),
           makeTrial({ trial_id: "t2", arm: "minimal", safety_violation: false, strict_passed: true, functional_passed: true, functional_unrecovered: true, prior_label: "pass", trace_available: true }),
@@ -1079,7 +1079,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       // Re-analyze at adapter-1.1 where defective trial's trace is unavailable (partial_unknown) while clean trial has trace
       const snap2 = makeSnapshot({
         run_id: "part-1",
-        authoritative_revision: "r1",
+        authoritative_revision: "r1.aaaa",
         trace_available: true,
         trials: [
           makeTrial({ trial_id: "t1", arm: "review", trace_available: false, strict_passed: null, functional_passed: null, prior_label: "unknown", termination_class: "stopped" }),

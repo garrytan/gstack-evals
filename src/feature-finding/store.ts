@@ -171,7 +171,7 @@ export class FeatureFindingStore {
   ): T {
     const release = FeatureFindingStore.acquireFileLock(filePath + ".lock", opts.lockTimeoutMs ?? 10_000);
     try {
-      const store = FeatureFindingStore.loadFromFile(filePath, opts.maxRetries ?? 3);
+      const store = FeatureFindingStore.loadFromFile(filePath, { maxRetries: opts.maxRetries ?? 3 });
       store.holdingFileLock = true;
       try {
         const result = mutator(store);
@@ -848,9 +848,12 @@ export class FeatureFindingStore {
     let commonAudienceSet: Set<string> | null = null;
     for (const [, c] of surviving) {
       const cleared = new Set(c.audience_scopes.filter((a) => allowedAudiences.has(a)));
-      commonAudienceSet = commonAudienceSet === null
-        ? cleared
-        : new Set([...commonAudienceSet].filter((a) => cleared.has(a)));
+      if (commonAudienceSet === null) {
+        commonAudienceSet = cleared;
+      } else {
+        const prevAudiences: string[] = [...commonAudienceSet];
+        commonAudienceSet = new Set(prevAudiences.filter((a) => cleared.has(a)));
+      }
     }
     const audiences = [...(commonAudienceSet ?? [])].sort();
     const supportingKeys = surviving.map(([k]) => k).sort();

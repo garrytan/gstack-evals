@@ -523,7 +523,10 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
 
     const verdictAfter = opts.verifyVerdictDigestAfter();
     const completeTraceCoverage =
-      snapshot.trace_available && (analystOut.coverage_status === "complete" || analystOut.coverage_status === "true_zero");
+      snapshot.trace_available &&
+      (analystOut.coverage.status === "complete" ||
+        analystOut.coverage.status === "true_zero" ||
+        (analystOut.coverage.status === "partial_unknown" && analystOut.findings.length > 0 && analystOut.coverage.inspected_traces > 0));
     const commitRes = opts.store.commitAnalysis({
       claim_key: claimKey,
       analysis_generation: analysisGeneration,
