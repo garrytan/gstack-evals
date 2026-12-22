@@ -146,9 +146,11 @@ function processReference(
 
   const needsEvidence = env.trigger_kind !== "invalidation";
   const id = receipt("", null, { outcome: "no_evidence", evidence: "insufficient", outcome_reason: null }).receipt_id;
+  const claim = store.claims.get(claimKey);
+  const sameResult = claim?.verdict_digest === env.verdict_digest && claim.evidence_digest === env.evidence_digest && claim.manifest_digest === env.manifest_digest;
   if (
     needsEvidence &&
-    store.claims.get(claimKey)?.verdict_digest === env.verdict_digest &&
+    sameResult &&
     store.receipts.some((r) => r.receipt_id === id && r.status !== "evidence_expired")
   ) {
     store.markReferenceProcessed(ref.ref_id, opts.nowUtc);
@@ -167,8 +169,7 @@ function processReference(
     if (Date.parse(opts.nowUtc) <= Date.parse(env.retention_expires_at_utc)) return missing;
     // An expired receipt would hide the real one. The same result needs no second one, and a changed one must stay in sight.
     if (store.receipts.some((r) => r.claim_key === claimKey && r.status !== "evidence_expired")) {
-      const claim = store.claims.get(claimKey);
-      if (claim?.verdict_digest !== env.verdict_digest || claim.evidence_digest !== env.evidence_digest || claim.manifest_digest !== env.manifest_digest) return "conflicting_evidence_digest";
+      if (!sameResult) return "conflicting_evidence_digest";
       store.markReferenceProcessed(ref.ref_id, opts.nowUtc);
       return null;
     }

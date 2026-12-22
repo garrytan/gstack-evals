@@ -75,7 +75,10 @@ export function reconcileMissingResults(opts: {
     }
 
     // Every way on from here can leave an earlier record of this run in place, or none, so its readers are limited first
-    if (entry.audience_scopes) store.limitRun(env.scope, env.run_id, entry.audience_scopes, auth, nowUtc);
+    if (entry.audience_scopes && !store.limitRun(env.scope, env.run_id, entry.audience_scopes, auth, nowUtc)) {
+      skippedInvalid += 1;
+      continue;
+    }
 
     const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
     if (!entry.eligible) {

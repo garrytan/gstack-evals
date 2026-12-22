@@ -576,8 +576,8 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
       };
     }
 
-    const scopeAcl = getScopeAcl(opts.auth, opts.envelope.scope);
-    if (!scopeAcl || snapshot.audience_scopes.length === 0 || snapshot.audience_scopes.some((a) => !scopeAcl.has(a))) {
+    const scopeAcl = getScopeAcl(opts.auth, opts.envelope.scope), limit = opts.store.runLimit(opts.envelope.scope, opts.envelope.run_id);
+    if (!scopeAcl || snapshot.audience_scopes.length === 0 || snapshot.audience_scopes.some((a) => !scopeAcl.has(a) || limit?.includes(a) === false)) {
       const reason = !scopeAcl ? "scope_acl_unavailable" : "unauthorized_audience_scope";
       opts.store.recordFailure(claimKey, workerId, "AUTH_FAIL_CLOSED", reason, opts.nowUtc);
       return {

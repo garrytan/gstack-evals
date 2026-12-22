@@ -721,6 +721,10 @@ export class FeatureFindingStore {
 
     const allowedAudiences = getScopeAcl(auth, claim.scope);
     if (!allowedAudiences) return { ok: false, status: "failed_closed", reason: "scope_acl_unavailable" };
+    const limit = this.runLimit(claim.scope, claim.run_id);
+    if (limit && [...contributions.flatMap((c) => c.audience_scopes), ...(gap_audiences ?? [])].some((a) => !limit.includes(a))) {
+      return { ok: false, status: "rejected", reason: "unauthorized_audience_scope" };
+    }
 
     // Guard against older-generation-finishing-last clobber BEFORE any state/gap mutation
     if (claim.active_generation !== null) {
@@ -757,7 +761,6 @@ export class FeatureFindingStore {
     }
 
     // Validate ALL contributions and audience clearances BEFORE mutating localGaps or history
-    const limit = this.runLimits.find((l) => l.scope === claim.scope && l.run_id === claim.run_id)?.audience_scopes;
     for (const c of contributions) {
       if (c.scope !== claim.scope || !c.canonical_finding_id.startsWith(`${claim.scope}::`)) {
         return { ok: false, status: "rejected", reason: "cross_scope_merge_forbidden" };
@@ -767,7 +770,7 @@ export class FeatureFindingStore {
       }
       const cv = validateFindingContribution(c);
       if (!cv.ok) return { ok: false, status: "rejected", reason: cv.reason };
-      if (c.audience_scopes.some((a) => !allowedAudiences.has(a) || limit?.includes(a) === false)) {
+      if (c.audience_scopes.some((a) => !allowedAudiences.has(a))) {
         return { ok: false, status: "rejected", reason: "unauthorized_audience_scope" };
       }
     }
@@ -948,11 +951,19 @@ export class FeatureFindingStore {
     return { ok: true, affected: locks };
   }
 
+  /** The only audiences this run may reach, or undefined when nobody limited it. */
+  runLimit(scope: string, runId: string): readonly string[] | undefined {
+    return this.runLimits.find((l) => l.scope === scope && l.run_id === runId)?.audience_scopes;
+  }
+
   /**
    * Keeps one run to these audiences from now on, and takes what is already recorded about it away from everyone else.
-   * A later call can narrow the limit and never widen it. The caller saves.
+   * A later call can narrow the limit and never widen it. False, with nothing changed, when the policy can't be read.
+   * The caller saves.
    */
-  limitRun(scope: string, runId: string, audiences: readonly string[], auth: AuthPolicy, nowUtc: string): void {
+  limitRun(scope: string, runId: string, audiences: readonly string[], auth: AuthPolicy, nowUtc: string): boolean {
+    const acl = getScopeAcl(auth, scope);
+    if (!acl) return false;
     const held = this.runLimits.find((l) => l.scope === scope && l.run_id === runId);
     const kept = [...new Set(audiences)].filter((a) => held?.audience_scopes.includes(a) ?? true).sort();
     if (held) held.audience_scopes = kept;
@@ -963,7 +974,15 @@ export class FeatureFindingStore {
       c.audience_scopes = c.audience_scopes.filter((a) => kept.includes(a));
       affected.add(c.canonical_finding_id);
     }
-    for (const fid of canonicalLockOrder([...affected])) this.recomputeFinding(fid, scope, getScopeAcl(auth, scope) ?? new Set(), nowUtc);
+    for (const fid of canonicalLockOrder([...affected])) this.recomputeFinding(fid, scope, acl, nowUtc);
+    // A withdrawn finding has no contributions left to narrow, so the history says which ones this run was behind
+    const withdrawn = new Set<string>();
+    for (const h of this.historyLog) {
+      if (h.scope !== scope || !h.claim_key || this.claims.get(h.claim_key)?.run_id !== runId) continue;
+      for (const fid of (h.detail.affected_findings as string[] | undefined) ?? []) if (this.findings.get(fid)?.state === "retracted") withdrawn.add(fid);
+    }
+    for (const fid of canonicalLockOrder([...withdrawn])) this.recomputeFinding(fid, scope, new Set(kept.filter((a) => acl.has(a))), nowUtc);
+    return true;
   }
 
   revokeAudience(
@@ -1062,7 +1081,7 @@ export class FeatureFindingStore {
     const prev = this.findings.get(findingId);
 
     if (surviving.length === 0) {
-      if (!prev || prev.state === "retracted") return;
+      if (!prev || (prev.state === "retracted" && prev.audiences.every((a) => allowedAudiences.has(a)))) return;
       const nextVersion = prev.version + 1;
       const nextFieldVersions = {
         ...prev.delivered_fields_version,
