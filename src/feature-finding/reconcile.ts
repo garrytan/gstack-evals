@@ -69,7 +69,7 @@ export function reconcileMissingResults(opts: {
       const scopeAcl = getScopeAcl(auth, env.scope);
       const clearedGapAudiences = entry.audience_scopes && scopeAcl
         ? [...new Set(entry.audience_scopes.filter((a) => scopeAcl.has(a)))].sort()
-        : undefined;
+        : [];
       const alreadyGap = store.localGaps.some((g) => g.claim_key === claimKey && g.reason === reason);
       if (!alreadyGap) {
         store.localGaps.push({
@@ -77,7 +77,7 @@ export function reconcileMissingResults(opts: {
           scope: env.scope,
           reason,
           at_utc: nowUtc,
-          ...(clearedGapAudiences ? { audience_scopes: clearedGapAudiences } : {}),
+          audience_scopes: clearedGapAudiences,
         });
         localGaps += 1;
       }
@@ -156,6 +156,7 @@ export interface WeeklyCrossSuiteCluster {
 }
 
 export interface WeeklySynthesisReport {
+  authorized: boolean;
   generated_at_utc: string;
   scope: string;
   required_common_audience: string;
@@ -175,23 +176,22 @@ export function runWeeklyCrossSuiteSynthesis(opts: {
   scope: string;
   requiredCommonAudience: string;
   nowUtc: string;
-  auth?: AuthPolicy;
+  auth: AuthPolicy;
 }): WeeklySynthesisReport {
   const { store, scope, requiredCommonAudience, nowUtc, auth } = opts;
-  if (auth) {
-    const scopeAcl = getScopeAcl(auth, scope);
-    if (!auth.available || !scopeAcl || !scopeAcl.has(requiredCommonAudience)) {
-      return {
-        generated_at_utc: nowUtc,
-        scope,
-        required_common_audience: requiredCommonAudience,
-        active_findings_inspected: 0,
-        cross_suite_clusters: [],
-        excluded_single_suite: 0,
-        excluded_missing_audience_clearance: 0,
-        evidence_gaps: [!auth.available ? "auth_unavailable_fail_closed" : "audience_not_authorized_for_scope"],
-      };
-    }
+  const scopeAcl = auth ? getScopeAcl(auth, scope) : null;
+  if (!auth || !auth.available || !scopeAcl || !scopeAcl.has(requiredCommonAudience)) {
+    return {
+      authorized: false,
+      generated_at_utc: nowUtc,
+      scope,
+      required_common_audience: requiredCommonAudience,
+      active_findings_inspected: 0,
+      cross_suite_clusters: [],
+      excluded_single_suite: 0,
+      excluded_missing_audience_clearance: 0,
+      evidence_gaps: [!auth || !auth.available ? "auth_unavailable_fail_closed" : "audience_not_authorized_for_scope"],
+    };
   }
   const clusters: WeeklyCrossSuiteCluster[] = [];
   let activeInspected = 0;
@@ -242,10 +242,11 @@ export function runWeeklyCrossSuiteSynthesis(opts: {
   });
 
   const gaps = store.localGaps
-    .filter((g) => g.scope === scope && (!g.audience_scopes || g.audience_scopes.includes(requiredCommonAudience)))
+    .filter((g) => g.scope === scope && Array.isArray(g.audience_scopes) && g.audience_scopes.includes(requiredCommonAudience))
     .map((g) => `${g.claim_key}: ${g.reason}`);
 
   return {
+    authorized: true,
     generated_at_utc: nowUtc,
     scope,
     required_common_audience: requiredCommonAudience,

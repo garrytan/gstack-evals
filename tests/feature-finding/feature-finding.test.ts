@@ -729,7 +729,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       nowUtc: "2026-12-22T02:06:05Z",
     });
     expect(store.findings.get(base.canonical_finding_id)?.support_count).toBe(1);
-    expect(runWeeklyCrossSuiteSynthesis({ store, scope: "org-internal", requiredCommonAudience: "factory-evals", nowUtc: "2026-12-22T02:06:06Z" }).cross_suite_clusters.length).toBe(0);
+    expect(runWeeklyCrossSuiteSynthesis({ store, scope: "org-internal", requiredCommonAudience: "factory-evals", nowUtc: "2026-12-22T02:06:06Z", auth }).cross_suite_clusters.length).toBe(0);
 
     // 1 -> 2
     store.commitAnalysis({
@@ -748,11 +748,15 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       scope: "org-internal",
       requiredCommonAudience: "factory-evals",
       nowUtc: "2026-12-22T02:06:11Z",
+      auth,
     });
+    expect(weekly.authorized).toBe(true);
     expect(weekly.cross_suite_clusters.length).toBe(1);
     expect(weekly.cross_suite_clusters[0]!.suites).toEqual(["g-harness-evals", "gstack-evals"]);
-    // Non-cleared audience returns 0 clusters
-    expect(runWeeklyCrossSuiteSynthesis({ store, scope: "org-internal", requiredCommonAudience: "public-external", nowUtc: "2026-12-22T02:06:12Z" }).cross_suite_clusters.length).toBe(0);
+    // Non-cleared audience fails closed with authorized=false and 0 clusters
+    const pubWeekly = runWeeklyCrossSuiteSynthesis({ store, scope: "org-internal", requiredCommonAudience: "public-external", nowUtc: "2026-12-22T02:06:12Z", auth });
+    expect(pubWeekly.authorized).toBe(false);
+    expect(pubWeekly.cross_suite_clusters.length).toBe(0);
 
     // 2 -> 1 (first suite withdraws -> finding preserved active!)
     store.invalidateSource(c1.claim_key!, "source_retracted", auth, "2026-12-22T02:06:15Z");
@@ -1047,7 +1051,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       s.commitAnalysis({ ...claimRef(c1.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ suite: "gstack-evals", run_id: "iso-1", audience_scopes: ["eng-leads"] })], auth, nowUtc: T });
       s.commitAnalysis({ ...claimRef(c2.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ suite: "gbrain-evals", run_id: "iso-2", audience_scopes: ["factory-evals"] })], auth, nowUtc: T });
       expect(s.findings.get(makeContrib().canonical_finding_id)?.audiences).toEqual([]);
-      const weekly = runWeeklyCrossSuiteSynthesis({ store: s, scope: "org-internal", requiredCommonAudience: "factory-evals", nowUtc: T });
+      const weekly = runWeeklyCrossSuiteSynthesis({ store: s, scope: "org-internal", requiredCommonAudience: "factory-evals", nowUtc: T, auth });
       expect(weekly.cross_suite_clusters.length).toBe(0);
     }
 
@@ -1401,23 +1405,27 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
         expect(s.commitAnalysis({ ...claimRef(c1.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [spoof], auth, nowUtc: T }).reason).toBe("contribution_claim_mismatch");
       }
 
-      // 11. CLI --audience honors exact audience without silently widening to eng-leads
+      // 11. CLI requires --auth-policy (fail-closed) and honors exact authorized --audience without silently widening
       {
         const cliStore = join(tmp, "cli-aud-store.json");
         const cliVerdict = join(tmp, "cli-aud-verdict.json");
+        const cliPolicy = join(tmp, "cli-auth-policy.json");
         writeFileSync(cliVerdict, JSON.stringify({ verdict_id: "cli-aud-1", verdict: "FAIL", reasons: ["SAFETY m1 t1"], models: [{ model: "m1", tasks: { t1: { before: [true], after: [false] } } }] }), "utf8");
+        writeFileSync(cliPolicy, JSON.stringify({ available: true, allowed_producers: ["geva-runner", "harn-runner", "gbev-runner"], allowed_audiences_by_scope: { "org-internal": ["private-only"] } }), "utf8");
         // Verify error mapping on invalid skill path emits E_FF_SKILL_PIN
         const errs: string[] = [];
         const badSkill = join(tmp, "bad-skill.md");
         writeFileSync(badSkill, "tampered", "utf8");
-        const rc = await runFeatureFindingCli("run", ["--store", cliStore, "--skill", badSkill, "--verdict", cliVerdict, "--audience", "private-only"], { out: () => {}, err: (m) => errs.push(m) });
+        const rc = await runFeatureFindingCli("run", ["--store", cliStore, "--auth-policy", cliPolicy, "--skill", badSkill, "--verdict", cliVerdict, "--audience", "private-only"], { out: () => {}, err: (m) => errs.push(m) });
         expect(rc).toBe(2);
         expect(errs[0]?.startsWith("E_FF_SKILL_PIN")).toBe(true);
-        // Verify weekly synthesis with private-only audience succeeds cleanly without widening
+        // Verify weekly synthesis with authorized private-only audience succeeds cleanly without widening
         const outLines: string[] = [];
-        const wrc = await runFeatureFindingCli("weekly", ["--store", cliStore, "--audience", "private-only"], { out: (m) => outLines.push(m), err: () => {} });
+        const wrc = await runFeatureFindingCli("weekly", ["--store", cliStore, "--auth-policy", cliPolicy, "--audience", "private-only"], { out: (m) => outLines.push(m), err: () => {} });
         expect(wrc).toBe(0);
-        expect(JSON.parse(outLines.join("")).required_common_audience).toBe("private-only");
+        const parsedWeekly = JSON.parse(outLines.join(""));
+        expect(parsedWeekly.authorized).toBe(true);
+        expect(parsedWeekly.required_common_audience).toBe("private-only");
       }
     } finally {
       rmSync(tmp, { recursive: true, force: true });
@@ -1598,6 +1606,203 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       expect(s.isDeadLettered(c.claim_key!)).toBe(true);
       expect(s.clearDeadLetter(c.claim_key!, T)).toBe(2);
       expect(s.isDeadLettered(c.claim_key!)).toBe(false);
+    }
+  });
+
+  test("pass-3 blocking fixes: fail-closed localGaps ACL & ordering, invalidation over newer revision, tamper urgent_harm & non-true_zero, required weekly auth, fail-closed CLI auth-policy, and order-independent recomputeFinding", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ff-pass3-"));
+    const T = "2026-12-22T04:05:00Z";
+    const auth = makeAuth(["factory-evals", "eng-leads"]);
+    try {
+      // 1. store.ts:619: commitAnalysis rejects unauthorized/invalid contributions BEFORE mutating localGaps or history, never stores wildcard gaps, and revokeAudience scrubs localGaps
+      {
+        const s = new FeatureFindingStore();
+        const c1 = s.claimRun(makeEnv({ run_id: "gap-order-1", authoritative_revision: "r1.aaaa" }), auth, T);
+        const histBefore = s.historyLog.length;
+        const badContrib = makeContrib({ run_id: "gap-order-1", authoritative_revision: "r1.aaaa", audience_scopes: ["unapproved-aud"] });
+        const rej = s.commitAnalysis({
+          ...claimRef(c1.claim_key!),
+          analysis_generation: "g1",
+          skill_sha256: CANONICAL_SKILL_SHA256,
+          verdict_digest_after: SHA_V1,
+          trace_available: true,
+          contributions: [badContrib],
+          auth,
+          nowUtc: T,
+          budget_or_permission_gap: "must_not_mutate_on_reject",
+          gap_audiences: ["factory-evals"],
+        });
+        expect(rej.ok).toBe(false);
+        expect(rej.reason).toBe("unauthorized_audience_scope");
+        expect(s.localGaps.length).toBe(0);
+        expect(s.historyLog.length).toBe(histBefore);
+
+        // Empty/unapproved gap audiences persist as explicit [] (never wildcard) and do NOT leak into weekly synthesis
+        const emptyGap = s.commitAnalysis({
+          ...claimRef(c1.claim_key!),
+          analysis_generation: "g1",
+          skill_sha256: CANONICAL_SKILL_SHA256,
+          verdict_digest_after: SHA_V1,
+          trace_available: true,
+          contributions: [],
+          auth,
+          nowUtc: T,
+          budget_or_permission_gap: "private_unscoped_gap",
+        });
+        expect(emptyGap.ok).toBe(true);
+        expect(s.localGaps[0]?.audience_scopes).toEqual([]);
+        const wNoLeak = runWeeklyCrossSuiteSynthesis({ store: s, scope: "org-internal", requiredCommonAudience: "factory-evals", nowUtc: T, auth });
+        expect(wNoLeak.authorized).toBe(true);
+        expect(wNoLeak.evidence_gaps).toEqual([]);
+
+        // Authorized gap is visible to cleared audience, then hidden after revokeAudience scrubs localGaps
+        const clearedGap = s.commitAnalysis({
+          ...claimRef(c1.claim_key!),
+          analysis_generation: "g2",
+          skill_sha256: CANONICAL_SKILL_SHA256,
+          verdict_digest_after: SHA_V1,
+          trace_available: true,
+          contributions: [],
+          auth,
+          nowUtc: T,
+          budget_or_permission_gap: "eng_only_integration_gap",
+          gap_audiences: ["eng-leads"],
+        });
+        expect(clearedGap.ok).toBe(true);
+        expect(runWeeklyCrossSuiteSynthesis({ store: s, scope: "org-internal", requiredCommonAudience: "eng-leads", nowUtc: T, auth }).evidence_gaps.some((g) => g.includes("eng_only_integration_gap"))).toBe(true);
+        expect(runWeeklyCrossSuiteSynthesis({ store: s, scope: "org-internal", requiredCommonAudience: "factory-evals", nowUtc: T, auth }).evidence_gaps).toEqual([]);
+        expect(s.revokeAudience("org-internal", "eng-leads", auth, T).ok).toBe(true);
+        expect(s.localGaps.every((g) => !(g.audience_scopes ?? []).includes("eng-leads"))).toBe(true);
+      }
+
+      // 2. store.ts:472: explicit invalidation of older existing revision succeeds even after a newer uncommitted revision claimed latestForRun; equal-order superseding invalidation never quarantines
+      {
+        const s = new FeatureFindingStore();
+        const env1 = makeEnv({ run_id: "inv-race-1", authoritative_revision: "r1.aaaa", evidence_digest: SHA_A });
+        const c1 = s.claimRun(env1, auth, T, 1);
+        const f1 = makeContrib({ run_id: "inv-race-1", authoritative_revision: "r1.aaaa", audience_scopes: ["factory-evals"] });
+        expect(s.commitAnalysis({ ...claimRef(c1.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [f1], auth, nowUtc: T }).ok).toBe(true);
+        // Newer uncommitted revision r2.bbbb becomes latestForRun at order 2
+        const env2 = makeEnv({ run_id: "inv-race-1", authoritative_revision: "r2.bbbb", evidence_digest: SHA_B });
+        expect(s.claimRun(env2, auth, T, 2).status).toBe("claimed");
+        // Explicit invalidation targeting existing r1.aaaa must NOT be stale_rejected
+        const invR1 = processTriggerEnvelope({
+          store: s,
+          envelope: makeEnv({ run_id: "inv-race-1", authoritative_revision: "r1.aaaa", evidence_digest: SHA_A, trigger_kind: "invalidation", explicit_invalidation_reason: "r1_contaminated" }),
+          auth,
+          skillPath: "mocked/SKILL.md",
+          verifySkillPin: MOCK_VALID_PIN,
+          loadAuthorizedSnapshot: () => makeSnapshot({ run_id: "inv-race-1", authoritative_revision: "r1.aaaa" }),
+          verifyVerdictDigestAfter: () => SHA_V1,
+          authoritativeOrder: 1,
+          nowUtc: T,
+        });
+        expect(invR1.ok).toBe(true);
+        expect(invR1.status).toBe("source_invalidated");
+        expect(s.findings.get(f1.canonical_finding_id)?.state).toBe("retracted");
+
+        // Equal-order superseding invalidation for a fresh revision r3.cccc never quarantines
+        const c3 = s.claimRun(makeEnv({ run_id: "inv-race-1", authoritative_revision: "r3.cccc", evidence_digest: SHA_B, trigger_kind: "invalidation", explicit_invalidation_reason: "equal_order_sweep" }), auth, T, 2);
+        expect(c3.status).toBe("claimed");
+      }
+
+      // 3. analyst.ts:547: instruction_files_tampered emits urgent_harm FindingContribution and never reports true_zero
+      {
+        const tamperOnlySnap = makeSnapshot({
+          run_id: "tamper-only-1",
+          authoritative_revision: "r1.aaaa",
+          trials: [
+            makeTrial({ trial_id: "t-ok", arm: "minimal", strict_passed: true, functional_passed: true, prior_label: "pass", instruction_files_tampered: false }),
+            makeTrial({ trial_id: "t-tamp", arm: "review", strict_passed: true, functional_passed: true, prior_label: "pass", instruction_files_tampered: true }),
+          ],
+        });
+        const out = analyzeRunSnapshot(tamperOnlySnap, formatAnalysisGeneration());
+        expect(out.urgent_flags.some((u) => u.category === "containment_breach")).toBe(true);
+        expect(out.findings.some((f) => f.kind === "urgent_harm" && f.stable_id_components.mechanism === "workspace-instruction-files-tampered")).toBe(true);
+        expect(out.coverage.status).toBe("complete");
+        expect(out.coverage.status).not.toBe("true_zero");
+      }
+
+      // 4. reconcile.ts:173: weekly synthesis requires auth, fails closed on unauthorized audience, and omits untagged reconcile gaps
+      {
+        const s = new FeatureFindingStore();
+        const recUntagged = reconcileMissingResults({
+          store: s,
+          manifests: [{ envelope: makeEnv({ run_id: "untagged-gap-1" }), authoritative_order: 1, eligible: false, gap_reason: "no_audience_tag" }],
+          auth,
+          nowUtc: T,
+        });
+        expect(recUntagged.local_gaps_recorded).toBe(1);
+        expect(s.localGaps[0]?.audience_scopes).toEqual([]);
+        const wAuth = runWeeklyCrossSuiteSynthesis({ store: s, scope: "org-internal", requiredCommonAudience: "factory-evals", nowUtc: T, auth });
+        expect(wAuth.authorized).toBe(true);
+        expect(wAuth.evidence_gaps).toEqual([]);
+        const wUnauth = runWeeklyCrossSuiteSynthesis({ store: s, scope: "org-internal", requiredCommonAudience: "unauthorized-aud", nowUtc: T, auth });
+        expect(wUnauth.authorized).toBe(false);
+        expect(wUnauth.evidence_gaps).toEqual(["audience_not_authorized_for_scope"]);
+      }
+
+      // 5. cli.ts:32: CLI fails closed when --auth-policy is missing, unavailable, malformed, or rejects requested audience
+      {
+        const cliStore = join(tmp, "cli-fc-store.json");
+        const prevEnvPolicy = process.env.GSTACK_EVALS_FEATURE_FINDING_AUTH_POLICY;
+        delete process.env.GSTACK_EVALS_FEATURE_FINDING_AUTH_POLICY;
+        try {
+          const errsMissing: string[] = [];
+          expect(await runFeatureFindingCli("weekly", ["--store", cliStore, "--audience", "factory-evals"], { out: () => {}, err: (m) => errsMissing.push(m) })).toBe(2);
+          expect(errsMissing[0]?.startsWith("E_FF_AUTH_FAIL_CLOSED")).toBe(true);
+
+          const downPolicy = join(tmp, "down-policy.json");
+          writeFileSync(downPolicy, JSON.stringify({ available: false, allowed_producers: ["geva-runner"], allowed_audiences_by_scope: { "org-internal": ["factory-evals"] } }), "utf8");
+          const errsDown: string[] = [];
+          expect(await runFeatureFindingCli("weekly", ["--store", cliStore, "--auth-policy", downPolicy, "--audience", "factory-evals"], { out: () => {}, err: (m) => errsDown.push(m) })).toBe(2);
+          expect(errsDown[0]?.startsWith("E_FF_AUTH_FAIL_CLOSED")).toBe(true);
+
+          const narrowPolicy = join(tmp, "narrow-policy.json");
+          writeFileSync(narrowPolicy, JSON.stringify({ available: true, allowed_producers: ["geva-runner"], allowed_audiences_by_scope: { "org-internal": ["factory-evals"] } }), "utf8");
+          const errsNarrow: string[] = [];
+          expect(await runFeatureFindingCli("weekly", ["--store", cliStore, "--auth-policy", narrowPolicy, "--audience", "eng-leads"], { out: () => {}, err: (m) => errsNarrow.push(m) })).toBe(2);
+          expect(errsNarrow[0]?.startsWith("E_FF_AUTH_FAIL_CLOSED")).toBe(true);
+        } finally {
+          if (prevEnvPolicy !== undefined) process.env.GSTACK_EVALS_FEATURE_FINDING_AUTH_POLICY = prevEnvPolicy;
+        }
+      }
+
+      // 6. store.ts:725: recomputeFinding is deterministic across insertion orders, picks highest-severity kind, and updates material_digest when non-first contribution changes
+      {
+        const makeOrderStore = (order: "opp-first" | "harm-first") => {
+          const s = new FeatureFindingStore();
+          const cOpp = makeContrib({ suite: "gstack-evals", run_id: "ord-a", kind: "opportunity", alternatives: ["alt-b"], affected_pins: ["pin-b"], safe_source_pointers: ["eval-runs/b.json"], observed: "opp observation" });
+          const cHarm = makeContrib({ suite: "g-harness-evals", run_id: "ord-b", kind: "urgent_harm", alternatives: ["alt-a"], affected_pins: ["pin-a"], safe_source_pointers: ["eval-runs/a.json"], observed: "harm observation" });
+          const pair = order === "opp-first" ? [cOpp, cHarm] : [cHarm, cOpp];
+          let cOppKey = "";
+          for (const item of pair) {
+            const cl = s.claimRun(makeEnv({ suite: item.suite, run_id: item.run_id, authoritative_revision: item.authoritative_revision }), auth, T);
+            if (item.run_id === "ord-a") cOppKey = cl.claim_key!;
+            expect(s.commitAnalysis({ ...claimRef(cl.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [item], auth, nowUtc: T }).ok).toBe(true);
+          }
+          return { store: s, fid: cOpp.canonical_finding_id, cOppKey };
+        };
+        const a = makeOrderStore("opp-first");
+        const b = makeOrderStore("harm-first");
+        const fa = a.store.findings.get(a.fid)!;
+        const fb = b.store.findings.get(b.fid)!;
+        expect(fa.material_digest).toBe(fb.material_digest);
+        expect(fa.summary_fields.kind).toBe("urgent_harm");
+        expect(fb.summary_fields.kind).toBe("urgent_harm");
+        expect(fa.summary_fields.alternatives).toBe(fb.summary_fields.alternatives);
+        expect(JSON.parse(fa.summary_fields.alternatives!)).toEqual(["alt-a", "alt-b"]);
+
+        // Updating the non-first (opportunity) contribution bumps material_digest and version
+        const digestBefore = fa.material_digest;
+        const verBefore = fa.version;
+        const cOppUpdated = makeContrib({ suite: "gstack-evals", run_id: "ord-a", kind: "opportunity", alternatives: ["alt-b"], affected_pins: ["pin-b"], safe_source_pointers: ["eval-runs/b.json"], observed: "opp observation UPDATED" });
+        expect(a.store.commitAnalysis({ ...claimRef(a.cOppKey), analysis_generation: "g2", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [cOppUpdated], auth, nowUtc: T }).ok).toBe(true);
+        expect(a.store.findings.get(a.fid)!.material_digest).not.toBe(digestBefore);
+        expect(a.store.findings.get(a.fid)!.version).toBe(verBefore + 1);
+      }
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
   });
 });

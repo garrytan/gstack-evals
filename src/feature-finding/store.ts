@@ -54,6 +54,7 @@ export interface CommitAnalysisParams {
   nowMs?: number;
   generation_order?: number;
   budget_or_permission_gap?: string | null;
+  gap_audiences?: string[];
 }
 
 export interface CommitAnalysisResult {
@@ -468,6 +469,12 @@ export class FeatureFindingStore {
     const rKey = runIndexKey(env.scope, env.suite, env.run_id);
     const latestForRun = this.latestClaimByRun.get(rKey);
     const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
+    const existing = this.claims.get(claimKey);
+
+    // Explicit invalidation of an already-known claim must always proceed even if a newer uncommitted revision exists
+    if (env.trigger_kind === "invalidation" && existing) {
+      return { status: "existing", claim_key: claimKey, superseded_claim_key: null };
+    }
 
     if (latestForRun && latestForRun.claim_key !== claimKey) {
       if (authoritativeOrder < latestForRun.authoritative_order) {
@@ -485,7 +492,11 @@ export class FeatureFindingStore {
         this.save();
         return { status: "stale_rejected", claim_key: claimKey, reason: "stale_authoritative_revision" };
       }
-      if (authoritativeOrder === latestForRun.authoritative_order && env.trigger_kind !== "correction") {
+      if (
+        authoritativeOrder === latestForRun.authoritative_order &&
+        env.trigger_kind !== "correction" &&
+        env.trigger_kind !== "invalidation"
+      ) {
         this.quarantine.push({
           claim_key: claimKey,
           scope: env.scope,
@@ -497,11 +508,13 @@ export class FeatureFindingStore {
       }
     }
 
-    const existing = this.claims.get(claimKey);
     if (!existing) {
       const supersededKey = latestForRun && latestForRun.claim_key !== claimKey ? latestForRun.claim_key : null;
       const effectiveOrder =
-        latestForRun && latestForRun.claim_key !== claimKey && authoritativeOrder === latestForRun.authoritative_order && env.trigger_kind === "correction"
+        latestForRun &&
+        latestForRun.claim_key !== claimKey &&
+        authoritativeOrder === latestForRun.authoritative_order &&
+        (env.trigger_kind === "correction" || env.trigger_kind === "invalidation")
           ? latestForRun.authoritative_order + 1
           : authoritativeOrder;
       this.claims.set(claimKey, {
@@ -586,6 +599,7 @@ export class FeatureFindingStore {
       nowMs,
       generation_order,
       budget_or_permission_gap,
+      gap_audiences,
     } = params;
 
     if (!auth.available) return { ok: false, status: "failed_closed", reason: "auth_unavailable_fail_closed" };
@@ -616,33 +630,7 @@ export class FeatureFindingStore {
     const allowedAudiences = getScopeAcl(auth, claim.scope);
     if (!allowedAudiences) return { ok: false, status: "failed_closed", reason: "scope_acl_unavailable" };
 
-    if (budget_or_permission_gap) {
-      const cleanGap = sanitizeUntrustedText(budget_or_permission_gap, 240);
-      const gapAudiences = [...new Set(contributions.flatMap((c) => c.audience_scopes.filter((a) => allowedAudiences.has(a))))].sort();
-      const alreadyGap = this.localGaps.some((g) => g.claim_key === claim_key && g.reason === cleanGap);
-      if (!alreadyGap) {
-        this.localGaps.push({
-          claim_key,
-          scope: claim.scope,
-          reason: cleanGap,
-          at_utc: nowUtc,
-          ...(gapAudiences.length > 0 ? { audience_scopes: gapAudiences } : {}),
-        });
-        this.appendHistory({
-          at_utc: nowUtc,
-          event: "local_gap_recorded",
-          scope: claim.scope,
-          claim_key,
-          detail: { reason: cleanGap },
-        });
-      }
-      if (contributions.length === 0) {
-        this.save();
-        return { ok: true, status: "gap_recorded_local" };
-      }
-    }
-
-    // Guard against older-generation-finishing-last clobber
+    // Guard against older-generation-finishing-last clobber BEFORE any state/gap mutation
     if (claim.active_generation !== null) {
       const incomingGenOrder = generation_order ?? claim.active_generation_order;
       const olderByExplicitOrder = generation_order !== undefined && incomingGenOrder < claim.active_generation_order;
@@ -676,6 +664,7 @@ export class FeatureFindingStore {
       return { ok: true, status: "unknown_trace_preserved_prior_support" };
     }
 
+    // Validate ALL contributions and audience clearances BEFORE mutating localGaps or history
     for (const c of contributions) {
       if (c.scope !== claim.scope || !c.canonical_finding_id.startsWith(`${claim.scope}::`)) {
         return { ok: false, status: "rejected", reason: "cross_scope_merge_forbidden" };
@@ -687,6 +676,33 @@ export class FeatureFindingStore {
       if (!cv.ok) return { ok: false, status: "rejected", reason: cv.reason };
       if (c.audience_scopes.some((a) => !allowedAudiences.has(a))) {
         return { ok: false, status: "rejected", reason: "unauthorized_audience_scope" };
+      }
+    }
+
+    if (budget_or_permission_gap) {
+      const cleanGap = sanitizeUntrustedText(budget_or_permission_gap, 240);
+      const rawGapAudiences = gap_audiences ?? contributions.flatMap((c) => c.audience_scopes);
+      const clearedGapAudiences = [...new Set(rawGapAudiences.filter((a) => allowedAudiences.has(a)))].sort();
+      const alreadyGap = this.localGaps.some((g) => g.claim_key === claim_key && g.reason === cleanGap);
+      if (!alreadyGap) {
+        this.localGaps.push({
+          claim_key,
+          scope: claim.scope,
+          reason: cleanGap,
+          at_utc: nowUtc,
+          audience_scopes: clearedGapAudiences,
+        });
+        this.appendHistory({
+          at_utc: nowUtc,
+          event: "local_gap_recorded",
+          scope: claim.scope,
+          claim_key,
+          detail: { reason: cleanGap },
+        });
+      }
+      if (contributions.length === 0) {
+        this.save();
+        return { ok: true, status: "gap_recorded_local" };
       }
     }
 
@@ -868,6 +884,11 @@ export class FeatureFindingStore {
     for (const fid of locks) {
       this.consumerState.delete(`${removedAudience}::${fid}`);
     }
+    for (const g of this.localGaps) {
+      if (g.scope === scope && Array.isArray(g.audience_scopes)) {
+        g.audience_scopes = g.audience_scopes.filter((a) => a !== removedAudience);
+      }
+    }
 
     for (const fid of locks) {
       this.accessControllerRevocations.push({
@@ -968,6 +989,12 @@ export class FeatureFindingStore {
       return;
     }
 
+    const kindRank = { urgent_harm: 0, defect: 1, opportunity: 2 } as const;
+    surviving.sort(([ka, ca], [kb, cb]) => {
+      const d = kindRank[ca.kind] - kindRank[cb.kind];
+      if (d !== 0) return d;
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
     const anyUncertain = surviving.some(([, c]) => c.uncertain_match === true);
     let commonAudienceSet: Set<string> | null = null;
     for (const [, c] of surviving) {
@@ -982,6 +1009,9 @@ export class FeatureFindingStore {
     const audiences = [...(commonAudienceSet ?? [])].sort();
     const supportingKeys = surviving.map(([k]) => k).sort();
     const first = surviving[0]![1];
+    const mergedAlternatives = [...new Set(surviving.flatMap(([, c]) => c.alternatives))].sort();
+    const mergedPins = [...new Set(surviving.flatMap(([, c]) => c.affected_pins))].sort();
+    const mergedPointers = [...new Set(surviving.flatMap(([, c]) => c.safe_source_pointers))].sort();
     const summaryFields: Record<string, string> = {
       kind: first.kind,
       status: first.status,
@@ -991,15 +1021,16 @@ export class FeatureFindingStore {
       falsifying_control: first.falsifying_control,
       synthetic_disproof: first.synthetic_disproof ?? "",
       red_green_regression: first.red_green_regression ?? "",
-      alternatives: canonicalJson(first.alternatives),
-      affected_pins: canonicalJson(first.affected_pins),
-      safe_source_pointers: canonicalJson(first.safe_source_pointers),
+      alternatives: canonicalJson(mergedAlternatives),
+      affected_pins: canonicalJson(mergedPins),
+      safe_source_pointers: canonicalJson(mergedPointers),
       owner: first.owner,
       next_decision: first.next_decision,
       support_count: String(surviving.length),
       state: anyUncertain ? "triage" : "active",
     };
-    const materialDigest = sha256Hex(JSON.stringify({ supportingKeys, audiences, summaryFields }));
+    const contributionDigests = surviving.map(([k, c]) => ({ k, h: sha256Hex(canonicalJson(c)) }));
+    const materialDigest = sha256Hex(JSON.stringify({ supportingKeys, audiences, summaryFields, contributionDigests }));
 
     if (prev && prev.material_digest === materialDigest) {
       return;

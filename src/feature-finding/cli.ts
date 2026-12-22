@@ -2,7 +2,7 @@
 // Shared CLI handler for feature-finding:run, feature-finding:reconcile, and feature-finding:weekly.
 
 import { readFileSync, writeFileSync } from "node:fs";
-import type { AuthPolicy } from "./contract.ts";
+import { isValidScope, type AuthPolicy } from "./contract.ts";
 import {
   GSTACK_EVALS_SUITE_INVENTORY,
   loadSkillEvalVerdictSnapshot,
@@ -29,11 +29,42 @@ function flag(args: readonly string[], name: string): string | null {
   return v;
 }
 
-function defaultAuth(scope: string, audiences: string[]): AuthPolicy {
+export function loadAuthPolicyFile(policyPath: string): AuthPolicy {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(policyPath, "utf8"));
+  } catch (err) {
+    throw new Error("E_FF_AUTH_FAIL_CLOSED unable to read auth policy: " + (err instanceof Error ? err.message : String(err)));
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("E_FF_AUTH_FAIL_CLOSED auth policy must be a JSON object");
+  }
+  const raw = parsed as Record<string, unknown>;
+  if (raw.available !== true) {
+    throw new Error("E_FF_AUTH_FAIL_CLOSED auth_unavailable_fail_closed");
+  }
+  const producersRaw = raw.allowed_producers ?? raw.allowedProducers;
+  if (!Array.isArray(producersRaw) || !producersRaw.every((p) => typeof p === "string" && p.trim().length > 0)) {
+    throw new Error("E_FF_AUTH_FAIL_CLOSED auth policy missing valid allowed_producers array");
+  }
+  const scopesRaw = raw.allowed_audiences_by_scope ?? raw.allowedAudiencesByScope;
+  if (!scopesRaw || typeof scopesRaw !== "object" || Array.isArray(scopesRaw)) {
+    throw new Error("E_FF_AUTH_FAIL_CLOSED auth policy missing valid allowed_audiences_by_scope object");
+  }
+  const allowedAudiencesByScope: Record<string, ReadonlySet<string>> = Object.create(null) as Record<string, ReadonlySet<string>>;
+  for (const [scopeKey, audList] of Object.entries(scopesRaw as Record<string, unknown>)) {
+    if (!isValidScope(scopeKey)) {
+      throw new Error("E_FF_AUTH_FAIL_CLOSED auth policy contains invalid scope: " + scopeKey);
+    }
+    if (!Array.isArray(audList) || !audList.every((a) => typeof a === "string" && a.trim().length > 0)) {
+      throw new Error("E_FF_AUTH_FAIL_CLOSED auth policy contains invalid audience list for scope: " + scopeKey);
+    }
+    allowedAudiencesByScope[scopeKey] = new Set(audList.map((a) => a.trim()));
+  }
   return {
     available: true,
-    allowedProducers: new Set(["geva-runner", "harn-runner", "gbev-runner"]),
-    allowedAudiencesByScope: { [scope]: new Set(audiences) },
+    allowedProducers: new Set(producersRaw.map((p) => p.trim())),
+    allowedAudiencesByScope,
   };
 }
 
@@ -51,8 +82,9 @@ export async function runFeatureFindingCli(
         "  --verdict <verdict.json>      Path to skill-eval verdict.json (run mode)",
         "  --stage1-dir <dir>            Path to permitted stage1 live-run directory (run mode)",
         "  --manifests <manifests.json>  Terminal manifests list JSON (reconcile mode)",
+        "  --auth-policy <policy.json>   Required authorization policy JSON (or GSTACK_EVALS_FEATURE_FINDING_AUTH_POLICY)",
         "  --scope <scope>               Authorization scope (default: org-internal)",
-        "  --audience <aud>              Common audience for weekly synthesis (default: factory-evals)",
+        "  --audience <aud>              Common audience for run/weekly (default: factory-evals)",
         "  --out <file.json>             Optional JSON output file",
         "  --inventory                   Print gstack-evals suite inventory and lineage JSON",
       ].join("\n"),
@@ -70,13 +102,22 @@ export async function runFeatureFindingCli(
     }
 
     const storePath = flag(argv, "--store");
+    const authPolicyPath = flag(argv, "--auth-policy") ?? process.env.GSTACK_EVALS_FEATURE_FINDING_AUTH_POLICY ?? null;
+    if (!authPolicyPath) {
+      io.err("E_FF_AUTH_FAIL_CLOSED --auth-policy <policy.json> (or GSTACK_EVALS_FEATURE_FINDING_AUTH_POLICY) is required");
+      return 2;
+    }
+    const auth = loadAuthPolicyFile(authPolicyPath);
     const scope = flag(argv, "--scope") ?? "org-internal";
     const audienceRaw = flag(argv, "--audience") ?? "factory-evals";
     const audiences = audienceRaw.split(",").map((s) => s.trim()).filter(Boolean);
-    const primaryAudience = audiences[0] ?? "factory-evals";
+    if (audiences.length === 0) {
+      io.err("E_FF_AUTH_FAIL_CLOSED --audience must specify at least one non-empty audience");
+      return 2;
+    }
+    const primaryAudience = audiences[0]!;
     const outPath = flag(argv, "--out");
     const nowUtc = new Date().toISOString();
-    const auth = defaultAuth(scope, audiences);
     const withStore = <T>(fn: (s: FeatureFindingStore) => T): T =>
       storePath ? FeatureFindingStore.mutateFile(storePath, fn) : fn(new FeatureFindingStore());
     const mapErrorCode = (reason?: string): string => {
@@ -197,6 +238,10 @@ export async function runFeatureFindingCli(
     const json = JSON.stringify(report, null, 2) + "\n";
     if (outPath) writeFileSync(outPath, json, "utf8");
     io.out(json);
+    if (!report.authorized) {
+      io.err("E_FF_AUTH_FAIL_CLOSED " + (report.evidence_gaps[0] ?? "audience_not_authorized_for_scope"));
+      return 2;
+    }
     return 0;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

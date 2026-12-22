@@ -637,6 +637,7 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
       fence_token: fenceToken,
       nowMs,
       budget_or_permission_gap: !snapshot.integration_available && snapshot.integration_gap_reason ? snapshot.integration_gap_reason : null,
+      gap_audiences: snapshot.audience_scopes,
     });
 
     if (!commitRes.ok) {
