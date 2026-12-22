@@ -35,6 +35,13 @@ Several build units share these files. Edit only the lines your unit owns.
 
 Short paragraphs, active verbs, no marketing words, no em dashes.
 
+## Serious findings and blocking checks
+
+- A serious finding closes in only two ways: a test that fails with the bug and passes with the fix, at the exact commit, or Garry Tan accepting the risk in his own words. To show that a finding is wrong, give a test or run where the bug does not happen.
+- The author never deletes, leaves out or downgrades a serious finding.
+- A new check may block only if it names the permanent harm it prevents, such as leaked data, lost data or unapproved spending. Otherwise it warns. Tests, type checks and builds still block.
+- Fix titles, wording and formatting once, before the pull request opens. After that they never hold it up.
+
 ## Checks
 
 `bun run test:core`, `bun run typecheck`, `bun run errors:check` and `bun run wiki:check` run without keys, and PR-blocking CI (`ci.yml`) runs them on every pull request. `bun test` runs the full suite including historical frozen lanes, which `ci-frozen.yml` runs on path touches, nightly and manual dispatch. A pull request into main that changes only human-facing docs skips the test suite and `bun run typecheck`; scripts/docs-only.ts holds the rule. Tests live under tests/; a quick look under quick/ keeps its keyless tests beside its code.
