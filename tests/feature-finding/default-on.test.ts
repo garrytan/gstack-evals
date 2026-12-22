@@ -1062,6 +1062,24 @@ describe("a recorded run becomes one receipt", () => {
       expect([read("aud-b"), weekly("aud-b")]).toEqual([[[], 1, 2], [[], false]]);
     });
 
+    test("stays with its first readers after it is withdrawn", () => {
+      for (const expired of [false, true]) {
+        const { path } = skillEval("run-one", "0");
+        if (expired) FeatureFindingStore.mutateFile(store, (s) => void Object.assign(s.pendingReferences[0]!, { verdict_path: null, envelope: { ...s.pendingReferences[0]!.envelope, retention_expires_at_utc: "2020-01-01T00:00:00Z" } }));
+        expect(read("aud-a")[0]).toEqual(["run-one"]);
+        FeatureFindingStore.mutateFile(store, (s) => {
+          const { envelope, authoritative_order } = s.pendingReferences[0]!;
+          s.enqueuePendingReference({ ...envelope, trigger_kind: "invalidation" }, authoritative_order, now, { runner: "skill-eval", scope_source: "set" });
+        });
+        read("aud-a");
+        expect(load().receipts.map((r) => r.ref_id)).toEqual([load().pendingReferences[1]!.ref_id]);
+        same(path);
+        expect([expired, read("aud-b"), weekly("aud-b")]).toEqual([expired, [[], 1, 1], [[], false]]);
+        expect([expired, read("aud-a")]).toEqual([expired, [["run-one", "run-two"], 0, 0]]);
+        rmSync(store);
+      }
+    });
+
     test("is shown to whoever read it first, whichever name they read it under", () => {
       const { path } = skillEval("run-one", "0");
       same(path);

@@ -2,7 +2,7 @@
 // What one reader may see in a store, and how much of it. feature-finding:run and feature-finding:weekly print and save
 // nothing else.
 
-import { claimKeyRun, getScopeAcl, isNamedScope, type AuthPolicy, type CanonicalFindingState, type LocalGapRecord, type PendingReference, type RunReceipt, type RunStanding, type ScopeSource } from "./contract.ts";
+import { buildClaimKey, claimKeyRun, getScopeAcl, isNamedScope, type AuthPolicy, type CanonicalFindingState, type LocalGapRecord, type PendingReference, type RunReceipt, type RunStanding, type ScopeSource } from "./contract.ts";
 import type { ProcessRunResult } from "./adapter.ts";
 import { EVAL_STATES, RUNNERS } from "./outcome.ts";
 import type { FeatureFindingStore } from "./store.ts";
@@ -48,12 +48,15 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
   const firstReaders = new Map<string, readonly string[]>();
   for (const r of store.receipts) if (r.scope === scope && !firstReaders.has(r.run_id)) firstReaders.set(r.run_id, r.audience_scopes);
   const refs = new Map(store.pendingReferences.map((r) => [r.ref_id, r]));
-  // The same result under another run's name stays with whoever it was first read for
-  const index = store.resultIndex(scope), firstReadersOf = new Map<string, readonly string[]>();
-  for (const r of store.receipts) {
-    const ref = refs.get(r.ref_id)?.envelope;
-    if (r.scope === scope && ref && ref.trigger_kind !== "invalidation" && !firstReadersOf.has(ref.verdict_digest)) firstReadersOf.set(ref.verdict_digest, r.audience_scopes);
+  // The same result under another run's name stays with whoever it was first read for. A withdrawal's receipt replaces
+  // the one it takes back, so the results are found by claim and not by the receipt's own reference.
+  const resultsOf = new Map<string, string[]>();
+  for (const { envelope: e } of store.pendingReferences) {
+    const key = buildClaimKey(e.scope, e.suite, e.run_id, e.authoritative_revision);
+    if (e.trigger_kind !== "invalidation") resultsOf.set(key, [...(resultsOf.get(key) ?? []), e.verdict_digest]);
   }
+  const index = store.resultIndex(scope), firstReadersOf = new Map<string, readonly string[]>();
+  for (const r of store.receipts) if (r.scope === scope) for (const result of resultsOf.get(r.claim_key) ?? []) if (!firstReadersOf.has(result)) firstReadersOf.set(result, r.audience_scopes);
   const first = (run: string) => [firstReaders.get(run), ...index.results(run).map((result) => firstReadersOf.get(result))].filter((l) => l !== undefined);
   const claimOf = new Map([...store.claims.values()].flatMap((c) => c.active_contribution_keys.map((k) => [k, c] as const)));
 
