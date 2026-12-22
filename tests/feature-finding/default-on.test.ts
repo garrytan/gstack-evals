@@ -1133,6 +1133,48 @@ describe("a recorded run becomes one receipt", () => {
       expect([read("aud-a"), read("aud-b")]).toEqual([[["run-one"], 1, 1], [["run-two"], 1, 1]]);
     });
 
+    test("waits for those who may read every run it corrects, whichever was recorded first", () => {
+      for (const [first, second, readers] of [["both", "aud-a", ["aud-a"]], ["aud-a", "both", ["aud-a"]], ["aud-a", "aud-b", []]] as Array<[string, string, string[]]>) {
+        const audiences = (who: string) => (who === "both" ? ["aud-a", "aud-b"] : [who]);
+        skillEval("run-one", "0");
+        read(...audiences(first));
+        skillEval("run-two", "0");
+        read(...audiences(second));
+        const { path } = skillEval("run-four", "1");
+        FeatureFindingStore.mutateFile(store, (s) => void s.pendingReferences.pop());
+        for (const run of ["run-one", "run-two", "run-three"]) same(path, run);
+        const before = load().receipts.length;
+        for (const audience of ["aud-b", "aud-a"]) expect([first, second, audience, read(audience)[1], load().receipts.length - before]).toEqual([first, second, audience, readers.includes(audience) ? 0 : 3, readers.includes(audience) ? 3 : 0]);
+        expect(load().receipts.slice(before).map((r) => r.audience_scopes)).toEqual(readers.length ? [readers, readers, readers] : []);
+        rmSync(store);
+      }
+    });
+
+    test("is held back by no record that is refused", () => {
+      for (const over of [{}, { authoritative_revision: "b".repeat(40), producer_id: "someone-else" }, { authoritative_revision: "b".repeat(40) }]) {
+        skillEval("run-one", "0");
+        read("aud-a");
+        const { path } = skillEval("run-two", "1");
+        FeatureFindingStore.mutateFile(store, (s) => {
+          const [one, two] = s.pendingReferences.map((r) => r.envelope), { verdict_digest, evidence_digest } = two!;
+          s.enqueuePendingReference({ ...one!, verdict_digest, evidence_digest, ...over }, 0, now, { runner: "skill-eval", verdict_path: path, scope_source: "set" });
+        });
+        expect([over, read("aud-b"), read("aud-a")]).toEqual([over, [["run-two"], 1, 1], [["run-one"], 1, 1]]);
+        rmSync(store);
+      }
+    });
+
+    test("takes its limit to another run and leaves that run's other results with their readers", () => {
+      skillEval("run-one", "0");
+      read("aud-a");
+      FeatureFindingStore.mutateFile(store, (s) => s.limitRun(SCOPE, "run-two", ["aud-b"], two, now));
+      const sent = JSON.stringify(load().outbox);
+      same(skillEval("run-two", "1").path, "run-one");
+      expect([load().receipts.map((r) => r.audience_scopes), JSON.stringify(load().outbox)]).toEqual([[["aud-a"]], sent]);
+      expect(read("aud-a")).toEqual([["run-one"], 2, 0]);
+      expect(read("aud-b")).toEqual([[], 2, 1]);
+    });
+
     test("counts until it is withdrawn under every name", () => {
       const { path } = skillEval("run-one", "0");
       same(path);
@@ -1165,7 +1207,7 @@ describe("a recorded run becomes one receipt", () => {
         } else limit();
         expect([order, read("aud-a")[0], weekly("aud-a")]).toEqual([order, [], [[], false]]);
         const s = load();
-        expect([order, s.runLimit(SCOPE, "run-one"), s.outbox.filter((o) => o.audience === "aud-a" && !o.cancelled).length, s.receipts.filter((r) => r.audience_scopes.includes("aud-a")).length]).toEqual([order, ["aud-b"], 0, 0]);
+        expect([order, s.runLimit(SCOPE, "run-one", [envelope.verdict_digest]), s.outbox.filter((o) => o.audience === "aud-a" && !o.cancelled).length, s.receipts.filter((r) => r.audience_scopes.includes("aud-a")).length]).toEqual([order, ["aud-b"], 0, 0]);
         read("aud-b");
         expect([order, weekly("aud-b")[1], [...load().findings.values()].map((f) => f.audiences)]).toEqual([order, true, [["aud-b"], ["aud-b"]]]);
         const saved = readFileSync(store, "utf8");

@@ -83,7 +83,7 @@ export function reconcileMissingResults(opts: {
     const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
     if (!entry.eligible) {
       const reason = sanitizeUntrustedText(entry.gap_reason ?? "ineligible_or_missing_permission", 240);
-      const clearedGapAudiences = entry.audience_scopes ? [...(store.runLimit(env.scope, env.run_id) ?? [])] : [];
+      const clearedGapAudiences = entry.audience_scopes ? [...(store.runLimit(env.scope, env.run_id, [env.verdict_digest]) ?? [])] : [];
       const alreadyGap = store.localGaps.some((g) => g.claim_key === claimKey && g.reason === reason);
       if (!alreadyGap) {
         store.localGaps.push({
