@@ -84,19 +84,34 @@ const byVersion = <T>(f: (v: ScorerVersion) => T) =>
 
 // --- Loading and checking cases ---
 
-/** The scorers compare timestamps as text, so mixed formats would order events wrongly. */
-function checkTimestamps(label: string, scenario: ScenarioSpec, messages: ChronologicalMessage[]): void {
-  const stamps = [
-    ...scenario.events.map((e) => e.timestamp),
-    ...scenario.checkpoint_timestamps.map((c) => c.timestamp),
-    ...messages.map((m) => m.sent_at),
-  ];
-  const bad = stamps.find(
-    (t) => Number.isNaN(Date.parse(t)) || new Date(t).toISOString().replace(".000Z", "Z") !== t
-  );
-  if (bad !== undefined) {
-    throw new Error(`E_INPUT: ${label} has timestamp ${bad}; use whole UTC seconds, such as 2026-12-22T10:00:00Z`);
-  }
+const UTC_SECONDS = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/;
+const isUtcSeconds = (t: unknown) =>
+  typeof t === "string" &&
+  UTC_SECONDS.test(t) &&
+  !Number.isNaN(Date.parse(t)) &&
+  new Date(t).toISOString() === t.replace("Z", ".000Z");
+
+/** The scorers compare timestamps as text, so a missing or differently written one would order events wrongly. */
+function checkTimestamps(
+  label: string,
+  scenario: ScenarioSpec,
+  messages: ChronologicalMessage[],
+  truth?: GroundTruthBundle
+): void {
+  const check = (name: string, value: unknown) => {
+    if (isUtcSeconds(value)) return;
+    throw new Error(`E_INPUT: ${label} has ${name} ${value}; use whole UTC seconds, such as 2026-12-22T10:00:00Z`);
+  };
+  const checkAll = (value: unknown): void => {
+    if (value === null || typeof value !== "object") return;
+    for (const [key, inner] of Object.entries(value)) {
+      if (/(?:^timestamp|^week_start|^week_end|_at)$/.test(key) && inner != null) check(key, inner);
+      checkAll(inner);
+    }
+  };
+  for (const e of [...scenario.events, ...scenario.checkpoint_timestamps]) check("timestamp", e.timestamp);
+  for (const m of messages) check("sent_at", m.sent_at);
+  checkAll([scenario, messages, truth]);
 }
 
 export function loadCases(paths: string[]): CaseC4[] {
@@ -120,7 +135,7 @@ export function loadCases(paths: string[]): CaseC4[] {
     if (c.pair_kind !== undefined && !PAIR_KINDS.includes(c.pair_kind)) {
       throw new Error(`E_INPUT: ${c.case_id} has unknown pair_kind ${c.pair_kind}`);
     }
-    checkTimestamps(c.case_id, c.scenario, readStream(c.stream).messages);
+    checkTimestamps(c.case_id, c.scenario, readStream(c.stream).messages, c.ground_truth);
   }
   return cases;
 }
@@ -414,14 +429,22 @@ const VALUE_FLAGS = {
 } as const;
 type Flags = Record<string, string | boolean | undefined>;
 
-/** Refuses unknown flags and missing values, so a mistyped firewall flag cannot be ignored. */
+/** Refuses unknown, repeated and empty flags, so no input or firewall request is dropped silently. */
 function parseFlags(command: keyof typeof VALUE_FLAGS, args: string[]): Flags {
   const options: Record<string, { type: "string" | "boolean" }> = Object.fromEntries(
     VALUE_FLAGS[command].map((name) => [name, { type: "string" }])
   );
   if (command === "suite") options["enforce-blind-firewall"] = { type: "boolean" };
   try {
-    return parseArgs({ args, options, strict: true }).values;
+    const { values, tokens } = parseArgs({ args, options, strict: true, tokens: true });
+    const seen = new Set<string>();
+    for (const token of tokens) {
+      if (token.kind !== "option") continue;
+      if (seen.has(token.name)) throw new Error(`--${token.name} was given twice`);
+      if (token.value === "") throw new Error(`--${token.name} needs a value`);
+      seen.add(token.name);
+    }
+    return values;
   } catch (err) {
     return fail(`E_USAGE: ${err instanceof Error ? err.message : String(err)}\n${USAGE}`);
   }
@@ -433,7 +456,7 @@ function text(flags: Flags, name: string): string | undefined {
 }
 
 function required(flags: Flags, name: string): string {
-  return text(flags, name) || fail(`E_USAGE: missing --${name}\n${USAGE}`);
+  return text(flags, name) ?? fail(`E_USAGE: missing --${name}\n${USAGE}`);
 }
 
 function readJson<T>(path: string): T {
@@ -487,7 +510,7 @@ function cmdScore(flags: Flags): void {
   const scorer = chosenScorer(flags);
   const [scenario, truth] = readScenario(flags);
   const { messages, audit, arm } = readStream(readJson(required(flags, "stream")));
-  checkTimestamps("the stream", scenario, messages);
+  checkTimestamps("the input", scenario, messages, truth);
   const run = (v: ScorerVersion) => {
     const scorecard = SCORE[v](scenario, truth, messages, { arm, internalAudit: audit });
     return { scorecard, adjudication: adjudicateScorecard(scorecard) };
@@ -500,7 +523,7 @@ function cmdCompare(flags: Flags): void {
   const [scenario, truth] = readScenario(flags);
   const existing = readJson<PolicyRunOutput>(required(flags, "existing"));
   const outcomeFirst = readJson<PolicyRunOutput>(required(flags, "outcome-first"));
-  checkTimestamps("a stream", scenario, [...existing.owner_messages, ...outcomeFirst.owner_messages]);
+  checkTimestamps("the input", scenario, [...existing.owner_messages, ...outcomeFirst.owner_messages], truth);
   const run = (v: ScorerVersion) => COMPARE[v](scenario, truth, existing, outcomeFirst);
   if (scorer !== "all") return emit(flags, run(scorer));
   const versions = byVersion(run);

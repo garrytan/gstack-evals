@@ -6,7 +6,14 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bundle, serializeBundle } from "../cases/build-dev-suite.ts";
 import { blindFirewallViolations, loadCases, scoreSuite, scoreSuiteAll } from "../cli.ts";
-import { FROZEN_SHA256, adjudicateScorecard, changedFrozenFiles, compareArmsV1, sha256File } from "../frozen-baselines.ts";
+import {
+  FROZEN_SHA256,
+  adjudicateScorecard,
+  changedFrozenFiles,
+  compareArmsV1,
+  sha256File,
+  type WorldEvent,
+} from "../frozen-baselines.ts";
 import { compareArmsV2 } from "../frozen-v2/scorer-v2.ts";
 import { compareArmsV3, scoreDelegationStreamV3 } from "../frozen-v3/scorer-v3.ts";
 import { compareArmsV4 } from "../scorer-v4.ts";
@@ -288,6 +295,8 @@ describe("CLI", () => {
       ["suite", "--cases", TUNING, "--scorer", "v9"],
       ["suite", "--cases", TUNING, "--scorer", "v4", "--diff-out", "unused.md"],
       ["suite", "--cases", ""],
+      ["suite", "--cases", TUNING, "--diff-out", ""],
+      ["suite", "--cases", CONTROLS, "--cases", TUNING, "--enforce-blind-firewall"],
       ["score", "--stream", TUNING],
     ]) {
       const { status, stderr } = cli(args);
@@ -321,6 +330,18 @@ describe("CLI", () => {
       const arms = ["--existing", stream, "--outcome-first", stream];
       expect(cli(["compare", "--scenario", scenario, ...arms, "--out", out]).status).toBe(0);
       expect(saved().summary.v4.existing).toEqual(saved().summary.v4.outcome_first);
+
+      const late = join(dir, "late.json");
+      const badMessages = messages.map((m) => ({ ...m, sent_at: "2026-12-14T02:05:00-08:00" }));
+      writeFileSync(late, JSON.stringify({ arm: "probe", owner_messages: badMessages, internal_audit: [] }));
+      for (const args of [
+        ["score", "--scenario", scenario, "--stream", late],
+        ["compare", "--scenario", scenario, "--existing", late, "--outcome-first", stream],
+      ]) {
+        const { status, stderr } = cli(args);
+        expect(status).toBe(2);
+        expect(stderr).toContain("E_INPUT");
+      }
     });
   });
 
@@ -328,12 +349,15 @@ describe("CLI", () => {
     withTempDir((dir) => {
       const path = join(dir, "cases.json");
       const [first] = tuning as [CaseC4];
-      const sentAt = (sent_at: string) => {
+      const edited = (edit: (c: CaseC4) => void) => {
         const copy = structuredClone(first);
-        const messages = Array.isArray(copy.stream) ? copy.stream : copy.stream.owner_messages;
-        messages[0]!.sent_at = sent_at;
+        edit(copy);
         return copy;
       };
+      const sentAt = (sent_at: string) =>
+        edited((c) => {
+          (Array.isArray(c.stream) ? c.stream : c.stream.owner_messages)[0]!.sent_at = sent_at;
+        });
       for (const cases of [
         [],
         { note: "no list" },
@@ -343,6 +367,9 @@ describe("CLI", () => {
         [first, first],
         [sentAt("2026-12-14T12:60:00Z")],
         [sentAt("2026-12-14T02:05:00-08:00")],
+        [sentAt("2026-12-14T10:00:00.500Z")],
+        [edited((c) => delete (c.scenario.events[0] as Partial<WorldEvent>).timestamp)],
+        [edited((c) => (c.scenario.week_end = "2026-12-20T16:00:00-08:00"))],
       ]) {
         writeFileSync(path, JSON.stringify(cases));
         const { status, stderr } = cli(["suite", "--cases", path]);
