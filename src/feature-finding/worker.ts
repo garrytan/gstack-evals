@@ -1,0 +1,192 @@
+// Copyright (c) 2026 Garry Tan. MIT License.
+// Turns the runs the eval runners recorded into receipts, one store transaction per run.
+
+import { existsSync } from "node:fs";
+import { basename } from "node:path";
+import {
+  CANONICAL_SKILL_SHA256,
+  formatAnalysisGeneration,
+  buildClaimKey,
+  getScopeAcl,
+  sha256File,
+  sha256Hex,
+  verifyCanonicalSkillPin,
+  type AuthPolicy,
+  type PendingReference,
+  type RunEvidenceSnapshot,
+  type RunReceipt,
+  type SkillPinCheck,
+} from "./contract.ts";
+import { loadSkillEvalVerdictSnapshot, processTriggerEnvelope } from "./adapter.ts";
+import { FeatureFindingStore } from "./store.ts";
+
+export interface WaitingRun {
+  ref_id: string;
+  runner: string;
+  run_id: string;
+  reason: string;
+}
+
+export interface PendingRunReport {
+  store_path: string;
+  scope: string;
+  consumer_enabled: boolean;
+  /** Pending runs this call finished. */
+  processed: number;
+  waiting: WaitingRun[];
+  /** Every receipt the store holds for this scope, so a report lost to a crash is complete on the next call. */
+  receipts: RunReceipt[];
+}
+
+/** Only skill-eval's verdict file lists its trials. The other runners' result files hold aggregates. */
+function loadSnapshot(ref: PendingReference, audiences: string[]): RunEvidenceSnapshot {
+  const env = ref.envelope;
+  const runner = ref.runner ?? "unknown-runner";
+  const pointer = `${runner}/${basename(ref.verdict_path!)}`;
+  if (runner === "skill-eval") {
+    return loadSkillEvalVerdictSnapshot({
+      verdictPath: ref.verdict_path!,
+      scope: env.scope,
+      runId: env.run_id,
+      authoritativeRevision: env.authoritative_revision,
+      authoritativeOrder: ref.authoritative_order,
+      safePointer: pointer,
+      audienceScopes: audiences,
+    }).snapshot;
+  }
+  return {
+    suite: env.suite,
+    scope: env.scope,
+    run_id: env.run_id,
+    authoritative_revision: env.authoritative_revision,
+    authoritative_order: ref.authoritative_order,
+    manifest_digest: env.manifest_digest,
+    evidence_digest: env.evidence_digest,
+    verdict_digest: env.verdict_digest,
+    trigger_kind: env.trigger_kind,
+    affected_pins: [env.authoritative_revision],
+    safe_source_pointers: [pointer],
+    audience_scopes: audiences,
+    stopped_or_censored: env.trigger_kind === "early_stop",
+    trace_available: false,
+    integration_available: false,
+    integration_gap_reason: `no_trial_loader: a ${runner} result file holds aggregates only, so no trial was read and nothing is known about this run`,
+    trials: [],
+  };
+}
+
+/** Reads one recorded run inside a store transaction. Returns why it is still waiting, or null once it has a receipt. */
+function processReference(
+  store: FeatureFindingStore,
+  ref: PendingReference,
+  opts: { audiences: string[]; auth: AuthPolicy; skillPath: string; nowUtc: string; verifySkillPin?: (path: string) => SkillPinCheck },
+): string | null {
+  const env = ref.envelope;
+  const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
+  const generation = formatAnalysisGeneration();
+  const receipt = (status: string, record: RunReceipt["record"]): RunReceipt => ({
+    receipt_id: "ffr_" + sha256Hex(`${claimKey}|${generation}`).slice(0, 16),
+    ref_id: ref.ref_id,
+    runner: ref.runner ?? "unknown-runner",
+    scope: env.scope,
+    run_id: env.run_id,
+    authoritative_revision: env.authoritative_revision,
+    claim_key: claimKey,
+    analysis_generation: generation,
+    status,
+    recorded_at_utc: ref.enqueued_at_utc,
+    processed_at_utc: opts.nowUtc,
+    record,
+  });
+
+  const needsEvidence = env.trigger_kind !== "invalidation";
+  const id = receipt("", null).receipt_id;
+  if (
+    needsEvidence &&
+    store.claims.get(claimKey)?.verdict_digest === env.verdict_digest &&
+    store.receipts.some((r) => r.receipt_id === id && r.status !== "evidence_expired")
+  ) {
+    store.markReferenceProcessed(ref.ref_id, opts.nowUtc);
+    return null;
+  }
+  const missing = !needsEvidence
+    ? null
+    : !ref.verdict_path
+      ? "the record names no result file"
+      : !existsSync(ref.verdict_path)
+        ? "its result file is missing"
+        : sha256File(ref.verdict_path) !== env.verdict_digest
+          ? "its result file changed after the run was recorded"
+          : null;
+  if (missing) {
+    if (Date.parse(opts.nowUtc) <= Date.parse(env.retention_expires_at_utc)) return missing;
+    store.recordReceipt(receipt("evidence_expired", null));
+    return null;
+  }
+
+  const res = processTriggerEnvelope({
+    store,
+    envelope: env,
+    auth: opts.auth,
+    skillPath: opts.skillPath,
+    authoritativeOrder: ref.authoritative_order,
+    loadAuthorizedSnapshot: () => loadSnapshot(ref, opts.audiences),
+    verifyVerdictDigestAfter: () => sha256File(ref.verdict_path!),
+    nowUtc: opts.nowUtc,
+    ...(opts.verifySkillPin ? { verifySkillPin: opts.verifySkillPin } : {}),
+  });
+  if (!res.ok) return res.reason ?? res.status;
+  store.recordReceipt(receipt(res.status, res.record ?? null));
+  return null;
+}
+
+/**
+ * Gives every pending run in one scope its receipt. Each run's claim, findings and receipt land in one transaction, so a
+ * process killed at any point leaves that run either untouched or finished, and calling this again completes the rest.
+ */
+export function processPendingRuns(opts: {
+  storePath: string;
+  scope: string;
+  audiences: string[];
+  auth: AuthPolicy;
+  skillPath: string;
+  nowUtc?: string;
+  verifySkillPin?: (path: string) => SkillPinCheck;
+}): PendingRunReport {
+  const pin = (opts.verifySkillPin ?? verifyCanonicalSkillPin)(opts.skillPath);
+  if (!pin.ok || pin.sha256 !== CANONICAL_SKILL_SHA256) throw new Error("E_FF_SKILL_PIN " + (pin.reason ?? "skill_sha256_mismatch"));
+  const acl = getScopeAcl(opts.auth, opts.scope);
+  if (!acl || opts.audiences.length === 0 || opts.audiences.some((a) => !acl.has(a))) {
+    throw new Error("E_FF_AUTH_FAIL_CLOSED " + (acl ? "unauthorized_audience_scope" : "scope_acl_unavailable"));
+  }
+
+  const waiting: WaitingRun[] = [];
+  let processed = 0;
+  const pending = FeatureFindingStore.loadFromFile(opts.storePath).pendingReferences.filter((r) => !r.processed && r.envelope.scope === opts.scope);
+  for (const { ref_id, runner = "unknown-runner", envelope } of pending) {
+    let reason: string | null;
+    try {
+      reason = FeatureFindingStore.mutateFile(opts.storePath, (store) => {
+        const ref = store.pendingReferences.find((r) => r.ref_id === ref_id);
+        if (!ref || ref.processed) return null;
+        store.applyConsumerSwitch(process.env.GSTACK_EVALS_FEATURE_FINDING_CONSUMER_DISABLED, new Date().toISOString());
+        if (!store.consumerEnabled) return "processing is switched off";
+        return processReference(store, ref, { ...opts, nowUtc: opts.nowUtc ?? new Date().toISOString() });
+      });
+    } catch (err) {
+      reason = err instanceof Error ? err.message : String(err);
+    }
+    if (reason === null) processed += 1;
+    else waiting.push({ ref_id, runner, run_id: envelope.run_id, reason });
+  }
+
+  const final = FeatureFindingStore.loadFromFile(opts.storePath);
+  return {
+    store_path: opts.storePath,
+    scope: opts.scope,
+    consumer_enabled: final.consumerEnabled,
+    processed,
+    waiting,
+    receipts: final.receipts.filter((r) => r.scope === opts.scope),
+  };
+}

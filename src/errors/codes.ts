@@ -5699,6 +5699,21 @@ export const CODES = {
     resumable: false,
     owner: "U20",
   },
+  E_FF_RECORD_FAILED: {
+    exit: null,
+    meaning: "An eval runner finished and wrote its result, but could not record the run for feature finding. The line gives the reason, such as a store that is locked, unreadable or not writable. The eval's result, exit code and spend are unaffected.",
+    fix: "Fix the reason on the line, or point GSTACK_EVALS_FEATURE_FINDING_STORE at a writable file. Then report the week again to record it, or read a skill-eval verdict directly with gstack-evals feature-finding:run --verdict <verdict.json>.",
+    owner: "U20",
+  },
+  E_FF_PENDING_LEFT: {
+    exit: 2,
+    meaning: "gstack-evals feature-finding:run --pending finished, but a recorded run still has no receipt. The line gives the reason: its result file is missing or changed, the authorization policy refuses it, or processing is switched off. The run stays recorded.",
+    fix: "Fix the reason on the line and run the same command again; runs that already have a receipt are not read twice. A run whose result file stays missing past its retention date gets a receipt that says its evidence expired.",
+    side_effects: NO_SPEND,
+    retry_safe: true,
+    resumable: true,
+    owner: "U20",
+  },
 } as const satisfies Record<string, CodeInfo>;
 
 export type ReasonCode = keyof typeof CODES;

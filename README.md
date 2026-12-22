@@ -64,7 +64,7 @@ Keyless checks: `bun run wiki:check`, `bun run errors:check`, `bun run prices:ch
 
 - **Research:** [Research journal](docs/research-journal/README.md), [findings index](docs/findings-index.md), [report template](docs/report-template.md), [earlier scorecards](docs/all-results.md), [reading this repo](docs/reading-this-repo.md), [why this repo is open](https://github.com/garrytan/gstack-evals/blob/6f24b9b2f5d125ad78b54bafe1bb95af14c538b9/wiki/board/2026-11-09-geva-422-why-this-repo-is-open.md), [exploratory replays](https://github.com/garrytan/gstack-evals/blob/6f24b9b2f5d125ad78b54bafe1bb95af14c538b9/wiki/research/2026-11-09-geva-421-jev-decision-routing/README.md).
 - **Citation:** Use [CITATION.cff](CITATION.cff) for the project and cite the study's pinned record for a particular estimate.
-- **Harness:** [Quickstart](docs/quickstart.md), [skill checks](docs/skill-eval.md), [rig](docs/rig.md), [budget ledger](docs/budget-ledger.md), [adapters](docs/adapters.md), [stacks](docs/stacks.md), [errors](docs/errors.md).
+- **Harness:** [Quickstart](docs/quickstart.md), [skill checks](docs/skill-eval.md), [rig](docs/rig.md), [budget ledger](docs/budget-ledger.md), [adapters](docs/adapters.md), [stacks](docs/stacks.md), [errors](docs/errors.md), [feature finding](docs/feature-finding.md).
 - **Policies:** [Contributing](CONTRIBUTING.md), [security](SECURITY.md), [MIT license](LICENSE), [notices](NOTICE.md).
 
 [hook]: https://github.com/garrytan/gstack-evals/blob/072f8f40fcb88a6980d2ec55bc278adc221a39cd/wiki/board/2026-12-02-core10-h124-bugfix-confirmation-results/README.md

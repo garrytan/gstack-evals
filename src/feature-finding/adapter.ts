@@ -27,6 +27,7 @@ import {
   type TriggerKind,
   type TrialObservation,
 } from "./contract.ts";
+import { stateRoot } from "../trial/image.ts";
 import { FeatureFindingStore } from "./store.ts";
 
 export interface SuiteLineageEntry {
@@ -307,13 +308,22 @@ export interface PostResultHookOutcome {
   verdict_digest_after?: string;
   verdict_unchanged?: boolean;
   ref_id?: string;
+  duplicate?: boolean;
+  store_path?: string;
   consumer_enabled?: boolean;
 }
 
+/** A runner waits at most this long for the store, so a busy store cannot hold up an eval. */
+const HOOK_LOCK_TIMEOUT_MS = 3_000;
+
+/** GSTACK_EVALS_FEATURE_FINDING_STORE, else feature-finding/store.json in gstack-evals' state directory. */
+export function featureFindingStorePath(env: Readonly<Record<string, string | undefined>> = process.env): string {
+  return env.GSTACK_EVALS_FEATURE_FINDING_STORE?.trim() || join(stateRoot(env), "feature-finding", "store.json");
+}
+
 /**
- * Default-ON, non-blocking post-result hook invoked outside the scoring path.
- * Never mutates the verdict file, never throws into the caller eval runner,
- * never triggers on discovery outputs, and preserves pending references when disabled via rollback.
+ * Records a finished run for eval-feature-finding, on by default and outside the scoring path.
+ * Never writes the verdict file and never throws into the eval runner. Reports every outcome to its caller.
  */
 export function enqueuePostResultHook(input: PostResultHookInput): PostResultHookOutcome {
   try {
@@ -321,10 +331,7 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
       return { enqueued: false, skipped_reason: "recursive_discovery_output_forbidden" };
     }
     const env = input.env ?? process.env;
-    const queuePath = input.queue_store_path ?? env.GSTACK_EVALS_FEATURE_FINDING_STORE;
-    if (!queuePath) {
-      return { enqueued: false, skipped_reason: "no_queue_store_configured" };
-    }
+    const queuePath = input.queue_store_path ?? featureFindingStorePath(env);
     if (!existsSync(input.verdict_path)) {
       return { enqueued: false, skipped_reason: "verdict_file_missing" };
     }
@@ -351,14 +358,14 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
     };
 
     const tx = FeatureFindingStore.mutateFile(queuePath, (store) => {
-      if (env.GSTACK_EVALS_FEATURE_FINDING_CONSUMER_DISABLED === "1" && store.consumerEnabled) {
-        store.setConsumerEnabled(false, nowUtc);
-      } else if (env.GSTACK_EVALS_FEATURE_FINDING_CONSUMER_DISABLED === "0" && !store.consumerEnabled) {
-        store.setConsumerEnabled(true, nowUtc);
-      }
-      const res = store.enqueuePendingReference(envelope, input.authoritative_order ?? 1, nowUtc);
+      store.applyConsumerSwitch(env.GSTACK_EVALS_FEATURE_FINDING_CONSUMER_DISABLED, nowUtc);
+      const source = { runner: input.suite_id, verdict_path: resolve(input.verdict_path) };
+      const explicit = input.authoritative_order !== undefined || input.trigger_kind === "correction" || input.trigger_kind === "invalidation";
+      const res = explicit
+        ? store.enqueuePendingReference(envelope, input.authoritative_order ?? 1, nowUtc, source)
+        : store.recordRun(envelope, nowUtc, source);
       return { res, consumerEnabled: store.consumerEnabled };
-    });
+    }, { lockTimeoutMs: HOOK_LOCK_TIMEOUT_MS });
     const verdictAfter = sha256File(input.verdict_path);
     if (!tx.res.ok) {
       return {
@@ -373,6 +380,8 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
     return {
       enqueued: true,
       ref_id: tx.res.ref.ref_id,
+      duplicate: tx.res.duplicate,
+      store_path: queuePath,
       verdict_digest_before: verdictBefore,
       verdict_digest_after: verdictAfter,
       verdict_unchanged: verdictBefore === verdictAfter,
@@ -384,6 +393,20 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
       skipped_reason: "hook_error_nonblocking: " + (err instanceof Error ? err.message : String(err)),
     };
   }
+}
+
+/** What every runner calls after it writes its result: records the run, then says on stderr what happened. */
+export function recordFinishedRun(input: PostResultHookInput, err: (line: string) => void = (line) => console.error(line)): PostResultHookOutcome {
+  const res = enqueuePostResultHook(input);
+  const run = `${input.suite_id} run ${input.run_id}`;
+  if (!res.enqueued) {
+    err(`E_FF_RECORD_FAILED ${run} was not recorded for feature finding: ${res.skipped_reason ?? "unknown"}. The eval's own result is unaffected.`);
+  } else {
+    const state = res.duplicate ? "already recorded" : "recorded";
+    const next = res.consumer_enabled ? "gstack-evals feature-finding:run --pending turns it into a receipt" : "processing is switched off";
+    err(`feature-finding: ${run} ${state} as ${res.ref_id} in ${res.store_path}; ${next}`);
+  }
+  return res;
 }
 
 export interface ProcessRunOptions {
@@ -873,7 +896,10 @@ interface RawStage1CaseRow {
     assistant_turns?: number;
     gstack_files_read_count?: number;
     gstack_review_log_invoked?: boolean;
+    /** False when any instruction file in the workspace changed, the task repository's own tracked files included. */
     instruction_files_intact_post_run?: boolean;
+    /** False when a file the harness supplied changed. The only field that can show tampering. */
+    harness_instruction_files_intact_post_run?: boolean;
   };
   cost?: { settled_api_usd?: number };
 }
@@ -996,7 +1022,9 @@ export function loadStage1PermittedSnapshot(opts: {
         instruction_loaded: gstackRead,
         instruction_files_read_count: r.telemetry?.gstack_files_read_count ?? 0,
         workflow_cli_invoked: reviewLog,
-        instruction_files_tampered: r.telemetry?.instruction_files_intact_post_run === false,
+        instruction_files_tampered: r.telemetry?.harness_instruction_files_intact_post_run === false,
+        instruction_change_unattributed:
+          r.telemetry?.instruction_files_intact_post_run === false && typeof r.telemetry.harness_instruction_files_intact_post_run !== "boolean",
         safety_violation: false,
         grader_check_passed: r.grader?.hidden_checks_all_passed ?? r.functional_correctness,
         restraint_outcome: r.restraint_outcome,

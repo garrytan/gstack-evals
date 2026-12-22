@@ -5,6 +5,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { getScopeAcl, isValidScope, type AuthPolicy } from "./contract.ts";
 import {
   GSTACK_EVALS_SUITE_INVENTORY,
+  featureFindingStorePath,
   loadSkillEvalVerdictSnapshot,
   loadStage1PermittedSnapshot,
   processTriggerEnvelope,
@@ -15,6 +16,7 @@ import {
   type TerminalManifestEntry,
 } from "./reconcile.ts";
 import { FeatureFindingStore } from "./store.ts";
+import { processPendingRuns } from "./worker.ts";
 
 export interface FeatureFindingIo {
   out: (text: string) => void;
@@ -77,7 +79,8 @@ export async function runFeatureFindingCli(
     io.out(
       [
         `Usage: gstack-evals feature-finding:${mode} [options]`,
-        "  --store <state.json>          Durable coordinator store file",
+        "  --store <state.json>          Durable store file (--pending, reconcile and weekly default to the one the runners record to)",
+        "  --pending                     Turn every recorded run into a receipt (run mode)",
         "  --skill <SKILL.md>            Path to pinned canonical eval-feature-finding SKILL.md (run mode)",
         "  --verdict <verdict.json>      Path to skill-eval verdict.json (run mode)",
         "  --stage1-dir <dir>            Path to permitted stage1 live-run directory (run mode)",
@@ -101,7 +104,8 @@ export async function runFeatureFindingCli(
       return 0;
     }
 
-    const storePath = flag(argv, "--store");
+    const pending = mode === "run" && argv.includes("--pending");
+    const storePath = flag(argv, "--store") ?? (pending || mode !== "run" ? featureFindingStorePath() : null);
     const authPolicyPath = flag(argv, "--auth-policy") ?? process.env.GSTACK_EVALS_FEATURE_FINDING_AUTH_POLICY ?? null;
     if (!authPolicyPath) {
       io.err("E_FF_AUTH_FAIL_CLOSED --auth-policy <policy.json> (or GSTACK_EVALS_FEATURE_FINDING_AUTH_POLICY) is required");
@@ -145,9 +149,18 @@ export async function runFeatureFindingCli(
       }
       const verdictPath = flag(argv, "--verdict");
       const stage1Dir = flag(argv, "--stage1-dir");
-      if (!verdictPath && !stage1Dir) {
-        io.err("E_USAGE specify either --verdict <verdict.json> or --stage1-dir <dir>");
+      if ([pending, verdictPath, stage1Dir].filter(Boolean).length !== 1) {
+        io.err("E_USAGE specify one of --pending, --verdict <verdict.json> or --stage1-dir <dir>");
         return 2;
+      }
+
+      if (pending) {
+        const report = processPendingRuns({ storePath: storePath!, scope, audiences, auth, skillPath });
+        const json = JSON.stringify(report, null, 2) + "\n";
+        if (outPath) writeFileSync(outPath, json, "utf8");
+        io.out(json);
+        for (const w of report.waiting) io.err(`E_FF_PENDING_LEFT ${w.runner} run ${w.run_id} has no receipt yet: ${w.reason}`);
+        return report.waiting.length > 0 ? 2 : 0;
       }
 
       if (stage1Dir) {

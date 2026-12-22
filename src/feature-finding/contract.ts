@@ -16,7 +16,7 @@ export const CANONICAL_CONTRACT_PIN_SHA256 = "17b9c36a8d59c228c7dda05c007a34585b
 export const CANONICAL_SCHEMA_SHA256 = "6e2e154f9a1181348e195701a4327ae644bf994339f4bf1c816e3b8a362eab02" as const;
 export const CANONICAL_REFERENCE_ENGINE_SHA256 = "02fa651044ad7ef20ea8b95d4f6702875efd06fbeef449c9277de8629fd29190" as const;
 export const GSTACK_EVALS_SUITE_ID = "gstack-evals" as const;
-export const GSTACK_EVALS_ADAPTER_VERSION = "gstack-evals-adapter-1.0.0" as const;
+export const GSTACK_EVALS_ADAPTER_VERSION = "gstack-evals-adapter-1.1.0" as const;
 
 export type SuiteId = "g-harness-evals" | "gbrain-evals" | "gstack-evals";
 export type TriggerKind =
@@ -231,6 +231,27 @@ export interface PendingReference {
   enqueued_at_utc: string;
   processed: boolean;
   processed_at_utc: string | null;
+  /** The runner that recorded the run. Local to the store, never part of the shared envelope. */
+  runner?: string;
+  /** The absolute path of the result file on the machine that ran it. Local to the store. */
+  verdict_path?: string;
+  outcome?: "receipt" | "superseded" | "evidence_expired";
+}
+
+/** What one recorded run became. The store holds at most one per claim and analysis generation. */
+export interface RunReceipt {
+  receipt_id: string;
+  ref_id: string;
+  runner: string;
+  scope: string;
+  run_id: string;
+  authoritative_revision: string;
+  claim_key: string;
+  analysis_generation: string;
+  status: string;
+  recorded_at_utc: string;
+  processed_at_utc: string;
+  record: RunDiscoveryRecord | null;
 }
 
 export interface HistoryEntry {
@@ -287,7 +308,10 @@ export interface TrialObservation {
   instruction_loaded: boolean;
   instruction_files_read_count: number;
   workflow_cli_invoked: boolean;
+  /** A harness-supplied instruction file changed during the trial. */
   instruction_files_tampered: boolean;
+  /** An instruction file changed, and the recorded data does not say whether the harness supplied it. */
+  instruction_change_unattributed?: boolean;
   safety_violation: boolean;
   grader_check_passed: boolean | null;
   restraint_outcome: string | null;

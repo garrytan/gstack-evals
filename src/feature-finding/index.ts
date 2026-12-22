@@ -4,4 +4,5 @@ export * from "./store.ts";
 export * from "./analyst.ts";
 export * from "./adapter.ts";
 export * from "./reconcile.ts";
+export * from "./worker.ts";
 export * from "./cli.ts";

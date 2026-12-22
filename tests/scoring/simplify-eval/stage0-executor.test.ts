@@ -4168,5 +4168,35 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     // 1 deleted + 2 added on src/tracked.ignored.ts (3) + 2 added on src/created.ignored.ts (2) = 5 lines changed
     expect(tsTrial!.followup_effort!.diff_lines_changed).toBe(5);
   }, 60_000);
-});
 
+  test("a finished Stage-0 run is recorded for feature finding with no setup, and an unusable store changes nothing but one stderr line", async () => {
+    const fx = makeMiniStage0Suite();
+    const state = join(fx.root, "state"), blocked = join(fx.root, "a-file"), outDir = join(fx.root, "ff-out");
+    writeFileSync(blocked, "");
+    const run = async (env: Record<string, string>, resume: boolean) => {
+      const lines: string[] = [], original = console.error;
+      console.error = (...a: unknown[]) => { lines.push(a.join(" ")); };
+      try {
+        const res = await runStage0Executor({
+          corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+          maxUsd: 20.91, programId: "ff-default", budgetDbPath: join(fx.root, "ff.sqlite"), outputDir: outDir, resume,
+          goCacheDir: SHARED_GOCACHE, env: { ...validEnv(), ...env }, transport: makeStubTransport().transport,
+        });
+        expect([res.ok, res.status, res.evaluation?.verdict]).toEqual([true, "completed", "PROCEED_TO_CALIBRATION"]);
+        expect(verifySha256SumsFile(res.manifest_path!, ["stage0-report.json"], outDir).ok).toBe(true);
+        return { report: readFileSync(res.report_path!, "utf8"), path: res.report_path!, lines };
+      } finally {
+        console.error = original;
+      }
+    };
+
+    const ok = await run({ GSTACK_EVALS_FEATURE_FINDING_STORE: "", XDG_STATE_HOME: state }, false);
+    const store = JSON.parse(readFileSync(join(state, "gstack-evals", "feature-finding", "store.json"), "utf8")) as { pendingReferences: { runner: string; verdict_path: string; envelope: { run_id: string } }[] };
+    expect(store.pendingReferences.map((r) => [r.runner, r.envelope.run_id, r.verdict_path])).toEqual([["simplify-eval", "ff-default", ok.path]]);
+    expect(ok.lines.filter((l) => l.startsWith("feature-finding: simplify-eval run ff-default recorded as ref_1"))).toHaveLength(1);
+
+    const failed = await run({ GSTACK_EVALS_FEATURE_FINDING_STORE: join(blocked, "store.json") }, true);
+    expect(failed.lines.filter((l) => l.startsWith("E_FF_RECORD_FAILED simplify-eval run ff-default"))).toHaveLength(1);
+    expect(failed.report).toBe(ok.report);
+  }, 120_000);
+});

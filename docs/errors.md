@@ -662,6 +662,8 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_FF_RECURSIVE_TRIGGER](#e_ff_recursive_trigger) | 2 | U20 |
 | [E_FF_VERDICT_MUTATED](#e_ff_verdict_mutated) | 2 | U20 |
 | [E_FF_UNSAFE_POINTER](#e_ff_unsafe_pointer) | 2 | U20 |
+| [E_FF_RECORD_FAILED](#e_ff_record_failed) | warning | U20 |
+| [E_FF_PENDING_LEFT](#e_ff_pending_left) | 2 | U20 |
 
 ## Exit 1: the edit lost something (FAIL)
 
@@ -5291,6 +5293,14 @@ Fix: Pass only repo-relative or bundle-relative source pointers without parent t
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
 
+### E_FF_PENDING_LEFT
+
+gstack-evals feature-finding:run --pending finished, but a recorded run still has no receipt. The line gives the reason: its result file is missing or changed, the authorization policy refuses it, or processing is switched off. The run stays recorded.
+
+Fix: Fix the reason on the line and run the same command again; runs that already have a receipt are not read twice. A run whose result file stays missing past its retention date gets a receipt that says its evidence expired.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: yes. Owner: U20.
+
 ## Exit 3: calibration failed (INCOMPLETE)
 
 ### CALIBRATION_SKILL
@@ -5854,3 +5864,11 @@ A trial ended as skipped_math. A later trial of a cell was skipped on purpose af
 Fix: None needed: the cell's result was already decided. Run every trial when the per-trial rate matters.
 
 Warning. Owner: U9.
+
+### E_FF_RECORD_FAILED
+
+An eval runner finished and wrote its result, but could not record the run for feature finding. The line gives the reason, such as a store that is locked, unreadable or not writable. The eval's result, exit code and spend are unaffected.
+
+Fix: Fix the reason on the line, or point GSTACK_EVALS_FEATURE_FINDING_STORE at a writable file. Then report the week again to record it, or read a skill-eval verdict directly with gstack-evals feature-finding:run --verdict &lt;verdict.json>.
+
+Warning. Owner: U20.

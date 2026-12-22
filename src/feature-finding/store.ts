@@ -3,8 +3,8 @@
 // Enforces atomic claims, fenced leases, bounded retries, canonical lock ordering,
 // generation replacement, ACL revocation, monotonic consumer outbox delivery, and rollback.
 
-import { randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   CANONICAL_SKILL_SHA256,
@@ -30,6 +30,7 @@ import {
   type OutboxDeliveryRecord,
   type PendingReference,
   type QuarantineRecord,
+  type RunReceipt,
   type SuiteId,
   type TriggerEnvelope,
 } from "./contract.ts";
@@ -86,6 +87,7 @@ export interface SerializedStoreState {
   consumerState: Array<[string, { version: number; kind: string; finding_id: string }]>;
   localGaps: LocalGapRecord[];
   historyLog: HistoryEntry[];
+  receipts?: RunReceipt[];
 }
 
 function runIndexKey(scope: string, suite: SuiteId, runId: string): string {
@@ -109,6 +111,7 @@ export class FeatureFindingStore {
   public consumerState = new Map<string, { version: number; kind: string; finding_id: string }>();
   public localGaps: LocalGapRecord[] = [];
   public historyLog: HistoryEntry[] = [];
+  public receipts: RunReceipt[] = [];
   public maxRetries: number;
 
   private outboxSeq = 0;
@@ -116,75 +119,52 @@ export class FeatureFindingStore {
   private fenceSeq = 0;
   private refSeq = 0;
   private filePath: string | null;
-  private holdingFileLock = false;
+  private inTransaction = false;
 
   constructor(opts: { filePath?: string; maxRetries?: number } = {}) {
     this.filePath = opts.filePath ?? null;
     this.maxRetries = opts.maxRetries ?? 3;
   }
 
-  private static acquireFileLock(lockPath: string, timeoutMs = 10_000, staleMs = 30_000): () => void {
-    mkdirSync(dirname(lockPath), { recursive: true });
-    const deadline = Date.now() + timeoutMs;
-    const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
-    for (;;) {
-      try {
-        const ownerId = randomUUID();
-        const fd = openSync(lockPath, "wx", 0o600);
-        try {
-          writeFileSync(fd, JSON.stringify({ pid: process.pid, owner: ownerId, at_ms: Date.now() }) + "\n", "utf8");
-        } finally {
-          closeSync(fd);
-        }
-        return () => {
-          try {
-            const current = JSON.parse(readFileSync(lockPath, "utf8")) as { owner?: string };
-            if (current.owner === ownerId) unlinkSync(lockPath);
-          } catch {
-            // already unlinked or replaced
-          }
-        };
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (code !== "EEXIST") throw err;
-        try {
-          const st = statSync(lockPath);
-          if (Date.now() - st.mtimeMs > staleMs) {
-            try {
-              unlinkSync(lockPath);
-            } catch {
-              // raced with another process
-            }
-            continue;
-          }
-        } catch {
-          continue;
-        }
-        if (Date.now() >= deadline) {
-          throw new Error("E_FF_AUTH_FAIL_CLOSED: timed out waiting for coordinator store lock " + lockPath);
-        }
-        Atomics.wait(sleepBuf, 0, 0, 10);
-      }
+  /**
+   * One writer at a time per store file. The lock is SQLite's own file lock on <store>.lockdb, so the kernel drops it
+   * when its holder dies: a killed process never blocks the next one, and no lock is ever broken by age.
+   * It covers processes on one machine only.
+   */
+  private static acquireFileLock(filePath: string, timeoutMs = 10_000): () => void {
+    mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
+    const lockPath = filePath + ".lockdb";
+    closeSync(openSync(lockPath, "a", 0o600));
+    const db = new Database(lockPath);
+    try {
+      db.run(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(timeoutMs))}`);
+      db.run("BEGIN EXCLUSIVE");
+    } catch (err) {
+      db.close();
+      const code = (err as { code?: string }).code ?? "";
+      if (code.startsWith("SQLITE_BUSY")) throw new Error(`store_lock_timeout: another process held ${lockPath} for ${timeoutMs} ms`);
+      throw err;
     }
+    return () => db.close();
   }
 
-  /** Serialize a reload -> mutate -> atomic-save transaction across concurrent processes. */
+  /**
+   * Runs reload, mutate and save as one transaction. Nothing the mutator does reaches the disk until it returns, and then
+   * the whole new state lands in one rename, so a process killed at any point leaves the state from before or after it.
+   */
   static mutateFile<T>(
     filePath: string,
     mutator: (store: FeatureFindingStore) => T,
     opts: { maxRetries?: number; lockTimeoutMs?: number } = {},
   ): T {
-    const release = FeatureFindingStore.acquireFileLock(filePath + ".lock", opts.lockTimeoutMs ?? 10_000);
+    const release = FeatureFindingStore.acquireFileLock(filePath, opts.lockTimeoutMs);
     try {
       const store = FeatureFindingStore.loadFromFile(filePath, { maxRetries: opts.maxRetries ?? 3 });
-      store.holdingFileLock = true;
-      try {
-        const result = mutator(store);
-        store.saveUnsafe();
-        return result;
-      } finally {
-        store.holdingFileLock = false;
-      }
+      store.inTransaction = true;
+      const result = mutator(store);
+      store.inTransaction = false;
+      store.writeState();
+      return result;
     } finally {
       release();
     }
@@ -215,6 +195,7 @@ export class FeatureFindingStore {
     store.consumerState = new Map(raw.consumerState);
     store.localGaps = raw.localGaps;
     store.historyLog = raw.historyLog;
+    store.receipts = raw.receipts ?? [];
     return store;
   }
 
@@ -242,40 +223,53 @@ export class FeatureFindingStore {
       consumerState: [...this.consumerState.entries()],
       localGaps: [...this.localGaps],
       historyLog: [...this.historyLog],
+      receipts: [...this.receipts],
     };
   }
 
-  private saveUnsafe(): void {
+  private writeState(): void {
     if (!this.filePath) return;
-    mkdirSync(dirname(this.filePath), { recursive: true });
-    const tmp = this.filePath + ".tmp." + randomUUID();
-    writeFileSync(tmp, JSON.stringify(this.serialize(), null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+    const tmp = this.filePath + ".tmp";
+    const fd = openSync(tmp, "w", 0o600);
+    try {
+      writeFileSync(fd, JSON.stringify(this.serialize(), null, 2) + "\n", "utf8");
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
     renameSync(tmp, this.filePath);
+    this.syncHistoryFile();
+  }
+
+  /** Brings <store>.history.jsonl up to the saved state, including lines a killed writer left torn or never wrote. */
+  private syncHistoryFile(): void {
+    const path = this.filePath + ".history.jsonl";
+    const text = existsSync(path) ? readFileSync(path, "utf8") : "";
+    let whole = text.slice(0, text.lastIndexOf("\n") + 1);
+    let lastSeq = 0;
+    try {
+      const last = whole.trimEnd().split("\n").at(-1);
+      if (last) lastSeq = (JSON.parse(last) as HistoryEntry).seq;
+    } catch {
+      whole = "";
+    }
+    const missing = this.historyLog.filter((e) => e.seq > lastSeq).map((e) => JSON.stringify(e) + "\n").join("");
+    if (whole !== text) writeFileSync(path, whole + missing, { encoding: "utf8", mode: 0o600 });
+    else if (missing) appendFileSync(path, missing, { encoding: "utf8", mode: 0o600 });
   }
 
   save(): void {
-    if (!this.filePath) return;
-    if (this.holdingFileLock) {
-      this.saveUnsafe();
-      return;
-    }
-    const release = FeatureFindingStore.acquireFileLock(this.filePath + ".lock");
+    if (!this.filePath || this.inTransaction) return;
+    const release = FeatureFindingStore.acquireFileLock(this.filePath);
     try {
-      this.holdingFileLock = true;
-      this.saveUnsafe();
+      this.writeState();
     } finally {
-      this.holdingFileLock = false;
       release();
     }
   }
 
   private appendHistory(entry: Omit<HistoryEntry, "seq">): void {
-    const full: HistoryEntry = { seq: ++this.historySeq, ...entry };
-    this.historyLog.push(full);
-    if (this.filePath) {
-      mkdirSync(dirname(this.filePath), { recursive: true });
-      appendFileSync(this.filePath + ".history.jsonl", JSON.stringify(full) + "\n", { encoding: "utf8", mode: 0o600 });
-    }
+    this.historyLog.push({ seq: ++this.historySeq, ...entry });
   }
 
   setConsumerEnabled(enabled: boolean, nowUtc: string): void {
@@ -289,10 +283,17 @@ export class FeatureFindingStore {
     this.save();
   }
 
+  /** Applies GSTACK_EVALS_FEATURE_FINDING_CONSUMER_DISABLED: "1" switches processing off, "0" back on, anything else keeps it. */
+  applyConsumerSwitch(disabled: string | undefined, nowUtc: string): void {
+    if (disabled === "1" && this.consumerEnabled) this.setConsumerEnabled(false, nowUtc);
+    else if (disabled === "0" && !this.consumerEnabled) this.setConsumerEnabled(true, nowUtc);
+  }
+
   enqueuePendingReference(
     envelope: TriggerEnvelope,
     authoritativeOrder = 1,
     nowUtc: string = envelope.enqueued_at_utc,
+    source: { runner?: string; verdict_path?: string } = {},
   ): { ok: true; ref: PendingReference; duplicate: boolean } | { ok: false; reason: string } {
     if (envelope.is_discovery_output !== false) {
       return { ok: false, reason: "recursive_discovery_output_forbidden" };
@@ -315,6 +316,7 @@ export class FeatureFindingStore {
       enqueued_at_utc: nowUtc,
       processed: false,
       processed_at_utc: null,
+      ...source,
     };
     this.pendingReferences.push(ref);
     this.appendHistory({
@@ -333,12 +335,62 @@ export class FeatureFindingStore {
     return { ok: true, ref, duplicate: false };
   }
 
-  markReferenceProcessed(refId: string, nowUtc: string): void {
+  /**
+   * Records a finished run from its result file. The same bytes again are a duplicate. New bytes for a run already
+   * recorded are a correction that outranks the earlier result, which is closed as superseded if nothing has read it yet.
+   */
+  recordRun(
+    envelope: TriggerEnvelope,
+    nowUtc: string,
+    source: { runner: string; verdict_path: string },
+  ): { ok: true; ref: PendingReference; duplicate: boolean } | { ok: false; reason: string } {
+    const latest = this.pendingReferences.findLast(
+      (r) => r.envelope.scope === envelope.scope && r.envelope.suite === envelope.suite && r.envelope.run_id === envelope.run_id,
+    );
+    if (!latest || latest.outcome === "evidence_expired") {
+      return this.enqueuePendingReference(envelope, latest?.authoritative_order ?? 1, nowUtc, source);
+    }
+    if (latest.envelope.evidence_digest === envelope.evidence_digest && latest.envelope.verdict_digest === envelope.verdict_digest) {
+      if (!latest.processed && latest.verdict_path !== source.verdict_path) {
+        Object.assign(latest, source);
+        this.save();
+      }
+      return { ok: true, ref: latest, duplicate: true };
+    }
+    const order = latest.authoritative_order + 1;
+    const revision = `${envelope.authoritative_revision.slice(0, 40)}.r${order}.${envelope.verdict_digest.slice(0, 8)}`;
+    const res = this.enqueuePendingReference(
+      { ...envelope, authoritative_revision: revision, trigger_kind: "correction" },
+      order,
+      nowUtc,
+      source,
+    );
+    if (res.ok && !latest.processed) this.markReferenceProcessed(latest.ref_id, nowUtc, "superseded");
+    return res;
+  }
+
+  markReferenceProcessed(refId: string, nowUtc: string, outcome: PendingReference["outcome"] = "receipt"): void {
     const ref = this.pendingReferences.find((r) => r.ref_id === refId);
     if (!ref) return;
     ref.processed = true;
     ref.processed_at_utc = nowUtc;
+    ref.outcome = outcome;
     this.save();
+  }
+
+  /** Stores the run's one receipt for this claim and analysis generation and closes the reference it came from. */
+  recordReceipt(receipt: RunReceipt): void {
+    const at = this.receipts.findIndex((r) => r.receipt_id === receipt.receipt_id);
+    if (at >= 0) this.receipts[at] = receipt;
+    else this.receipts.push(receipt);
+    this.appendHistory({
+      at_utc: receipt.processed_at_utc,
+      event: "receipt_recorded",
+      scope: receipt.scope,
+      claim_key: receipt.claim_key,
+      detail: { receipt_id: receipt.receipt_id, ref_id: receipt.ref_id, status: receipt.status },
+    });
+    this.markReferenceProcessed(receipt.ref_id, receipt.processed_at_utc, receipt.status === "evidence_expired" ? "evidence_expired" : "receipt");
   }
 
   isDeadLettered(claimKey: string): boolean {

@@ -21,7 +21,7 @@ import {
   type FetchLike,
   type ProviderFailureKind,
 } from "../../rig/preflight-gate.ts";
-import { enqueuePostResultHook } from "../../feature-finding/adapter.ts";
+import { recordFinishedRun } from "../../feature-finding/adapter.ts";
 import { auditSandboxRepo } from "../../rig/sandbox-hygiene.ts";
 import { openLease, recordApproval, settleLease } from "../../runner/ledger/ledger.ts";
 import { openLocalLedger } from "../../runner/ledger/local.ts";
@@ -4360,6 +4360,28 @@ export function isExactCalibrationCohort(tasks: readonly Stage0CalibrationTask[]
   return matches(harderIds) || matches(compactIds) || isValidRealHistoryCohort(tasks);
 }
 
+/** The last step of a Stage-0 or A/A run: its summary, the bundle's SHA256SUMS, then the feature-finding record. */
+export function writeTerminalSummary(o: {
+  outDir: string;
+  summaryPath: string;
+  summary: object;
+  runId: string;
+  gstackSha: string;
+  stoppedEarly: boolean;
+}): void {
+  writeFileSync(o.summaryPath, JSON.stringify(o.summary, null, 2) + "\n", "utf8");
+  writeSha256Sums(o.outDir);
+  recordFinishedRun({
+    suite_id: "shipping-effectiveness",
+    scope: process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE ?? "org-internal",
+    run_id: o.runId,
+    authoritative_revision: o.gstackSha.slice(0, 12),
+    trigger_kind: o.stoppedEarly ? "early_stop" : "durable_completion",
+    verdict_path: o.summaryPath,
+    producer_id: "geva-runner",
+  });
+}
+
 export async function runLiveShippingStage0(opts: {
   outDir: string;
   repoRoot?: string;
@@ -4904,16 +4926,13 @@ export async function runLiveShippingStage0(opts: {
     summary_path: summaryPath,
   };
 
-  writeFileSync(summaryPath, JSON.stringify(summary, null, 2) + "\n", "utf8");
-  writeSha256Sums(outDir);
-  enqueuePostResultHook({
-    suite_id: "shipping-effectiveness",
-    scope: process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE ?? "org-internal",
-    run_id: "shipping-eff-stage0-" + summary.run_id,
-    authoritative_revision: summary.gstack_pin.commit_sha.slice(0, 12),
-    trigger_kind: caughtLoopError !== null || abortedEarlyReason !== null ? "early_stop" : "durable_completion",
-    verdict_path: summaryPath,
-    producer_id: "geva-runner",
+  writeTerminalSummary({
+    outDir,
+    summaryPath,
+    summary,
+    runId: "shipping-eff-stage0-" + summary.run_id,
+    gstackSha: summary.gstack_pin.commit_sha,
+    stoppedEarly: caughtLoopError !== null || abortedEarlyReason !== null,
   });
   if (caughtLoopError !== null) {
     throw caughtLoopError;
@@ -5265,16 +5284,13 @@ export async function runLiveShippingAA(opts: {
       "utf8",
     );
   }
-  writeFileSync(summaryPath, JSON.stringify(report, null, 2) + "\n", "utf8");
-  writeSha256Sums(outDir);
-  enqueuePostResultHook({
-    suite_id: "shipping-effectiveness",
-    scope: process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE ?? "org-internal",
-    run_id: "shipping-eff-aa-" + report.run_id,
-    authoritative_revision: prepared.gstack_commit_sha.slice(0, 12),
-    trigger_kind: caughtErr !== null || abortedEarlyReason !== null ? "early_stop" : "durable_completion",
-    verdict_path: summaryPath,
-    producer_id: "geva-runner",
+  writeTerminalSummary({
+    outDir,
+    summaryPath,
+    summary: report,
+    runId: "shipping-eff-aa-" + report.run_id,
+    gstackSha: prepared.gstack_commit_sha,
+    stoppedEarly: caughtErr !== null || abortedEarlyReason !== null,
   });
   if (caughtErr !== null) throw caughtErr;
   return report;
