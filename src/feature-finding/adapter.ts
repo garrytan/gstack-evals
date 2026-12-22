@@ -715,7 +715,6 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
         analysis_generation: analysisGeneration,
       };
     }
-    opts.store.noteFirstRead(opts.envelope.scope, opts.envelope.run_id, snapshot.audience_scopes, opts.envelope.verdict_digest);
     if (commitRes.status !== "ignored_stale_generation") {
       opts.store.noteEvalNotPassed(claimKey, analystOut.evidence_gaps.find((g) => g.startsWith("eval_not_passed: ")) ?? null, snapshot.audience_scopes, opts.nowUtc);
     }

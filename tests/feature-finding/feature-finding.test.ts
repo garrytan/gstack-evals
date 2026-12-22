@@ -1416,7 +1416,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
         const errs: string[] = [];
         const badSkill = join(tmp, "bad-skill.md");
         writeFileSync(badSkill, "tampered", "utf8");
-        const rc = await runFeatureFindingCli("run", ["--store", cliStore, "--auth-policy", cliPolicy, "--skill", badSkill, "--verdict", cliVerdict, "--audience", "private-only"], { out: () => {}, err: (m) => errs.push(m) });
+        const rc = await runFeatureFindingCli("run", ["--auth-policy", cliPolicy, "--skill", badSkill, "--verdict", cliVerdict, "--audience", "private-only"], { out: () => {}, err: (m) => errs.push(m) });
         expect(rc).toBe(2);
         expect(errs[0]?.startsWith("E_FF_SKILL_PIN")).toBe(true);
         // Verify weekly synthesis with authorized private-only audience succeeds cleanly without widening
@@ -1864,9 +1864,11 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
         writeFileSync(policyPath, JSON.stringify({ available: true, allowed_producers: ["geva-runner"], allowed_audiences_by_scope: { "org-internal": ["factory-evals"] } }), "utf8");
         writeFileSync(cleanVerdictPath, JSON.stringify({ verdict_id: "p4-clean-1", verdict: "PASS", models: [{ model: "m1", tasks: { t1: { before: [true], after: [true] } } }] }), "utf8");
         const errs: string[] = [];
-        const rc = await runFeatureFindingCli("run", ["--store", cliStore, "--auth-policy", policyPath, "--skill", "ignored.md", "--verdict", cleanVerdictPath, "--audience", "eng-leads"], { out: () => {}, err: (m) => errs.push(m) });
-        expect(rc).toBe(2);
-        expect(errs[0]?.startsWith("E_FF_AUTH_FAIL_CLOSED")).toBe(true);
+        for (const read of [["--verdict", cleanVerdictPath], ["--store", cliStore, "--pending"]]) {
+          const rc = await runFeatureFindingCli("run", [...read, "--auth-policy", policyPath, "--skill", "ignored.md", "--audience", "eng-leads"], { out: () => {}, err: (m) => errs.push(m) });
+          expect(rc).toBe(2);
+          expect(errs.at(-1)?.startsWith("E_FF_AUTH_FAIL_CLOSED")).toBe(true);
+        }
         expect(existsSync(cliStore)).toBe(false);
       }
 

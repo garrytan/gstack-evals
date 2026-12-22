@@ -263,15 +263,13 @@ export interface RunStanding {
   eval_state: EvalState;
   /** The runner's verdict as it wrote it, or null when it recorded none. */
   eval_verdict: string | null;
-  /** Null in the weekly summary for a failed verdict file read with --verdict, because the store keeps no count for it. */
-  evidence: EvidenceState | null;
+  evidence: EvidenceState;
   /** Why the outcome is evaluation_failed or no_evidence, else null. */
   outcome_reason: string | null;
 }
 
 /** What one recorded run became. The store holds at most one per claim and analysis generation. */
 export interface RunReceipt extends RunStanding {
-  evidence: EvidenceState;
   receipt_id: string;
   ref_id: string;
   runner: string;

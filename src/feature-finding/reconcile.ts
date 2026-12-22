@@ -13,7 +13,7 @@ import {
   type SuiteId,
   type TriggerEnvelope,
 } from "./contract.ts";
-import { readNotPassedLine, recordedFailure, verdictFields } from "./outcome.ts";
+import { recordedFailure } from "./outcome.ts";
 import { FeatureFindingStore } from "./store.ts";
 import { DETAILS_WITHHELD, isHidden, readerRefusal, readerView, shownRun, shownStanding, WITHHELD, type Access, type HiddenBy, type ReaderView } from "./visibility.ts";
 
@@ -180,8 +180,8 @@ export interface WeeklyCrossSuiteCluster {
 export interface ListedRun extends RunStanding {
   run_id: string;
   runner: string;
-  /** Its record in the store, or null for a verdict file read directly. */
-  ref_id: string | null;
+  /** Its record in the store. */
+  ref_id: string;
   scope_source: ScopeSource;
   details_withheld?: string;
 }
@@ -214,7 +214,7 @@ export interface WeeklySynthesisReport {
 function listRuns(store: FeatureFindingStore, scope: string, view: ReaderView): { runs: ListedRun[]; unread: RunCount; withheld: Record<HiddenBy, RunCount> } {
   const runs: ListedRun[] = [], none = (): RunCount => ({ runs: 0, not_passed: 0 });
   const unread = none(), withheld = { producer: none(), audience: none() };
-  const list = (standing: Parameters<typeof shownStanding>[0], run: { run_id: string; runner: string }, ref_id: string | null, access: Access): void => {
+  const list = (standing: Parameters<typeof shownStanding>[0], run: { run_id: string; runner: string }, ref_id: string, access: Access): void => {
     if (isHidden(access)) count(withheld[access], standing.outcome !== "evaluation_failed");
     else runs.push({ ...shownStanding(standing, access), ...shownRun(run, access), ref_id, scope_source: access === "details" ? "set" : "defaulted" });
   };
@@ -229,13 +229,6 @@ function listRuns(store: FeatureFindingStore, scope: string, view: ReaderView): 
     const receipt = ref.processed ? store.receipts.findLast((r) => r.claim_key === claimKey) : undefined;
     if (receipt) list(receipt, { run_id, runner }, receipt.ref_id, view.receipt(receipt));
     else count(unread, recordedFailure(runner, ref.decision) === null);
-  }
-  // A verdict file read directly with --verdict leaves a claim and no record
-  for (const g of store.localGaps) {
-    const run_id = store.claims.get(g.claim_key)?.run_id;
-    if (g.scope !== scope || run_id === undefined || latest.has(run_id) || !g.reason.startsWith("eval_not_passed: ")) continue;
-    const said = readNotPassedLine(g.reason);
-    list({ outcome: "evaluation_failed", ...verdictFields(said.verdict, false, said.reasons), evidence: null, outcome_reason: g.reason }, { run_id, runner: "skill-eval" }, null, view.gap(g));
   }
   const failedFirst = (r: ListedRun) => (r.outcome === "evaluation_failed" ? 0 : 1);
   return { runs: runs.sort((a, b) => failedFirst(a) - failedFirst(b)), unread, withheld };

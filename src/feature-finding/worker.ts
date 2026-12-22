@@ -118,7 +118,7 @@ function processReference(
   const view = readerView(store, { scope: env.scope, audiences: opts.audiences, auth: opts.auth });
   if (isHidden(view.unread(ref))) return WAITING.otherReader;
   // A correction stays with everyone its run was first read for, whoever reads it
-  const audiences = view.audiencesFor(env);
+  const audiences = view.receiptAudiences(env.run_id);
   const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
   const generation = formatAnalysisGeneration();
   const recorded = recordedVerdictFields(ref.runner ?? "unknown-runner", ref.decision);

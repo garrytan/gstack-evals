@@ -13,7 +13,7 @@ import {
 } from "./adapter.ts";
 import { runWeeklyCrossSuiteSynthesis } from "./reconcile.ts";
 import { FeatureFindingStore } from "./store.ts";
-import { readerRefusal, readerView, shownResult } from "./visibility.ts";
+import { readerRefusal, shownResult } from "./visibility.ts";
 import { processPendingRuns } from "./worker.ts";
 
 export interface FeatureFindingIo {
@@ -159,8 +159,8 @@ export async function runFeatureFindingCli(
         "  --store <state.json>          Durable store file (--pending and weekly default to the one the runners record to)",
         "  --pending                     Turn every recorded run into a receipt (run mode)",
         "  --skill <SKILL.md>            Path to pinned canonical eval-feature-finding SKILL.md (run mode)",
-        "  --verdict <verdict.json>      Path to skill-eval verdict.json (run mode)",
-        "  --stage1-dir <dir>            Path to permitted stage1 live-run directory (run mode)",
+        "  --verdict <verdict.json>      Print what one skill-eval verdict.json shows and save nothing to a store (run mode)",
+        "  --stage1-dir <dir>            The same for one permitted stage1 live-run directory (run mode)",
         "  --auth-policy <policy.json>   Required authorization policy JSON (or GSTACK_EVALS_FEATURE_FINDING_AUTH_POLICY)",
         "  --scope <scope>               Authorization scope (default: org-internal); --verdict and --stage1-dir leave the details out unless you name it",
         "  --audience <aud>              Common audience for run/weekly (default: factory-evals); weekly takes one",
@@ -177,6 +177,10 @@ export async function runFeatureFindingCli(
   }
 
   try {
+    if (mode === "run" && argv.includes("--store") && (argv.includes("--verdict") || argv.includes("--stage1-dir"))) {
+      io.err("E_USAGE --verdict and --stage1-dir save nothing to a store; use --pending to read recorded runs, or drop --store to print this one result");
+      return 2;
+    }
     const pending = mode === "run" && argv.includes("--pending");
     const storePath = flag(argv, "--store") ?? (pending || mode !== "run" ? featureFindingStorePath() : null);
     const outPath = flag(argv, "--out");
@@ -205,15 +209,13 @@ export async function runFeatureFindingCli(
       io.err("E_USAGE feature-finding:weekly reports for one audience; run it once for each --audience");
       return 2;
     }
-    const reader = { scope, audiences, auth }, refusal = readerRefusal(reader);
+    const refusal = readerRefusal({ scope, audiences, auth });
     if (refusal) {
       io.err("E_FF_AUTH_FAIL_CLOSED " + refusal);
       return 2;
     }
     refuseOverwrite(argv, storePath, (store) => FeatureFindingStore.loadFromFile(store).pendingReferences.flatMap((r) => r.verdict_path ?? []));
     const nowUtc = new Date().toISOString();
-    const withStore = <T>(fn: (s: FeatureFindingStore) => T): T =>
-      storePath ? FeatureFindingStore.mutateFile(storePath, fn) : fn(new FeatureFindingStore());
     const mapErrorCode = (reason?: string): string => {
       if (!reason) return "E_USAGE";
       if (reason.includes("skill_sha256_mismatch") || reason.includes("skill_read_failed") || reason.includes("bytes mismatch") || reason.includes("sha256 mismatch")) return "E_FF_SKILL_PIN";
@@ -252,24 +254,19 @@ export async function runFeatureFindingCli(
           ? loadStage1PermittedSnapshot({ stage1Dir, scope, safePointers: ["stage1-live-run-v1_3/stage1-2x2-summary-v1.json", "stage1-live-run-v1_3/stage1-trace-phase-breakdown-v1.json"], audienceScopes: audiences, nowUtc })
           : loadSkillEvalVerdictSnapshot({ verdictPath: verdictPath!, scope, safePointer: "eval-runs/verdict.json", audienceScopes: audiences });
       const loaded = load();
-      const res = withStore((store) => {
-        const view = readerView(store, reader), audience_scopes = view.audiencesFor(loaded.envelope);
-        if (view.unread(loaded) === "audience") throw new Error("E_FF_AUTH_FAIL_CLOSED unauthorized_audience_scope");
-        return processTriggerEnvelope({
-          store,
-          envelope: loaded.envelope,
-          auth,
-          skillPath,
-          scopeSource,
-          loadAuthorizedSnapshot: () => ({ ...loaded.snapshot, audience_scopes }),
-          verifyVerdictDigestAfter: () => {
-            const after = load();
-            // The error leaves the transaction before anything is saved, so the next read starts clean
-            if (stage1Dir && after.envelope.manifest_digest !== loaded.envelope.manifest_digest) throw new Error("E_FF_VERDICT_MUTATED a Stage 1 file changed while it was being read; nothing was saved, so run the command again");
-            return after.verdictDigest;
-          },
-          nowUtc,
-        });
+      const res = processTriggerEnvelope({
+        store: new FeatureFindingStore(),
+        envelope: loaded.envelope,
+        auth,
+        skillPath,
+        scopeSource,
+        loadAuthorizedSnapshot: () => loaded.snapshot,
+        verifyVerdictDigestAfter: () => {
+          const after = load();
+          if (stage1Dir && after.envelope.manifest_digest !== loaded.envelope.manifest_digest) throw new Error("E_FF_VERDICT_MUTATED a Stage 1 file changed while it was being read; nothing was saved, so run the command again");
+          return after.verdictDigest;
+        },
+        nowUtc,
       });
       const shown = shownResult(res, scope, scopeSource);
       deliver(io, outPath, shown);

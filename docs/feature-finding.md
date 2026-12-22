@@ -57,15 +57,15 @@ Nothing runs this for you. No daemon and no schedule comes with it, so add it af
 }
 ```
 
-A run's details are shown only when its producer is listed now and the run was first read for every named audience. Removing a producer or an audience from the policy hides the runs already read too. What is left out is counted in `receipts_withheld` and `waiting_withheld`, without a name.
+A run's details are shown only when its producer is listed now and every named audience was cleared for it by its first receipt. Removing a producer or an audience from the policy hides the runs already read too. What is left out is counted in `receipts_withheld` and `waiting_withheld`, without a name.
 
 The command exits 0 when every recorded run has a receipt, and 2 when one is still waiting. Each waiting run this reader may see prints [E_FF_PENDING_LEFT](errors.md#e_ff_pending_left) with its reason, and one more line counts the others. A run recorded or corrected while the command works counts as waiting, so run it again.
 
 A record from a producer the policy does not list stays waiting. It never gets a receipt, even after its result file expires.
 
-The first read of a run decides its audience, whether it used `--pending`, `--verdict` or `--stage1-dir`. Later reads and corrections keep that audience, less anyone the policy no longer lists. For any other audience `--pending` leaves the run waiting, and a direct read is refused.
+A correction keeps the first receipt's audience, less anyone the policy no longer lists. Another audience cannot read it and leaves it waiting.
 
-`--verdict` and `--stage1-dir` read a file directly, without a record. Name `--scope` there, or the result leaves its details out.
+`--verdict` and `--stage1-dir` print what one result shows and save nothing to a store. Name `--scope` there, or the result leaves its details out. With `--store` they are refused with `E_USAGE`: only `--pending` reads runs into the store.
 
 ### What a receipt says
 
@@ -114,7 +114,7 @@ The runner decides whether its eval passed and records that decision with the ru
 - **Unread runs** are not listed. `unread_runs` gives how many there are and how many of them did not pass. Nobody has said yet who may read them, so the summary gives no ID, runner or verdict.
 - **Runs this audience may not see** are counted in `evidence_gaps`, with how many did not pass: one line for those cleared only for another audience, one for those from a producer the policy does not list. A cluster that rests on such a run is left out and counted too.
 - **Runs recorded without a scope** are listed with `run_id: "withheld"` and their `ref_id`.
-- A verdict file read directly with `--verdict` is not a recorded run. It is listed only when its eval did not pass, and its `evidence` is null.
+- **A result printed with `--verdict` or `--stage1-dir`** is not a recorded run, so it is not listed.
 
 It reports for one `--audience` at a time, and more than one is an error. The command exits 0 even when a run did not pass, so read the list.
 
@@ -128,7 +128,7 @@ It reports for one `--audience` at a time, and more than one is an error. The co
 
 Every `--out` file is readable by its owner only, also when it replaces a file others could read. `--inventory --out` writes new files only: it needs no policy, so it cannot look up which files the store protects.
 
-`gstack-evals feature-finding:reconcile` is meant to add runs that were missed when they finished. It is not ready and is switched off: it exits 2 with [E_FF_RECONCILE_OFF](errors.md#e_ff_reconcile_off) and opens no store. Until it works, a missed run cannot be added later.
+`gstack-evals feature-finding:reconcile` is meant to add runs that were missed when they finished. It is not ready and is switched off: it exits 2 with [E_FF_RECONCILE_OFF](errors.md#e_ff_reconcile_off) and opens no store. Until it works, a missed skill-eval run can be printed with `--verdict`, but no missed run can be added to the store.
 
 ## Settings
 

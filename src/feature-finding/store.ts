@@ -91,16 +91,11 @@ export interface SerializedStoreState {
   localGaps: LocalGapRecord[];
   historyLog: HistoryEntry[];
   receipts?: RunReceipt[];
-  firstReaders?: Array<[string, string[]]>;
 }
 
 function runIndexKey(scope: string, suite: SuiteId, runId: string): string {
   return `${scope}::run::${suite}::${runId}`;
 }
-
-const readersKey = (scope: string, runOrFile: string): string => `${scope}::${runOrFile}`;
-/** No run ID holds a space. */
-const fileKey = (digest: string): string => "file " + digest;
 
 export class FeatureFindingStore {
   public claims = new Map<string, ClaimRecord>();
@@ -120,11 +115,6 @@ export class FeatureFindingStore {
   public localGaps: LocalGapRecord[] = [];
   public historyLog: HistoryEntry[] = [];
   public receipts: RunReceipt[] = [];
-  /**
-   * Who each run was first read for. The row is the run's, because a correction has its own claim and an expired run has
-   * none. Its result file has a row too: --verdict takes the run ID from the file, which can differ from the recorded one.
-   */
-  private firstReaders = new Map<string, string[]>();
   public maxRetries: number;
 
   private outboxSeq = 0;
@@ -216,9 +206,6 @@ export class FeatureFindingStore {
     store.localGaps = raw.localGaps;
     store.historyLog = raw.historyLog;
     store.receipts = (raw.receipts ?? []).map((r) => ({ ...r, audience_scopes: r.audience_scopes ?? [] }));
-    // An older store does not say who read a run first, so nobody may see the runs it has read
-    const read = [...store.receipts, ...store.claims.values()].map((r): [string, string[]] => [readersKey(r.scope, r.run_id), []]);
-    store.firstReaders = new Map(raw.firstReaders ?? read);
     return store;
   }
 
@@ -247,7 +234,6 @@ export class FeatureFindingStore {
       localGaps: [...this.localGaps],
       historyLog: [...this.historyLog],
       receipts: [...this.receipts],
-      firstReaders: [...this.firstReaders.entries()],
     };
   }
 
@@ -411,26 +397,11 @@ export class FeatureFindingStore {
     this.save();
   }
 
-  /** Undefined when nobody has read the run or, with a digest, its file. */
-  readersOf(scope: string, runId: string, digest?: string): readonly string[] | undefined {
-    const [run, file] = [runId, digest && fileKey(digest)].map((k) => (k ? this.firstReaders.get(readersKey(scope, k)) : undefined));
-    return run && file ? run.filter((a) => file.includes(a)) : (run ?? file);
-  }
-
-  /** Every route that reads a run calls this once the read is saved. Only the first call for a run or a file counts. */
-  noteFirstRead(scope: string, runId: string, audiences: readonly string[], digest?: string): void {
-    for (const key of [readersKey(scope, runId), ...(digest ? [readersKey(scope, fileKey(digest))] : [])]) {
-      if (!this.firstReaders.has(key)) this.firstReaders.set(key, [...audiences]);
-    }
-    this.save();
-  }
-
   /** Stores the run's one receipt for this claim and analysis generation and closes the reference it came from. */
   recordReceipt(receipt: RunReceipt): void {
     const at = this.receipts.findIndex((r) => r.receipt_id === receipt.receipt_id);
     if (at >= 0) this.receipts[at] = receipt;
     else this.receipts.push(receipt);
-    this.noteFirstRead(receipt.scope, receipt.run_id, receipt.audience_scopes);
     this.appendHistory({
       at_utc: receipt.processed_at_utc,
       event: "receipt_recorded",
@@ -1011,9 +982,6 @@ export class FeatureFindingStore {
     }
     for (const r of this.receipts) {
       if (r.scope === scope) r.audience_scopes = r.audience_scopes.filter((a) => a !== removedAudience);
-    }
-    for (const [key, readers] of this.firstReaders) {
-      if (key.startsWith(`${scope}::`)) this.firstReaders.set(key, readers.filter((a) => a !== removedAudience));
     }
     for (const g of this.localGaps) {
       if (g.scope === scope && Array.isArray(g.audience_scopes)) {

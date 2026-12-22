@@ -109,12 +109,6 @@ export function evalNotPassedLine(o: { verdict: string; reasons: readonly string
   return sanitizeUntrustedText(`eval_not_passed: the eval ended ${o.verdict}: ${o.reasons.join("; ") || "no reason given"}`, 8_000);
 }
 
-/** The verdict and reasons an evalNotPassedLine was made from. */
-export function readNotPassedLine(line: string): { verdict: string | null; reasons: string[] } {
-  const [, verdict, reasons] = /^eval_not_passed: the eval ended (.+?): (.*)$/s.exec(line) ?? [];
-  return { verdict: verdict ?? null, reasons: reasons?.split("; ") ?? [] };
-}
-
 /**
  * The verdict fields every receipt and weekly entry carry. When the word is a pass and the eval did not pass, the state is
  * the worst one among the parts its reasons name, each written as "<model> <VERDICT>", or unknown when no part explains it.

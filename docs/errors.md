@@ -5307,7 +5307,7 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 
 gstack-evals feature-finding:reconcile is not ready and is switched off. It opened no store and changed nothing. A run that was not recorded when it finished cannot be added later yet.
 
-Fix: Read a skill-eval verdict directly with gstack-evals feature-finding:run --verdict &lt;verdict.json>. The other runners' missed runs have no route yet.
+Fix: Print a skill-eval verdict with gstack-evals feature-finding:run --verdict &lt;verdict.json>. It saves nothing to the store, and no missed run can be added to it yet.
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: no. Resumable: no. Owner: U20.
 
@@ -5887,6 +5887,6 @@ Warning. Owner: U9.
 
 An eval runner finished and wrote its result, but could not record the run for feature finding. The line gives the reason, such as a store that is locked, unreadable or not writable, or a scope that is set but empty, malformed or "unknown". The eval's result, exit code and spend are unaffected.
 
-Fix: Fix the reason on the line: point GSTACK_EVALS_FEATURE_FINDING_STORE at a writable file, or give GSTACK_EVALS_FEATURE_FINDING_SCOPE a scope your policy lists. Then report the week again to record it, or read a skill-eval verdict directly with gstack-evals feature-finding:run --verdict &lt;verdict.json>.
+Fix: Fix the reason on the line: point GSTACK_EVALS_FEATURE_FINDING_STORE at a writable file, or give GSTACK_EVALS_FEATURE_FINDING_SCOPE a scope your policy lists. Then report the week again to record it. A skill-eval verdict can be printed with gstack-evals feature-finding:run --verdict &lt;verdict.json>, which saves nothing to the store.
 
 Warning. Owner: U20.

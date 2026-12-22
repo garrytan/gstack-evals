@@ -506,12 +506,10 @@ describe("a recorded run becomes one receipt", () => {
       expect([report.runs, report.evidence_gaps]).toEqual([[], ["runs_withheld: 2 run(s), 1 of which did not pass, are cleared only for another audience"]]);
     });
 
-    test("a verdict file read directly with --verdict says its outcome first and reaches the weekly summary", () => {
+    test("a verdict file read directly with --verdict says its outcome first", () => {
       const { path } = skillEval("run-a", "0"), loaded = loadSkillEvalVerdictSnapshot({ verdictPath: path, scope: SCOPE, safePointer: "eval-runs/verdict.json", audienceScopes: ["factory-evals"] });
-      rmSync(store);
-      const res = FeatureFindingStore.mutateFile(store, (s) => processTriggerEnvelope({ store: s, scopeSource: "set", envelope: loaded.envelope, auth, skillPath: "stub", verifySkillPin, loadAuthorizedSnapshot: () => loaded.snapshot, verifyVerdictDigestAfter: () => loaded.verdictDigest, nowUtc: loaded.envelope.enqueued_at_utc }));
+      const res = processTriggerEnvelope({ store: new FeatureFindingStore(), scopeSource: "set", envelope: loaded.envelope, auth, skillPath: "stub", verifySkillPin, loadAuthorizedSnapshot: () => loaded.snapshot, verifyVerdictDigestAfter: () => loaded.verdictDigest, nowUtc: loaded.envelope.enqueued_at_utc });
       expect(Object.entries(res).slice(0, 4)).toEqual([["outcome", "evaluation_failed"], ["eval_state", "failed"], ["eval_verdict", "FAIL"], ["evidence", "full"]]);
-      expect(weekly().runs.map((f) => [f.run_id, f.outcome, f.eval_state, f.eval_verdict, f.evidence])).toEqual([["run-a", "evaluation_failed", "failed", "FAIL", null]]);
     });
 
     describe("five kinds of run read differently in the receipt and in the weekly summary", () => {
@@ -894,7 +892,6 @@ describe("command output", () => {
       ["run", ["--verdict", path, "--out", hard]],
       ["run", ["--verdict", path, "--out", policy]],
       ["run", ["--verdict", path, "--out", skill]],
-      ["run", ["--verdict", path, "--store", path]],
       ["run", ["--pending", "--out", store]],
       ["run", ["--pending", "--out", store + ".history.jsonl"]],
       ["run", ["--pending", "--out", path]],
@@ -906,6 +903,8 @@ describe("command output", () => {
       expect([args.join(" "), await runFeatureFindingCli(mode, [...args, ...common], io)]).toEqual([args.join(" "), 2]);
       expect(err.at(-1)).toStartWith("E_FF_OUTPUT_IS_INPUT");
     }
+    expect(await runFeatureFindingCli("run", ["--verdict", path, "--store", path, ...common], io)).toBe(2);
+    expect(err.at(-1)).toStartWith("E_USAGE");
     expect(files.map((f) => sha256File(f))).toEqual(before);
   });
 
@@ -915,14 +914,14 @@ describe("command output", () => {
     const verdict = own + ".tmp", cell = join(stage1, "cell1-cases-results-v1.jsonl.tmp");
     for (const f of [skill, verdict, cell]) writeFileSync(f, "kept");
     const refused = [
-      ["--store", own, "--verdict", verdict, "--skill", skill],
-      ["--store", own, "--verdict", policy, "--skill", verdict],
-      ["--store", cell.slice(0, -4), "--stage1-dir", stage1, "--skill", skill],
-      ["--store", own, "--verdict", policy, "--skill", skill, "--out", verdict],
+      ["E_USAGE", "--store", own, "--verdict", verdict, "--skill", skill],
+      ["E_USAGE", "--store", cell.slice(0, -4), "--stage1-dir", stage1, "--skill", skill],
+      ["E_FF_OUTPUT_IS_INPUT", "--store", own, "--pending", "--skill", verdict],
+      ["E_FF_OUTPUT_IS_INPUT", "--store", own, "--pending", "--skill", skill, "--out", verdict],
     ];
-    for (const args of refused) {
+    for (const [code, ...args] of refused) {
       expect(await runFeatureFindingCli("run", [...args, "--auth-policy", policy], { out: () => {}, err: (l) => err.push(l) })).toBe(2);
-      expect(err.at(-1)).toStartWith("E_FF_OUTPUT_IS_INPUT");
+      expect(err.at(-1)).toStartWith(code!);
     }
     // A link to a store that does not exist yet would replace that store once it does
     const link = join(dir, "link.json"), loop = join(dir, "loop.json");
@@ -1010,25 +1009,25 @@ describe("changed instruction files in Stage 1 rows", () => {
     }
   });
 
-  test("a Stage 1 file that changes between the two reads saves nothing, and the next read of the new files is accepted", async () => {
-    const policy = join(dir, "policy.json"), own = join(dir, "own", "store.json");
+  test("a Stage 1 file that changes between the two reads prints and saves nothing, and the next read of the new files is accepted", async () => {
+    const policy = join(dir, "policy.json"), saved = join(dir, "saved.json");
     writeFileSync(policy, JSON.stringify({ available: true, allowed_producers: ["geva-runner"], allowed_audiences_by_scope: { [SCOPE]: ["factory-evals"] } }));
-    const pin = spyOn(contract, "verifyCanonicalSkillPin").mockImplementation(verifySkillPin), mutate = FeatureFindingStore.mutateFile.bind(FeatureFindingStore);
+    const pin = spyOn(contract, "verifyCanonicalSkillPin").mockImplementation(verifySkillPin);
     const run = async () => {
       const out: string[] = [], err: string[] = [];
-      const exit = await runFeatureFindingCli("run", ["--store", own, "--stage1-dir", dir, "--skill", "stub", "--auth-policy", policy], { out: (l) => out.push(l), err: (l) => err.push(l) });
+      const exit = await runFeatureFindingCli("run", ["--stage1-dir", dir, "--skill", "stub", "--auth-policy", policy, "--out", saved], { out: (l) => out.push(l), err: (l) => err.push(l) });
       return { exit, out: out.join(""), err: err.join("") };
     };
     try {
       for (const file of ["stage1-2x2-summary-v1.json", "stage1-trace-phase-breakdown-v1.json", "cell1-cases-results-v1.jsonl", "cell4-cases-results-v1.jsonl"]) {
         load([{ harness_instruction_files_intact_post_run: true }]);
-        const late = spyOn(FeatureFindingStore, "mutateFile").mockImplementationOnce((path, fn, opts) => {
+        // The skill is checked after the first read and before the second
+        pin.mockImplementationOnce(() => {
           writeFileSync(join(dir, file), readFileSync(join(dir, file), "utf8") + "\n");
-          return mutate(path, fn, opts);
+          return verifySkillPin();
         });
         const res = await run();
-        late.mockRestore();
-        expect([file, res.exit, res.out, res.err.split(" ")[0], existsSync(own)]).toEqual([file, 2, "", "E_FF_VERDICT_MUTATED", false]);
+        expect([file, res.exit, res.out, res.err.split(" ")[0], existsSync(saved)]).toEqual([file, 2, "", "E_FF_VERDICT_MUTATED", false]);
       }
       expect((await run()).exit).toBe(0);
     } finally {
