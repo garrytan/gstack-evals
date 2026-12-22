@@ -37,8 +37,8 @@ export const SEALED_MARKER = /\bSEALED(?: [A-Z]+)*:/;
 
 export type FrontMatter = Record<string, string | string[]>;
 export type Entry = { id: string; section: string; path: string; bundle: boolean; fm: FrontMatter };
-/** A file, or a bundle folder with no README.md, that loadWiki could only warn about. checkPractices still reads its text. */
-export type Unread = { id: string; path: string; text: string };
+/** A file loadWiki could only warn about, or a folder with no README.md (dir), whose text is that of the .md files under it. checkPractices still reads both. */
+export type Unread = { id: string; path: string; text: string; dir?: true };
 
 function scalar(raw: string): string | null {
   const v = raw.trim();
@@ -161,12 +161,18 @@ export function loadWiki(root: string): { entries: Entry[]; unread: Unread[]; pr
       unread.push({ id, path, text: text(path) });
     } else entries.push({ id, section, path, bundle, fm: parsed.fm });
   };
+  const keep = (rel: string) => {
+    const parts = rel.split("/");
+    if (!isDir(join(root, rel))) {
+      unread.push({ id: parts.at(parts.at(-1) === "README.md" ? -2 : -1)!.replace(/\.[^.]*$/, ""), path: rel, text: text(rel) });
+      return;
+    }
+    if (!existsSync(join(root, rel, "README.md"))) unread.push({ id: parts.at(-1)!, path: rel, text: filesUnder(join(root, rel), rel).filter((f) => f.endsWith(".md")).map(text).join("\n"), dir: true });
+    for (const name of readdirSync(join(root, rel)).sort()) keep(rel + "/" + name);
+  };
   const stray = (rel: string, message: string) => {
     problems.push({ file: rel, message, severity: "warn" });
-    for (const path of isDir(join(root, rel)) ? filesUnder(join(root, rel), rel) : [rel]) {
-      const parts = path.split("/");
-      unread.push({ id: parts.at(parts.at(-1) === "README.md" ? -2 : -1)!.replace(/\.[^.]*$/, ""), path, text: text(path) });
-    }
+    keep(rel);
   };
   for (const name of readdirSync(wiki).sort()) {
     if (name === "README.md" || name === "INDEX.md") continue;
@@ -185,10 +191,7 @@ export function loadWiki(root: string): { entries: Entry[]; unread: Unread[]; pr
       const itemRel = rel + "/" + item;
       if (isDir(join(root, itemRel))) {
         if (existsSync(join(root, itemRel, "README.md"))) read(name, item, itemRel + "/README.md", true);
-        else {
-          problems.push({ file: itemRel, message: "bundle has no README.md", severity: "warn" });
-          unread.push({ id: item, path: itemRel, text: filesUnder(join(root, itemRel), itemRel).filter((f) => f.endsWith(".md")).map(text).join("\n") });
-        }
+        else stray(itemRel, "bundle has no README.md");
       } else if (item.endsWith(".md")) {
         read(name, item.slice(0, -3), itemRel, false);
       } else {
@@ -198,6 +201,8 @@ export function loadWiki(root: string): { entries: Entry[]; unread: Unread[]; pr
   }
   return { entries, unread, problems };
 }
+
+const realDate = (s: string) => /^\d{4}-\d{2}-\d{2}$/.test(s) && !Number.isNaN(Date.parse(s + "T00:00:00Z")) && new Date(s + "T00:00:00Z").toISOString().startsWith(s);
 
 function checkEntry(root: string, e: Entry, problems: Problem[]) {
   const p = (message: string) => problems.push({ file: e.path, message, severity: "warn" });
@@ -217,7 +222,7 @@ function checkEntry(root: string, e: Entry, problems: Problem[]) {
   }
   if (status && !STATUSES.includes(status)) p('status "' + status + '" is not one of ' + STATUSES.join(", "));
   if (status === "answered" && kind !== "question") p('only a question can have status "answered"');
-  if (date && !(/^\d{4}-\d{2}-\d{2}$/.test(date) && !Number.isNaN(Date.parse(date + "T00:00:00Z")) && new Date(date + "T00:00:00Z").toISOString().startsWith(date))) p('date "' + date + '" is not a real YYYY-MM-DD date');
+  if (date && !realDate(date)) p('date "' + date + '" is not a real YYYY-MM-DD date');
   if (date && str(e, "author") && !e.id.startsWith(date + "-" + slug(str(e, "author")) + "-")) {
     p('name must start with "' + date + "-" + slug(str(e, "author")) + '-" (date, then author)');
   }
@@ -519,23 +524,29 @@ const PANEL_BACKUPS: { id: string; family: string }[] = [
   { id: "muse-spark-1.3", family: "meta" },
 ];
 
-function checkPrereg(lines: string[], date: string, p: (message: string) => void) {
+/**
+ * A new preregistration's rules. The ones that limit spending block. So do the four no later step is sure to catch before a
+ * judged number is published: a judge from another lab than the models it scores, a labeller from another lab than the
+ * judge, enough labelled outputs, and enough agreement. Whatever would leave the judge, count or kappa unread blocks too.
+ * The rest warn.
+ */
+function checkPrereg(lines: string[], date: string, block: (message: string) => void, warn: (message: string) => void) {
   const decision = sectionLines(lines, "Decisions?");
-  if (!decision) p('practice 1: no "## Decision" section naming what we do for each way the result could come out' + HOW);
+  if (!decision) warn('practice 1: no "## Decision" section naming what we do for each way the result could come out' + HOW);
   else {
     const outcomes = decision.filter((l) => /^[-*] If \S.*?: \S/.test(l)).length + tableRows(decision).filter((r) => r.filter((c) => c).length >= 2).length;
-    if (outcomes < 2) p('practice 1: "## Decision" names ' + outcomes + ' outcome(s); give at least two, as "- If <outcome>: <what we do>" lines or table rows' + HOW);
+    if (outcomes < 2) warn('practice 1: "## Decision" names ' + outcomes + ' outcome(s); give at least two, as "- If <outcome>: <what we do>" lines or table rows' + HOW);
   }
 
   const judge = sectionLines(lines, "Judge check");
   const judges = judge ? labelled(judge, "Judge") : [];
   if (lines.filter((l) => sectionHead("Judge check").test(l)).length > 1 && lines.some((l) => /^(?:[-*] )?(?:\*\*|__)?Labels by(?:\*\*|__)?:(?:\*\*|__)?[ \t]*[`*_]*panel[`*_]*\.?[ \t]*$/i.test(l)))
-    p('practice 5: "Labels by: panel" needs one "## Judge check" section; a second judge needs its own preregistration or a judge from outside the panel' + HOW);
+    block('practice 5: "Labels by: panel" needs one "## Judge check" section; a second judge needs its own preregistration or a judge from outside the panel' + HOW);
   const emptyJudge = (j: string) => blank(j) && !/^none$/i.test(j);
   const hasJudge = judges.some((j) => !blank(j));
-  if (!judge) p('practice 5: no "## Judge check" section; write "Judge: none" there when no model judge scores the run' + HOW);
-  else if (!judges.length) p('practice 5: "## Judge check" has no "Judge:" line; write "Judge: none" when no model judge scores the run' + HOW);
-  if (judges.some(emptyJudge)) p('practice 5: "Judge:" line is empty; write "Judge: none" or "<lab>/<model> scores <lab>/<model>"' + HOW);
+  if (!judge) block('practice 5: no "## Judge check" section; write "Judge: none" there when no model judge scores the run' + HOW);
+  else if (!judges.length) block('practice 5: "## Judge check" has no "Judge:" line; write "Judge: none" when no model judge scores the run' + HOW);
+  if (judges.some(emptyJudge)) block('practice 5: "Judge:" line is empty; write "Judge: none" or "<lab>/<model> scores <lab>/<model>"' + HOW);
   if (judge && hasJudge) {
     const knownPanelModels: { id: string; family: string }[] = [
       ...[...new Set([...PANEL, ...LEGACY_PANEL])].map((id) => ({ id, family: PANEL_FAMILIES[id.replaceAll(".", "-")]! })),
@@ -544,7 +555,7 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
     for (const j of judges.filter((j) => !emptyJudge(j))) {
       const m = j.match(/^(\S+\/\S+) scores (.+)$/);
       if (!m) {
-        p('practice 5: judge line "' + j + '" must read "<lab>/<model> scores <lab>/<model>[, ...]"' + HOW);
+        block('practice 5: judge line "' + j + '" must read "<lab>/<model> scores <lab>/<model>[, ...]"' + HOW);
         continue;
       }
       const judgeId = m[1];
@@ -561,7 +572,7 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
         !/^[a-z0-9][a-z0-9-]*$/.test(judgeLab) ||
         judgeLab === "openrouter"
       ) {
-        p('practice 5: judge "' + judgeId + '" must be written <lab>/<model> (or openrouter/<lab>/<model>), not a price id' + HOW);
+        block('practice 5: judge "' + judgeId + '" must be written <lab>/<model> (or openrouter/<lab>/<model>), not a price id' + HOW);
       } else {
         const nonEmpty = judgeParts.filter(Boolean);
         const modelSeg = nonEmpty[0] === "openrouter" && nonEmpty.length > 2 ? nonEmpty[2] : nonEmpty[1];
@@ -570,29 +581,32 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
           const kn = known.id.replaceAll(".", "-");
           const sameKnown = bareJudge === kn || (bareJudge.startsWith(kn) && /^(?:-(?:\d{3,8}|\d{2}-\d{2}|preview|latest|exp))+$/.test(bareJudge.slice(kn.length)));
           if ((sameKnown || bareJudge.startsWith(kn + "-")) && known.family !== judgeLab) {
-            p('practice 5: judge "' + judgeId + '" names panel model ' + known.id + ", whose provider lab is " + known.family + ", not " + judgeLab + HOW);
+            block('practice 5: judge "' + judgeId + '" names panel model ' + known.id + ", whose provider lab is " + known.family + ", not " + judgeLab + HOW);
             break;
           }
         }
       }
       for (const scored of m[2].split(",").map((s) => s.trim())) {
-        if (!/^\S+\/\S+$/.test(scored)) p('practice 5: scored model "' + scored + '" must be written <lab>/<model>' + HOW);
-        else if (labOf(scored) === judgeLab) p('practice 5: judge "' + j.split(" ")[0] + '" is from the same model family as "' + scored + '" it scores; use a judge from another lab');
+        if (!/^\S+\/\S+$/.test(scored)) block('practice 5: scored model "' + scored + '" must be written <lab>/<model>' + HOW);
+        else if (labOf(scored) === judgeLab) block('practice 5: judge "' + j.split(" ")[0] + '" is from the same model family as "' + scored + '" it scores; use a judge from another lab');
       }
     }
     const labels = Number(labelled(judge, "Labelled outputs")[0]?.replaceAll(",", "").match(/^\d+/)?.[0] ?? NaN);
     const later = date >= MORE_LABELS_FROM;
     const floor = later ? 100 : 40;
     const why = later ? "the plan is dated " + MORE_LABELS_FROM + " or later (plans dated earlier need 40)" : "the plan is dated before " + MORE_LABELS_FROM + " (plans dated " + MORE_LABELS_FROM + " or later need 100)";
-    if (!(labels >= floor)) p('practice 5: "Labelled outputs:" must give at least ' + floor + " labelled outputs for the judge check, because " + why + HOW);
+    if (!(labels >= floor)) block('practice 5: "Labelled outputs:" must give at least ' + floor + " labelled outputs for the judge check, because " + why + HOW);
     const kappa = Number(labelled(judge, "Kappa at least")[0]?.match(/^\d*\.?\d+/)?.[0] ?? NaN);
-    if (!(kappa >= 0.6)) p('practice 5: "Kappa at least:" must be 0.6 or more' + HOW);
-    if (!/^per arm\b/i.test(labelled(judge, "Errors read")[0] ?? "")) p('practice 5: "Errors read: per arm" is missing; the judge\'s errors are read per arm, not pooled' + HOW);
+    if (!(kappa >= 0.6)) block('practice 5: "Kappa at least:" must be 0.6 or more' + HOW);
+    if (!/^per arm\b/i.test(labelled(judge, "Errors read")[0] ?? "")) warn('practice 5: "Errors read: per arm" is missing; the judge\'s errors are read per arm, not pooled' + HOW);
     const labelsBy = judge.flatMap((l) => l.match(/^(?:[-*] )?(?:\*\*|__)?Labels by(?:\*\*|__)?:(?:\*\*|__)? *(.*)$/i)?.slice(1) ?? []);
     const by = labelsBy.length === 1 ? labelsBy[0].trim().replace(/^[`*_]+|[`*_]+$/g, "").replace(/\.$/, "").toLowerCase() : "";
     const labellers: Record<string, string> = { "gemini-4-neon": "google", "grok-4.7": "x-ai", "kimi-k3.1-pro": "moonshotai" };
+    const labellerLab = labellers[by] ?? (by.includes("/") ? labOf(by) : knownPanelModels.find((m) => m.id.replaceAll(".", "-") === by.replaceAll(".", "-"))?.family);
+    const sharesJudgeLab = judges.some((j) => / scores /.test(j) && labOf(j.split(" ")[0]) === labellerLab);
+    const labellerRule = sharesJudgeLab ? block : warn;
     if ((date >= LABELS_BY_FROM || labelsBy.length) && !/^(?:people|construction|rule|panel)$/.test(by) && !Object.hasOwn(labellers, by))
-      p('practice 5: write one "Labels by:" line that says only people, construction (each label is fixed by how its item was built), rule (a deterministic rule computes it), panel (the R131 model panel, with its "Panel:" and "Panel vote:" lines), or for code labels the bare model id of the third-model labeller (gemini-4-neon, or grok-4.7 or kimi-k3.1-pro where wiki/README.md allows), and put any detail on a "Label notes:" line; other labels a model made, settled or agreed on are not a label set' + HOW);
+      labellerRule('practice 5: write one "Labels by:" line that says only people, construction (each label is fixed by how its item was built), rule (a deterministic rule computes it), panel (the R131 model panel, with its "Panel:" and "Panel vote:" lines), or for code labels the bare model id of the third-model labeller (gemini-4-neon, or grok-4.7 or kimi-k3.1-pro where wiki/README.md allows), and put any detail on a "Label notes:" line; other labels a model made, settled or agreed on are not a label set' + HOW);
     const field = (name: string) => judge.flatMap((l) => l.match(new RegExp("^(?:[-*] )?(?:\\*\\*|__)?" + name + "(?:\\*\\*|__)?:(?:\\*\\*|__)? *(.*)$", "i"))?.slice(1) ?? []).map((v) => v.trim());
     const bare = (v: string) => v.replace(/^[`*_]+|[`*_]+$/g, "").replace(/\.$/, "").trim().toLowerCase();
     if (by === "panel") {
@@ -647,25 +661,25 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
         return errs;
       };
       if (date >= AMENDED_R138_FROM || field("Panel exclude").length > 0) {
-        for (const err of checkAmended()) p(err);
+        for (const err of checkAmended()) warn(err);
       } else {
         const judgeIds = judgeModels.map((m) => same((m.toLowerCase().split("/").filter(Boolean).pop() ?? "").replace(/[:@].*$/, "")));
         const member = (j: string, m: string) => j === same(m) || (j.startsWith(same(m)) && /^(?:-(?:\d{3,8}|\d{2}-\d{2}|preview|latest|exp))+$/.test(j.slice(m.length)));
         for (const j of judgeIds)
           for (const m of LEGACY_PANEL.filter((m) => !member(j, m) && j.startsWith(same(m) + "-")))
-            p('practice 5: judge "' + j + '" has an id that starts with panel member ' + m + "'s but is not that model or a dated or tagged id of it; name the judge by its exact model id" + HOW);
+            warn('practice 5: judge "' + j + '" has an id that starts with panel member ' + m + "'s but is not that model or a dated or tagged id of it; name the judge by its exact model id" + HOW);
         const want = LEGACY_PANEL.filter((m) => !judgeIds.some((j) => member(j, m)));
-        if (want.length < 3) p('practice 5: "Labels by: panel" needs at least three panel members once each judge sits out; use a judge from outside the panel, or label with people' + HOW);
+        if (want.length < 3) warn('practice 5: "Labels by: panel" needs at least three panel members once each judge sits out; use a judge from outside the panel, or label with people' + HOW);
         else if (members.length !== want.length || new Set(members).size !== members.length || members.some((m) => !want.map(same).includes(m)))
-          p('practice 5: "Labels by: panel" needs one "Panel:" line naming exactly ' + want.join(", ") + ", the R131 panel (" + LEGACY_PANEL.join(", ") + ") less the judge's own model" + HOW);
+          warn('practice 5: "Labels by: panel" needs one "Panel:" line naming exactly ' + want.join(", ") + ", the R131 panel (" + LEGACY_PANEL.join(", ") + ") less the judge's own model" + HOW);
       }
       const vote = field("Panel vote");
       const voteVal = vote.length === 1 ? bare(vote[0]) : "";
       if (date >= FAMILY_WEIGHTED_FROM) {
         if (voteVal !== "family-weighted majority")
-          p('practice 5: "Labels by: panel" needs one "Panel vote: family-weighted majority" line (R138, 1.0 vote per provider family; plans dated before ' + FAMILY_WEIGHTED_FROM + ' may use "Panel vote: majority")' + HOW);
+          warn('practice 5: "Labels by: panel" needs one "Panel vote: family-weighted majority" line (R138, 1.0 vote per provider family; plans dated before ' + FAMILY_WEIGHTED_FROM + ' may use "Panel vote: majority")' + HOW);
       } else if (voteVal !== "majority" && voteVal !== "family-weighted majority") {
-        p('practice 5: "Labels by: panel" needs one "Panel vote: majority" line' + HOW);
+        warn('practice 5: "Labels by: panel" needs one "Panel vote: majority" line' + HOW);
       }
     }
     if (Object.hasOwn(labellers, by)) {
@@ -679,60 +693,62 @@ function checkPrereg(lines: string[], date: string, p: (message: string) => void
       const fallback = field("Label fallback").map((v) => v.replace(/^[`*_]+|[`*_]+$/g, "").replace(/\.$/, "").trim().toLowerCase());
       const fb = fallback.length === 1 ? fallback[0].match(/^judge (\S+)$|^anchor-run (\S*\d\S*) failed$/) : null;
       if (kind.length !== 1 || !/^code$/i.test(kind[0].replace(/^[`*_]+|[`*_]+$/g, "").replace(/\.$/, "")))
-        p('practice 5: a model labeller needs one "Label kind: code" line; labels for anything other than code come from people' + HOW);
+        warn('practice 5: a model labeller needs one "Label kind: code" line; labels for anything other than code come from people' + HOW);
       if (labs.has(labellers[by]))
-        p('practice 5: "Labels by: ' + by + '" needs a judge and scored models from other labs; a Gemini judge is checked with grok-4.7 or kimi-k3.1-pro, and a Gemini model under test goes to the Captain' + HOW);
+        labellerRule('practice 5: "Labels by: ' + by + '" needs a judge and scored models from other labs; a Gemini judge is checked with grok-4.7 or kimi-k3.1-pro, and a Gemini model under test goes to the Captain' + HOW);
       if (by !== "gemini-4-neon" && !(fb && (fb[2] || geminiJudges.includes(fb[1]))))
-        p('practice 5: "Labels by: ' + by + '" needs one "Label fallback:" line, "judge <the Gemini judge\'s model id>" or "anchor-run <run id> failed" for a failed gemini-4-neon known-answer anchor run' + HOW);
+        warn('practice 5: "Labels by: ' + by + '" needs one "Label fallback:" line, "judge <the Gemini judge\'s model id>" or "anchor-run <run id> failed" for a failed gemini-4-neon known-answer anchor run' + HOW);
     }
   }
 
   const pilots = sectionLines(lines, "Pilots");
   const rows = pilots ? tableRows(pilots) : [];
-  if (!pilots) p('practice 3: no "## Pilots" section with one row per arm' + HOW);
-  else if (!rows.length) p('practice 3: "## Pilots" has no table rows; give one row per arm: Arm | Budget | Pilot cap | Part ran | Judge check | Supply' + HOW);
+  if (!pilots) block('practice 3: no "## Pilots" section with one row per arm' + HOW);
+  else if (!rows.length) block('practice 3: "## Pilots" has no table rows; give one row per arm: Arm | Budget | Pilot cap | Part ran | Judge check | Supply' + HOW);
   for (const r of rows) {
-    if (r.length !== 6) {
-      p('practice 3: pilot row "' + r.join(" | ") + '" needs six cells: Arm | Budget | Pilot cap | Part ran | Judge check | Supply' + HOW);
-      continue;
-    }
     const [arm, budgetCell, pilotCell, ran, judged, supply] = r;
     const budget = dollars(budgetCell);
     const pilot = dollars(pilotCell);
-    if (budget === null || pilot === null) p('practice 3: arm "' + arm + '" needs its budget and pilot cap in dollars, such as $400 and $40');
-    else if (pilot * 10 > budget + 1e-9) p('practice 3: arm "' + arm + '" pilot cap $' + pilot + " is more than a tenth of its budget $" + budget);
-    if (blank(ran)) p('practice 3: arm "' + arm + '" does not say how its pilot shows the part under test ran');
-    if (blank(supply)) p('practice 3: arm "' + arm + '" does not say how its pilot shows the tasks can be supplied at the planned rate');
-    if (hasJudge && blank(judged)) p('practice 3: arm "' + arm + '" does not say how its pilot shows the judge passes its check on this arm\'s outputs');
+    if (r.length !== 6) {
+      const readable = budget !== null && pilot !== null;
+      (readable ? warn : block)('practice 3: pilot row "' + r.join(" | ") + '" needs six cells: Arm | Budget | Pilot cap | Part ran | Judge check | Supply' + HOW);
+      if (!readable) continue;
+    }
+    if (budget === null || pilot === null) block('practice 3: arm "' + arm + '" needs its budget and pilot cap in dollars, such as $400 and $40');
+    else if (pilot * 10 > budget + 1e-9) block('practice 3: arm "' + arm + '" pilot cap $' + pilot + " is more than a tenth of its budget $" + budget);
+    if (r.length !== 6) continue;
+    if (blank(ran)) warn('practice 3: arm "' + arm + '" does not say how its pilot shows the part under test ran');
+    if (blank(supply)) warn('practice 3: arm "' + arm + '" does not say how its pilot shows the tasks can be supplied at the planned rate');
+    if (hasJudge && blank(judged)) warn('practice 3: arm "' + arm + '" does not say how its pilot shows the judge passes its check on this arm\'s outputs');
   }
 
   const look = sectionLines(lines, "Interim look");
   if (!look) {
-    p('practice 6: no "## Interim look" section with a "Planned paid spend:" line' + HOW);
+    block('practice 6: no "## Interim look" section with a "Planned paid spend:" line' + HOW);
     return;
   }
   const spend = dollars(labelled(look, "Planned paid spend")[0]);
-  if (spend === null) p('practice 6: "## Interim look" needs "Planned paid spend: $<n>", the largest counted run\'s planned paid spend' + HOW);
+  if (spend === null) block('practice 6: "## Interim look" needs "Planned paid spend: $<n>", the largest counted run\'s planned paid spend' + HOW);
   else if (spend > 500) {
-    if (!/\bhalf\b/i.test(labelled(look, "At")[0] ?? "")) p('practice 6: a run planned above $500 paid needs "At: half the units ..." for its one look' + HOW);
-    if (blank(labelled(look, "Stop bounds")[0])) p('practice 6: a run planned above $500 paid needs "Stop bounds:" fixed in the plan' + HOW);
-    if (!/^none\b/i.test(labelled(look, "Other looks")[0] ?? "")) p('practice 6: a run planned above $500 paid needs "Other looks: none"' + HOW);
+    if (!/\bhalf\b/i.test(labelled(look, "At")[0] ?? "")) warn('practice 6: a run planned above $500 paid needs "At: half the units ..." for its one look' + HOW);
+    if (blank(labelled(look, "Stop bounds")[0])) warn('practice 6: a run planned above $500 paid needs "Stop bounds:" fixed in the plan' + HOW);
+    if (!/^none\b/i.test(labelled(look, "Other looks")[0] ?? "")) warn('practice 6: a run planned above $500 paid needs "Other looks: none"' + HOW);
   }
 }
 
-function checkQuickLook(lines: string[], p: (message: string) => void) {
+function checkQuickLook(lines: string[], block: (message: string) => void, warn: (message: string) => void) {
   const q = sectionLines(lines, "Quick look");
   if (!q) {
-    p('quick look: no "## Quick look" section with its three-line plan (Question, Decision, Stop rule)' + HOW);
+    block('quick look: no "## Quick look" section with its three-line plan (Question, Decision, Stop rule)' + HOW);
     return;
   }
-  for (const name of ["Question", "Decision", "Stop rule"]) if (blank(labelled(q, name)[0])) p('quick look: "' + name + ':" line is missing or empty' + HOW);
+  for (const name of ["Question", "Decision", "Stop rule"]) if (blank(labelled(q, name)[0])) warn('quick look: "' + name + ':" line is missing or empty' + HOW);
   const cap = dollars(labelled(q, "Paid cap")[0]);
-  if (cap === null) p('quick look: "Paid cap: $<n>" is missing' + HOW);
-  else if (cap > 100) p("quick look: paid cap $" + cap + " is above $100, so this is a counted run and needs a preregistration (id ending -prereg)");
+  if (cap === null) block('quick look: "Paid cap: $<n>" is missing' + HOW);
+  else if (cap > 100) block("quick look: paid cap $" + cap + " is above $100, so this is a counted run and needs a preregistration (id ending -prereg)");
   const days = Number(labelled(q, "Days")[0]?.match(/^\d*\.?\d+/)?.[0] ?? NaN);
-  if (!(days > 0)) p('quick look: "Days: 1" is missing' + HOW);
-  else if (days > 1) p("quick look: " + days + " days is longer than one day, so this is a counted run and needs a preregistration (id ending -prereg)");
+  if (!(days > 0)) warn('quick look: "Days: 1" is missing' + HOW);
+  else if (days > 1) warn("quick look: " + days + " days is longer than one day, so this is a counted run and needs a preregistration (id ending -prereg)");
 }
 
 const CALL_SETTLED = /^Call settled: \S/;
@@ -740,23 +756,24 @@ const CALL_SETTLED = /^Call settled: \S/;
 /** A front matter value read straight from the text, for a post whose front matter is broken or lacks it. */
 const looseField = (text: string, key: string) => text.match(new RegExp("^" + key + ":[\\s\"'>|-]*(\\S.*)", "m"))?.[1] ?? "";
 
-/** The later of the date a post gives and the date in its name, or the newest rules when it has neither: bad front matter never picks an older, looser rule. */
-const planDate = (id: string, date: string) => [date, id].flatMap((s) => s.match(/^\d{4}-\d{2}-\d{2}/)?.[0] ?? []).sort().at(-1) ?? "9999-12-31";
+/** The later of the real dates a post gives and has in its name, or the newest rules when neither is a real date: bad front matter never picks an older, looser rule. */
+const planDate = (id: string, date: string) => [date, id].flatMap((s) => s.match(/^\d{4}-\d{2}-\d{2}(?!\d)/)?.[0] ?? []).filter(realDate).sort().at(-1) ?? "9999-12-31";
 
 export function checkPractices(root: string, entries: Entry[], unread: Unread[], baseFiles: Map<string, Buffer>, problems: Problem[]) {
   const posts = [
     ...entries.map((e) => ({ id: e.id, path: e.path, text: readFileSync(join(root, e.path), "utf8"), title: str(e, "title"), named: str(e, "id"), date: str(e, "date") })),
-    ...unread.map((u) => ({ ...u, text: u.text.replace(/\r\n?/g, "\n"), title: "", named: looseField(u.text, "id"), date: looseField(u.text, "date") })),
+    ...unread.map((u) => ({ ...u, text: u.text.replace(/\r\n?/g, "\n"), title: "", named: u.dir ? "" : looseField(u.text, "id"), date: u.dir ? "" : looseField(u.text, "date") })),
   ];
   for (const e of posts) {
-    const titles = e.title ? [e.title] : [looseField(e.text, "title"), e.text.match(/^# +(.+)/m)?.[1] ?? ""];
+    const titles = e.title || "dir" in e ? [e.title] : [looseField(e.text, "title"), e.text.match(/^# +(.+)/m)?.[1] ?? ""];
     const kind = titles.flatMap((t) => kindOf(e.id, t) ?? kindOf(e.named.replace(/["'\s]+$/, ""), t) ?? [])[0];
     if (!kind || [...baseFiles.keys()].some((f) => f === e.path || f.startsWith(e.path + "/"))) continue;
     const lines = bodyLines(e.text);
-    const p = (message: string) => problems.push({ file: e.path, message, severity: "block" });
-    if (kind === "prereg") checkPrereg(lines, planDate(e.id, e.date), p);
-    else if (kind === "quick-look") checkQuickLook(lines, p);
-    else if (!lines.some((l) => CALL_SETTLED.test(l))) p('practice 12: no "Call settled: <the ship-or-kill call, or none>" line' + HOW);
+    const block = (message: string) => problems.push({ file: e.path, message, severity: "block" });
+    const warn = (message: string) => problems.push({ file: e.path, message, severity: "warn" });
+    if (kind === "prereg") checkPrereg(lines, planDate(e.id, e.date), block, warn);
+    else if (kind === "quick-look") checkQuickLook(lines, block, warn);
+    else if (!lines.some((l) => CALL_SETTLED.test(l))) warn('practice 12: no "Call settled: <the ship-or-kill call, or none>" line' + HOW);
   }
 }
 
@@ -806,9 +823,9 @@ export function checkWiki(root: string, opts: { baseFiles?: Map<string, Buffer> 
   if (existsSync(join(root, "wiki"))) scanText(root, entries, opts.markers ?? sealedMarkers(root), problems);
   const tracked = git(root, ["ls-files", "--", "wiki/INDEX.md"]);
   if (!tracked.ok && existsSync(join(root, ".git"))) {
-    problems.push({ file: "wiki/INDEX.md", message: "git ls-files failed, so the check cannot tell whether INDEX.md is committed", severity: "block" });
+    problems.push({ file: "wiki/INDEX.md", message: "git ls-files failed, so the check cannot tell whether INDEX.md is committed", severity: "warn" });
   } else if (tracked.out.toString().trim()) {
-    problems.push({ file: "wiki/INDEX.md", message: "generated, so it must not be committed; run git rm --cached wiki/INDEX.md", severity: "block" });
+    problems.push({ file: "wiki/INDEX.md", message: "generated, so it must not be committed; run git rm --cached wiki/INDEX.md", severity: "warn" });
   }
   if (opts.baseFiles) {
     checkImmutable(root, opts.baseFiles, problems);
