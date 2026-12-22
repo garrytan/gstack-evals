@@ -125,7 +125,7 @@ export function csvRows(text: string, first: number): Row[] {
     const ch = text[i]!;
     if (ch === "\n") line++;
     if (quoted && ch === '"' && text[i + 1] === '"') row.cells[row.cells.length - 1] += text[i++];
-    else if (ch === '"' && (quoted || !row.cells.at(-1))) quoted = !quoted;
+    else if (ch === '"' && (quoted || !row.cells.at(-1)!.trim())) quoted = !quoted;
     else if (quoted || (ch !== "," && ch !== "\n")) row.cells[row.cells.length - 1] += ch;
     else if (ch === ",") row.cells.push("");
     else {
