@@ -12,6 +12,8 @@
     "gstack-evals": "bin/gstack-evals"
   },
   "scripts": {
+    "prepare": "[ ! -e .git ] || bun scripts/blind-answers.ts install",
+    "blind:check": "bun scripts/blind-answers.ts",
     "test": "bun test",
     "test:core": "bun scripts/ci-tree.ts test --core",
     "typecheck": "tsc --noEmit && tsc -p quick/replay/tsconfig.json",

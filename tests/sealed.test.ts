@@ -165,7 +165,7 @@ describe("sealed waivers", () => {
     for (const line of allowLines) {
       const [rule, path, sha, reason, ...rest] = line.split("\t");
       expect(rest).toEqual([]);
-      expect(["sealed.path", "sealed.transcript", "sealed.answer", "sealed.seed", "sealed.local_path"]).toContain(rule!);
+      expect(["sealed.path", "sealed.transcript", "sealed.answer", "sealed.seed", "sealed.local_path", "sealed.blind_answers"]).toContain(rule!);
       expect(path).toMatch(/^[^/\s].*[^/\s]$/);
       expect(sha).toMatch(/^[0-9a-f]{40}$/);
       expect((reason ?? "").trim()).not.toBe("");

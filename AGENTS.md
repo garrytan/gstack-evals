@@ -17,6 +17,8 @@ Plans, designs, research, decisions, findings, handoffs and reports worth keepin
 - Sealed task bodies, hidden tests or answer keys. Held-out material stays outside this repo; commit only counts and digests.
 - Code, text or transcripts copied verbatim from private repos or sessions.
 
+A pre-push hook (`bun run blind:check` runs the same rule by hand) refuses a blind, held-out or sealed case ID beside its answer. `bun install` and Capy's machine setup install it. Never push with `--no-verify`. If you push some other way than `git push`, run the command first, because a push to this public repo can't be undone.
+
 The repo will be public, so commit only what is safe to publish.
 
 ## Shared registries
