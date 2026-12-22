@@ -117,7 +117,7 @@ Some of these rules fail the check and the rest only warn. A rule fails when it 
 - each arm's budget and pilot cap in dollars, with the pilot cap at most a tenth of the budget;
 - the planned paid spend;
 - a quick look's paid cap, at most $100;
-- the judge's lab, the number of labelled outputs and the kappa.
+- the judge's lab, a labeller from the judge's own lab, the number of labelled outputs and the kappa.
 
 A missing section, line or row that leaves one of these unread fails too, and so does a second Judge check section in a plan with a panel, because only the first is read. Everything else below warns, even where it says a plan needs it.
 

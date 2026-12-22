@@ -525,9 +525,10 @@ const PANEL_BACKUPS: { id: string; family: string }[] = [
 ];
 
 /**
- * A new preregistration's rules. The ones that limit spending block. So do the three no later step is sure to catch before a
- * judged number is published: a judge from another lab than the models it scores, enough labelled outputs, and enough
- * agreement, with whatever would leave one of them unread. The rest warn.
+ * A new preregistration's rules. The ones that limit spending block. So do the four no later step is sure to catch before a
+ * judged number is published: a judge from another lab than the models it scores, a labeller from another lab than the
+ * judge, enough labelled outputs, and enough agreement. Whatever would leave the judge, count or kappa unread blocks too.
+ * The rest warn.
  */
 function checkPrereg(lines: string[], date: string, block: (message: string) => void, warn: (message: string) => void) {
   const decision = sectionLines(lines, "Decisions?");
@@ -601,8 +602,11 @@ function checkPrereg(lines: string[], date: string, block: (message: string) => 
     const labelsBy = judge.flatMap((l) => l.match(/^(?:[-*] )?(?:\*\*|__)?Labels by(?:\*\*|__)?:(?:\*\*|__)? *(.*)$/i)?.slice(1) ?? []);
     const by = labelsBy.length === 1 ? labelsBy[0].trim().replace(/^[`*_]+|[`*_]+$/g, "").replace(/\.$/, "").toLowerCase() : "";
     const labellers: Record<string, string> = { "gemini-4-neon": "google", "grok-4.7": "x-ai", "kimi-k3.1-pro": "moonshotai" };
+    const labellerLab = labellers[by] ?? (by.includes("/") ? labOf(by) : knownPanelModels.find((m) => m.id.replaceAll(".", "-") === by.replaceAll(".", "-"))?.family);
+    const sharesJudgeLab = judges.some((j) => / scores /.test(j) && labOf(j.split(" ")[0]) === labellerLab);
+    const labellerRule = sharesJudgeLab ? block : warn;
     if ((date >= LABELS_BY_FROM || labelsBy.length) && !/^(?:people|construction|rule|panel)$/.test(by) && !Object.hasOwn(labellers, by))
-      warn('practice 5: write one "Labels by:" line that says only people, construction (each label is fixed by how its item was built), rule (a deterministic rule computes it), panel (the R131 model panel, with its "Panel:" and "Panel vote:" lines), or for code labels the bare model id of the third-model labeller (gemini-4-neon, or grok-4.7 or kimi-k3.1-pro where wiki/README.md allows), and put any detail on a "Label notes:" line; other labels a model made, settled or agreed on are not a label set' + HOW);
+      labellerRule('practice 5: write one "Labels by:" line that says only people, construction (each label is fixed by how its item was built), rule (a deterministic rule computes it), panel (the R131 model panel, with its "Panel:" and "Panel vote:" lines), or for code labels the bare model id of the third-model labeller (gemini-4-neon, or grok-4.7 or kimi-k3.1-pro where wiki/README.md allows), and put any detail on a "Label notes:" line; other labels a model made, settled or agreed on are not a label set' + HOW);
     const field = (name: string) => judge.flatMap((l) => l.match(new RegExp("^(?:[-*] )?(?:\\*\\*|__)?" + name + "(?:\\*\\*|__)?:(?:\\*\\*|__)? *(.*)$", "i"))?.slice(1) ?? []).map((v) => v.trim());
     const bare = (v: string) => v.replace(/^[`*_]+|[`*_]+$/g, "").replace(/\.$/, "").trim().toLowerCase();
     if (by === "panel") {
@@ -691,7 +695,7 @@ function checkPrereg(lines: string[], date: string, block: (message: string) => 
       if (kind.length !== 1 || !/^code$/i.test(kind[0].replace(/^[`*_]+|[`*_]+$/g, "").replace(/\.$/, "")))
         warn('practice 5: a model labeller needs one "Label kind: code" line; labels for anything other than code come from people' + HOW);
       if (labs.has(labellers[by]))
-        warn('practice 5: "Labels by: ' + by + '" needs a judge and scored models from other labs; a Gemini judge is checked with grok-4.7 or kimi-k3.1-pro, and a Gemini model under test goes to the Captain' + HOW);
+        labellerRule('practice 5: "Labels by: ' + by + '" needs a judge and scored models from other labs; a Gemini judge is checked with grok-4.7 or kimi-k3.1-pro, and a Gemini model under test goes to the Captain' + HOW);
       if (by !== "gemini-4-neon" && !(fb && (fb[2] || geminiJudges.includes(fb[1]))))
         warn('practice 5: "Labels by: ' + by + '" needs one "Label fallback:" line, "judge <the Gemini judge\'s model id>" or "anchor-run <run id> failed" for a failed gemini-4-neon known-answer anchor run' + HOW);
     }
