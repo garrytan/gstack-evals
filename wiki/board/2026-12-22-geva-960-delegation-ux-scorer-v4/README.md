@@ -83,7 +83,7 @@ Review before merge found more reading errors in v4. They are recorded, not fixe
 - Only the bodies of the 20 real messages are real. The events around them were constructed.
 - One author wrote and labelled every blind case. Three of the labels are open to dispute.
 - After v4 was locked, its author read the blind set's case counts and categories in the Captain's notes. The author did not open the blind set.
-- One blind case shares a six-word run of ordinary scheduling words with a development message. v4 fails that case, so the overlap did not help it.
+- A later comparison found one six-word phrase from a development message (`prose-probes-c4.json`) in 3 of the 45 blind cases. The grading report had noted one case with such an overlap, and we don't know if it is the same phrase. We also don't know how v4 did on all three, so the overlap may have helped it. The other three development case files share no such phrase with the blind cases.
 - **This blind set is spent and its answers are public.** It cannot measure any version again.
 
 ## Development scores are not accuracy
