@@ -2,6 +2,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 import {
   FROZEN_SHA256,
   adjudicateScorecard,
@@ -83,6 +84,21 @@ const byVersion = <T>(f: (v: ScorerVersion) => T) =>
 
 // --- Loading and checking cases ---
 
+/** The scorers compare timestamps as text, so mixed formats would order events wrongly. */
+function checkTimestamps(label: string, scenario: ScenarioSpec, messages: ChronologicalMessage[]): void {
+  const stamps = [
+    ...scenario.events.map((e) => e.timestamp),
+    ...scenario.checkpoint_timestamps.map((c) => c.timestamp),
+    ...messages.map((m) => m.sent_at),
+  ];
+  const bad = stamps.find(
+    (t) => Number.isNaN(Date.parse(t)) || new Date(t).toISOString().replace(".000Z", "Z") !== t
+  );
+  if (bad !== undefined) {
+    throw new Error(`E_INPUT: ${label} has timestamp ${bad}; use whole UTC seconds, such as 2026-12-22T10:00:00Z`);
+  }
+}
+
 export function loadCases(paths: string[]): CaseC4[] {
   const cases = paths.flatMap((path) => {
     const raw = JSON.parse(readFileSync(path, "utf8")) as CaseBundleC4 | CaseC4[];
@@ -90,16 +106,21 @@ export function loadCases(paths: string[]): CaseC4[] {
     if (!Array.isArray(list)) throw new Error(`E_INPUT: ${path} is not a case bundle or a list of cases`);
     return list;
   });
+  if (cases.length === 0) throw new Error("E_INPUT: no cases to score");
   const seen = new Set<string>();
   for (const c of cases) {
     if (seen.has(c.case_id)) throw new Error(`E_INPUT: case_id ${c.case_id} appears twice`);
     seen.add(c.case_id);
+    if (c.expected_verdict !== "PASS" && c.expected_verdict !== "FAIL") {
+      throw new Error(`E_INPUT: ${c.case_id} has expected_verdict ${c.expected_verdict}; use PASS or FAIL`);
+    }
     if (c.source_kind !== undefined && !SOURCE_KINDS.includes(c.source_kind)) {
       throw new Error(`E_INPUT: ${c.case_id} has unknown source_kind ${c.source_kind}`);
     }
     if (c.pair_kind !== undefined && !PAIR_KINDS.includes(c.pair_kind)) {
       throw new Error(`E_INPUT: ${c.case_id} has unknown pair_kind ${c.pair_kind}`);
     }
+    checkTimestamps(c.case_id, c.scenario, readStream(c.stream).messages);
   }
   return cases;
 }
@@ -386,13 +407,33 @@ export function renderReport(report: SuiteReportC4): string {
 
 // --- Commands ---
 
-function flag(argv: string[], name: string): string | undefined {
-  const i = argv.indexOf(name);
-  return i === -1 ? undefined : argv[i + 1];
+const VALUE_FLAGS = {
+  suite: ["scorer", "out", "cases", "diff-out"],
+  score: ["scorer", "out", "scenario", "ground-truth", "stream"],
+  compare: ["scorer", "out", "scenario", "ground-truth", "existing", "outcome-first"],
+} as const;
+type Flags = Record<string, string | boolean | undefined>;
+
+/** Refuses unknown flags and missing values, so a mistyped firewall flag cannot be ignored. */
+function parseFlags(command: keyof typeof VALUE_FLAGS, args: string[]): Flags {
+  const options: Record<string, { type: "string" | "boolean" }> = Object.fromEntries(
+    VALUE_FLAGS[command].map((name) => [name, { type: "string" }])
+  );
+  if (command === "suite") options["enforce-blind-firewall"] = { type: "boolean" };
+  try {
+    return parseArgs({ args, options, strict: true }).values;
+  } catch (err) {
+    return fail(`E_USAGE: ${err instanceof Error ? err.message : String(err)}\n${USAGE}`);
+  }
 }
 
-function required(argv: string[], name: string): string {
-  return flag(argv, name) ?? fail(`E_USAGE: missing ${name}\n${USAGE}`);
+function text(flags: Flags, name: string): string | undefined {
+  const value = flags[name];
+  return typeof value === "string" ? value : undefined;
+}
+
+function required(flags: Flags, name: string): string {
+  return text(flags, name) || fail(`E_USAGE: missing --${name}\n${USAGE}`);
 }
 
 function readJson<T>(path: string): T {
@@ -404,61 +445,66 @@ function write(path: string, text: string): void {
   writeFileSync(path, text, "utf8");
 }
 
-function emit(argv: string[], value: unknown): void {
-  const text = `${JSON.stringify(value, null, 2)}\n`;
-  const out = flag(argv, "--out");
-  if (out) write(out, text);
-  else process.stdout.write(text);
+function emit(flags: Flags, value: unknown): void {
+  const json = `${JSON.stringify(value, null, 2)}\n`;
+  const out = text(flags, "out");
+  if (out) write(out, json);
+  else process.stdout.write(json);
 }
 
-function chosenScorer(argv: string[]): ScorerVersion | "all" {
-  const value = flag(argv, "--scorer") ?? "all";
+function chosenScorer(flags: Flags): ScorerVersion | "all" {
+  const value = text(flags, "scorer") ?? "all";
   if (value === "all" || SCORER_VERSIONS.includes(value as ScorerVersion)) return value as ScorerVersion | "all";
   return fail(`E_USAGE: --scorer must be v1, v2, v3, v4 or all (got ${value})`);
 }
 
-function readScenario(argv: string[]): [ScenarioSpec, GroundTruthBundle] {
-  const scenario = readJson<ScenarioSpec>(required(argv, "--scenario"));
-  const truth = flag(argv, "--ground-truth");
+function readScenario(flags: Flags): [ScenarioSpec, GroundTruthBundle] {
+  const scenario = readJson<ScenarioSpec>(required(flags, "scenario"));
+  const truth = text(flags, "ground-truth");
   return [scenario, truth ? readJson<GroundTruthBundle>(truth) : freezeGroundTruth(scenario).groundTruth];
 }
 
-function cmdSuite(argv: string[]): void {
-  const scorer = chosenScorer(argv);
-  const cases = loadCases(required(argv, "--cases").split(",").filter(Boolean));
-  if (argv.includes("--enforce-blind-firewall")) {
+function cmdSuite(flags: Flags): void {
+  const scorer = chosenScorer(flags);
+  const cases = loadCases(required(flags, "cases").split(",").filter(Boolean));
+  if (flags["enforce-blind-firewall"]) {
     const violations = blindFirewallViolations(cases);
     if (violations.length > 0) {
       fail(`E_BLIND_FIREWALL: dev controls are not allowed in a blind set (${violations.join(", ")})`);
     }
   }
-  if (scorer !== "all") return emit(argv, scoreSuite(cases, scorer));
+  const diffOut = text(flags, "diff-out");
+  if (scorer !== "all") {
+    if (diffOut) fail("E_USAGE: --diff-out needs --scorer all");
+    return emit(flags, scoreSuite(cases, scorer));
+  }
   const report = scoreSuiteAll(cases);
-  const diffOut = flag(argv, "--diff-out");
   if (diffOut) write(diffOut, renderReport(report));
-  emit(argv, report);
+  emit(flags, report);
 }
 
-function cmdScore(argv: string[]): void {
-  const scorer = chosenScorer(argv);
-  const [scenario, truth] = readScenario(argv);
-  const { messages, audit, arm } = readStream(readJson(required(argv, "--stream")));
+function cmdScore(flags: Flags): void {
+  const scorer = chosenScorer(flags);
+  const [scenario, truth] = readScenario(flags);
+  const { messages, audit, arm } = readStream(readJson(required(flags, "stream")));
+  checkTimestamps("the stream", scenario, messages);
   const run = (v: ScorerVersion) => {
     const scorecard = SCORE[v](scenario, truth, messages, { arm, internalAudit: audit });
     return { scorecard, adjudication: adjudicateScorecard(scorecard) };
   };
-  emit(argv, scorer === "all" ? byVersion(run) : run(scorer));
+  emit(flags, scorer === "all" ? byVersion(run) : run(scorer));
 }
 
-function cmdCompare(argv: string[]): void {
-  const scorer = chosenScorer(argv);
-  const [scenario, truth] = readScenario(argv);
-  const existing = readJson<PolicyRunOutput>(required(argv, "--existing"));
-  const outcomeFirst = readJson<PolicyRunOutput>(required(argv, "--outcome-first"));
+function cmdCompare(flags: Flags): void {
+  const scorer = chosenScorer(flags);
+  const [scenario, truth] = readScenario(flags);
+  const existing = readJson<PolicyRunOutput>(required(flags, "existing"));
+  const outcomeFirst = readJson<PolicyRunOutput>(required(flags, "outcome-first"));
+  checkTimestamps("a stream", scenario, [...existing.owner_messages, ...outcomeFirst.owner_messages]);
   const run = (v: ScorerVersion) => COMPARE[v](scenario, truth, existing, outcomeFirst);
-  if (scorer !== "all") return emit(argv, run(scorer));
+  if (scorer !== "all") return emit(flags, run(scorer));
   const versions = byVersion(run);
-  emit(argv, {
+  emit(flags, {
     schema_version: "delegation-ux-ws1-week-v1-v2-v3-v4",
     scenario_id: scenario.scenario_id,
     scorer_sha256: byVersion((v) => sha256File(join(HERE, SCORER_FILES[v]))),
@@ -473,13 +519,17 @@ function cmdCompare(argv: string[]): void {
   });
 }
 
+const COMMANDS = { suite: cmdSuite, score: cmdScore, compare: cmdCompare };
+
 export function runCli(argv: string[]): void {
-  const command = { suite: cmdSuite, score: cmdScore, compare: cmdCompare }[argv[0] ?? ""];
-  if (!command) fail(USAGE);
+  const [name = "", ...args] = argv;
+  if (!Object.hasOwn(COMMANDS, name)) fail(USAGE);
+  const command = name as keyof typeof COMMANDS;
+  const flags = parseFlags(command, args);
   const changed = changedFrozenFiles();
   if (changed.length > 0) fail(`E_FROZEN_INTEGRITY: frozen files changed or missing (${changed.join(", ")})`);
   try {
-    command(argv.slice(1));
+    COMMANDS[command](flags);
   } catch (err) {
     fail(err instanceof Error ? err.message : String(err));
   }

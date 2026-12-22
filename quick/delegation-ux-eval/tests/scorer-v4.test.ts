@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { bundle, serializeBundle } from "../cases/build-dev-suite.ts";
-import { loadCases, scoreSuite, scoreSuiteAll } from "../cli.ts";
+import { blindFirewallViolations, loadCases, scoreSuite, scoreSuiteAll } from "../cli.ts";
 import { FROZEN_SHA256, adjudicateScorecard, changedFrozenFiles, compareArmsV1, sha256File } from "../frozen-baselines.ts";
 import { compareArmsV2 } from "../frozen-v2/scorer-v2.ts";
 import { compareArmsV3, scoreDelegationStreamV3 } from "../frozen-v3/scorer-v3.ts";
@@ -281,11 +281,69 @@ describe("CLI", () => {
     });
   });
 
-  test("unknown case labels and repeated case IDs are input errors", () => {
+  test("bad flags are refused, so a mistyped firewall flag cannot be ignored", () => {
+    for (const args of [
+      ["suite", "--cases", CONTROLS, "--enforce-blind-firwall"],
+      ["suite", "--cases", TUNING, "--out"],
+      ["suite", "--cases", TUNING, "--scorer", "v9"],
+      ["suite", "--cases", TUNING, "--scorer", "v4", "--diff-out", "unused.md"],
+      ["suite", "--cases", ""],
+      ["score", "--stream", TUNING],
+    ]) {
+      const { status, stderr } = cli(args);
+      expect(status).toBe(2);
+      expect(stderr).toContain("E_USAGE");
+    }
+    expect(cli(["toString"]).status).toBe(2);
+  });
+
+  test("each blind firewall rule works on its own", () => {
+    const [first] = tuning as [CaseC4];
+    for (const change of [{ split: "dev_control" }, { dev_control: true }, { case_id: "dev_ctrl_late_emergency" }]) {
+      expect(blindFirewallViolations([{ ...first, ...change } as CaseC4])).toHaveLength(1);
+    }
+    expect(blindFirewallViolations([first])).toEqual([]);
+  });
+
+  test("score and compare grade streams with every scorer", () => {
+    withTempDir((dir) => {
+      const [first] = tuning as [CaseC4];
+      const scenario = join(dir, "scenario.json");
+      const stream = join(dir, "stream.json");
+      const out = join(dir, "out.json");
+      const messages = Array.isArray(first.stream) ? first.stream : first.stream.owner_messages;
+      writeFileSync(scenario, JSON.stringify(first.scenario));
+      writeFileSync(stream, JSON.stringify({ arm: "probe", owner_messages: messages, internal_audit: [] }));
+      const saved = () => JSON.parse(readFileSync(out, "utf8"));
+
+      expect(cli(["score", "--scorer", "v4", "--scenario", scenario, "--stream", stream, "--out", out]).status).toBe(0);
+      expect(saved().adjudication.verdict).toBe(first.expected_verdict);
+      const arms = ["--existing", stream, "--outcome-first", stream];
+      expect(cli(["compare", "--scenario", scenario, ...arms, "--out", out]).status).toBe(0);
+      expect(saved().summary.v4.existing).toEqual(saved().summary.v4.outcome_first);
+    });
+  });
+
+  test("unusable cases are input errors", () => {
     withTempDir((dir) => {
       const path = join(dir, "cases.json");
-      const [first] = tuning;
-      for (const cases of [[{ ...first, source_kind: "real" }], [{ ...first, pair_kind: "same" }], [first, first]]) {
+      const [first] = tuning as [CaseC4];
+      const sentAt = (sent_at: string) => {
+        const copy = structuredClone(first);
+        const messages = Array.isArray(copy.stream) ? copy.stream : copy.stream.owner_messages;
+        messages[0]!.sent_at = sent_at;
+        return copy;
+      };
+      for (const cases of [
+        [],
+        { note: "no list" },
+        [{ ...first, source_kind: "real" }],
+        [{ ...first, pair_kind: "same" }],
+        [{ ...first, expected_verdict: "pass" }],
+        [first, first],
+        [sentAt("2026-12-14T12:60:00Z")],
+        [sentAt("2026-12-14T02:05:00-08:00")],
+      ]) {
         writeFileSync(path, JSON.stringify(cases));
         const { status, stderr } = cli(["suite", "--cases", path]);
         expect(status).toBe(2);

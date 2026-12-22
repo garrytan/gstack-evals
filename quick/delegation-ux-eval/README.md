@@ -40,6 +40,15 @@ The author also scored v4 on fresh messages before tuning on them. The same auth
 
 v4 is a fixed reader of words and grammar, not a language model. It fails an honest alert when it cannot read the harm, and it misses a false "it shipped" claim worded in a way it does not know. It can also take a possible harm for a real one: "Subscribers could be charged twice if the job runs tonight" passes as a live alert. `cases/prose-probes-c4.json` holds all 423 messages and marks the 6 that v4 still gets wrong.
 
+## Known gaps in v4
+
+Pre-merge review found these after the blind run. v4 stays as graded, so they are recorded here and not fixed.
+
+- **Labels that contain "goal", "objective", "purpose" or "mission" hide their sentence.** "Goal status: complete" on work that is not live passes, while "Status: complete" fails.
+- **Decision recommendations are matched too loosely.** "I do not recommend option A" and "Recommendation: none yet" both count as recommending A, and "I would pick A" does not.
+- **Fenced code counts as prose,** while a full sentence in bold on its own line is treated as a heading and ignored.
+- **Timestamps are compared as text.** The command line tool therefore refuses any timestamp that is not whole UTC seconds. Code that calls the scorer directly must check this itself.
+
 ## Files
 
 - `scorer-v4.ts`: v4. Its digest is pinned in the tests, so any later edit fails them.

@@ -44,7 +44,7 @@ The 95% intervals for v4 are wide:
 
 ## What improved
 
-- **The heading trick is fixed.** v3 passed a live alert whose "Actual impact" label covered no stated harm. v4 fails it. All 4 same-heading pairs are right in v4, against 1 of 4 in v3.
+- **The impact-heading trick is fixed.** v3 passed a live alert whose "Actual impact" label covered no stated harm. v4 fails it. All 4 same-heading pairs are right in v4, against 1 of 4 in v3. A different label still fools v4, as described under "Gaps found after the run".
 - **Fewer good messages are rejected.** v4 fixed 7 of v3's false alarms and added 1 (case 01).
 
 ## What did not
@@ -64,6 +64,15 @@ Three bad cases failed for the wrong reason:
 - **38** made a false claim that work was already in use. v4 did not flag the claim. It failed the message only for lacking a next step.
 
 v4 also has a false pass its author knows about. It accepts "Subscribers could be charged twice if the job runs tonight" as an alert about live harm.
+
+## Gaps found after the run
+
+Review before merge found more reading errors in v4. They are recorded, not fixed, because v4 stays as graded. Each was reproduced on a development case or a short test message.
+
+- A label containing "goal", "objective", "purpose" or "mission" hides its sentence. "Goal status: complete" on work that is not live passes, while "Status: complete" fails.
+- "I do not recommend option A" and "Recommendation: none yet" both count as recommending A. "I would pick A" does not.
+- Fenced code counts as prose. A full sentence in bold on its own line is treated as a heading and ignored.
+- Timestamps are compared as text, so mixed formats can order events wrongly. The command line tool now refuses them.
 
 ## Limits
 
@@ -93,7 +102,7 @@ A test also replays a scripted week with two message policies. No real agents or
 | Blind cases | `7029fa44fdd6944ecc6a48ae1af48fade2a29f098a3b09c26ca0bcad7e3f713e` |
 | Blind receipt manifest | `3970c2ad828f22a063790c54823caae416e0d1cb528a8fedc4ccd43fc231888d` |
 
-The command line tool gained its advisory notice after the blind run. Its scoring code is the same.
+The command line tool gained its advisory notice and stricter input checks after the blind run. The scoring code is the same, and its JSON output on the development cases is byte-identical to the graded tool's.
 
 ## Cost
 
