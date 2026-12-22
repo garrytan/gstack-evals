@@ -123,6 +123,8 @@ export class FeatureFindingStore {
   private refSeq = 0;
   private filePath: string | null;
   private inTransaction = false;
+  /** Digest of the file this copy was read from or last wrote, or null when there was no file. */
+  private savedDigest: string | null = null;
 
   constructor(opts: { filePath?: string; maxRetries?: number } = {}) {
     this.filePath = opts.filePath ?? null;
@@ -177,6 +179,7 @@ export class FeatureFindingStore {
     const store = new FeatureFindingStore({ filePath, maxRetries: opts.maxRetries });
     if (!existsSync(filePath)) return store;
     const text = readFileSync(filePath, "utf8");
+    store.savedDigest = sha256Hex(text);
     let raw: SerializedStoreState;
     try {
       raw = JSON.parse(text) as SerializedStoreState;
@@ -239,15 +242,16 @@ export class FeatureFindingStore {
 
   private writeState(): void {
     if (!this.filePath) return;
-    const tmp = this.filePath + ".tmp";
+    const tmp = this.filePath + ".tmp", text = JSON.stringify(this.serialize(), null, 2) + "\n";
     const fd = openSync(tmp, "w", 0o600);
     try {
-      writeFileSync(fd, JSON.stringify(this.serialize(), null, 2) + "\n", "utf8");
+      writeFileSync(fd, text, "utf8");
       fsyncSync(fd);
     } finally {
       closeSync(fd);
     }
     renameSync(tmp, this.filePath);
+    this.savedDigest = sha256Hex(text);
     this.syncHistoryFile();
   }
 
@@ -268,10 +272,16 @@ export class FeatureFindingStore {
     else if (missing) appendFileSync(path, missing, { encoding: "utf8", mode: 0o600 });
   }
 
+  /**
+   * Writes this copy, unless the file changed since the copy was read: writing it then would erase the newer records.
+   * mutateFile reads and writes under one lock, so it never meets this.
+   */
   save(): void {
     if (!this.filePath || this.inTransaction) return;
     const release = FeatureFindingStore.acquireFileLock(this.filePath);
     try {
+      const onDisk = existsSync(this.filePath) ? sha256Hex(readFileSync(this.filePath, "utf8")) : null;
+      if (onDisk !== this.savedDigest) throw new Error("stale_store: the store file changed after this copy was read, so nothing was saved; read it again and repeat the change");
       this.writeState();
     } finally {
       release();
@@ -303,7 +313,7 @@ export class FeatureFindingStore {
     envelope: TriggerEnvelope,
     authoritativeOrder = 1,
     nowUtc: string = envelope.enqueued_at_utc,
-    source: Pick<PendingReference, "runner" | "verdict_path" | "decision" | "scope_source"> = {},
+    source: Pick<PendingReference, "runner" | "verdict_path" | "decision" | "scope_source" | "audience_scopes"> = {},
   ): { ok: true; ref: PendingReference; duplicate: boolean } | { ok: false; reason: string } {
     if (envelope.is_discovery_output !== false) {
       return { ok: false, reason: "recursive_discovery_output_forbidden" };

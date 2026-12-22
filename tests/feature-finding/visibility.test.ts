@@ -301,6 +301,8 @@ describe("a run nobody named a scope for", () => {
 
   test("a direct read without --scope prints no details; with --scope it does, and neither is in a store", async () => {
     const p = policy(["geva-runner"]), read = ["--verdict", join(dir, "run-a-private-path.json")];
+    // Another test file in this process may have recorded in the default store already
+    const saved = () => (existsSync(featureFindingStorePath()) ? readFileSync(featureFindingStorePath(), "utf8") : null), before = saved();
     record("run-a", false, { note: "private-reason" });
     rmSync(store);
     const closed = await call("run", p, "aud-a", read);
@@ -308,7 +310,7 @@ describe("a run nobody named a scope for", () => {
     expect([report(closed).outcome, report(closed).scope_source, report(closed).finding_kinds.includes("urgent_harm")]).toEqual(["evaluation_failed", "defaulted", true]);
     const open = await call("run", p, "aud-a", [...read, "--scope", SCOPE]);
     expect([open.exit, open.saved.includes("private-reason"), open.saved.includes("run-a")]).toEqual([0, true, true]);
-    expect([existsSync(store), existsSync(featureFindingStorePath())]).toEqual([false, false]);
+    expect([existsSync(store), saved() === before]).toEqual([false, true]);
   });
 
   test("a scope the policy does not list, or none that can be named, is refused by both commands", async () => {

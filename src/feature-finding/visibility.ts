@@ -32,12 +32,12 @@ export const DETAILS_WITHHELD =
 
 export interface ReaderView {
   receipt(r: RunReceipt): Access;
-  /** A result nobody has read yet, so only an earlier receipt of the same run says who it is for. */
+  /** A result nobody has read yet, so only the run's limits and an earlier receipt say who it is for. */
   unread(ref: Pick<PendingReference, "envelope" | "scope_source">): Access;
   gap(g: LocalGapRecord): Access;
   /** What a finding rests on: hidden if any part is, and details only from the parts whose scope was set. */
   finding(f: CanonicalFindingState): { access: Access; status: string; proposed_change: string; owner: string };
-  /** Who a run's next receipt is for: whoever the policy still clears among its first receipt's readers, else this reader. */
+  /** Who a run's next receipt is for: whoever the policy and the run's limits still clear among its first receipt's readers, else this reader. */
   receiptAudiences(run_id: string): string[];
 }
 
@@ -47,15 +47,21 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
   const covers = (written: readonly string[]) => audiences.every((a) => written.includes(a));
   const firstReaders = new Map<string, readonly string[]>();
   for (const r of store.receipts) if (r.scope === scope && !firstReaders.has(r.run_id)) firstReaders.set(r.run_id, r.audience_scopes);
+  const limits = new Map<string, readonly string[]>();
+  for (const { envelope, audience_scopes } of store.pendingReferences) {
+    if (envelope.scope === scope && audience_scopes) limits.set(envelope.run_id, (limits.get(envelope.run_id) ?? audience_scopes).filter((a) => audience_scopes.includes(a)));
+  }
   const refs = new Map(store.pendingReferences.map((r) => [r.ref_id, r]));
   const claimOf = new Map([...store.claims.values()].flatMap((c) => c.active_contribution_keys.map((k) => [k, c] as const)));
 
-  // The one rule: the policy lists the producer today, and the run's first receipt and the item itself were written for
-  // this reader. Whoever recorded the run then decides, by naming a scope or not, whether its details are shown.
+  // The one rule: the policy lists the producer today, the run is not limited to other readers, and its first receipt and
+  // the item itself were written for this reader. Whoever recorded the run then decides, by naming a scope or not,
+  // whether its details are shown.
   const access = (item: { scope: string; run_id?: string }, producer: string | undefined, source: ScopeSource | undefined, writtenFor: readonly string[]): Access => {
     if (refused || item.scope !== scope) return "audience";
     if (producer === undefined || !auth.allowedProducers.has(producer)) return "producer";
-    if (!covers(firstReaders.get(item.run_id ?? "") ?? audiences) || !covers(writtenFor)) return "audience";
+    const run = item.run_id ?? "";
+    if (!covers(limits.get(run) ?? audiences) || !covers(firstReaders.get(run) ?? audiences) || !covers(writtenFor)) return "audience";
     return source === "set" ? "details" : "outline";
   };
   return {
@@ -80,7 +86,7 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
     },
     receiptAudiences(run_id) {
       const acl = getScopeAcl(auth, scope), first = firstReaders.get(run_id);
-      return first ? first.filter((a) => acl?.has(a)) : [...audiences];
+      return first ? first.filter((a) => acl?.has(a) && (limits.get(run_id)?.includes(a) ?? true)) : [...audiences];
     },
   };
 }

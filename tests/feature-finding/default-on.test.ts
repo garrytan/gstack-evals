@@ -16,7 +16,7 @@ import { main as reconcileMain } from "../../src/feature-finding/cli-reconcile.t
 import { main as runMain } from "../../src/feature-finding/cli-run.ts";
 import { main as weeklyMain } from "../../src/feature-finding/cli-weekly.ts";
 import * as contract from "../../src/feature-finding/contract.ts";
-import { CANONICAL_SKILL_BYTES, CANONICAL_SKILL_SHA256, formatAnalysisGeneration, sha256File, type RunReceipt, type RunnerDecision } from "../../src/feature-finding/contract.ts";
+import { buildClaimKey, CANONICAL_SKILL_BYTES, CANONICAL_SKILL_SHA256, formatAnalysisGeneration, sha256File, type RunReceipt, type RunnerDecision } from "../../src/feature-finding/contract.ts";
 import { EVAL_STATES, receiptOutcome, verdictFields } from "../../src/feature-finding/outcome.ts";
 import { reconcileMissingResults, runWeeklyCrossSuiteSynthesis } from "../../src/feature-finding/reconcile.ts";
 import { FeatureFindingStore } from "../../src/feature-finding/store.ts";
@@ -730,6 +730,87 @@ describe("a recorded run becomes one receipt", () => {
     expect(process_(store).waiting[0]!.reason).toStartWith("the record names no result file");
     expect(reconcile({ runner: "skill-eval", verdict_path: path }).enqueued_missing).toBe(0);
     expect(process_(store).receipts.map((r) => [r.runner, r.record?.coverage.status])).toEqual([["skill-eval", "complete"]]);
+  });
+
+  test("a copy of the store that is out of date is not saved over newer records", () => {
+    skillEval("run-a", "0");
+    const load = () => FeatureFindingStore.loadFromFile(store), stale = load(), unread = new FeatureFindingStore({ filePath: store }), current = load();
+    // The copies above were made before this run was recorded
+    skillEval("run-b", "0");
+    const saved = readFileSync(store, "utf8"), now = "2026-12-22T00:00:00Z";
+    expect(() => stale.revokeAudience(SCOPE, "factory-evals", auth, now)).toThrow("stale_store");
+    expect(() => unread.setConsumerEnabled(false, now)).toThrow("stale_store");
+    expect(readFileSync(store, "utf8")).toBe(saved);
+    rmSync(store);
+    expect(() => current.setConsumerEnabled(false, now)).toThrow("stale_store");
+    expect(existsSync(store)).toBe(false);
+    // One copy may save as often as it likes while nobody else does
+    const only = new FeatureFindingStore({ filePath: store });
+    only.setConsumerEnabled(false, now);
+    only.setConsumerEnabled(true, now);
+    expect(load().historyLog.map((e) => e.event)).toEqual(["consumer_disabled_rollback", "consumer_enabled"]);
+  });
+
+  test("reconcile with a copy of the store that is out of date saves nothing over newer records", () => {
+    skillEval("run-a", "0");
+    const load = () => FeatureFindingStore.loadFromFile(store), stale = load(), now = "2026-12-22T00:00:00Z";
+    const manifests = [{ envelope: stale.pendingReferences[0]!.envelope, authoritative_order: 1, eligible: false, gap_reason: "no_budget" }];
+    skillEval("run-b", "0");
+    const saved = readFileSync(store, "utf8");
+    expect(() => reconcileMissingResults({ store: stale, manifests, auth, nowUtc: now })).toThrow("stale_store");
+    expect(readFileSync(store, "utf8")).toBe(saved);
+    reconcileMissingResults({ store: load(), manifests, auth, nowUtc: now });
+    expect([load().pendingReferences.map((r) => r.envelope.run_id), load().localGaps.map((g) => g.reason)]).toEqual([["run-a", "run-b"], ["no_budget"]]);
+  });
+
+  test("a changed result under the same revision never replaces a real receipt, also once its file is gone and expired", () => {
+    const { path } = skillEval("run-a", "0"), late = new Date(Date.now() + 8 * 86_400_000).toISOString();
+    const read = process_(store).receipts;
+    expect(read.map((r) => r.record?.coverage.status)).toEqual(["complete"]);
+    const changed = "f".repeat(64);
+    FeatureFindingStore.mutateFile(store, (s) => {
+      const { envelope, runner } = s.pendingReferences[0]!;
+      s.enqueuePendingReference({ ...envelope, evidence_digest: changed, verdict_digest: changed, trigger_kind: "correction" }, 1, envelope.enqueued_at_utc, { runner, verdict_path: path, scope_source: "set" });
+    });
+    rmSync(path);
+    const after = process_(store, late);
+    expect([after.receipts, after.waiting.map((w) => [w.run_id, w.reason])]).toEqual([read, [["run-a", "conflicting_evidence_digest"]]]);
+  });
+
+  test("a reconciled run limited to one group is refused to a second group in the same scope, before and after it is read or corrected", () => {
+    const { path } = skillEval("run-a", "0"), { envelope } = FeatureFindingStore.loadFromFile(store).pendingReferences[0]!;
+    const both = { ...auth, allowedAudiencesByScope: { [SCOPE]: new Set(["factory-evals", "eng-leads"]) } };
+    const read = (...audiences: string[]) => {
+      const r = processPendingRuns({ storePath: store, scope: SCOPE, audiences, auth: both, skillPath: "stub", verifySkillPin });
+      return [r.processed, r.waiting.length, r.waiting_withheld, r.receipts.map((x) => x.audience_scopes)];
+    };
+    const reconcile = (over: object = {}) => FeatureFindingStore.mutateFile(store, (s) => reconcileMissingResults({ store: s, manifests: [{ envelope, authoritative_order: 1, eligible: true, scope_source: "set", runner: "skill-eval", verdict_path: path, audience_scopes: ["eng-leads"], ...over }], auth: both, nowUtc: envelope.enqueued_at_utc }));
+    const weekly = (audience: string) => runWeeklyCrossSuiteSynthesis({ store: FeatureFindingStore.loadFromFile(store), scope: SCOPE, requiredCommonAudience: audience, nowUtc: envelope.enqueued_at_utc, auth: both }).runs.map((r) => r.run_id);
+    for (const start of ["missed", "recorded without limits", "limited to both, then to one"]) {
+      if (start !== "recorded without limits") rmSync(store, { force: true });
+      if (start === "limited to both, then to one") reconcile({ audience_scopes: ["factory-evals", "eng-leads"] });
+      reconcile();
+      for (const audiences of [["factory-evals"], ["factory-evals", "eng-leads"]]) expect([start, read(...audiences)]).toEqual([start, [0, 0, 1, []]]);
+      // The runner corrects the run before anyone read it, and names no limit of its own
+      skillEval("run-a", "1", join(path, ".."), "2.0.0");
+      expect([start, read("factory-evals")]).toEqual([start, [0, 0, 1, []]]);
+      expect([start, read("eng-leads")]).toEqual([start, [1, 0, 0, [["eng-leads"]]]]);
+      expect([start, read("factory-evals"), weekly("factory-evals"), weekly("eng-leads")]).toEqual([start, [0, 0, 0, []], [], ["run-a"]]);
+      rmSync(store);
+      skillEval("run-a", "0", join(path, ".."));
+    }
+    // The limit holds even when reconcile adds nothing, here for a run it lists as not eligible and one that keeps failing
+    for (const over of [{ eligible: false, gap_reason: "no_budget" }, {}]) {
+      const s = FeatureFindingStore.loadFromFile(store), key = buildClaimKey(SCOPE, envelope.suite, envelope.run_id, envelope.authoritative_revision);
+      for (let i = 0; i < 3; i++) s.recordFailure(key, "w1", "WORKER_CRASH", "boom", envelope.enqueued_at_utc);
+      expect([reconcile(over).enqueued_missing, read("factory-evals")]).toEqual([0, [0, 0, 1, []]]);
+      rmSync(store);
+      skillEval("run-a", "0", join(path, ".."));
+    }
+    // A manifest that clears nobody is for nobody
+    rmSync(store);
+    reconcile({ audience_scopes: [] });
+    expect([read("factory-evals"), read("eng-leads")]).toEqual([[0, 0, 1, []], [0, 0, 1, []]]);
   });
 
   test("a run that cannot be published stays visible with its real reason, however often it is retried", () => {

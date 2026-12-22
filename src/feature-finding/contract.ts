@@ -243,6 +243,8 @@ export interface PendingReference {
   /** The absolute path of the result file on the machine that ran it. Local to the store. */
   verdict_path?: string;
   scope_source?: ScopeSource;
+  /** The only audiences this run may reach, when whoever recorded it named some. It holds for the run's other records too. */
+  audience_scopes?: string[];
   /** What the runner decided. Local to the store. A record without one never reads as passed. */
   decision?: RunnerDecision;
   outcome?: "receipt" | "superseded" | "evidence_expired";
