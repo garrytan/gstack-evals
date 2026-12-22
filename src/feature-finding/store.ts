@@ -30,7 +30,6 @@ import {
   type OutboxDeliveryRecord,
   type PendingReference,
   type QuarantineRecord,
-  type RunLimit,
   type RunReceipt,
   type ScopeSource,
   type SuiteId,
@@ -92,7 +91,6 @@ export interface SerializedStoreState {
   localGaps: LocalGapRecord[];
   historyLog: HistoryEntry[];
   receipts?: RunReceipt[];
-  runLimits?: RunLimit[];
 }
 
 function runIndexKey(scope: string, suite: SuiteId, runId: string): string {
@@ -117,7 +115,8 @@ export class FeatureFindingStore {
   public localGaps: LocalGapRecord[] = [];
   public historyLog: HistoryEntry[] = [];
   public receipts: RunReceipt[] = [];
-  public runLimits: RunLimit[] = [];
+  /** Kept as history entries: an older version that rewrites the file drops a field it does not know, and never an entry. */
+  private runLimits = new Map<string, readonly string[]>();
   public maxRetries: number;
 
   private outboxSeq = 0;
@@ -212,7 +211,10 @@ export class FeatureFindingStore {
     store.localGaps = raw.localGaps;
     store.historyLog = raw.historyLog;
     store.receipts = (raw.receipts ?? []).map((r) => ({ ...r, audience_scopes: r.audience_scopes ?? [] }));
-    store.runLimits = raw.runLimits ?? [];
+    for (const { event, scope, detail } of store.historyLog) {
+      if (event === "run_limited") store.runLimits.set(`${scope}::${detail.run_id}`, detail.audience_scopes as string[]);
+      else if (event === "audience_revoked") store.takeOffLimits(scope, detail.removed_audience as string);
+    }
     return store;
   }
 
@@ -241,7 +243,6 @@ export class FeatureFindingStore {
       localGaps: [...this.localGaps],
       historyLog: [...this.historyLog],
       receipts: [...this.receipts],
-      runLimits: [...this.runLimits],
     };
   }
 
@@ -951,9 +952,13 @@ export class FeatureFindingStore {
     return { ok: true, affected: locks };
   }
 
+  private takeOffLimits(scope: string, audience: string): void {
+    for (const [run, limit] of this.runLimits) if (run.startsWith(`${scope}::`)) this.runLimits.set(run, limit.filter((a) => a !== audience));
+  }
+
   /** The only audiences this run may reach, or undefined when nobody limited it. */
   runLimit(scope: string, runId: string): readonly string[] | undefined {
-    return this.runLimits.find((l) => l.scope === scope && l.run_id === runId)?.audience_scopes;
+    return this.runLimits.get(`${scope}::${runId}`);
   }
 
   /**
@@ -964,10 +969,11 @@ export class FeatureFindingStore {
   limitRun(scope: string, runId: string, audiences: readonly string[], auth: AuthPolicy, nowUtc: string): boolean {
     const acl = getScopeAcl(auth, scope);
     if (!acl) return false;
-    const held = this.runLimits.find((l) => l.scope === scope && l.run_id === runId);
-    const kept = [...new Set(audiences)].filter((a) => held?.audience_scopes.includes(a) ?? true).sort();
-    if (held) held.audience_scopes = kept;
-    else this.runLimits.push({ scope, run_id: runId, audience_scopes: kept });
+    const held = this.runLimit(scope, runId), kept = [...new Set(audiences)].filter((a) => held?.includes(a) ?? true).sort();
+    if (kept.length !== held?.length) {
+      this.runLimits.set(`${scope}::${runId}`, kept);
+      this.appendHistory({ at_utc: nowUtc, event: "run_limited", scope, detail: { run_id: runId, audience_scopes: kept } });
+    }
     const affected = new Set<string>();
     for (const c of this.contributions.values()) {
       if (c.scope !== scope || c.run_id !== runId || c.audience_scopes.every((a) => kept.includes(a))) continue;
@@ -975,13 +981,12 @@ export class FeatureFindingStore {
       affected.add(c.canonical_finding_id);
     }
     for (const fid of canonicalLockOrder([...affected])) this.recomputeFinding(fid, scope, acl, nowUtc);
-    // A withdrawn finding has no contributions left to narrow, so the history says which ones this run was behind
-    const withdrawn = new Set<string>();
-    for (const h of this.historyLog) {
-      if (h.scope !== scope || !h.claim_key || this.claims.get(h.claim_key)?.run_id !== runId) continue;
-      for (const fid of (h.detail.affected_findings as string[] | undefined) ?? []) if (this.findings.get(fid)?.state === "retracted") withdrawn.add(fid);
+    // A withdrawn finding has no contributions left to narrow. Its audiences are those of the run that held it last
+    for (const f of [...this.findings.values()]) {
+      if (f.scope !== scope || f.state !== "retracted" || f.audiences.every((a) => kept.includes(a))) continue;
+      const last = this.historyLog.findLast((h) => h.claim_key !== undefined && (h.detail.affected_findings as string[] | undefined)?.includes(f.canonical_finding_id));
+      if (this.claims.get(last?.claim_key ?? "")?.run_id === runId) this.recomputeFinding(f.canonical_finding_id, scope, new Set(kept.filter((a) => acl.has(a))), nowUtc);
     }
-    for (const fid of canonicalLockOrder([...withdrawn])) this.recomputeFinding(fid, scope, new Set(kept.filter((a) => acl.has(a))), nowUtc);
     return true;
   }
 
@@ -1036,9 +1041,7 @@ export class FeatureFindingStore {
     for (const r of this.receipts) {
       if (r.scope === scope) r.audience_scopes = r.audience_scopes.filter((a) => a !== removedAudience);
     }
-    for (const l of this.runLimits) {
-      if (l.scope === scope) l.audience_scopes = l.audience_scopes.filter((a) => a !== removedAudience);
-    }
+    this.takeOffLimits(scope, removedAudience);
     for (const g of this.localGaps) {
       if (g.scope === scope && Array.isArray(g.audience_scopes)) {
         g.audience_scopes = g.audience_scopes.filter((a) => a !== removedAudience);

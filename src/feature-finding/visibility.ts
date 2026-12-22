@@ -47,7 +47,6 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
   const covers = (written: readonly string[]) => audiences.every((a) => written.includes(a));
   const firstReaders = new Map<string, readonly string[]>();
   for (const r of store.receipts) if (r.scope === scope && !firstReaders.has(r.run_id)) firstReaders.set(r.run_id, r.audience_scopes);
-  const limits = new Map(store.runLimits.filter((l) => l.scope === scope).map((l) => [l.run_id, l.audience_scopes]));
   const refs = new Map(store.pendingReferences.map((r) => [r.ref_id, r]));
   const claimOf = new Map([...store.claims.values()].flatMap((c) => c.active_contribution_keys.map((k) => [k, c] as const)));
 
@@ -57,8 +56,9 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
   const access = (item: { scope: string; run_id?: string }, producer: string | undefined, source: ScopeSource | undefined, writtenFor: readonly string[]): Access => {
     if (refused || item.scope !== scope) return "audience";
     if (producer === undefined || !auth.allowedProducers.has(producer)) return "producer";
-    const run = item.run_id ?? "";
-    if (!covers(limits.get(run) ?? audiences) || !covers(firstReaders.get(run) ?? audiences) || !covers(writtenFor)) return "audience";
+    const run = item.run_id;
+    // A line that names no run may belong to a limited one
+    if (run === undefined || !covers(store.runLimit(scope, run) ?? audiences) || !covers(firstReaders.get(run) ?? audiences) || !covers(writtenFor)) return "audience";
     return source === "set" ? "details" : "outline";
   };
   return {
@@ -83,7 +83,7 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
     },
     receiptAudiences(run_id) {
       const acl = getScopeAcl(auth, scope), first = firstReaders.get(run_id);
-      return first ? first.filter((a) => acl?.has(a) && (limits.get(run_id)?.includes(a) ?? true)) : [...audiences];
+      return first ? first.filter((a) => acl?.has(a) && (store.runLimit(scope, run_id)?.includes(a) ?? true)) : [...audiences];
     },
   };
 }

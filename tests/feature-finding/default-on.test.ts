@@ -813,6 +813,7 @@ describe("a recorded run becomes one receipt", () => {
     expect([read("factory-evals"), read("eng-leads")]).toEqual([[0, 0, 1, []], [0, 0, 1, []]]);
   });
 
+  const FIELDS_BEFORE_LIMITS = ["schema_version", "consumerEnabled", "outboxSeq", "historySeq", "fenceSeq", "refSeq", "maxRetries", "claims", "latestClaimByRun", "contributions", "findings", "outbox", "quarantine", "leases", "failures", "pendingReferences", "lockHistory", "accessControllerRevocations", "consumerAppliedVersion", "consumerState", "localGaps", "historyLog", "receipts"];
   test("a run's limit holds for what is written before it and after it: its other records, gap lines, findings and deliveries", () => {
     const { path } = skillEval("run-a", "0"), { envelope } = FeatureFindingStore.loadFromFile(store).pendingReferences[0]!, nowUtc = envelope.enqueued_at_utc;
     const both = { ...auth, allowedAudiencesByScope: { [SCOPE]: new Set(["factory-evals", "eng-leads"]) } }, only = ["eng-leads"], all = ["factory-evals", "eng-leads"];
@@ -843,6 +844,14 @@ describe("a recorded run becomes one receipt", () => {
       expect([shown("factory-evals"), shown("eng-leads")]).toEqual([[0, false, false], [0, false, true]]);
     }
 
+    // A version before the limits wrote the line without its run. It is hidden until reconcile says which run it is
+    rmSync(store);
+    reconcile(all, gap);
+    FeatureFindingStore.mutateFile(store, (s) => void delete s.localGaps[0]!.run_id);
+    expect([shown("factory-evals"), shown("eng-leads")]).toEqual([[0, false, false], [0, false, false]]);
+    reconcile(only, gap);
+    expect([load().localGaps.length, shown("factory-evals"), shown("eng-leads")]).toEqual([1, [0, false, false], [0, false, true]]);
+
     // A run both groups were cleared for is read, one delivery is made, and then the run is limited to one group
     rmSync(store);
     skillEval("run-a", "0", join(path, ".."));
@@ -861,6 +870,9 @@ describe("a recorded run becomes one receipt", () => {
     }
     FeatureFindingStore.mutateFile(store, (s) => s.drainOutboxForConsumer());
     expect(new Set([...load().consumerState.keys()].map((k) => k.split("::")[0]))).toEqual(new Set(only));
+
+    // An older version rewrites the file with the fields it knows. This is every field a new one saves, so the limit is not lost
+    expect(Object.keys(JSON.parse(readFileSync(store, "utf8")))).toEqual(FIELDS_BEFORE_LIMITS);
 
     // Nothing can be committed for a group outside the limit, whoever asks
     rmSync(store);
@@ -911,6 +923,22 @@ describe("a recorded run becomes one receipt", () => {
       rmSync(store);
       skillEval("run-a", "0", join(path, ".."));
     }
+  });
+
+  test("limiting a run leaves a finding alone that another run held last before it was withdrawn", () => {
+    const both = { ...auth, allowedAudiencesByScope: { [SCOPE]: new Set(["factory-evals", "eng-leads"]) } }, nowUtc = "2026-12-22T00:00:00Z";
+    for (const [id, audience] of [["run-a", "eng-leads"], ["run-b", "factory-evals"]] as const) {
+      skillEval(id, "0");
+      processPendingRuns({ storePath: store, scope: SCOPE, audiences: [audience], auth: both, skillPath: "stub", verifySkillPin });
+      FeatureFindingStore.mutateFile(store, (s) => s.invalidateSource([...s.claims.values()].find((c) => c.run_id === id)!.claim_key, "wrong input", both, nowUtc));
+    }
+    const s = FeatureFindingStore.loadFromFile(store), was = [...s.findings.values()];
+    expect(was.map((f) => [f.state, f.audiences])).toEqual([["retracted", ["factory-evals"]], ["retracted", ["factory-evals"]]]);
+    const sent = JSON.stringify(s.outbox);
+    s.limitRun(SCOPE, "run-a", ["eng-leads"], both, nowUtc);
+    expect([[...s.findings.values()], JSON.stringify(s.outbox)]).toEqual([was, sent]);
+    s.limitRun(SCOPE, "run-b", ["eng-leads"], both, nowUtc);
+    expect([...s.findings.values()].map((f) => f.audiences)).toEqual([[], []]);
   });
 
   test("an audience taken off a scope stays off a limited run when the policy lists it again", () => {

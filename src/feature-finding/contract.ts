@@ -309,13 +309,6 @@ export interface AccessRevocationEvent {
   at_utc: string;
 }
 
-/** The only audiences one run may ever reach, whatever is recorded about it. */
-export interface RunLimit {
-  scope: string;
-  run_id: string;
-  audience_scopes: string[];
-}
-
 export interface LocalGapRecord {
   claim_key: string;
   scope: string;
