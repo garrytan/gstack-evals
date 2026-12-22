@@ -9,6 +9,11 @@ If the change is worth having, the crew rebuilds it on current main and credits 
 
 <!-- The bug or question it answers. For a fix: the repro on current main (commit sha) or the failing test you wrote first, and the consequence for users. -->
 
+## Risk
+
+- Worst harm if this change is wrong:
+- Serious findings, each with the test that closes it, or "none":
+
 ## Checks
 
 - [ ] The keyless checks pass: `bun test`, `bun run typecheck`, `bun run errors:check`, `bun run wiki:check`.
