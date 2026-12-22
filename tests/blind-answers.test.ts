@@ -33,6 +33,12 @@ describe("a blind, held-out or sealed case beside its answer is refused", () => 
     expect(csv('open-1, "stray\nBLIND-01,"a\nb",FAIL')).toEqual([3]);
     expect(csv('a,"two\nlines",FAIL,BLIND-01', "a,note,expected,id")).toEqual([3]);
     expect(csv("BLIND-01,x,FAIL", 'id,"two\nlines",expected')).toEqual([3]);
+    expect(csv('open-1,5" pipe,PASS\nopen-2,x,PASS\nBLIND-01,y,FAIL', "# id,note,expected")).toEqual([4]);
+    expect(csv("open-1,x,PASS\nBLIND-01,y,FAIL", 'id,note 5",expected')).toEqual([3]);
+    expect(csv("BLIND-01,b,x,PASS", 'id,"n,ote",more,expected')).toEqual([2]);
+    expect(csv('open-1,"a, b",PASS\nBLIND-01,y,FAIL', "# id,note,expected")).toEqual([3]);
+    expect(csv("case,expected\nBLIND-01,FAIL", "# made up, by hand")).toEqual([3]);
+    expect(csv("open-1,x,PASS\nBLIND-01,y,90", '"id","note","v1_score"')).toEqual([]);
     expect(csv('BLIND-01,"a\nb",90', "id,note,v1_score")).toEqual([]);
     expect(csv('open-1,"a, b\nc",FAIL')).toEqual([]);
   });

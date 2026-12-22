@@ -118,7 +118,7 @@ type Row = { line: number; cells: string[]; quotes?: number };
 /**
  * One row per physical line. A quoted cell may hold separators or line breaks, and a stray quote makes that ambiguous, so no quote is
  * ever interpreted: a line with quotes can't be matched to the header for certain, and is refused if it names a blind case in a file
- * that has an answer column, even a blank one.
+ * that has an answer column, even a blank one. The same goes for every such line under a header whose own quotes leave it unclear.
  */
 function scanRows(header: string[], rows: Row[], ctx: Context): Hit[] {
   const headless = header.some((h) => blindId(h, "id"));
@@ -133,21 +133,21 @@ function scanRows(header: string[], rows: Row[], ctx: Context): Hit[] {
   });
 }
 
+/** The header is the first line, or a comment just above it. When both could be, both are tried. */
 function scanTable(text: string, sep: string, ctx: Context, first: number): Hit[] {
-  const count = (l: string) => l.split('"').length - 1;
   const lines = text.split(/\r?\n/).map((l, i) => ({ line: first + i, text: l })).filter((l) => l.text.trim());
   const start = lines.findIndex((l) => !l.text.startsWith("#"));
   if (start < 0) return [];
   const cut = (l: string) => l.replaceAll('"', "").split(sep);
-  let top = lines[start]!.text;
-  let next = start + 1;
-  while (count(top) % 2 && next < lines.length && !cut(lines[next]!.text).some((c) => blindId(c, "id"))) top += " " + lines[next++]!.text;
-  const above = lines[start - 1] && cut(lines[start - 1]!.text);
-  const commented = above && above.length === cut(top).length;
-  const header = (commented ? above : cut(top)).map((c) => c.replace(/^#\s*/, ""));
-  if (header.length < 2) return [];
-  const body = lines.slice(commented || header.some((h) => blindId(h, "id")) ? start : next).filter((l) => !l.text.startsWith("#"));
-  return scanRows(header, body.map((l) => ({ line: l.line, cells: cut(l.text), quotes: count(l.text) })), ctx);
+  const body = lines.slice(start).filter((l) => !l.text.startsWith("#")).map((l) => ({ line: l.line, cells: cut(l.text), quotes: l.text.split('"').length - 1 }));
+  const headers = lines.slice(Math.max(0, start - 1), start + 1).map((l) => l.text).filter((l) => cut(l).length > 1 || l.includes('"'));
+  const clear = headers.every((h) => h.split(sep).every((c) => /^[^"]*$|^\s*(?:#\s*)?"[^"]*"\s*$/.test(c)));
+  if (!clear) return body.filter((r) => r.cells.length > 1 && (ctx.blind || r.cells.some((c) => blindId(c, "id")))).map((r) => ({ line: r.line, fields: ["unread header"] }));
+  const hits = headers.flatMap((h) => {
+    const names = cut(h).map((c) => c.replace(/^#\s*/, ""));
+    return names.length < 2 ? [] : scanRows(names, h.startsWith("#") || names.some((n) => blindId(n, "id")) ? body : body.slice(1), ctx);
+  });
+  return [...new Map(hits.map((h) => [h.line, h])).values()].sort((a, b) => a.line - b.line);
 }
 
 function scanMarkdown(text: string, path: string, ctx: Context): Hit[] {
