@@ -12,6 +12,7 @@ import {
   buildContributionKey,
   canonicalJson,
   canonicalLockOrder,
+  claimKeyRun,
   compareAnalysisGeneration,
   getScopeAcl,
   sanitizeUntrustedText,
@@ -188,9 +189,10 @@ export class FeatureFindingStore {
     if (!existsSync(filePath)) return store;
     const text = readFileSync(filePath, "utf8");
     store.savedDigest = sha256Hex(text);
+    const limited = text.startsWith(LIMITS_LINE);
     let raw: SerializedStoreState;
     try {
-      raw = JSON.parse(text.startsWith(LIMITS_LINE) ? text.slice(LIMITS_LINE.length) : text) as SerializedStoreState;
+      raw = JSON.parse(limited ? text.slice(LIMITS_LINE.length) : text) as SerializedStoreState;
     } catch {
       // The parser's own message repeats a word of the store
       throw new Error("E_USAGE the store file is not valid JSON");
@@ -225,6 +227,7 @@ export class FeatureFindingStore {
       if (event === "audience_revoked") store.takeOffLimits(scope, about);
       else store.narrowLimit(scope, about, Array.isArray(to) && to.every((a) => typeof a === "string") ? to : []);
     }
+    if (limited && store.runLimits.size === 0) throw new Error("E_USAGE the store file says it limits a run and holds no limit");
     return store;
   }
 
@@ -985,12 +988,15 @@ export class FeatureFindingStore {
   limitRun(scope: string, runId: string, audiences: readonly string[], auth: AuthPolicy, nowUtc: string): boolean {
     const acl = getScopeAcl(auth, scope);
     if (!acl || !scope || !runId) return false;
-    const held = this.runLimit(scope, runId), kept = this.narrowLimit(scope, runId, audiences);
+    const held = this.runLimit(scope, runId), kept = this.narrowLimit(scope, runId, audiences.filter((a) => acl.has(a)));
     if (kept.length !== held?.length) this.appendHistory({ at_utc: nowUtc, event: "run_limited", scope, detail: { run_id: runId, audience_scopes: [...kept] } });
+    const narrow = (item: { audience_scopes?: string[] }) => (item.audience_scopes = (item.audience_scopes ?? []).filter((a) => kept.includes(a)));
+    for (const r of this.receipts) if (r.scope === scope && r.run_id === runId) [r, ...(r.record?.findings ?? [])].forEach(narrow);
+    for (const g of this.localGaps) if (g.scope === scope && claimKeyRun(g.claim_key) === runId) narrow(g);
     const affected = new Set<string>();
     for (const c of this.contributions.values()) {
       if (c.scope !== scope || c.run_id !== runId || c.audience_scopes.every((a) => kept.includes(a))) continue;
-      c.audience_scopes = c.audience_scopes.filter((a) => kept.includes(a));
+      narrow(c);
       affected.add(c.canonical_finding_id);
     }
     for (const fid of canonicalLockOrder([...affected])) this.recomputeFinding(fid, scope, acl, nowUtc);
@@ -998,7 +1004,7 @@ export class FeatureFindingStore {
     for (const f of [...this.findings.values()]) {
       if (f.scope !== scope || f.state !== "retracted" || f.audiences.every((a) => kept.includes(a))) continue;
       const last = this.historyLog.findLast((h) => h.claim_key !== undefined && (h.detail.affected_findings as string[] | undefined)?.includes(f.canonical_finding_id));
-      if (this.claims.get(last?.claim_key ?? "")?.run_id === runId) this.recomputeFinding(f.canonical_finding_id, scope, new Set(kept.filter((a) => acl.has(a))), nowUtc);
+      if (this.claims.get(last?.claim_key ?? "")?.run_id === runId) this.recomputeFinding(f.canonical_finding_id, scope, new Set(kept), nowUtc);
     }
     return true;
   }

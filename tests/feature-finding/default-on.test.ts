@@ -840,7 +840,7 @@ describe("a recorded run becomes one receipt", () => {
     expect(shown("factory-evals")).toEqual([0, false, true]);
     reconcile(only, { ...gap, gap_reason: "no_budget at first" });
     reconcile(all, { ...gap, gap_reason: "no_budget again" });
-    expect(load().localGaps.slice(1).map((g) => g.audience_scopes)).toEqual([only, only]);
+    expect(load().localGaps.map((g) => g.audience_scopes)).toEqual([only, only, only]);
     for (const audiences of [only, all]) {
       reconcile(audiences, gap);
       expect([shown("factory-evals"), shown("eng-leads")]).toEqual([[0, false, false], [0, false, true]]);
@@ -848,7 +848,7 @@ describe("a recorded run becomes one receipt", () => {
 
     // Only this run is limited, not one whose key holds the other run's name in another place
     for (const run of ["claim", envelope.suite, "run"]) FeatureFindingStore.mutateFile(store, (s) => s.limitRun(SCOPE, run, [], both, nowUtc));
-    expect(shown("eng-leads")).toEqual([0, false, true]);
+    expect([shown("eng-leads"), load().localGaps.map((g) => g.audience_scopes)]).toEqual([[0, false, true], [only, only, only]]);
 
     // A line whose key could stand for two runs, which an older version could write, is shown to nobody
     for (const end of ["run-a::x::1234567", "run-a:::1234567", "::1234567", "run-a::1234567:", "run-a::"]) {
@@ -874,6 +874,19 @@ describe("a recorded run becomes one receipt", () => {
     }
     FeatureFindingStore.mutateFile(store, (s) => s.drainOutboxForConsumer());
     expect(new Set([...load().consumerState.keys()].map((k) => k.split("::")[0]))).toEqual(new Set(only));
+
+    // What a receipt says about who it is for is narrowed too
+    const [receipt] = read("eng-leads").receipts;
+    expect([receipt!.audience_scopes, receipt!.record!.findings.length > 0, new Set(receipt!.record!.findings.flatMap((f) => f.audience_scopes))]).toEqual([only, true, new Set(only)]);
+
+    // A group the policy no longer clears is left out of the limit, and what was found is not delivered to it either
+    rmSync(store);
+    skillEval("run-a", "0", join(path, ".."));
+    read(...all);
+    const left = load();
+    left.limitRun(SCOPE, "run-a", all, { ...both, allowedAudiencesByScope: { [SCOPE]: new Set(only) } }, nowUtc);
+    left.drainOutboxForConsumer();
+    expect([left.runLimit(SCOPE, "run-a"), [...left.findings.values()].map((f) => f.audiences), new Set([...left.consumerState.keys()].map((k) => k.split("::")[0]))]).toEqual([only, [only, only], new Set(only)]);
 
     // Nothing can be committed for a group outside the limit, whoever asks
     rmSync(store);
@@ -955,6 +968,9 @@ describe("a recorded run becomes one receipt", () => {
     const s = FeatureFindingStore.loadFromFile(store);
     expect([s.runLimit(SCOPE, "run-a"), s.pendingReferences.length]).toEqual([["eng-leads"], 2]);
     expect(older).toThrow();
+    // With the line and no limit left, something was lost
+    writeFileSync(store, readFileSync(store, "utf8").replaceAll('"run_limited"', '"other"'));
+    expect(() => FeatureFindingStore.loadFromFile(store)).toThrow("E_USAGE the store file says it limits a run and holds no limit");
   });
 
   test("a limit without a run and a revocation without an audience are refused before anything is written", () => {
