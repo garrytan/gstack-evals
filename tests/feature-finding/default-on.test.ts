@@ -900,8 +900,27 @@ describe("command output", () => {
       expect(await runFeatureFindingCli("run", [...args, "--auth-policy", policy], { out: () => {}, err: (l) => err.push(l) })).toBe(2);
       expect(err.at(-1)).toStartWith("E_FF_OUTPUT_IS_INPUT");
     }
+    // A link to a store that does not exist yet would replace that store once it does
+    const link = join(dir, "link.json"), loop = join(dir, "loop.json");
+    symlinkSync("own.json", link);
+    symlinkSync("loop.json", loop);
+    for (const [out, code] of [[link, "E_FF_OUTPUT_IS_INPUT"], [loop, "E_USAGE"]] as const) {
+      expect(await runFeatureFindingCli("run", ["--store", own, "--inventory", "--out", out], { out: () => {}, err: (l) => err.push(l) })).toBe(2);
+      expect(err.at(-1)).toStartWith(code);
+    }
     expect([skill, verdict, cell].map((f) => readFileSync(f, "utf8"))).toEqual(["kept", "kept", "kept"]);
     expect(readdirSync(dir).filter((f) => f.startsWith("own.json"))).toEqual(["own.json.tmp"]);
+  });
+
+  test("the weekly summary is for one audience: two are refused, whichever comes first", async () => {
+    skillEval("run-a", "0");
+    process_(store);
+    const policy = policyFile();
+    for (const [audience, exit] of [["factory-evals,eng-leads", 2], ["eng-leads,factory-evals", 2], ["factory-evals", 0]] as const) {
+      const out: string[] = [], err: string[] = [];
+      expect([audience, await runFeatureFindingCli("weekly", ["--audience", audience, "--auth-policy", policy], { out: (l) => out.push(l), err: (l) => err.push(l) })]).toEqual([audience, exit]);
+      expect([out.length, err.map((l) => l.split(" ")[0])]).toEqual(exit === 0 ? [1, []] : [0, ["E_USAGE"]]);
+    }
   });
 
   test("a run result holds the checked record and nothing that skipped the checks", () => {

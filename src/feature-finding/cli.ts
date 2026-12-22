@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // Shared CLI handler for feature-finding:run, feature-finding:reconcile, and feature-finding:weekly.
 
-import { readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { getScopeAcl, isValidScope, type AuthPolicy } from "./contract.ts";
 import {
@@ -67,14 +67,25 @@ export function loadAuthPolicyFile(policyPath: string): AuthPolicy {
   };
 }
 
+function readlinkOrNull(path: string): string | null {
+  try {
+    return readlinkSync(path);
+  } catch {
+    return null;
+  }
+}
+
 /** Same file on disk, through links too, or the same path when neither exists yet. */
 function sameFile(a: string, b: string): boolean {
-  const real = (p: string): string => {
+  const real = (p: string, linksLeft = 40): string => {
     try {
       return realpathSync(p);
     } catch {
       try {
-        return join(realpathSync(dirname(resolve(p))), basename(p));
+        const dir = realpathSync(dirname(resolve(p))), here = join(dir, basename(p));
+        // A link to a file that does not exist yet still writes to that file
+        const target = linksLeft > 0 ? readlinkOrNull(here) : null;
+        return target === null ? here : real(resolve(dir, target), linksLeft - 1);
       } catch {
         return resolve(p);
       }
@@ -126,7 +137,7 @@ export async function runFeatureFindingCli(
         "  --stage1-dir <dir>            Path to permitted stage1 live-run directory (run mode)",
         "  --auth-policy <policy.json>   Required authorization policy JSON (or GSTACK_EVALS_FEATURE_FINDING_AUTH_POLICY)",
         "  --scope <scope>               Authorization scope (default: org-internal)",
-        "  --audience <aud>              Common audience for run/weekly (default: factory-evals)",
+        "  --audience <aud>              Common audience for run/weekly (default: factory-evals); weekly takes one",
         "  --out <file.json>             Optional JSON output file; it may not name a file the command reads",
         "  --inventory                   Print gstack-evals suite inventory and lineage JSON",
       ].join("\n"),
@@ -163,6 +174,10 @@ export async function runFeatureFindingCli(
     const audiences = audienceRaw.split(",").map((s) => s.trim()).filter(Boolean);
     if (audiences.length === 0) {
       io.err("E_FF_AUTH_FAIL_CLOSED --audience must specify at least one non-empty audience");
+      return 2;
+    }
+    if (mode === "weekly" && audiences.length > 1) {
+      io.err("E_USAGE feature-finding:weekly reports for one audience; run it once for each --audience");
       return 2;
     }
     const primaryAudience = audiences[0]!;

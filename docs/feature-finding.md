@@ -96,7 +96,7 @@ The runner decides whether its eval passed and records that decision with the ru
 - Runs cleared only for another audience are counted in `evidence_gaps` and not named.
 - A verdict file read directly with `--verdict` is not a recorded run. It is listed only when its eval did not pass, and its `evidence` is null.
 
-The command exits 0 even when a run did not pass, so read the list.
+It reports for one `--audience` at a time, and more than one is an error. The command exits 0 even when a run did not pass, so read the list.
 
 ### Limits
 
