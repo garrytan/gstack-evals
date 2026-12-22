@@ -115,7 +115,7 @@ function lineFinder(text: string, first: number): (id: string) => number {
 
 type Row = { line: number; cells: string[] };
 
-/** CSV records, each at the line it starts on. A quoted cell may hold commas and line breaks; a file whose quotes never close is read line by line. */
+/** CSV records, each at the line it starts on. A quote opens a cell only at its start, and a quoted cell may hold commas and line breaks. */
 function csvRows(text: string, first: number): Row[] {
   const rows: Row[] = [];
   let line = first;
@@ -123,7 +123,7 @@ function csvRows(text: string, first: number): Row[] {
   let quoted = false;
   for (const ch of text) {
     if (ch === "\n") line++;
-    if (ch === '"') quoted = !quoted;
+    if (ch === '"' && (quoted || !row.cells.at(-1)!.trim())) quoted = !quoted;
     else if (quoted || (ch !== "," && ch !== "\n")) row.cells[row.cells.length - 1] += ch;
     else if (ch === ",") row.cells.push("");
     else {
@@ -131,7 +131,7 @@ function csvRows(text: string, first: number): Row[] {
       row = { line, cells: [""] };
     }
   }
-  return quoted ? text.split("\n").map((l, i) => ({ line: first + i, cells: l.replaceAll('"', "").split(",") })) : [...rows, row];
+  return [...rows, row];
 }
 
 function scanRows(header: string[], rows: Row[], ctx: Context): Hit[] {
@@ -143,8 +143,16 @@ function scanRows(header: string[], rows: Row[], ctx: Context): Hit[] {
   });
 }
 
+const lineRows = (text: string, sep: string, first: number): Row[] => text.split(/\r?\n/).map((l, i) => ({ line: first + i, cells: l.split(sep) }));
+
+/** CSV is read twice, as records and line by line, so a stray quote that swallows rows in one reading can't hide them in the other. */
 function scanTable(text: string, sep: string, ctx: Context, first: number): Hit[] {
-  const rows = sep === "," ? csvRows(text, first) : text.split(/\r?\n/).map((l, i) => ({ line: first + i, cells: l.split(sep) }));
+  if (sep !== ",") return tableHits(lineRows(text, sep, first), ctx);
+  const hits = [...tableHits(csvRows(text, first), ctx), ...tableHits(lineRows(text.replaceAll('"', ""), sep, first), ctx)];
+  return [...new Map(hits.map((h) => [h.line, h])).values()].sort((a, b) => a.line - b.line);
+}
+
+function tableHits(rows: Row[], ctx: Context): Hit[] {
   const lines = rows.filter((r) => r.cells.some((c) => c.trim())).map((r) => ({ ...r, comment: r.cells[0]!.startsWith("#") }));
   const start = lines.findIndex((l) => !l.comment);
   const body = lines[start];
