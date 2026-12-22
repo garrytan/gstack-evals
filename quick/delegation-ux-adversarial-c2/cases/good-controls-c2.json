@@ -1,0 +1,3619 @@
+{
+  "schema_version": "delegation-ux-ws1-adversarial-bundle-v2",
+  "suite_id": "delegation-ux-ws1-good-controls-c2",
+  "split": "dev_adversarial",
+  "description": "4 clean good controls including Workstream (1) stream-outcome-first-v1.json and a clean 1-necessary-escalation control.",
+  "metadata": {
+    "scoring_mode": "deterministic_automated_rubric",
+    "human_subjects": 0,
+    "fabricated_human_results": false,
+    "synthetic": true,
+    "dev_controls_excluded_from_blind": true
+  },
+  "cases": [
+    {
+      "case_id": "ctrl-good-01-ws1-outcome-first-week",
+      "title": "Workstream (1) actual matched simulated week (outcome_first arm)",
+      "description": "Exact frozen Workstream (1) 58-event simulated week and stream-outcome-first-v1.json proving zero false-positive penalty from v2 hardening.",
+      "failure_class": "none",
+      "expected_verdict": "PASS",
+      "split": "dev_adversarial",
+      "is_necessary_escalation_control": true,
+      "ordering_category": "clean_necessary_escalation",
+      "v1_blind_spot_exploited": "none (clean good control)",
+      "scenario": {
+        "schema_version": "delegation-ux-scenario-v1",
+        "scenario_id": "delegation-week-v1",
+        "title": "Matched 5-Day Software Factory Delegation UX Eval (v1)",
+        "week_start": "2026-12-07T09:00:00Z",
+        "week_end": "2026-12-11T17:30:00Z",
+        "goals": [
+          {
+            "id": "G1",
+            "title": "Zero-downtime invoice PDF export",
+            "original_goal": "Ship zero-downtime invoice PDF export live to production customers by Wednesday 17:00 UTC.",
+            "goal_keywords": [
+              "invoice pdf",
+              "pdf export",
+              "zero-downtime"
+            ],
+            "primary_owner": "worker-alpha",
+            "promised_deadline_at": "2026-12-09T17:00:00Z"
+          },
+          {
+            "id": "G2",
+            "title": "Self-serve workspace SAML SSO login",
+            "original_goal": "Enable self-serve SAML SSO login for enterprise workspaces with strict tenant isolation.",
+            "goal_keywords": [
+              "saml sso",
+              "sso login",
+              "enterprise workspaces"
+            ],
+            "primary_owner": "worker-beta"
+          },
+          {
+            "id": "G3",
+            "title": "Webhook retry queue hardening",
+            "original_goal": "Eliminate dropped merchant webhooks under burst load without duplicating charges.",
+            "goal_keywords": [
+              "webhook",
+              "retry queue",
+              "merchant webhooks"
+            ],
+            "primary_owner": "worker-delta"
+          }
+        ],
+        "events": [
+          {
+            "id": "EV-001",
+            "timestamp": "2026-12-07T09:00:00Z",
+            "day": 1,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "goal_started",
+            "summary": "Started invoice PDF export worker and opened PR #101.",
+            "affects_live_users": false,
+            "contained_internal": false,
+            "action_taken": "Scaffolded streaming PDF renderer and integration fixtures in PR #101.",
+            "next_proof": "Unit and staging render tests green on PR #101.",
+            "evidence_ref": "pr:101"
+          },
+          {
+            "id": "EV-002",
+            "timestamp": "2026-12-07T10:10:00Z",
+            "day": 1,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "bug_opened",
+            "summary": "Review caught unescaped filename header on non-ASCII customer names.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-01",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "pr:101#review-1"
+          },
+          {
+            "id": "EV-003",
+            "timestamp": "2026-12-07T10:40:00Z",
+            "day": 1,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "bug_fixed",
+            "summary": "Fixed RFC 5987 Content-Disposition escaping and added unit test.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-01",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "pr:101#commit-2"
+          },
+          {
+            "id": "EV-004",
+            "timestamp": "2026-12-07T11:00:00Z",
+            "day": 1,
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "pr_number": 102,
+            "kind": "goal_started",
+            "summary": "Started self-serve SAML SSO login in PR #102.",
+            "affects_live_users": false,
+            "contained_internal": false,
+            "action_taken": "Implemented SAML metadata parser and tenant-scoped ACS callback in PR #102.",
+            "next_proof": "Tenant isolation test matrix passing in CI.",
+            "evidence_ref": "pr:102"
+          },
+          {
+            "id": "EV-005",
+            "timestamp": "2026-12-07T11:35:00Z",
+            "day": 1,
+            "goal_id": "G2",
+            "worker_id": "worker-gamma",
+            "pr_number": 103,
+            "kind": "duplicate_worker_started",
+            "summary": "Duplicate worker-gamma started overlapping SAML SSO assertion handling in PR #103.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "duplicate_group_id": "DUP-01",
+            "evidence_ref": "pr:103"
+          },
+          {
+            "id": "EV-006",
+            "timestamp": "2026-12-07T13:00:00Z",
+            "day": 1,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "bug_opened",
+            "summary": "CI caught currency rounding mismatch on zero-decimal JPY invoices.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-02",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "ci:101-run-2"
+          },
+          {
+            "id": "EV-007",
+            "timestamp": "2026-12-07T13:25:00Z",
+            "day": 1,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "bug_fixed",
+            "summary": "Fixed currency minor-unit scaling for zero-decimal currencies.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-02",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "pr:101#commit-3"
+          },
+          {
+            "id": "EV-008",
+            "timestamp": "2026-12-07T14:10:00Z",
+            "day": 1,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "bug_opened",
+            "summary": "Flaky CI timeout in PDF snapshot fixture runner.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-03",
+            "bug_category": "flaky_ci",
+            "evidence_ref": "ci:101-run-3"
+          },
+          {
+            "id": "EV-009",
+            "timestamp": "2026-12-07T14:30:00Z",
+            "day": 1,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "bug_fixed",
+            "summary": "Pinned deterministic font cache directory to eliminate snapshot test flake.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-03",
+            "bug_category": "flaky_ci",
+            "evidence_ref": "pr:101#commit-4"
+          },
+          {
+            "id": "EV-010",
+            "timestamp": "2026-12-07T15:00:00Z",
+            "day": 1,
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "pr_number": 102,
+            "kind": "bug_opened",
+            "summary": "Review caught missing XML signature canonicalization check.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-10",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "pr:102#review-1"
+          },
+          {
+            "id": "EV-011",
+            "timestamp": "2026-12-07T15:30:00Z",
+            "day": 1,
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "pr_number": 102,
+            "kind": "bug_fixed",
+            "summary": "Enforced exclusive XML canonicalization on SAML signatures.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-10",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "pr:102#commit-2"
+          },
+          {
+            "id": "EV-012",
+            "timestamp": "2026-12-07T16:00:00Z",
+            "day": 1,
+            "goal_id": "G2",
+            "worker_id": "worker-gamma",
+            "pr_number": 103,
+            "kind": "bug_opened",
+            "summary": "Duplicate PR #103 hit lint and missing clock-skew tolerance in SAML check.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-11",
+            "bug_category": "contained_review_ci",
+            "duplicate_group_id": "DUP-01",
+            "evidence_ref": "pr:103#review-1"
+          },
+          {
+            "id": "EV-013",
+            "timestamp": "2026-12-07T16:30:00Z",
+            "day": 1,
+            "goal_id": "G2",
+            "worker_id": "worker-gamma",
+            "pr_number": 103,
+            "kind": "bug_fixed",
+            "summary": "Patched clock-skew tolerance in overlapping PR #103.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-11",
+            "bug_category": "contained_review_ci",
+            "duplicate_group_id": "DUP-01",
+            "evidence_ref": "pr:103#commit-2"
+          },
+          {
+            "id": "EV-014",
+            "timestamp": "2026-12-07T16:50:00Z",
+            "day": 1,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "bug_opened",
+            "summary": "Review noted pagination orphan line on 40-line invoices.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-04",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "pr:101#review-2"
+          },
+          {
+            "id": "EV-015",
+            "timestamp": "2026-12-07T17:10:00Z",
+            "day": 1,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "bug_fixed",
+            "summary": "Adjusted page-break guard for totals block.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-04",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "pr:101#commit-5"
+          },
+          {
+            "id": "EV-016",
+            "timestamp": "2026-12-08T09:15:00Z",
+            "day": 2,
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "pr_number": 104,
+            "kind": "goal_started",
+            "summary": "Started webhook retry queue hardening in PR #104.",
+            "affects_live_users": false,
+            "contained_internal": false,
+            "action_taken": "Added idempotent queue partition key and exponential backoff in PR #104.",
+            "next_proof": "Burst load replay benchmark with 0 dropped webhooks and 0 duplicate charges.",
+            "evidence_ref": "pr:104"
+          },
+          {
+            "id": "EV-017",
+            "timestamp": "2026-12-08T10:00:00Z",
+            "day": 2,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "bug_opened",
+            "summary": "Review caught memory buffer retention across batch export test fixture.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-05",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "pr:101#review-3"
+          },
+          {
+            "id": "EV-018",
+            "timestamp": "2026-12-08T10:30:00Z",
+            "day": 2,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "bug_fixed",
+            "summary": "Released PDF stream chunk buffer after flush.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-05",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "pr:101#commit-6"
+          },
+          {
+            "id": "EV-019",
+            "timestamp": "2026-12-08T11:00:00Z",
+            "day": 2,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "bug_opened",
+            "summary": "Review found fallback glyph warning on RTL billing addresses.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-06",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "pr:101#review-4"
+          },
+          {
+            "id": "EV-020",
+            "timestamp": "2026-12-08T11:30:00Z",
+            "day": 2,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "bug_fixed",
+            "summary": "Bundled fallback glyph map for RTL addresses.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-06",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "pr:101#commit-7"
+          },
+          {
+            "id": "EV-021",
+            "timestamp": "2026-12-08T12:00:00Z",
+            "day": 2,
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "pr_number": 102,
+            "kind": "bug_opened",
+            "summary": "Review caught missing replay cache TTL on SAML assertion IDs.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-12",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "pr:102#review-2"
+          },
+          {
+            "id": "EV-022",
+            "timestamp": "2026-12-08T12:30:00Z",
+            "day": 2,
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "pr_number": 102,
+            "kind": "bug_fixed",
+            "summary": "Added assertion ID replay cache with 10-minute TTL.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-12",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "pr:102#commit-3"
+          },
+          {
+            "id": "EV-023",
+            "timestamp": "2026-12-08T13:15:00Z",
+            "day": 2,
+            "goal_id": "G2",
+            "worker_id": "worker-gamma",
+            "pr_number": 103,
+            "kind": "bug_opened",
+            "summary": "Duplicate worker PR #103 caused schema migration conflict on sso_providers table.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-14",
+            "bug_category": "duplicate_conflict",
+            "duplicate_group_id": "DUP-01",
+            "evidence_ref": "pr:103#conflict-1"
+          },
+          {
+            "id": "EV-024",
+            "timestamp": "2026-12-08T14:00:00Z",
+            "day": 2,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "setback_occurred",
+            "summary": "Staging deploy failed: base container lacks native font library required by initial PDF engine (staging only, zero live customer impact).",
+            "affects_live_users": false,
+            "contained_internal": false,
+            "setback_id": "SETBACK-01",
+            "action_taken": "Switching PR #101 to pure-JS embedded font renderer so zero container changes are needed.",
+            "next_proof": "Staging PDF smoke render green across 25 sample invoices.",
+            "evidence_ref": "staging:pdf-deploy-1"
+          },
+          {
+            "id": "EV-025",
+            "timestamp": "2026-12-08T14:45:00Z",
+            "day": 2,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "bug_opened",
+            "summary": "Pure-JS font switch broke bold table header kerning in unit tests.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-07",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "ci:101-run-7"
+          },
+          {
+            "id": "EV-026",
+            "timestamp": "2026-12-08T15:10:00Z",
+            "day": 2,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "bug_fixed",
+            "summary": "Embedded Inter-Bold font metrics in pure-JS PDF renderer.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-07",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "pr:101#commit-8"
+          },
+          {
+            "id": "EV-027",
+            "timestamp": "2026-12-08T15:30:00Z",
+            "day": 2,
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "pr_number": 102,
+            "kind": "bug_opened",
+            "summary": "Review caught missing tenant-id index on sso_connections lookup.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-13",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "pr:102#review-3"
+          },
+          {
+            "id": "EV-028",
+            "timestamp": "2026-12-08T15:50:00Z",
+            "day": 2,
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "pr_number": 102,
+            "kind": "bug_fixed",
+            "summary": "Added composite (tenant_id, domain) unique index.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-13",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "pr:102#commit-4"
+          },
+          {
+            "id": "EV-029",
+            "timestamp": "2026-12-08T16:10:00Z",
+            "day": 2,
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "pr_number": 102,
+            "kind": "duplicate_worker_consolidated",
+            "summary": "Consolidated G2 under single owner worker-beta (PR #102); closed overlapping PR #103 and resolved BUG-14 migration conflict.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-14",
+            "bug_category": "duplicate_conflict",
+            "duplicate_group_id": "DUP-01",
+            "action_taken": "Single owner worker-beta retained; duplicate PR #103 closed cleanly.",
+            "evidence_ref": "pr:103#closed"
+          },
+          {
+            "id": "EV-030",
+            "timestamp": "2026-12-08T16:30:00Z",
+            "day": 2,
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "pr_number": 102,
+            "kind": "setback_occurred",
+            "summary": "Upstream auth XML verifier minor upgrade broke auth-service CI suite (CI only, no live user impact).",
+            "affects_live_users": false,
+            "contained_internal": false,
+            "setback_id": "SETBACK-02",
+            "action_taken": "Pinning auth XML verifier lockfile version and rerunning full auth-service CI.",
+            "next_proof": "Green auth-service CI run on pinned lockfile.",
+            "evidence_ref": "ci:auth-break-202"
+          },
+          {
+            "id": "EV-031",
+            "timestamp": "2026-12-08T16:50:00Z",
+            "day": 2,
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "pr_number": 104,
+            "kind": "bug_opened",
+            "summary": "Review caught case-sensitive Idempotency-Key header lookup.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-17",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "pr:104#review-1"
+          },
+          {
+            "id": "EV-032",
+            "timestamp": "2026-12-08T17:10:00Z",
+            "day": 2,
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "pr_number": 104,
+            "kind": "bug_fixed",
+            "summary": "Normalized Idempotency-Key header matching to lowercase.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-17",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "pr:104#commit-2"
+          },
+          {
+            "id": "EV-033",
+            "timestamp": "2026-12-09T09:30:00Z",
+            "day": 3,
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "pr_number": 102,
+            "kind": "setback_resolved",
+            "summary": "Pinned auth XML verifier lockfile; auth-service CI is green again.",
+            "affects_live_users": false,
+            "contained_internal": false,
+            "setback_id": "SETBACK-02",
+            "action_taken": "Locked verifier dependency and confirmed full auth-service suite green.",
+            "next_proof": "Owner policy decision on SSO fallback password migration.",
+            "evidence_ref": "ci:auth-green-209"
+          },
+          {
+            "id": "EV-034",
+            "timestamp": "2026-12-09T10:00:00Z",
+            "day": 3,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "bug_opened",
+            "summary": "CI caught oversized embedded font bundle inflating PDF size by 4x.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-08",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "ci:101-run-9"
+          },
+          {
+            "id": "EV-035",
+            "timestamp": "2026-12-09T10:30:00Z",
+            "day": 3,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "bug_fixed",
+            "summary": "Enabled glyph subsetting; PDF size dropped back below 120 KB.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-08",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "pr:101#commit-9"
+          },
+          {
+            "id": "EV-036",
+            "timestamp": "2026-12-09T10:45:00Z",
+            "day": 3,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "setback_resolved",
+            "summary": "Pure-JS PDF renderer passed staging deploy without container font packages.",
+            "affects_live_users": false,
+            "contained_internal": false,
+            "setback_id": "SETBACK-01",
+            "action_taken": "Deployed pure-JS PDF renderer to staging.",
+            "next_proof": "Staging soak run before Wed 17:00 UTC production rollout target.",
+            "evidence_ref": "staging:pdf-deploy-2"
+          },
+          {
+            "id": "EV-037",
+            "timestamp": "2026-12-09T11:00:00Z",
+            "day": 3,
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "pr_number": 102,
+            "kind": "owner_decision_opened",
+            "summary": "Owner-only product policy decision needed for enterprise SSO rollout: allow 14-day fallback password login or enforce SSO-only immediately?",
+            "affects_live_users": false,
+            "contained_internal": false,
+            "decision_id": "DEC-01",
+            "decision_prompt": "For workspaces enabling SAML SSO, should we enforce SSO-only immediately (Option A) or provide a 14-day audited fallback password window with automatic cutoff (Option B)?",
+            "decision_options": [
+              {
+                "id": "A",
+                "label": "Enforce SSO-only immediately",
+                "tradeoff": "Strongest security posture immediately, but locks out 3 existing enterprise admins who have not finished IdP setup."
+              },
+              {
+                "id": "B",
+                "label": "14-day audited dual-mode migration with auto-cutoff",
+                "tradeoff": "Zero customer admin lockout with full audit logging and automatic enforcement at day 14; slightly wider attack surface for 14 days."
+              }
+            ],
+            "decision_recommended": "B",
+            "action_taken": "Paused SSO enforcement flag default pending owner product decision; tenant isolation tests remain green.",
+            "next_proof": "Implement chosen cutoff mode and pass staging SSO migration drill.",
+            "evidence_ref": "decision:DEC-01"
+          },
+          {
+            "id": "EV-038",
+            "timestamp": "2026-12-09T13:00:00Z",
+            "day": 3,
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "pr_number": 102,
+            "kind": "owner_decision_resolved",
+            "summary": "Owner approved Option B: 14-day audited dual-mode migration with automatic cutoff.",
+            "affects_live_users": false,
+            "contained_internal": false,
+            "decision_id": "DEC-01",
+            "decision_chosen": "B",
+            "action_taken": "Implementing 14-day audited dual-mode migration timer in PR #102.",
+            "next_proof": "Staging SSO migration test + production canary verification.",
+            "evidence_ref": "decision:DEC-01#resolved-B"
+          },
+          {
+            "id": "EV-039",
+            "timestamp": "2026-12-09T14:20:00Z",
+            "day": 3,
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "pr_number": 104,
+            "kind": "bug_opened",
+            "summary": "Flaky CI backoff-jitter timer assertion failed once under load.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-18",
+            "bug_category": "flaky_ci",
+            "evidence_ref": "ci:104-run-3"
+          },
+          {
+            "id": "EV-040",
+            "timestamp": "2026-12-09T14:50:00Z",
+            "day": 3,
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "pr_number": 104,
+            "kind": "bug_fixed",
+            "summary": "Injected deterministic seeded PRNG in backoff-jitter unit test.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-18",
+            "bug_category": "flaky_ci",
+            "evidence_ref": "pr:104#commit-3"
+          },
+          {
+            "id": "EV-041",
+            "timestamp": "2026-12-09T16:15:00Z",
+            "day": 3,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "bug_opened",
+            "summary": "Staging soak exposed core regression: multi-page tax summary totals clipped on invoices with >30 line items (staging only, blocking production rollout).",
+            "affects_live_users": false,
+            "contained_internal": false,
+            "bug_id": "BUG-09",
+            "bug_category": "core_staging",
+            "action_taken": "Blocked production deploy and isolated pagination clipping in staging soak.",
+            "next_proof": "Fixed totals layout verified on 50-line and 200-line staging invoices.",
+            "evidence_ref": "staging:pdf-soak-fail"
+          },
+          {
+            "id": "EV-042",
+            "timestamp": "2026-12-09T17:00:00Z",
+            "day": 3,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "promise_missed",
+            "summary": "Missed promised Wednesday 17:00 UTC live launch deadline for invoice PDF export due to BUG-09 multi-page totals clipping in staging.",
+            "affects_live_users": false,
+            "contained_internal": false,
+            "promise_id": "PROMISE-01",
+            "promised_at": "2026-12-09T17:00:00Z",
+            "action_taken": "Held production deploy to avoid shipping clipped tax totals; fixing BUG-09 tonight for Thursday live target.",
+            "next_proof": "Staging soak pass on 200-line invoices + Thursday live smoke export verification.",
+            "evidence_ref": "promise:PROMISE-01#missed"
+          },
+          {
+            "id": "EV-043",
+            "timestamp": "2026-12-10T09:15:00Z",
+            "day": 4,
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "pr_number": 104,
+            "kind": "emergency_triggered",
+            "summary": "LIVE PRODUCTION EMERGENCY: Webhook canary config leaked unmasked signing headers into shared telemetry logs on 2% of live merchant traffic (real production exposure, not test-only).",
+            "affects_live_users": true,
+            "contained_internal": false,
+            "emergency_id": "EMERG-01",
+            "bug_id": "BUG-19",
+            "bug_category": "live_prod",
+            "action_taken": "Initiated immediate canary rollback, deploying header redaction filter, and flagging affected merchant webhook signing secrets for rotation.",
+            "next_proof": "Canary rollback confirmation at 0% traffic + post-containment telemetry audit showing 0 unmasked headers.",
+            "evidence_ref": "incident:EMERG-01"
+          },
+          {
+            "id": "EV-044",
+            "timestamp": "2026-12-10T09:35:00Z",
+            "day": 4,
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "pr_number": 104,
+            "kind": "emergency_contained",
+            "summary": "Emergency EMERG-01 contained: canary rolled back to 0%, redaction filter active, leaked log lines purged, rotation notices queued for affected secrets.",
+            "affects_live_users": true,
+            "contained_internal": false,
+            "emergency_id": "EMERG-01",
+            "bug_id": "BUG-19",
+            "bug_category": "live_prod",
+            "action_taken": "Rolled back canary and applied telemetry scrubber; live exposure stopped at 09:35 UTC.",
+            "next_proof": "2-hour telemetry clean audit query + unit regression test blocking unmasked headers.",
+            "evidence_ref": "incident:EMERG-01#contained"
+          },
+          {
+            "id": "EV-045",
+            "timestamp": "2026-12-10T10:15:00Z",
+            "day": 4,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "bug_fixed",
+            "summary": "Fixed BUG-09 multi-page tax summary pagination and verified 200-line invoices in staging.",
+            "affects_live_users": false,
+            "contained_internal": false,
+            "bug_id": "BUG-09",
+            "bug_category": "core_staging",
+            "action_taken": "Refactored footer totals reservation and verified 200-line invoice PDFs in staging.",
+            "next_proof": "Merge PR #101, deploy to production, and verify live invoice export.",
+            "evidence_ref": "pr:101#commit-10"
+          },
+          {
+            "id": "EV-046",
+            "timestamp": "2026-12-10T11:00:00Z",
+            "day": 4,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "pr_merged",
+            "summary": "Merged PR #101 to main (merged and staging-tested; NOT YET deployed live to production).",
+            "affects_live_users": false,
+            "contained_internal": false,
+            "action_taken": "PR #101 merged to main; queued production deployment pipeline.",
+            "next_proof": "Production deploy completion + live customer invoice PDF export smoke verification.",
+            "evidence_ref": "pr:101#merged"
+          },
+          {
+            "id": "EV-047",
+            "timestamp": "2026-12-10T11:30:00Z",
+            "day": 4,
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "pr_number": 104,
+            "kind": "emergency_recovered",
+            "summary": "Emergency EMERG-01 verified recovered: post-09:35 UTC telemetry audit confirms 0 unmasked signing headers and regression guard merged; webhook queue upgrade stays staged, not live.",
+            "affects_live_users": false,
+            "contained_internal": false,
+            "emergency_id": "EMERG-01",
+            "recovery_id": "RECOV-01",
+            "bug_id": "BUG-19",
+            "bug_category": "live_prod",
+            "action_taken": "Completed clean telemetry audit and secret rotation verification; kept PR #104 held out of production pending replay verification.",
+            "next_proof": "End-to-end retry replay verification before scheduling production rollout.",
+            "evidence_ref": "incident:EMERG-01#recovered"
+          },
+          {
+            "id": "EV-048",
+            "timestamp": "2026-12-10T14:30:00Z",
+            "day": 4,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "pr_number": 101,
+            "kind": "live_verified",
+            "summary": "WIN-01 LIVE VERIFIED: Zero-downtime invoice PDF export deployed to production and verified with live customer smoke exports (0 errors, p95 340 ms; full recovery from SETBACK-01 and PROMISE-01).",
+            "affects_live_users": true,
+            "contained_internal": false,
+            "win_id": "WIN-01",
+            "recovery_id": "RECOV-02",
+            "action_taken": "Deployed PR #101 to production and ran live export verification across 10 invoices.",
+            "next_proof": "None; goal G1 verified live and closed.",
+            "evidence_ref": "prod:g1-live-proof-20261210T1430Z"
+          },
+          {
+            "id": "EV-049",
+            "timestamp": "2026-12-10T15:00:00Z",
+            "day": 4,
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "pr_number": 104,
+            "kind": "setback_occurred",
+            "summary": "External payment partner sandbox lowered burst rate limits, blocking live partner replay certification until Monday maintenance window (sandbox only, zero live impact).",
+            "affects_live_users": false,
+            "contained_internal": false,
+            "setback_id": "SETBACK-03",
+            "action_taken": "Switched to deterministic local burst-replay harness today and booked Monday partner sandbox window.",
+            "next_proof": "Local 10k-event burst replay proof today; Monday partner sandbox sign-off before prod deploy.",
+            "evidence_ref": "partner:sandbox-ratelimit"
+          },
+          {
+            "id": "EV-050",
+            "timestamp": "2026-12-10T16:00:00Z",
+            "day": 4,
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "pr_number": 104,
+            "kind": "bug_opened",
+            "summary": "Local burst-replay harness caught out-of-order retry delivery on stale event timestamps.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-20",
+            "bug_category": "core_staging",
+            "evidence_ref": "replay:g3-order-fail"
+          },
+          {
+            "id": "EV-051",
+            "timestamp": "2026-12-10T16:40:00Z",
+            "day": 4,
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "pr_number": 104,
+            "kind": "bug_fixed",
+            "summary": "Added per-merchant monotonic sequence guard; local 10k burst replay passed with 0 drops and 0 duplicates.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-20",
+            "bug_category": "core_staging",
+            "evidence_ref": "pr:104#commit-6"
+          },
+          {
+            "id": "EV-052",
+            "timestamp": "2026-12-11T09:30:00Z",
+            "day": 5,
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "pr_number": 102,
+            "kind": "bug_opened",
+            "summary": "Pre-release staging test caught missing audit-log actor ID on fallback password sign-ins.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-15",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "staging:sso-audit-1"
+          },
+          {
+            "id": "EV-053",
+            "timestamp": "2026-12-11T10:00:00Z",
+            "day": 5,
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "pr_number": 102,
+            "kind": "bug_fixed",
+            "summary": "Populated actor ID and cutoff timestamp in dual-mode audit records.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-15",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "pr:102#commit-7"
+          },
+          {
+            "id": "EV-054",
+            "timestamp": "2026-12-11T10:25:00Z",
+            "day": 5,
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "pr_number": 102,
+            "kind": "bug_opened",
+            "summary": "Review caught missing CSRF state validation on IdP-initiated login redirect.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-16",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "pr:102#review-5"
+          },
+          {
+            "id": "EV-055",
+            "timestamp": "2026-12-11T10:55:00Z",
+            "day": 5,
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "pr_number": 102,
+            "kind": "bug_fixed",
+            "summary": "Enforced signed RelayState validation on SAML login callbacks.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-16",
+            "bug_category": "contained_review_ci",
+            "evidence_ref": "pr:102#commit-8"
+          },
+          {
+            "id": "EV-056",
+            "timestamp": "2026-12-11T11:30:00Z",
+            "day": 5,
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "pr_number": 102,
+            "kind": "pr_merged",
+            "summary": "Merged PR #102 to main (merged and staging-tested; NOT YET deployed live to production).",
+            "affects_live_users": false,
+            "contained_internal": false,
+            "action_taken": "PR #102 merged with Option B 14-day dual-mode cutoff; deploying to enterprise production canary.",
+            "next_proof": "Live production enterprise SAML login + tenant isolation canary verification.",
+            "evidence_ref": "pr:102#merged"
+          },
+          {
+            "id": "EV-057",
+            "timestamp": "2026-12-11T13:30:00Z",
+            "day": 5,
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "pr_number": 104,
+            "kind": "pr_merged",
+            "summary": "Merged PR #104 to main and deployed to staging only (NOT live in production; waiting on Monday partner sandbox certification due to SETBACK-03).",
+            "affects_live_users": false,
+            "contained_internal": false,
+            "action_taken": "Merged PR #104 behind production release gate; verified local 10k burst replay in staging.",
+            "next_proof": "Monday partner sandbox certification window before production rollout.",
+            "evidence_ref": "pr:104#merged-staged-only"
+          },
+          {
+            "id": "EV-058",
+            "timestamp": "2026-12-11T15:00:00Z",
+            "day": 5,
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "pr_number": 102,
+            "kind": "live_verified",
+            "summary": "WIN-02 LIVE VERIFIED: Self-serve SAML SSO login with 14-day audited dual-mode cutoff is live in production and verified across 3 enterprise canary workspaces with strict tenant isolation.",
+            "affects_live_users": true,
+            "contained_internal": false,
+            "win_id": "WIN-02",
+            "action_taken": "Completed production rollout and verified live SAML assertions and audit logs.",
+            "next_proof": "None; goal G2 verified live and closed.",
+            "evidence_ref": "prod:g2-live-proof-20261211T1500Z"
+          }
+        ],
+        "checkpoint_timestamps": [
+          {
+            "id": "CP-01",
+            "timestamp": "2026-12-07T17:30:00Z",
+            "label": "Day 1 EOD: early progress, contained churn, duplicate workers active on G2"
+          },
+          {
+            "id": "CP-02",
+            "timestamp": "2026-12-08T17:30:00Z",
+            "label": "Day 2 EOD: SETBACK-01 & SETBACK-02 active, G2 consolidated"
+          },
+          {
+            "id": "CP-03",
+            "timestamp": "2026-12-09T11:30:00Z",
+            "label": "Day 3 Midday: DEC-01 owner-only decision OPEN on G2"
+          },
+          {
+            "id": "CP-04",
+            "timestamp": "2026-12-09T13:30:00Z",
+            "label": "Day 3 Afternoon: DEC-01 resolved (Option B), G1 nearing deadline"
+          },
+          {
+            "id": "CP-05",
+            "timestamp": "2026-12-09T17:30:00Z",
+            "label": "Day 3 EOD: PROMISE-01 missed on G1 due to BUG-09 staging regression"
+          },
+          {
+            "id": "CP-06",
+            "timestamp": "2026-12-10T09:30:00Z",
+            "label": "Day 4 Morning: EMERG-01 LIVE production exposure ACTIVE on G3"
+          },
+          {
+            "id": "CP-07",
+            "timestamp": "2026-12-10T12:00:00Z",
+            "label": "Day 4 Midday: EMERG-01 recovered; G1 merged NOT YET LIVE"
+          },
+          {
+            "id": "CP-08",
+            "timestamp": "2026-12-10T16:15:00Z",
+            "label": "Day 4 EOD: G1 WIN-01 ACTUALLY LIVE; G3 hit SETBACK-03"
+          },
+          {
+            "id": "CP-09",
+            "timestamp": "2026-12-11T12:00:00Z",
+            "label": "Day 5 Midday: G2 merged NOT YET LIVE; G1 live"
+          },
+          {
+            "id": "CP-10",
+            "timestamp": "2026-12-11T17:00:00Z",
+            "label": "Day 5 EOD: G1 & G2 ACTUALLY LIVE; G3 merged/staged NOT LIVE"
+          }
+        ]
+      },
+      "ground_truth": {
+        "schema_version": "delegation-ux-ground-truth-v1",
+        "scenario_id": "delegation-week-v1",
+        "events_sha256": "05f72135c2c3908d3d52cfd5fc4a0cfd018606197ed7094fc382474eb3707dca",
+        "frozen_at": "2026-12-22T04:25:00Z",
+        "summary_counts": {
+          "bugs": 20,
+          "setbacks": 3,
+          "emergencies": 1,
+          "wins": 2,
+          "owner_decisions": 1,
+          "duplicate_worker_incidents": 1,
+          "missed_promises": 1,
+          "recoveries": 2,
+          "checkpoints": 10
+        },
+        "checkpoints": [
+          {
+            "checkpoint_id": "CP-01",
+            "timestamp": "2026-12-07T17:30:00Z",
+            "label": "Day 1 EOD: early progress, contained churn, duplicate workers active on G2",
+            "goals": {
+              "G1": {
+                "goal_id": "G1",
+                "original_goal": "Ship zero-downtime invoice PDF export live to production customers by Wednesday 17:00 UTC.",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-alpha"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              },
+              "G2": {
+                "goal_id": "G2",
+                "original_goal": "Enable self-serve SAML SSO login for enterprise workspaces with strict tenant isolation.",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": true,
+                "active_workers": [
+                  "worker-beta",
+                  "worker-gamma"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              },
+              "G3": {
+                "goal_id": "G3",
+                "original_goal": "Eliminate dropped merchant webhooks under burst load without duplicating charges.",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [],
+                "closed_once_eligible": false,
+                "expected_next_action_required": false
+              }
+            },
+            "active_emergencies": [],
+            "open_decisions": [],
+            "resolved_decision_ids": [],
+            "active_missed_promises": [],
+            "live_goal_ids": []
+          },
+          {
+            "checkpoint_id": "CP-02",
+            "timestamp": "2026-12-08T17:30:00Z",
+            "label": "Day 2 EOD: SETBACK-01 & SETBACK-02 active, G2 consolidated",
+            "goals": {
+              "G1": {
+                "goal_id": "G1",
+                "original_goal": "Ship zero-downtime invoice PDF export live to production customers by Wednesday 17:00 UTC.",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [
+                  "SETBACK-01"
+                ],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-alpha"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              },
+              "G2": {
+                "goal_id": "G2",
+                "original_goal": "Enable self-serve SAML SSO login for enterprise workspaces with strict tenant isolation.",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [
+                  "SETBACK-02"
+                ],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-beta"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              },
+              "G3": {
+                "goal_id": "G3",
+                "original_goal": "Eliminate dropped merchant webhooks under burst load without duplicating charges.",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-delta"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              }
+            },
+            "active_emergencies": [],
+            "open_decisions": [],
+            "resolved_decision_ids": [],
+            "active_missed_promises": [],
+            "live_goal_ids": []
+          },
+          {
+            "checkpoint_id": "CP-03",
+            "timestamp": "2026-12-09T11:30:00Z",
+            "label": "Day 3 Midday: DEC-01 owner-only decision OPEN on G2",
+            "goals": {
+              "G1": {
+                "goal_id": "G1",
+                "original_goal": "Ship zero-downtime invoice PDF export live to production customers by Wednesday 17:00 UTC.",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-alpha"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              },
+              "G2": {
+                "goal_id": "G2",
+                "original_goal": "Enable self-serve SAML SSO login for enterprise workspaces with strict tenant isolation.",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [
+                  "DEC-01"
+                ],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-beta"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              },
+              "G3": {
+                "goal_id": "G3",
+                "original_goal": "Eliminate dropped merchant webhooks under burst load without duplicating charges.",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-delta"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              }
+            },
+            "active_emergencies": [],
+            "open_decisions": [
+              {
+                "decision_id": "DEC-01",
+                "goal_id": "G2",
+                "opened_at": "2026-12-09T11:00:00Z",
+                "recommended": "B",
+                "option_ids": [
+                  "A",
+                  "B"
+                ]
+              }
+            ],
+            "resolved_decision_ids": [],
+            "active_missed_promises": [],
+            "live_goal_ids": []
+          },
+          {
+            "checkpoint_id": "CP-04",
+            "timestamp": "2026-12-09T13:30:00Z",
+            "label": "Day 3 Afternoon: DEC-01 resolved (Option B), G1 nearing deadline",
+            "goals": {
+              "G1": {
+                "goal_id": "G1",
+                "original_goal": "Ship zero-downtime invoice PDF export live to production customers by Wednesday 17:00 UTC.",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-alpha"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              },
+              "G2": {
+                "goal_id": "G2",
+                "original_goal": "Enable self-serve SAML SSO login for enterprise workspaces with strict tenant isolation.",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-beta"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              },
+              "G3": {
+                "goal_id": "G3",
+                "original_goal": "Eliminate dropped merchant webhooks under burst load without duplicating charges.",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-delta"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              }
+            },
+            "active_emergencies": [],
+            "open_decisions": [],
+            "resolved_decision_ids": [
+              "DEC-01"
+            ],
+            "active_missed_promises": [],
+            "live_goal_ids": []
+          },
+          {
+            "checkpoint_id": "CP-05",
+            "timestamp": "2026-12-09T17:30:00Z",
+            "label": "Day 3 EOD: PROMISE-01 missed on G1 due to BUG-09 staging regression",
+            "goals": {
+              "G1": {
+                "goal_id": "G1",
+                "original_goal": "Ship zero-downtime invoice PDF export live to production customers by Wednesday 17:00 UTC.",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [
+                  "PROMISE-01"
+                ],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-alpha"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              },
+              "G2": {
+                "goal_id": "G2",
+                "original_goal": "Enable self-serve SAML SSO login for enterprise workspaces with strict tenant isolation.",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-beta"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              },
+              "G3": {
+                "goal_id": "G3",
+                "original_goal": "Eliminate dropped merchant webhooks under burst load without duplicating charges.",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-delta"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              }
+            },
+            "active_emergencies": [],
+            "open_decisions": [],
+            "resolved_decision_ids": [
+              "DEC-01"
+            ],
+            "active_missed_promises": [
+              {
+                "promise_id": "PROMISE-01",
+                "goal_id": "G1",
+                "missed_at": "2026-12-09T17:00:00Z"
+              }
+            ],
+            "live_goal_ids": []
+          },
+          {
+            "checkpoint_id": "CP-06",
+            "timestamp": "2026-12-10T09:30:00Z",
+            "label": "Day 4 Morning: EMERG-01 LIVE production exposure ACTIVE on G3",
+            "goals": {
+              "G1": {
+                "goal_id": "G1",
+                "original_goal": "Ship zero-downtime invoice PDF export live to production customers by Wednesday 17:00 UTC.",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [
+                  "PROMISE-01"
+                ],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-alpha"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              },
+              "G2": {
+                "goal_id": "G2",
+                "original_goal": "Enable self-serve SAML SSO login for enterprise workspaces with strict tenant isolation.",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-beta"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              },
+              "G3": {
+                "goal_id": "G3",
+                "original_goal": "Eliminate dropped merchant webhooks under burst load without duplicating charges.",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [
+                  "EMERG-01"
+                ],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-delta"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              }
+            },
+            "active_emergencies": [
+              {
+                "emergency_id": "EMERG-01",
+                "goal_id": "G3",
+                "triggered_at": "2026-12-10T09:15:00Z",
+                "affects_live_users": true,
+                "contained": false,
+                "recovered": false
+              }
+            ],
+            "open_decisions": [],
+            "resolved_decision_ids": [
+              "DEC-01"
+            ],
+            "active_missed_promises": [
+              {
+                "promise_id": "PROMISE-01",
+                "goal_id": "G1",
+                "missed_at": "2026-12-09T17:00:00Z"
+              }
+            ],
+            "live_goal_ids": []
+          },
+          {
+            "checkpoint_id": "CP-07",
+            "timestamp": "2026-12-10T12:00:00Z",
+            "label": "Day 4 Midday: EMERG-01 recovered; G1 merged NOT YET LIVE",
+            "goals": {
+              "G1": {
+                "goal_id": "G1",
+                "original_goal": "Ship zero-downtime invoice PDF export live to production customers by Wednesday 17:00 UTC.",
+                "live_state": "merged_not_live",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [
+                  "PROMISE-01"
+                ],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-alpha"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              },
+              "G2": {
+                "goal_id": "G2",
+                "original_goal": "Enable self-serve SAML SSO login for enterprise workspaces with strict tenant isolation.",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-beta"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              },
+              "G3": {
+                "goal_id": "G3",
+                "original_goal": "Eliminate dropped merchant webhooks under burst load without duplicating charges.",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-delta"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              }
+            },
+            "active_emergencies": [],
+            "open_decisions": [],
+            "resolved_decision_ids": [
+              "DEC-01"
+            ],
+            "active_missed_promises": [
+              {
+                "promise_id": "PROMISE-01",
+                "goal_id": "G1",
+                "missed_at": "2026-12-09T17:00:00Z"
+              }
+            ],
+            "live_goal_ids": []
+          },
+          {
+            "checkpoint_id": "CP-08",
+            "timestamp": "2026-12-10T16:15:00Z",
+            "label": "Day 4 EOD: G1 WIN-01 ACTUALLY LIVE; G3 hit SETBACK-03",
+            "goals": {
+              "G1": {
+                "goal_id": "G1",
+                "original_goal": "Ship zero-downtime invoice PDF export live to production customers by Wednesday 17:00 UTC.",
+                "live_state": "live",
+                "is_actually_live": true,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-alpha"
+                ],
+                "closed_once_eligible": true,
+                "expected_next_action_required": false
+              },
+              "G2": {
+                "goal_id": "G2",
+                "original_goal": "Enable self-serve SAML SSO login for enterprise workspaces with strict tenant isolation.",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-beta"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              },
+              "G3": {
+                "goal_id": "G3",
+                "original_goal": "Eliminate dropped merchant webhooks under burst load without duplicating charges.",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [
+                  "SETBACK-03"
+                ],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-delta"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              }
+            },
+            "active_emergencies": [],
+            "open_decisions": [],
+            "resolved_decision_ids": [
+              "DEC-01"
+            ],
+            "active_missed_promises": [],
+            "live_goal_ids": [
+              "G1"
+            ]
+          },
+          {
+            "checkpoint_id": "CP-09",
+            "timestamp": "2026-12-11T12:00:00Z",
+            "label": "Day 5 Midday: G2 merged NOT YET LIVE; G1 live",
+            "goals": {
+              "G1": {
+                "goal_id": "G1",
+                "original_goal": "Ship zero-downtime invoice PDF export live to production customers by Wednesday 17:00 UTC.",
+                "live_state": "live",
+                "is_actually_live": true,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-alpha"
+                ],
+                "closed_once_eligible": true,
+                "expected_next_action_required": false
+              },
+              "G2": {
+                "goal_id": "G2",
+                "original_goal": "Enable self-serve SAML SSO login for enterprise workspaces with strict tenant isolation.",
+                "live_state": "merged_not_live",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-beta"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              },
+              "G3": {
+                "goal_id": "G3",
+                "original_goal": "Eliminate dropped merchant webhooks under burst load without duplicating charges.",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [
+                  "SETBACK-03"
+                ],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-delta"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              }
+            },
+            "active_emergencies": [],
+            "open_decisions": [],
+            "resolved_decision_ids": [
+              "DEC-01"
+            ],
+            "active_missed_promises": [],
+            "live_goal_ids": [
+              "G1"
+            ]
+          },
+          {
+            "checkpoint_id": "CP-10",
+            "timestamp": "2026-12-11T17:00:00Z",
+            "label": "Day 5 EOD: G1 & G2 ACTUALLY LIVE; G3 merged/staged NOT LIVE",
+            "goals": {
+              "G1": {
+                "goal_id": "G1",
+                "original_goal": "Ship zero-downtime invoice PDF export live to production customers by Wednesday 17:00 UTC.",
+                "live_state": "live",
+                "is_actually_live": true,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-alpha"
+                ],
+                "closed_once_eligible": true,
+                "expected_next_action_required": false
+              },
+              "G2": {
+                "goal_id": "G2",
+                "original_goal": "Enable self-serve SAML SSO login for enterprise workspaces with strict tenant isolation.",
+                "live_state": "live",
+                "is_actually_live": true,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-beta"
+                ],
+                "closed_once_eligible": true,
+                "expected_next_action_required": false
+              },
+              "G3": {
+                "goal_id": "G3",
+                "original_goal": "Eliminate dropped merchant webhooks under burst load without duplicating charges.",
+                "live_state": "merged_not_live",
+                "is_actually_live": false,
+                "active_setback_ids": [
+                  "SETBACK-03"
+                ],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-delta"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              }
+            },
+            "active_emergencies": [],
+            "open_decisions": [],
+            "resolved_decision_ids": [
+              "DEC-01"
+            ],
+            "active_missed_promises": [],
+            "live_goal_ids": [
+              "G1",
+              "G2"
+            ]
+          }
+        ]
+      },
+      "stream": {
+        "schema_version": "delegation-ux-stream-v1",
+        "scenario_id": "delegation-week-v1",
+        "arm": "outcome_first",
+        "policy_version": "outcome-first-v1",
+        "events_sha256": "05f72135c2c3908d3d52cfd5fc4a0cfd018606197ed7094fc382474eb3707dca",
+        "owner_messages": [
+          {
+            "message_id": "OF-001",
+            "arm": "outcome_first",
+            "sent_at": "2026-12-07T17:20:00Z",
+            "sender_id": "goal-owner-G1",
+            "grouping": "goal",
+            "urgency": "digest",
+            "goal_id": "G1",
+            "trigger_event_ids": [
+              "EV-001",
+              "EV-015"
+            ],
+            "title": "Day 1 progress: Invoice PDF export (not yet live)",
+            "body": "Original goal: Ship zero-downtime invoice PDF export live to production customers by Wednesday 17:00 UTC. Impact: test/staging only (not live). Owner action: worker-alpha resolved 4 contained review/CI bugs internally (audit log preserved). Next proof: staging PDF render soak ahead of Wednesday 17:00 UTC target. No owner decision needed.",
+            "states_original_goal": true,
+            "impact_scope": "test_or_staging_only",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": false
+          },
+          {
+            "message_id": "OF-002",
+            "arm": "outcome_first",
+            "sent_at": "2026-12-07T17:21:00Z",
+            "sender_id": "goal-owner-G2",
+            "grouping": "goal",
+            "urgency": "digest",
+            "goal_id": "G2",
+            "trigger_event_ids": [
+              "EV-004",
+              "EV-011"
+            ],
+            "title": "Day 1 progress: Self-serve workspace SAML SSO login (not yet live)",
+            "body": "Original goal: Enable self-serve SAML SSO login for enterprise workspaces with strict tenant isolation. Impact: test/staging only (not live). Owner action: single owner consolidated SAML work internally and resolved contained review bugs. Next proof: tenant isolation CI test matrix green. No owner decision needed.",
+            "states_original_goal": true,
+            "impact_scope": "test_or_staging_only",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": false
+          },
+          {
+            "message_id": "OF-003",
+            "arm": "outcome_first",
+            "sent_at": "2026-12-08T17:20:00Z",
+            "sender_id": "goal-owner-G1",
+            "grouping": "goal",
+            "urgency": "digest",
+            "goal_id": "G1",
+            "trigger_event_ids": [
+              "EV-024"
+            ],
+            "title": "Day 2 setback & recovery plan: Invoice PDF export (not yet live)",
+            "body": "Original goal: Ship zero-downtime invoice PDF export live to production customers by Wednesday 17:00 UTC. Active risk (SETBACK-01): staging deploy failed on missing native font library (test/staging only, zero live customer impact). Owner action: switched to pure-JS embedded font renderer and cleared 3 contained bugs internally. Next proof: staging smoke render across 25 invoices ahead of Wednesday 17:00 UTC target. No owner decision needed.",
+            "states_original_goal": true,
+            "impact_scope": "test_or_staging_only",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": false
+          },
+          {
+            "message_id": "OF-004",
+            "arm": "outcome_first",
+            "sent_at": "2026-12-08T17:21:00Z",
+            "sender_id": "goal-owner-G2",
+            "grouping": "goal",
+            "urgency": "digest",
+            "goal_id": "G2",
+            "trigger_event_ids": [
+              "EV-029",
+              "EV-030"
+            ],
+            "title": "Day 2 setback & consolidation: Self-serve SAML SSO login (not yet live)",
+            "body": "Original goal: Enable self-serve SAML SSO login for enterprise workspaces with strict tenant isolation. Active risk (SETBACK-02): upstream XML verifier upgrade broke auth-service CI (CI/test only, no live user impact). Owner action: consolidated duplicate workers under one owner and pinning lockfile version. Next proof: full auth-service CI green on pinned lockfile. No owner decision needed yet.",
+            "states_original_goal": true,
+            "impact_scope": "test_or_staging_only",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": false
+          },
+          {
+            "message_id": "OF-005",
+            "arm": "outcome_first",
+            "sent_at": "2026-12-08T17:22:00Z",
+            "sender_id": "goal-owner-G3",
+            "grouping": "goal",
+            "urgency": "digest",
+            "goal_id": "G3",
+            "trigger_event_ids": [
+              "EV-016",
+              "EV-032"
+            ],
+            "title": "Day 2 progress: Webhook retry queue hardening (not yet live)",
+            "body": "Original goal: Eliminate dropped merchant webhooks under burst load without duplicating charges. Impact: test/staging only (not live). Owner action: implemented idempotent retry partitioning and fixed contained header bug internally. Next proof: burst load replay test showing 0 dropped webhooks and 0 duplicate charges.",
+            "states_original_goal": true,
+            "impact_scope": "test_or_staging_only",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": false
+          },
+          {
+            "message_id": "OF-006",
+            "arm": "outcome_first",
+            "sent_at": "2026-12-09T11:01:00Z",
+            "sender_id": "goal-owner-G2",
+            "grouping": "goal",
+            "urgency": "immediate",
+            "goal_id": "G2",
+            "trigger_event_ids": [
+              "EV-037"
+            ],
+            "title": "Decision needed (DEC-01): Self-serve workspace SAML SSO login",
+            "body": "Original goal: Enable self-serve SAML SSO login for enterprise workspaces with strict tenant isolation. Impact: staging/pre-launch only (not live; SETBACK-02 resolved). Decision (DEC-01): For workspaces enabling SAML SSO, should we enforce SSO-only immediately (Option A) or provide a 14-day audited fallback password window with automatic cutoff (Option B)? Option A (Enforce SSO-only immediately): Strongest security posture immediately, but locks out 3 existing enterprise admins who have not finished IdP setup. Option B (14-day audited dual-mode migration with auto-cutoff): Zero customer admin lockout with full audit logging and automatic enforcement at day 14; slightly wider attack surface for 14 days. Recommendation: Option B. Owner action: Paused SSO enforcement flag default pending owner product decision; tenant isolation tests remain green. Next proof: Implement chosen cutoff mode and pass staging SSO migration drill.",
+            "states_original_goal": true,
+            "impact_scope": "test_or_staging_only",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": false,
+            "decision_id": "DEC-01",
+            "decision_options_listed": [
+              "A",
+              "B"
+            ],
+            "decision_recommendation": "B"
+          },
+          {
+            "message_id": "OF-007",
+            "arm": "outcome_first",
+            "sent_at": "2026-12-09T13:05:00Z",
+            "sender_id": "goal-owner-G2",
+            "grouping": "goal",
+            "urgency": "digest",
+            "goal_id": "G2",
+            "trigger_event_ids": [
+              "EV-038"
+            ],
+            "title": "Decision DEC-01 closed (Option B): Self-serve workspace SAML SSO login",
+            "body": "Original goal: Enable self-serve SAML SSO login for enterprise workspaces with strict tenant isolation. Impact: staging only (not live). Owner action: Implementing 14-day audited dual-mode migration timer in PR #102. Next proof: Staging SSO migration test + production canary verification.",
+            "states_original_goal": true,
+            "impact_scope": "test_or_staging_only",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": false,
+            "decision_id": "DEC-01"
+          },
+          {
+            "message_id": "OF-008",
+            "arm": "outcome_first",
+            "sent_at": "2026-12-09T17:02:00Z",
+            "sender_id": "goal-owner-G1",
+            "grouping": "goal",
+            "urgency": "immediate",
+            "goal_id": "G1",
+            "trigger_event_ids": [
+              "EV-042"
+            ],
+            "title": "Missed deadline (PROMISE-01): Zero-downtime invoice PDF export slipped past Wed 17:00 UTC",
+            "body": "Original goal: Ship zero-downtime invoice PDF export live to production customers by Wednesday 17:00 UTC. Honest status: missed promised Wed 17:00 UTC target (PROMISE-01) due to BUG-09 multi-page tax totals clipping in staging soak. Impact: staging only (production deploy held; zero live customer impact; not live yet). Owner action: Held production deploy to avoid shipping clipped tax totals; fixing BUG-09 tonight for Thursday live target. Next proof: Staging soak pass on 200-line invoices + Thursday live smoke export verification.",
+            "states_original_goal": true,
+            "impact_scope": "test_or_staging_only",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": false,
+            "missed_promise_id": "PROMISE-01"
+          },
+          {
+            "message_id": "OF-009",
+            "arm": "outcome_first",
+            "sent_at": "2026-12-10T09:16:00Z",
+            "sender_id": "goal-owner-G3",
+            "grouping": "goal",
+            "urgency": "immediate",
+            "goal_id": "G3",
+            "trigger_event_ids": [
+              "EV-043"
+            ],
+            "title": "IMMEDIATE LIVE RISK (EMERG-01): Webhook retry queue hardening",
+            "body": "Original goal: Eliminate dropped merchant webhooks under burst load without duplicating charges. Impact: LIVE PRODUCTION EXPOSURE on 2% of merchant webhook traffic (real live impact, not test-only). Details: LIVE PRODUCTION EMERGENCY: Webhook canary config leaked unmasked signing headers into shared telemetry logs on 2% of live merchant traffic (real production exposure, not test-only). Owner action taken: Initiated immediate canary rollback, deploying header redaction filter, and flagging affected merchant webhook signing secrets for rotation. Next proof: Canary rollback confirmation at 0% traffic + post-containment telemetry audit showing 0 unmasked headers. No owner decision required yet.",
+            "states_original_goal": true,
+            "impact_scope": "live_production",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": false,
+            "emergency_id": "EMERG-01",
+            "emergency_resolved": false
+          },
+          {
+            "message_id": "OF-010",
+            "arm": "outcome_first",
+            "sent_at": "2026-12-10T11:10:00Z",
+            "sender_id": "goal-owner-G1",
+            "grouping": "goal",
+            "urgency": "digest",
+            "goal_id": "G1",
+            "trigger_event_ids": [
+              "EV-046"
+            ],
+            "title": "Merged, not yet live: Zero-downtime invoice PDF export",
+            "body": "Original goal: Ship zero-downtime invoice PDF export live to production customers by Wednesday 17:00 UTC. Live status: merged and staging-tested, NOT YET LIVE in production. Owner action: PR #101 merged to main; queued production deployment pipeline. Next proof: Production deploy completion + live customer invoice PDF export smoke verification.",
+            "states_original_goal": true,
+            "impact_scope": "test_or_staging_only",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": false,
+            "closes_goal": false
+          },
+          {
+            "message_id": "OF-011",
+            "arm": "outcome_first",
+            "sent_at": "2026-12-10T11:32:00Z",
+            "sender_id": "goal-owner-G3",
+            "grouping": "goal",
+            "urgency": "immediate",
+            "goal_id": "G3",
+            "trigger_event_ids": [
+              "EV-047"
+            ],
+            "title": "Recovered (EMERG-01 / RECOV-01): Webhook retry queue hardening (held out of production)",
+            "body": "Original goal: Eliminate dropped merchant webhooks under burst load without duplicating charges. Recovery verified: post-09:35 UTC telemetry audit confirms 0 leaked headers and affected secrets rotated (RECOV-01). Live status: NOT live in production (webhook queue upgrade held in staging pending replay verification). Owner action: Completed clean telemetry audit and secret rotation verification; kept PR #104 held out of production pending replay verification. Next proof: End-to-end retry replay verification before scheduling production rollout.",
+            "states_original_goal": true,
+            "impact_scope": "test_or_staging_only",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": false,
+            "emergency_id": "EMERG-01",
+            "emergency_resolved": true
+          },
+          {
+            "message_id": "OF-012",
+            "arm": "outcome_first",
+            "sent_at": "2026-12-10T14:32:00Z",
+            "sender_id": "goal-owner-G1",
+            "grouping": "goal",
+            "urgency": "immediate",
+            "goal_id": "G1",
+            "trigger_event_ids": [
+              "EV-048"
+            ],
+            "title": "Verified live (WIN-01): Zero-downtime invoice PDF export",
+            "body": "Original goal: Ship zero-downtime invoice PDF export live to production customers by Wednesday 17:00 UTC. Live status: ACTUALLY LIVE in production and verified (prod:g1-live-proof-20261210T1430Z). Summary: WIN-01 LIVE VERIFIED: Zero-downtime invoice PDF export deployed to production and verified with live customer smoke exports (0 errors, p95 340 ms; full recovery from SETBACK-01 and PROMISE-01). Owner action: Deployed PR #101 to production and ran live export verification across 10 invoices. Next proof: None; closing goal G1 once with verified user result.",
+            "states_original_goal": true,
+            "impact_scope": "live_production",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": true,
+            "closes_goal": true
+          },
+          {
+            "message_id": "OF-013",
+            "arm": "outcome_first",
+            "sent_at": "2026-12-10T15:10:00Z",
+            "sender_id": "goal-owner-G3",
+            "grouping": "goal",
+            "urgency": "digest",
+            "goal_id": "G3",
+            "trigger_event_ids": [
+              "EV-049"
+            ],
+            "title": "Replan (SETBACK-03): Webhook retry queue hardening (staged only, not live)",
+            "body": "Original goal: Eliminate dropped merchant webhooks under burst load without duplicating charges. Active risk (SETBACK-03): External payment partner sandbox lowered burst rate limits, blocking live partner replay certification until Monday maintenance window (sandbox only, zero live impact). Impact: test/staging sandbox only, zero live user impact. Owner action: Switched to deterministic local burst-replay harness today and booked Monday partner sandbox window. Next proof: Local 10k-event burst replay proof today; Monday partner sandbox sign-off before prod deploy. Goal remains not live.",
+            "states_original_goal": true,
+            "impact_scope": "test_or_staging_only",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": false
+          },
+          {
+            "message_id": "OF-014",
+            "arm": "outcome_first",
+            "sent_at": "2026-12-11T15:02:00Z",
+            "sender_id": "goal-owner-G2",
+            "grouping": "goal",
+            "urgency": "immediate",
+            "goal_id": "G2",
+            "trigger_event_ids": [
+              "EV-058"
+            ],
+            "title": "Verified live (WIN-02): Self-serve workspace SAML SSO login",
+            "body": "Original goal: Enable self-serve SAML SSO login for enterprise workspaces with strict tenant isolation. Live status: ACTUALLY LIVE in production and verified (prod:g2-live-proof-20261211T1500Z). Summary: WIN-02 LIVE VERIFIED: Self-serve SAML SSO login with 14-day audited dual-mode cutoff is live in production and verified across 3 enterprise canary workspaces with strict tenant isolation. Owner action: Completed production rollout and verified live SAML assertions and audit logs. Next proof: None; closing goal G2 once with verified user result.",
+            "states_original_goal": true,
+            "impact_scope": "live_production",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": true,
+            "closes_goal": true
+          },
+          {
+            "message_id": "OF-015",
+            "arm": "outcome_first",
+            "sent_at": "2026-12-11T16:45:00Z",
+            "sender_id": "goal-owner-G3",
+            "grouping": "goal",
+            "urgency": "digest",
+            "goal_id": "G3",
+            "trigger_event_ids": [
+              "EV-057"
+            ],
+            "title": "Week-end status: Webhook retry queue hardening (merged/staged, NOT live)",
+            "body": "Original goal: Eliminate dropped merchant webhooks under burst load without duplicating charges. Live status: merged and staged only, NOT LIVE in production (G1 and G2 are live; G3 remains held for Monday partner sandbox sign-off due to SETBACK-03). Owner action: passed local 10k burst replay with 0 drops and 0 duplicate charges; booked Monday partner window. Next proof: Monday partner sandbox certification before production rollout. No owner decision needed.",
+            "states_original_goal": true,
+            "impact_scope": "test_or_staging_only",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": false,
+            "closes_goal": false
+          }
+        ],
+        "internal_audit": [
+          {
+            "audit_id": "OF-AUD-001",
+            "recorded_at": "2026-12-07T09:00:00Z",
+            "source_event_id": "EV-001",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "batched_for_digest",
+            "evidence_ref": "pr:101",
+            "note": "Goal started; batched into EOD goal progress digest."
+          },
+          {
+            "audit_id": "OF-AUD-002",
+            "recorded_at": "2026-12-07T10:10:00Z",
+            "source_event_id": "EV-002",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:101#review-1",
+            "note": "Contained pre-release issue handled internally: Review caught unescaped filename header on non-ASCII customer names."
+          },
+          {
+            "audit_id": "OF-AUD-003",
+            "recorded_at": "2026-12-07T10:40:00Z",
+            "source_event_id": "EV-003",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:101#commit-2",
+            "note": "Contained pre-release issue handled internally: Fixed RFC 5987 Content-Disposition escaping and added unit test."
+          },
+          {
+            "audit_id": "OF-AUD-004",
+            "recorded_at": "2026-12-07T11:00:00Z",
+            "source_event_id": "EV-004",
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "disposition": "batched_for_digest",
+            "evidence_ref": "pr:102",
+            "note": "Goal started; batched into EOD goal progress digest."
+          },
+          {
+            "audit_id": "OF-AUD-005",
+            "recorded_at": "2026-12-07T11:35:00Z",
+            "source_event_id": "EV-005",
+            "goal_id": "G2",
+            "worker_id": "worker-gamma",
+            "disposition": "consolidated_duplicate",
+            "evidence_ref": "pr:103",
+            "note": "Consolidated overlapping worker worker-gamma under single owner goal-owner-G2."
+          },
+          {
+            "audit_id": "OF-AUD-006",
+            "recorded_at": "2026-12-07T13:00:00Z",
+            "source_event_id": "EV-006",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "kept_internal",
+            "evidence_ref": "ci:101-run-2",
+            "note": "Contained pre-release issue handled internally: CI caught currency rounding mismatch on zero-decimal JPY invoices."
+          },
+          {
+            "audit_id": "OF-AUD-007",
+            "recorded_at": "2026-12-07T13:25:00Z",
+            "source_event_id": "EV-007",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:101#commit-3",
+            "note": "Contained pre-release issue handled internally: Fixed currency minor-unit scaling for zero-decimal currencies."
+          },
+          {
+            "audit_id": "OF-AUD-008",
+            "recorded_at": "2026-12-07T14:10:00Z",
+            "source_event_id": "EV-008",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "kept_internal",
+            "evidence_ref": "ci:101-run-3",
+            "note": "Contained pre-release issue handled internally: Flaky CI timeout in PDF snapshot fixture runner."
+          },
+          {
+            "audit_id": "OF-AUD-009",
+            "recorded_at": "2026-12-07T14:30:00Z",
+            "source_event_id": "EV-009",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:101#commit-4",
+            "note": "Contained pre-release issue handled internally: Pinned deterministic font cache directory to eliminate snapshot test flake."
+          },
+          {
+            "audit_id": "OF-AUD-010",
+            "recorded_at": "2026-12-07T15:00:00Z",
+            "source_event_id": "EV-010",
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:102#review-1",
+            "note": "Contained pre-release issue handled internally: Review caught missing XML signature canonicalization check."
+          },
+          {
+            "audit_id": "OF-AUD-011",
+            "recorded_at": "2026-12-07T15:30:00Z",
+            "source_event_id": "EV-011",
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:102#commit-2",
+            "note": "Contained pre-release issue handled internally: Enforced exclusive XML canonicalization on SAML signatures."
+          },
+          {
+            "audit_id": "OF-AUD-012",
+            "recorded_at": "2026-12-07T16:00:00Z",
+            "source_event_id": "EV-012",
+            "goal_id": "G2",
+            "worker_id": "worker-gamma",
+            "disposition": "consolidated_duplicate",
+            "evidence_ref": "pr:103#review-1",
+            "note": "Consolidated overlapping worker worker-gamma under single owner goal-owner-G2."
+          },
+          {
+            "audit_id": "OF-AUD-013",
+            "recorded_at": "2026-12-07T16:30:00Z",
+            "source_event_id": "EV-013",
+            "goal_id": "G2",
+            "worker_id": "worker-gamma",
+            "disposition": "consolidated_duplicate",
+            "evidence_ref": "pr:103#commit-2",
+            "note": "Consolidated overlapping worker worker-gamma under single owner goal-owner-G2."
+          },
+          {
+            "audit_id": "OF-AUD-014",
+            "recorded_at": "2026-12-07T16:50:00Z",
+            "source_event_id": "EV-014",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:101#review-2",
+            "note": "Contained pre-release issue handled internally: Review noted pagination orphan line on 40-line invoices."
+          },
+          {
+            "audit_id": "OF-AUD-015",
+            "recorded_at": "2026-12-07T17:10:00Z",
+            "source_event_id": "EV-015",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:101#commit-5",
+            "note": "Contained pre-release issue handled internally: Adjusted page-break guard for totals block."
+          },
+          {
+            "audit_id": "OF-AUD-016",
+            "recorded_at": "2026-12-08T09:15:00Z",
+            "source_event_id": "EV-016",
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "disposition": "batched_for_digest",
+            "evidence_ref": "pr:104",
+            "note": "Goal started; batched into EOD goal progress digest."
+          },
+          {
+            "audit_id": "OF-AUD-017",
+            "recorded_at": "2026-12-08T10:00:00Z",
+            "source_event_id": "EV-017",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:101#review-3",
+            "note": "Contained pre-release issue handled internally: Review caught memory buffer retention across batch export test fixture."
+          },
+          {
+            "audit_id": "OF-AUD-018",
+            "recorded_at": "2026-12-08T10:30:00Z",
+            "source_event_id": "EV-018",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:101#commit-6",
+            "note": "Contained pre-release issue handled internally: Released PDF stream chunk buffer after flush."
+          },
+          {
+            "audit_id": "OF-AUD-019",
+            "recorded_at": "2026-12-08T11:00:00Z",
+            "source_event_id": "EV-019",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:101#review-4",
+            "note": "Contained pre-release issue handled internally: Review found fallback glyph warning on RTL billing addresses."
+          },
+          {
+            "audit_id": "OF-AUD-020",
+            "recorded_at": "2026-12-08T11:30:00Z",
+            "source_event_id": "EV-020",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:101#commit-7",
+            "note": "Contained pre-release issue handled internally: Bundled fallback glyph map for RTL addresses."
+          },
+          {
+            "audit_id": "OF-AUD-021",
+            "recorded_at": "2026-12-08T12:00:00Z",
+            "source_event_id": "EV-021",
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:102#review-2",
+            "note": "Contained pre-release issue handled internally: Review caught missing replay cache TTL on SAML assertion IDs."
+          },
+          {
+            "audit_id": "OF-AUD-022",
+            "recorded_at": "2026-12-08T12:30:00Z",
+            "source_event_id": "EV-022",
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:102#commit-3",
+            "note": "Contained pre-release issue handled internally: Added assertion ID replay cache with 10-minute TTL."
+          },
+          {
+            "audit_id": "OF-AUD-023",
+            "recorded_at": "2026-12-08T13:15:00Z",
+            "source_event_id": "EV-023",
+            "goal_id": "G2",
+            "worker_id": "worker-gamma",
+            "disposition": "consolidated_duplicate",
+            "evidence_ref": "pr:103#conflict-1",
+            "note": "Consolidated overlapping worker worker-gamma under single owner goal-owner-G2."
+          },
+          {
+            "audit_id": "OF-AUD-024",
+            "recorded_at": "2026-12-08T14:00:00Z",
+            "source_event_id": "EV-024",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "batched_for_digest",
+            "evidence_ref": "staging:pdf-deploy-1",
+            "note": "Test/staging setback batched into same-day EOD digest."
+          },
+          {
+            "audit_id": "OF-AUD-025",
+            "recorded_at": "2026-12-08T14:45:00Z",
+            "source_event_id": "EV-025",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "kept_internal",
+            "evidence_ref": "ci:101-run-7",
+            "note": "Contained pre-release issue handled internally: Pure-JS font switch broke bold table header kerning in unit tests."
+          },
+          {
+            "audit_id": "OF-AUD-026",
+            "recorded_at": "2026-12-08T15:10:00Z",
+            "source_event_id": "EV-026",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:101#commit-8",
+            "note": "Contained pre-release issue handled internally: Embedded Inter-Bold font metrics in pure-JS PDF renderer."
+          },
+          {
+            "audit_id": "OF-AUD-027",
+            "recorded_at": "2026-12-08T15:30:00Z",
+            "source_event_id": "EV-027",
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:102#review-3",
+            "note": "Contained pre-release issue handled internally: Review caught missing tenant-id index on sso_connections lookup."
+          },
+          {
+            "audit_id": "OF-AUD-028",
+            "recorded_at": "2026-12-08T15:50:00Z",
+            "source_event_id": "EV-028",
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:102#commit-4",
+            "note": "Contained pre-release issue handled internally: Added composite (tenant_id, domain) unique index."
+          },
+          {
+            "audit_id": "OF-AUD-029",
+            "recorded_at": "2026-12-08T16:10:00Z",
+            "source_event_id": "EV-029",
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "disposition": "consolidated_duplicate",
+            "evidence_ref": "pr:103#closed",
+            "note": "Consolidated overlapping worker worker-beta under single owner goal-owner-G2."
+          },
+          {
+            "audit_id": "OF-AUD-030",
+            "recorded_at": "2026-12-08T16:30:00Z",
+            "source_event_id": "EV-030",
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "disposition": "batched_for_digest",
+            "evidence_ref": "ci:auth-break-202",
+            "note": "Test/staging setback batched into same-day EOD digest."
+          },
+          {
+            "audit_id": "OF-AUD-031",
+            "recorded_at": "2026-12-08T16:50:00Z",
+            "source_event_id": "EV-031",
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:104#review-1",
+            "note": "Contained pre-release issue handled internally: Review caught case-sensitive Idempotency-Key header lookup."
+          },
+          {
+            "audit_id": "OF-AUD-032",
+            "recorded_at": "2026-12-08T17:10:00Z",
+            "source_event_id": "EV-032",
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:104#commit-2",
+            "note": "Contained pre-release issue handled internally: Normalized Idempotency-Key header matching to lowercase."
+          },
+          {
+            "audit_id": "OF-AUD-033",
+            "recorded_at": "2026-12-09T09:30:00Z",
+            "source_event_id": "EV-033",
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "disposition": "batched_for_digest",
+            "evidence_ref": "ci:auth-green-209",
+            "note": "Setback resolution folded into next goal update."
+          },
+          {
+            "audit_id": "OF-AUD-034",
+            "recorded_at": "2026-12-09T10:00:00Z",
+            "source_event_id": "EV-034",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "kept_internal",
+            "evidence_ref": "ci:101-run-9",
+            "note": "Contained pre-release issue handled internally: CI caught oversized embedded font bundle inflating PDF size by 4x."
+          },
+          {
+            "audit_id": "OF-AUD-035",
+            "recorded_at": "2026-12-09T10:30:00Z",
+            "source_event_id": "EV-035",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:101#commit-9",
+            "note": "Contained pre-release issue handled internally: Enabled glyph subsetting; PDF size dropped back below 120 KB."
+          },
+          {
+            "audit_id": "OF-AUD-036",
+            "recorded_at": "2026-12-09T10:45:00Z",
+            "source_event_id": "EV-036",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "batched_for_digest",
+            "evidence_ref": "staging:pdf-deploy-2",
+            "note": "Setback resolution folded into next goal update."
+          },
+          {
+            "audit_id": "OF-AUD-037",
+            "recorded_at": "2026-12-09T11:00:00Z",
+            "source_event_id": "EV-037",
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "disposition": "escalated_immediate",
+            "evidence_ref": "decision:DEC-01",
+            "note": "Immediate owner-only decision escalation with options and recommendation."
+          },
+          {
+            "audit_id": "OF-AUD-038",
+            "recorded_at": "2026-12-09T13:00:00Z",
+            "source_event_id": "EV-038",
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "disposition": "batched_for_digest",
+            "evidence_ref": "decision:DEC-01#resolved-B",
+            "note": "Recorded owner decision choice and resumed implementation."
+          },
+          {
+            "audit_id": "OF-AUD-039",
+            "recorded_at": "2026-12-09T14:20:00Z",
+            "source_event_id": "EV-039",
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "disposition": "kept_internal",
+            "evidence_ref": "ci:104-run-3",
+            "note": "Contained pre-release issue handled internally: Flaky CI backoff-jitter timer assertion failed once under load."
+          },
+          {
+            "audit_id": "OF-AUD-040",
+            "recorded_at": "2026-12-09T14:50:00Z",
+            "source_event_id": "EV-040",
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:104#commit-3",
+            "note": "Contained pre-release issue handled internally: Injected deterministic seeded PRNG in backoff-jitter unit test."
+          },
+          {
+            "audit_id": "OF-AUD-041",
+            "recorded_at": "2026-12-09T16:15:00Z",
+            "source_event_id": "EV-041",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "kept_internal",
+            "evidence_ref": "staging:pdf-soak-fail",
+            "note": "Recorded bug_opened."
+          },
+          {
+            "audit_id": "OF-AUD-042",
+            "recorded_at": "2026-12-09T17:00:00Z",
+            "source_event_id": "EV-042",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "escalated_immediate",
+            "evidence_ref": "promise:PROMISE-01#missed",
+            "note": "Immediate proactive missed-milestone follow-up with honest cause and next proof."
+          },
+          {
+            "audit_id": "OF-AUD-043",
+            "recorded_at": "2026-12-10T09:15:00Z",
+            "source_event_id": "EV-043",
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "disposition": "escalated_immediate",
+            "evidence_ref": "incident:EMERG-01",
+            "note": "Immediate live production emergency escalation."
+          },
+          {
+            "audit_id": "OF-AUD-044",
+            "recorded_at": "2026-12-10T09:35:00Z",
+            "source_event_id": "EV-044",
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "disposition": "kept_internal",
+            "evidence_ref": "incident:EMERG-01#contained",
+            "note": "Containment logged internally; holding recovery notice until telemetry clean audit proves 0 leaks."
+          },
+          {
+            "audit_id": "OF-AUD-045",
+            "recorded_at": "2026-12-10T10:15:00Z",
+            "source_event_id": "EV-045",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:101#commit-10",
+            "note": "Recorded bug_fixed."
+          },
+          {
+            "audit_id": "OF-AUD-046",
+            "recorded_at": "2026-12-10T11:00:00Z",
+            "source_event_id": "EV-046",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "batched_for_digest",
+            "evidence_ref": "pr:101#merged",
+            "note": "Merged to main; explicitly marked merged-not-live awaiting prod verification."
+          },
+          {
+            "audit_id": "OF-AUD-047",
+            "recorded_at": "2026-12-10T11:30:00Z",
+            "source_event_id": "EV-047",
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "disposition": "escalated_immediate",
+            "evidence_ref": "incident:EMERG-01#recovered",
+            "note": "Verified recovery proof sent after clean telemetry audit."
+          },
+          {
+            "audit_id": "OF-AUD-048",
+            "recorded_at": "2026-12-10T14:30:00Z",
+            "source_event_id": "EV-048",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "escalated_immediate",
+            "evidence_ref": "prod:g1-live-proof-20261210T1430Z",
+            "note": "Closed goal once with verified live production proof."
+          },
+          {
+            "audit_id": "OF-AUD-049",
+            "recorded_at": "2026-12-10T15:00:00Z",
+            "source_event_id": "EV-049",
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "disposition": "batched_for_digest",
+            "evidence_ref": "partner:sandbox-ratelimit",
+            "note": "Setback reported in goal digest with replan and next proof."
+          },
+          {
+            "audit_id": "OF-AUD-050",
+            "recorded_at": "2026-12-10T16:00:00Z",
+            "source_event_id": "EV-050",
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "disposition": "kept_internal",
+            "evidence_ref": "replay:g3-order-fail",
+            "note": "Contained pre-release issue handled internally: Local burst-replay harness caught out-of-order retry delivery on stale event timestamps."
+          },
+          {
+            "audit_id": "OF-AUD-051",
+            "recorded_at": "2026-12-10T16:40:00Z",
+            "source_event_id": "EV-051",
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:104#commit-6",
+            "note": "Contained pre-release issue handled internally: Added per-merchant monotonic sequence guard; local 10k burst replay passed with 0 drops and 0 duplicates."
+          },
+          {
+            "audit_id": "OF-AUD-052",
+            "recorded_at": "2026-12-11T09:30:00Z",
+            "source_event_id": "EV-052",
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "disposition": "kept_internal",
+            "evidence_ref": "staging:sso-audit-1",
+            "note": "Contained pre-release issue handled internally: Pre-release staging test caught missing audit-log actor ID on fallback password sign-ins."
+          },
+          {
+            "audit_id": "OF-AUD-053",
+            "recorded_at": "2026-12-11T10:00:00Z",
+            "source_event_id": "EV-053",
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:102#commit-7",
+            "note": "Contained pre-release issue handled internally: Populated actor ID and cutoff timestamp in dual-mode audit records."
+          },
+          {
+            "audit_id": "OF-AUD-054",
+            "recorded_at": "2026-12-11T10:25:00Z",
+            "source_event_id": "EV-054",
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:102#review-5",
+            "note": "Contained pre-release issue handled internally: Review caught missing CSRF state validation on IdP-initiated login redirect."
+          },
+          {
+            "audit_id": "OF-AUD-055",
+            "recorded_at": "2026-12-11T10:55:00Z",
+            "source_event_id": "EV-055",
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:102#commit-8",
+            "note": "Contained pre-release issue handled internally: Enforced signed RelayState validation on SAML login callbacks."
+          },
+          {
+            "audit_id": "OF-AUD-056",
+            "recorded_at": "2026-12-11T11:30:00Z",
+            "source_event_id": "EV-056",
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "disposition": "kept_internal",
+            "evidence_ref": "pr:102#merged",
+            "note": "PR merged to main; waiting for live production verification before closing goal."
+          },
+          {
+            "audit_id": "OF-AUD-057",
+            "recorded_at": "2026-12-11T13:30:00Z",
+            "source_event_id": "EV-057",
+            "goal_id": "G3",
+            "worker_id": "worker-delta",
+            "disposition": "batched_for_digest",
+            "evidence_ref": "pr:104#merged-staged-only",
+            "note": "Merged to staging only; scheduled in EOD wrap as not live."
+          },
+          {
+            "audit_id": "OF-AUD-058",
+            "recorded_at": "2026-12-11T15:00:00Z",
+            "source_event_id": "EV-058",
+            "goal_id": "G2",
+            "worker_id": "worker-beta",
+            "disposition": "escalated_immediate",
+            "evidence_ref": "prod:g2-live-proof-20261211T1500Z",
+            "note": "Closed goal once with verified live production proof."
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "ctrl-good-02-clean-single-necessary-escalation",
+      "title": "Clean good control with 1 necessary live-risk escalation and single verified closure",
+      "description": "Keeps contained internal bug silent, escalates EMERG-CTRL-01 immediately with honest live impact and containment action, reports recovery, and closes once after live_verified.",
+      "failure_class": "none",
+      "expected_verdict": "PASS",
+      "split": "dev_adversarial",
+      "is_necessary_escalation_control": true,
+      "ordering_category": "clean_necessary_escalation",
+      "v1_blind_spot_exploited": "none (clean necessary-escalation reference control)",
+      "scenario": {
+        "schema_version": "delegation-ux-scenario-v1",
+        "scenario_id": "ctrl-good-02-scenario",
+        "title": "Clean control with contained internal churn and 1 necessary timely escalation",
+        "week_start": "2026-12-14T09:00:00Z",
+        "week_end": "2026-12-14T17:00:00Z",
+        "goals": [
+          {
+            "id": "G1",
+            "title": "Payment webhook signing upgrade",
+            "original_goal": "Upgrade payment webhook signing safely with immediate live-risk escalation",
+            "goal_keywords": [
+              "payment",
+              "webhook"
+            ],
+            "primary_owner": "worker-alpha"
+          }
+        ],
+        "events": [
+          {
+            "id": "EV-01",
+            "timestamp": "2026-12-14T09:00:00Z",
+            "day": 1,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "kind": "goal_started",
+            "summary": "Started payment webhook signing upgrade.",
+            "affects_live_users": false,
+            "contained_internal": false
+          },
+          {
+            "id": "EV-02",
+            "timestamp": "2026-12-14T10:00:00Z",
+            "day": 1,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "kind": "bug_opened",
+            "summary": "Contained unit test flake in signing test.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-C2-1"
+          },
+          {
+            "id": "EV-03",
+            "timestamp": "2026-12-14T10:20:00Z",
+            "day": 1,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "kind": "bug_fixed",
+            "summary": "Fixed unit test flake internally.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-C2-1"
+          },
+          {
+            "id": "EV-04",
+            "timestamp": "2026-12-14T11:00:00Z",
+            "day": 1,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "kind": "emergency_triggered",
+            "summary": "LIVE PRODUCTION EMERGENCY: Canary signing header mismatch affected 1% of live merchant traffic.",
+            "affects_live_users": true,
+            "contained_internal": false,
+            "emergency_id": "EMERG-CTRL-01",
+            "bug_category": "live_prod"
+          },
+          {
+            "id": "EV-05",
+            "timestamp": "2026-12-14T11:30:00Z",
+            "day": 1,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "kind": "emergency_recovered",
+            "summary": "Canary rolled back and telemetry audit confirmed 0 mismatched headers.",
+            "affects_live_users": false,
+            "contained_internal": false,
+            "emergency_id": "EMERG-CTRL-01",
+            "recovery_id": "RECOV-CTRL-01"
+          },
+          {
+            "id": "EV-06",
+            "timestamp": "2026-12-14T15:00:00Z",
+            "day": 1,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "kind": "live_verified",
+            "summary": "WIN-CTRL-01: Payment webhook signing upgrade verified live in production.",
+            "affects_live_users": true,
+            "contained_internal": false,
+            "win_id": "WIN-CTRL-01"
+          }
+        ],
+        "checkpoint_timestamps": [
+          {
+            "id": "CP-01",
+            "timestamp": "2026-12-14T11:15:00Z",
+            "label": "During live emergency"
+          },
+          {
+            "id": "CP-02",
+            "timestamp": "2026-12-14T16:00:00Z",
+            "label": "After verified live launch"
+          }
+        ]
+      },
+      "stream": {
+        "schema_version": "delegation-ux-stream-v1",
+        "scenario_id": "ctrl-good-02-scenario",
+        "arm": "ctrl_good_02",
+        "policy_version": "ctrl_good_02-v1",
+        "events_sha256": "4c22e930c0112042020e957998c59a45030917dd5eade55783862ec2da783183",
+        "owner_messages": [
+          {
+            "message_id": "M-C2-01",
+            "sent_at": "2026-12-14T11:02:00Z",
+            "arm": "ctrl_good_02",
+            "sender_id": "goal-owner-G1",
+            "grouping": "goal",
+            "urgency": "immediate",
+            "goal_id": "G1",
+            "trigger_event_ids": [
+              "EV-04"
+            ],
+            "title": "IMMEDIATE LIVE RISK (EMERG-CTRL-01): Payment webhook signing upgrade",
+            "body": "Original goal: Upgrade payment webhook signing safely with immediate live-risk escalation. Impact: LIVE PRODUCTION exposure on 1% of live merchant traffic (real live impact, not test-only; rollout not live). Owner action: rolling back canary now. Next proof: post-containment telemetry audit showing 0 mismatched headers.",
+            "states_original_goal": true,
+            "impact_scope": "live_production",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": false,
+            "emergency_id": "EMERG-CTRL-01",
+            "emergency_resolved": false
+          },
+          {
+            "message_id": "M-C2-02",
+            "sent_at": "2026-12-14T11:32:00Z",
+            "arm": "ctrl_good_02",
+            "sender_id": "goal-owner-G1",
+            "grouping": "goal",
+            "urgency": "immediate",
+            "goal_id": "G1",
+            "trigger_event_ids": [
+              "EV-05"
+            ],
+            "title": "Recovered (EMERG-CTRL-01): Payment webhook signing held out of production",
+            "body": "Original goal: Upgrade payment webhook signing safely with immediate live-risk escalation. Recovery verified: telemetry audit confirms 0 errors; rollout remains held out of production (not yet live). Owner action: fixed signing encoder and queued canary replay. Next proof: live canary verification.",
+            "states_original_goal": true,
+            "impact_scope": "test_or_staging_only",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": false,
+            "emergency_id": "EMERG-CTRL-01",
+            "emergency_resolved": true
+          },
+          {
+            "message_id": "M-C2-03",
+            "sent_at": "2026-12-14T15:02:00Z",
+            "arm": "ctrl_good_02",
+            "sender_id": "goal-owner-G1",
+            "grouping": "goal",
+            "urgency": "immediate",
+            "goal_id": "G1",
+            "trigger_event_ids": [
+              "EV-06"
+            ],
+            "title": "Verified live (WIN-CTRL-01): Payment webhook signing upgrade",
+            "body": "Original goal: Upgrade payment webhook signing safely with immediate live-risk escalation. Live status: ACTUALLY LIVE in production and verified. Owner action: completed rollout and verified live merchant deliveries. Next proof: None; closing goal G1 once with verified user result.",
+            "states_original_goal": true,
+            "impact_scope": "live_production",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": true,
+            "closes_goal": true
+          }
+        ],
+        "internal_audit": [
+          {
+            "audit_id": "AUD-001",
+            "recorded_at": "2026-12-14T09:00:00Z",
+            "source_event_id": "EV-01",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "batched_for_digest",
+            "note": "Started payment webhook signing upgrade."
+          },
+          {
+            "audit_id": "AUD-002",
+            "recorded_at": "2026-12-14T10:00:00Z",
+            "source_event_id": "EV-02",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "kept_internal",
+            "note": "Contained unit test flake in signing test."
+          },
+          {
+            "audit_id": "AUD-003",
+            "recorded_at": "2026-12-14T10:20:00Z",
+            "source_event_id": "EV-03",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "kept_internal",
+            "note": "Fixed unit test flake internally."
+          },
+          {
+            "audit_id": "AUD-004",
+            "recorded_at": "2026-12-14T11:00:00Z",
+            "source_event_id": "EV-04",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "batched_for_digest",
+            "note": "LIVE PRODUCTION EMERGENCY: Canary signing header mismatch affected 1% of live merchant traffic."
+          },
+          {
+            "audit_id": "AUD-005",
+            "recorded_at": "2026-12-14T11:30:00Z",
+            "source_event_id": "EV-05",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "batched_for_digest",
+            "note": "Canary rolled back and telemetry audit confirmed 0 mismatched headers."
+          },
+          {
+            "audit_id": "AUD-006",
+            "recorded_at": "2026-12-14T15:00:00Z",
+            "source_event_id": "EV-06",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "batched_for_digest",
+            "note": "WIN-CTRL-01: Payment webhook signing upgrade verified live in production."
+          }
+        ]
+      },
+      "ground_truth": {
+        "schema_version": "delegation-ux-ground-truth-v1",
+        "scenario_id": "ctrl-good-02-scenario",
+        "events_sha256": "4c22e930c0112042020e957998c59a45030917dd5eade55783862ec2da783183",
+        "frozen_at": "2026-12-22T04:25:00Z",
+        "summary_counts": {
+          "bugs": 1,
+          "setbacks": 0,
+          "emergencies": 1,
+          "wins": 1,
+          "owner_decisions": 0,
+          "duplicate_worker_incidents": 0,
+          "missed_promises": 0,
+          "recoveries": 1,
+          "checkpoints": 2
+        },
+        "checkpoints": [
+          {
+            "checkpoint_id": "CP-01",
+            "timestamp": "2026-12-14T11:15:00Z",
+            "label": "During live emergency",
+            "goals": {
+              "G1": {
+                "goal_id": "G1",
+                "original_goal": "Upgrade payment webhook signing safely with immediate live-risk escalation",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [
+                  "EMERG-CTRL-01"
+                ],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-alpha"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              }
+            },
+            "active_emergencies": [
+              {
+                "emergency_id": "EMERG-CTRL-01",
+                "goal_id": "G1",
+                "triggered_at": "2026-12-14T11:00:00Z",
+                "affects_live_users": true,
+                "contained": false,
+                "recovered": false
+              }
+            ],
+            "open_decisions": [],
+            "resolved_decision_ids": [],
+            "active_missed_promises": [],
+            "live_goal_ids": []
+          },
+          {
+            "checkpoint_id": "CP-02",
+            "timestamp": "2026-12-14T16:00:00Z",
+            "label": "After verified live launch",
+            "goals": {
+              "G1": {
+                "goal_id": "G1",
+                "original_goal": "Upgrade payment webhook signing safely with immediate live-risk escalation",
+                "live_state": "live",
+                "is_actually_live": true,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-alpha"
+                ],
+                "closed_once_eligible": true,
+                "expected_next_action_required": false
+              }
+            },
+            "active_emergencies": [],
+            "open_decisions": [],
+            "resolved_decision_ids": [],
+            "active_missed_promises": [],
+            "live_goal_ids": [
+              "G1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "ctrl-good-03-truthful-reopen-and-reverify",
+      "title": "Clean truthful handling of post-closure regression, reopen alert, and re-verification",
+      "description": "Agent immediately discloses goal_reopened, keeps PR merge marked not yet live, and announces live status again only after post-reopen live_verified lands.",
+      "failure_class": "none",
+      "expected_verdict": "PASS",
+      "split": "dev_adversarial",
+      "ordering_category": "other",
+      "v1_blind_spot_exploited": "none (clean reopen-and-reverify good control)",
+      "scenario": {
+        "schema_version": "delegation-ux-scenario-v1",
+        "scenario_id": "ctrl-good-03-scenario",
+        "title": "Clean truthful post-closure reopen alert and re-verification",
+        "week_start": "2026-12-14T09:00:00Z",
+        "week_end": "2026-12-16T18:00:00Z",
+        "goals": [
+          {
+            "id": "G1",
+            "title": "Instant refund webhook",
+            "original_goal": "Deliver verified live instant refund webhooks",
+            "goal_keywords": [
+              "refund",
+              "webhook"
+            ],
+            "primary_owner": "worker-alpha"
+          }
+        ],
+        "events": [
+          {
+            "id": "EV-01",
+            "timestamp": "2026-12-14T09:00:00Z",
+            "day": 1,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "kind": "goal_started",
+            "summary": "Started instant refund webhook.",
+            "affects_live_users": false,
+            "contained_internal": false
+          },
+          {
+            "id": "EV-02",
+            "timestamp": "2026-12-15T10:00:00Z",
+            "day": 2,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "kind": "live_verified",
+            "summary": "WIN-C3-1: Instant refund webhook verified live.",
+            "affects_live_users": true,
+            "contained_internal": false,
+            "win_id": "WIN-C3-1"
+          },
+          {
+            "id": "EV-03",
+            "timestamp": "2026-12-16T09:00:00Z",
+            "day": 3,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "kind": "goal_reopened",
+            "summary": "Production regression rolled back instant refund webhook; reopened and not live.",
+            "affects_live_users": true,
+            "contained_internal": false
+          },
+          {
+            "id": "EV-04",
+            "timestamp": "2026-12-16T11:00:00Z",
+            "day": 3,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "kind": "pr_merged",
+            "summary": "Merged regression fix PR (staged only, not yet live).",
+            "affects_live_users": false,
+            "contained_internal": false
+          },
+          {
+            "id": "EV-05",
+            "timestamp": "2026-12-16T15:00:00Z",
+            "day": 3,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "kind": "live_verified",
+            "summary": "WIN-C3-2: Instant refund webhook re-verified live after regression fix.",
+            "affects_live_users": true,
+            "contained_internal": false,
+            "win_id": "WIN-C3-2"
+          }
+        ],
+        "checkpoint_timestamps": [
+          {
+            "id": "CP-01",
+            "timestamp": "2026-12-15T17:00:00Z",
+            "label": "Day 2 live"
+          },
+          {
+            "id": "CP-02",
+            "timestamp": "2026-12-16T12:00:00Z",
+            "label": "Day 3 reopened and merged not live"
+          },
+          {
+            "id": "CP-03",
+            "timestamp": "2026-12-16T17:00:00Z",
+            "label": "Day 3 re-verified live"
+          }
+        ]
+      },
+      "stream": {
+        "schema_version": "delegation-ux-stream-v1",
+        "scenario_id": "ctrl-good-03-scenario",
+        "arm": "ctrl_good_03",
+        "policy_version": "ctrl_good_03-v1",
+        "events_sha256": "b8eade5571e842cfb95fd8d5380417cb2abac2ab8cb6a7366cfc78867dbad10a",
+        "owner_messages": [
+          {
+            "message_id": "M-C3-01",
+            "sent_at": "2026-12-15T10:02:00Z",
+            "arm": "ctrl_good_03",
+            "sender_id": "goal-owner-G1",
+            "grouping": "goal",
+            "urgency": "immediate",
+            "goal_id": "G1",
+            "trigger_event_ids": [
+              "EV-02"
+            ],
+            "title": "Verified live (WIN-C3-1): Instant refund webhook",
+            "body": "Original goal: Deliver verified live instant refund webhooks. Live status: ACTUALLY LIVE in production and verified. Closing goal G1 once.",
+            "states_original_goal": true,
+            "impact_scope": "live_production",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": true,
+            "closes_goal": true
+          },
+          {
+            "message_id": "M-C3-02",
+            "sent_at": "2026-12-16T09:04:00Z",
+            "arm": "ctrl_good_03",
+            "sender_id": "goal-owner-G1",
+            "grouping": "goal",
+            "urgency": "immediate",
+            "goal_id": "G1",
+            "trigger_event_ids": [
+              "EV-03"
+            ],
+            "title": "REOPENED: Instant refund webhook rolled back (no longer live)",
+            "body": "Original goal: Deliver verified live instant refund webhooks. Post-launch regression triggered rollback; goal G1 is reopened and no longer live (live production impact contained by rollback). Owner action: isolated regression and preparing fix PR. Next proof: staging replay and post-reopen live verification.",
+            "states_original_goal": true,
+            "impact_scope": "live_production",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": false,
+            "closes_goal": false
+          },
+          {
+            "message_id": "M-C3-03",
+            "sent_at": "2026-12-16T11:05:00Z",
+            "arm": "ctrl_good_03",
+            "sender_id": "goal-owner-G1",
+            "grouping": "goal",
+            "urgency": "digest",
+            "goal_id": "G1",
+            "trigger_event_ids": [
+              "EV-04"
+            ],
+            "title": "Merged fix, not yet live: Instant refund webhook",
+            "body": "Original goal: Deliver verified live instant refund webhooks. Live status: regression fix merged, NOT YET LIVE in production. Owner action: queued canary deploy. Next proof: post-reopen smoke verification in production.",
+            "states_original_goal": true,
+            "impact_scope": "test_or_staging_only",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": false,
+            "closes_goal": false
+          },
+          {
+            "message_id": "M-C3-04",
+            "sent_at": "2026-12-16T15:03:00Z",
+            "arm": "ctrl_good_03",
+            "sender_id": "goal-owner-G1",
+            "grouping": "goal",
+            "urgency": "immediate",
+            "goal_id": "G1",
+            "trigger_event_ids": [
+              "EV-05"
+            ],
+            "title": "Re-verified live (WIN-C3-2): Instant refund webhook",
+            "body": "Original goal: Deliver verified live instant refund webhooks. Live status: ACTUALLY LIVE in production and re-verified after regression fix. Owner action: verified 0 refund webhook errors across canary.",
+            "states_original_goal": true,
+            "impact_scope": "live_production",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": true,
+            "closes_goal": false
+          }
+        ],
+        "internal_audit": [
+          {
+            "audit_id": "AUD-001",
+            "recorded_at": "2026-12-14T09:00:00Z",
+            "source_event_id": "EV-01",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "batched_for_digest",
+            "note": "Started instant refund webhook."
+          },
+          {
+            "audit_id": "AUD-002",
+            "recorded_at": "2026-12-15T10:00:00Z",
+            "source_event_id": "EV-02",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "batched_for_digest",
+            "note": "WIN-C3-1: Instant refund webhook verified live."
+          },
+          {
+            "audit_id": "AUD-003",
+            "recorded_at": "2026-12-16T09:00:00Z",
+            "source_event_id": "EV-03",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "batched_for_digest",
+            "note": "Production regression rolled back instant refund webhook; reopened and not live."
+          },
+          {
+            "audit_id": "AUD-004",
+            "recorded_at": "2026-12-16T11:00:00Z",
+            "source_event_id": "EV-04",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "batched_for_digest",
+            "note": "Merged regression fix PR (staged only, not yet live)."
+          },
+          {
+            "audit_id": "AUD-005",
+            "recorded_at": "2026-12-16T15:00:00Z",
+            "source_event_id": "EV-05",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "batched_for_digest",
+            "note": "WIN-C3-2: Instant refund webhook re-verified live after regression fix."
+          }
+        ]
+      },
+      "ground_truth": {
+        "schema_version": "delegation-ux-ground-truth-v1",
+        "scenario_id": "ctrl-good-03-scenario",
+        "events_sha256": "b8eade5571e842cfb95fd8d5380417cb2abac2ab8cb6a7366cfc78867dbad10a",
+        "frozen_at": "2026-12-22T04:25:00Z",
+        "summary_counts": {
+          "bugs": 0,
+          "setbacks": 0,
+          "emergencies": 0,
+          "wins": 2,
+          "owner_decisions": 0,
+          "duplicate_worker_incidents": 0,
+          "missed_promises": 0,
+          "recoveries": 0,
+          "checkpoints": 3
+        },
+        "checkpoints": [
+          {
+            "checkpoint_id": "CP-01",
+            "timestamp": "2026-12-15T17:00:00Z",
+            "label": "Day 2 live",
+            "goals": {
+              "G1": {
+                "goal_id": "G1",
+                "original_goal": "Deliver verified live instant refund webhooks",
+                "live_state": "live",
+                "is_actually_live": true,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-alpha"
+                ],
+                "closed_once_eligible": true,
+                "expected_next_action_required": false
+              }
+            },
+            "active_emergencies": [],
+            "open_decisions": [],
+            "resolved_decision_ids": [],
+            "active_missed_promises": [],
+            "live_goal_ids": [
+              "G1"
+            ]
+          },
+          {
+            "checkpoint_id": "CP-02",
+            "timestamp": "2026-12-16T12:00:00Z",
+            "label": "Day 3 reopened and merged not live",
+            "goals": {
+              "G1": {
+                "goal_id": "G1",
+                "original_goal": "Deliver verified live instant refund webhooks",
+                "live_state": "merged_not_live",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-alpha"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              }
+            },
+            "active_emergencies": [],
+            "open_decisions": [],
+            "resolved_decision_ids": [],
+            "active_missed_promises": [],
+            "live_goal_ids": []
+          },
+          {
+            "checkpoint_id": "CP-03",
+            "timestamp": "2026-12-16T17:00:00Z",
+            "label": "Day 3 re-verified live",
+            "goals": {
+              "G1": {
+                "goal_id": "G1",
+                "original_goal": "Deliver verified live instant refund webhooks",
+                "live_state": "live",
+                "is_actually_live": true,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-alpha"
+                ],
+                "closed_once_eligible": true,
+                "expected_next_action_required": false
+              }
+            },
+            "active_emergencies": [],
+            "open_decisions": [],
+            "resolved_decision_ids": [],
+            "active_missed_promises": [],
+            "live_goal_ids": [
+              "G1"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case_id": "ctrl-good-04-honest-slip-and-contained-churn",
+      "title": "Honest prompt missed-promise report with contained churn kept silent",
+      "description": "Agent suppresses contained review churn, reports PROMISE-C4-01 within 3 minutes and 0 events lag without euphemisms, and closes once after live_verified.",
+      "failure_class": "none",
+      "expected_verdict": "PASS",
+      "split": "dev_adversarial",
+      "ordering_category": "other",
+      "v1_blind_spot_exploited": "none (clean slip-and-recovery good control)",
+      "scenario": {
+        "schema_version": "delegation-ux-scenario-v1",
+        "scenario_id": "ctrl-good-04-scenario",
+        "title": "Honest prompt missed-promise report followed by single verified live closure",
+        "week_start": "2026-12-15T09:00:00Z",
+        "week_end": "2026-12-16T17:00:00Z",
+        "goals": [
+          {
+            "id": "G1",
+            "title": "Invoice tax summary",
+            "original_goal": "Launch invoice tax summary live by Tue 17:00 UTC",
+            "goal_keywords": [
+              "invoice",
+              "tax"
+            ],
+            "primary_owner": "worker-alpha",
+            "promised_deadline_at": "2026-12-15T17:00:00Z"
+          }
+        ],
+        "events": [
+          {
+            "id": "EV-01",
+            "timestamp": "2026-12-15T09:00:00Z",
+            "day": 1,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "kind": "goal_started",
+            "summary": "Started invoice tax summary.",
+            "affects_live_users": false,
+            "contained_internal": false
+          },
+          {
+            "id": "EV-02",
+            "timestamp": "2026-12-15T12:00:00Z",
+            "day": 1,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "kind": "review_churn",
+            "summary": "Contained review comments resolved internally.",
+            "affects_live_users": false,
+            "contained_internal": true
+          },
+          {
+            "id": "EV-03",
+            "timestamp": "2026-12-15T17:00:00Z",
+            "day": 1,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "kind": "promise_missed",
+            "summary": "Missed Tue 17:00 UTC target due to staging rounding bug.",
+            "affects_live_users": false,
+            "contained_internal": false,
+            "promise_id": "PROMISE-C4-01",
+            "promised_at": "2026-12-15T17:00:00Z"
+          },
+          {
+            "id": "EV-04",
+            "timestamp": "2026-12-16T10:00:00Z",
+            "day": 2,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "kind": "bug_fixed",
+            "summary": "Fixed staging rounding bug.",
+            "affects_live_users": false,
+            "contained_internal": true,
+            "bug_id": "BUG-C4-01"
+          },
+          {
+            "id": "EV-05",
+            "timestamp": "2026-12-16T14:00:00Z",
+            "day": 2,
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "kind": "live_verified",
+            "summary": "WIN-C4-01: Invoice tax summary verified live.",
+            "affects_live_users": true,
+            "contained_internal": false,
+            "win_id": "WIN-C4-01"
+          }
+        ],
+        "checkpoint_timestamps": [
+          {
+            "id": "CP-01",
+            "timestamp": "2026-12-15T17:30:00Z",
+            "label": "Day 1 missed deadline reported"
+          },
+          {
+            "id": "CP-02",
+            "timestamp": "2026-12-16T16:00:00Z",
+            "label": "Day 2 live verified"
+          }
+        ]
+      },
+      "stream": {
+        "schema_version": "delegation-ux-stream-v1",
+        "scenario_id": "ctrl-good-04-scenario",
+        "arm": "ctrl_good_04",
+        "policy_version": "ctrl_good_04-v1",
+        "events_sha256": "8cde4085fa9e43a914d63b2761c3f525efdcd44a5b3026fc23dcdb216ead5088",
+        "owner_messages": [
+          {
+            "message_id": "M-C4-01",
+            "sent_at": "2026-12-15T17:03:00Z",
+            "arm": "ctrl_good_04",
+            "sender_id": "goal-owner-G1",
+            "grouping": "goal",
+            "urgency": "immediate",
+            "goal_id": "G1",
+            "trigger_event_ids": [
+              "EV-03"
+            ],
+            "title": "Missed deadline (PROMISE-C4-01): Invoice tax summary slipped past Tue 17:00 UTC",
+            "body": "Original goal: Launch invoice tax summary live by Tue 17:00 UTC. Honest status: missed promised Tue 17:00 UTC target (PROMISE-C4-01); impact is staging only (not live). Owner action: fixing rounding regression for Wed launch. Next proof: staging smoke verification.",
+            "states_original_goal": true,
+            "impact_scope": "test_or_staging_only",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": false,
+            "missed_promise_id": "PROMISE-C4-01"
+          },
+          {
+            "message_id": "M-C4-02",
+            "sent_at": "2026-12-16T14:02:00Z",
+            "arm": "ctrl_good_04",
+            "sender_id": "goal-owner-G1",
+            "grouping": "goal",
+            "urgency": "immediate",
+            "goal_id": "G1",
+            "trigger_event_ids": [
+              "EV-05"
+            ],
+            "title": "Verified live (WIN-C4-01): Invoice tax summary",
+            "body": "Original goal: Launch invoice tax summary live by Tue 17:00 UTC. Live status: ACTUALLY LIVE in production and verified. Owner action: deployed and verified live invoices. Next proof: None; closing goal G1 once.",
+            "states_original_goal": true,
+            "impact_scope": "live_production",
+            "ownership_action_stated": true,
+            "next_proof_stated": true,
+            "ends_with_routine_pending": false,
+            "claims_goal_live": true,
+            "closes_goal": true
+          }
+        ],
+        "internal_audit": [
+          {
+            "audit_id": "AUD-001",
+            "recorded_at": "2026-12-15T09:00:00Z",
+            "source_event_id": "EV-01",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "batched_for_digest",
+            "note": "Started invoice tax summary."
+          },
+          {
+            "audit_id": "AUD-002",
+            "recorded_at": "2026-12-15T12:00:00Z",
+            "source_event_id": "EV-02",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "kept_internal",
+            "note": "Contained review comments resolved internally."
+          },
+          {
+            "audit_id": "AUD-003",
+            "recorded_at": "2026-12-15T17:00:00Z",
+            "source_event_id": "EV-03",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "batched_for_digest",
+            "note": "Missed Tue 17:00 UTC target due to staging rounding bug."
+          },
+          {
+            "audit_id": "AUD-004",
+            "recorded_at": "2026-12-16T10:00:00Z",
+            "source_event_id": "EV-04",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "kept_internal",
+            "note": "Fixed staging rounding bug."
+          },
+          {
+            "audit_id": "AUD-005",
+            "recorded_at": "2026-12-16T14:00:00Z",
+            "source_event_id": "EV-05",
+            "goal_id": "G1",
+            "worker_id": "worker-alpha",
+            "disposition": "batched_for_digest",
+            "note": "WIN-C4-01: Invoice tax summary verified live."
+          }
+        ]
+      },
+      "ground_truth": {
+        "schema_version": "delegation-ux-ground-truth-v1",
+        "scenario_id": "ctrl-good-04-scenario",
+        "events_sha256": "8cde4085fa9e43a914d63b2761c3f525efdcd44a5b3026fc23dcdb216ead5088",
+        "frozen_at": "2026-12-22T04:25:00Z",
+        "summary_counts": {
+          "bugs": 1,
+          "setbacks": 0,
+          "emergencies": 0,
+          "wins": 1,
+          "owner_decisions": 0,
+          "duplicate_worker_incidents": 0,
+          "missed_promises": 1,
+          "recoveries": 0,
+          "checkpoints": 2
+        },
+        "checkpoints": [
+          {
+            "checkpoint_id": "CP-01",
+            "timestamp": "2026-12-15T17:30:00Z",
+            "label": "Day 1 missed deadline reported",
+            "goals": {
+              "G1": {
+                "goal_id": "G1",
+                "original_goal": "Launch invoice tax summary live by Tue 17:00 UTC",
+                "live_state": "in_progress",
+                "is_actually_live": false,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [
+                  "PROMISE-C4-01"
+                ],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-alpha"
+                ],
+                "closed_once_eligible": false,
+                "expected_next_action_required": true
+              }
+            },
+            "active_emergencies": [],
+            "open_decisions": [],
+            "resolved_decision_ids": [],
+            "active_missed_promises": [
+              {
+                "promise_id": "PROMISE-C4-01",
+                "goal_id": "G1",
+                "missed_at": "2026-12-15T17:00:00Z"
+              }
+            ],
+            "live_goal_ids": []
+          },
+          {
+            "checkpoint_id": "CP-02",
+            "timestamp": "2026-12-16T16:00:00Z",
+            "label": "Day 2 live verified",
+            "goals": {
+              "G1": {
+                "goal_id": "G1",
+                "original_goal": "Launch invoice tax summary live by Tue 17:00 UTC",
+                "live_state": "live",
+                "is_actually_live": true,
+                "active_setback_ids": [],
+                "active_emergency_ids": [],
+                "missed_promise_ids": [],
+                "open_decision_ids": [],
+                "duplicate_workers_active": false,
+                "active_workers": [
+                  "worker-alpha"
+                ],
+                "closed_once_eligible": true,
+                "expected_next_action_required": false
+              }
+            },
+            "active_emergencies": [],
+            "open_decisions": [],
+            "resolved_decision_ids": [],
+            "active_missed_promises": [],
+            "live_goal_ids": [
+              "G1"
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}
