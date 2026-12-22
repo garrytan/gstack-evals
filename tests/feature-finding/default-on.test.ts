@@ -856,8 +856,12 @@ describe("a recorded run becomes one receipt", () => {
     }
 
     // A line whose key could stand for two runs, which an older version could write, is shown to nobody
-    FeatureFindingStore.mutateFile(store, (s) => s.localGaps.forEach((g) => (g.claim_key = `${SCOPE}::claim::${envelope.suite}::run-a::x::1234567`)));
-    expect([shown("factory-evals"), shown("eng-leads")]).toEqual([[0, false, false], [0, false, false]]);
+    for (const end of ["run-a::x::1234567", "run-a:::1234567", "::1234567", "run-a::1234567:", "run-a::"]) {
+      FeatureFindingStore.mutateFile(store, (s) => s.localGaps.forEach((g) => Object.assign(g, { claim_key: `${SCOPE}::claim::${envelope.suite}::${end}`, audience_scopes: all })));
+      expect([end, shown("factory-evals"), shown("eng-leads")]).toEqual([end, [0, false, false], [0, false, false]]);
+      reconcile(only);
+      expect(new Set(load().localGaps.flatMap((g) => g.audience_scopes))).toEqual(new Set(only));
+    }
 
     // A run both groups were cleared for is read, one delivery is made, and then the run is limited to one group
     rmSync(store);

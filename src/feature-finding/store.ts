@@ -985,7 +985,8 @@ export class FeatureFindingStore {
     // An older version knows no limits and goes by the audiences on each record
     for (const r of this.receipts) if (r.scope === scope && r.run_id === runId) r.audience_scopes = r.audience_scopes.filter((a) => kept.includes(a));
     for (const g of this.localGaps) {
-      if (g.scope === scope && claimKeyRun(g.claim_key) === runId) g.audience_scopes = (g.audience_scopes ?? []).filter((a) => kept.includes(a));
+      const run = claimKeyRun(g.claim_key);
+      if (g.scope === scope && (run === runId || run === null)) g.audience_scopes = (g.audience_scopes ?? []).filter((a) => kept.includes(a));
     }
     const affected = new Set<string>();
     for (const c of this.contributions.values()) {

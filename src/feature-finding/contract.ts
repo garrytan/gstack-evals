@@ -635,7 +635,7 @@ export function buildClaimKey(scope: string, suite: SuiteId, runId: string, rev:
 /** The run a claim key was built for, or null when the key could stand for more than one. */
 export function claimKeyRun(claimKey: string): string | null {
   const parts = claimKey.split("::");
-  return parts.length === 5 ? parts[3]! : null;
+  return parts.length === 5 && parts.every(isKeyPart) ? parts[3]! : null;
 }
 
 export function buildContributionKey(claimKey: string, generation: string, findingId: string): string {
@@ -731,7 +731,7 @@ export function extractActionMechanismSignature(input: {
 }
 
 /** Claim keys join their parts with "::", so a part that holds or touches one would let two runs share a key. */
-const isKeyPart = (part: string): boolean => !part.includes("::") && !part.startsWith(":") && !part.endsWith(":");
+const isKeyPart = (part: string): boolean => part !== "" && !part.includes("::") && !part.startsWith(":") && !part.endsWith(":");
 
 export function validateTriggerEnvelope(
   env: TriggerEnvelope,
