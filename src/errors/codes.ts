@@ -5690,6 +5690,15 @@ export const CODES = {
     resumable: false,
     owner: "U20",
   },
+  E_FF_UNSAFE_POINTER: {
+    exit: 2,
+    meaning: "The eval-feature-finding snapshot loader rejected a source pointer containing path traversal, home-directory, or absolute path segments.",
+    fix: "Pass only repo-relative or bundle-relative source pointers without parent traversal or absolute roots.",
+    side_effects: NO_SPEND,
+    retry_safe: true,
+    resumable: false,
+    owner: "U20",
+  },
 } as const satisfies Record<string, CodeInfo>;
 
 export type ReasonCode = keyof typeof CODES;

@@ -74,8 +74,9 @@ export async function runFeatureFindingCli(
     const audience = flag(argv, "--audience") ?? "factory-evals";
     const outPath = flag(argv, "--out");
     const nowUtc = new Date().toISOString();
-    const store = storePath ? FeatureFindingStore.loadFromFile(storePath) : new FeatureFindingStore();
     const auth = defaultAuth(scope, [audience, "eng-leads"]);
+    const withStore = <T>(fn: (s: FeatureFindingStore) => T): T =>
+      storePath ? FeatureFindingStore.mutateFile(storePath, fn) : fn(new FeatureFindingStore());
 
     if (mode === "run") {
       const skillPath = flag(argv, "--skill");
@@ -98,24 +99,26 @@ export async function runFeatureFindingCli(
           audienceScopes: [audience, "eng-leads"],
           nowUtc,
         });
-        const res = processTriggerEnvelope({
-          store,
-          envelope: loaded.envelope,
-          auth,
-          skillPath,
-          loadAuthorizedSnapshot: () => loaded.snapshot,
-          verifyVerdictDigestAfter: () => {
-            const after = loadStage1PermittedSnapshot({
-              stage1Dir,
-              scope,
-              safePointers: ["stage1-live-run-v1_3/stage1-2x2-summary-v1.json"],
-              audienceScopes: [audience, "eng-leads"],
-              nowUtc,
-            });
-            return after.verdictDigest;
-          },
-          nowUtc,
-        });
+        const res = withStore((store) =>
+          processTriggerEnvelope({
+            store,
+            envelope: loaded.envelope,
+            auth,
+            skillPath,
+            loadAuthorizedSnapshot: () => loaded.snapshot,
+            verifyVerdictDigestAfter: () => {
+              const after = loadStage1PermittedSnapshot({
+                stage1Dir,
+                scope,
+                safePointers: ["stage1-live-run-v1_3/stage1-2x2-summary-v1.json"],
+                audienceScopes: [audience, "eng-leads"],
+                nowUtc,
+              });
+              return after.verdictDigest;
+            },
+            nowUtc,
+          }),
+        );
         const json = JSON.stringify(res, null, 2) + "\n";
         if (outPath) writeFileSync(outPath, json, "utf8");
         io.out(json);
@@ -132,20 +135,22 @@ export async function runFeatureFindingCli(
         safePointer: "eval-runs/verdict.json",
         audienceScopes: [audience, "eng-leads"],
       });
-      const res = processTriggerEnvelope({
-        store,
-        envelope: loaded.envelope,
-        auth,
-        skillPath,
-        loadAuthorizedSnapshot: () => loaded.snapshot,
-        verifyVerdictDigestAfter: () => loadSkillEvalVerdictSnapshot({
-          verdictPath: verdictPath!,
-          scope,
-          safePointer: "eval-runs/verdict.json",
-          audienceScopes: [audience, "eng-leads"],
-        }).verdictDigest,
-        nowUtc,
-      });
+      const res = withStore((store) =>
+        processTriggerEnvelope({
+          store,
+          envelope: loaded.envelope,
+          auth,
+          skillPath,
+          loadAuthorizedSnapshot: () => loaded.snapshot,
+          verifyVerdictDigestAfter: () => loadSkillEvalVerdictSnapshot({
+            verdictPath: verdictPath!,
+            scope,
+            safePointer: "eval-runs/verdict.json",
+            audienceScopes: [audience, "eng-leads"],
+          }).verdictDigest,
+          nowUtc,
+        }),
+      );
       const json = JSON.stringify(res, null, 2) + "\n";
       if (outPath) writeFileSync(outPath, json, "utf8");
       io.out(json);
@@ -161,13 +166,14 @@ export async function runFeatureFindingCli(
       const manifests: TerminalManifestEntry[] = manifestsPath
         ? (JSON.parse(readFileSync(manifestsPath, "utf8")) as TerminalManifestEntry[])
         : [];
-      const report = reconcileMissingResults({ store, manifests, auth, nowUtc });
+      const report = withStore((store) => reconcileMissingResults({ store, manifests, auth, nowUtc }));
       const json = JSON.stringify(report, null, 2) + "\n";
       if (outPath) writeFileSync(outPath, json, "utf8");
       io.out(json);
       return 0;
     }
 
+    const store = storePath ? FeatureFindingStore.loadFromFile(storePath) : new FeatureFindingStore();
     const report = runWeeklyCrossSuiteSynthesis({
       store,
       scope,

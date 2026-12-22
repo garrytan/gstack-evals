@@ -4,7 +4,7 @@
 // generation replacement, ACL revocation, monotonic consumer outbox delivery, and rollback.
 
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   CANONICAL_SKILL_SHA256,
@@ -113,10 +113,76 @@ export class FeatureFindingStore {
   private fenceSeq = 0;
   private refSeq = 0;
   private filePath: string | null;
+  private holdingFileLock = false;
 
   constructor(opts: { filePath?: string; maxRetries?: number } = {}) {
     this.filePath = opts.filePath ?? null;
     this.maxRetries = opts.maxRetries ?? 3;
+  }
+
+  private static acquireFileLock(lockPath: string, timeoutMs = 10_000, staleMs = 30_000): () => void {
+    mkdirSync(dirname(lockPath), { recursive: true });
+    const deadline = Date.now() + timeoutMs;
+    const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+    for (;;) {
+      try {
+        const fd = openSync(lockPath, "wx", 0o600);
+        try {
+          writeFileSync(fd, JSON.stringify({ pid: process.pid, at_ms: Date.now() }) + "\n", "utf8");
+        } finally {
+          closeSync(fd);
+        }
+        return () => {
+          try {
+            unlinkSync(lockPath);
+          } catch {
+            // already unlinked
+          }
+        };
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code !== "EEXIST") throw err;
+        try {
+          const st = statSync(lockPath);
+          if (Date.now() - st.mtimeMs > staleMs) {
+            try {
+              unlinkSync(lockPath);
+            } catch {
+              // raced with another process
+            }
+            continue;
+          }
+        } catch {
+          continue;
+        }
+        if (Date.now() >= deadline) {
+          throw new Error("E_FF_AUTH_FAIL_CLOSED: timed out waiting for coordinator store lock " + lockPath);
+        }
+        Atomics.wait(sleepBuf, 0, 0, 10);
+      }
+    }
+  }
+
+  /** Serialize a reload -> mutate -> atomic-save transaction across concurrent processes. */
+  static mutateFile<T>(
+    filePath: string,
+    mutator: (store: FeatureFindingStore) => T,
+    opts: { maxRetries?: number; lockTimeoutMs?: number } = {},
+  ): T {
+    const release = FeatureFindingStore.acquireFileLock(filePath + ".lock", opts.lockTimeoutMs ?? 10_000);
+    try {
+      const store = FeatureFindingStore.loadFromFile(filePath, opts.maxRetries ?? 3);
+      store.holdingFileLock = true;
+      try {
+        const result = mutator(store);
+        store.saveUnsafe();
+        return result;
+      } finally {
+        store.holdingFileLock = false;
+      }
+    } finally {
+      release();
+    }
   }
 
   static loadFromFile(filePath: string, opts: { maxRetries?: number } = {}): FeatureFindingStore {
@@ -174,12 +240,28 @@ export class FeatureFindingStore {
     };
   }
 
-  save(): void {
+  private saveUnsafe(): void {
     if (!this.filePath) return;
     mkdirSync(dirname(this.filePath), { recursive: true });
     const tmp = this.filePath + ".tmp." + randomUUID();
     writeFileSync(tmp, JSON.stringify(this.serialize(), null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
     renameSync(tmp, this.filePath);
+  }
+
+  save(): void {
+    if (!this.filePath) return;
+    if (this.holdingFileLock) {
+      this.saveUnsafe();
+      return;
+    }
+    const release = FeatureFindingStore.acquireFileLock(this.filePath + ".lock");
+    try {
+      this.holdingFileLock = true;
+      this.saveUnsafe();
+    } finally {
+      this.holdingFileLock = false;
+      release();
+    }
   }
 
   private appendHistory(entry: Omit<HistoryEntry, "seq">): void {
@@ -763,9 +845,14 @@ export class FeatureFindingStore {
     }
 
     const anyUncertain = surviving.some(([, c]) => c.uncertain_match === true);
-    const audiences = [...new Set(surviving.flatMap(([, c]) => c.audience_scopes))]
-      .filter((a) => allowedAudiences.has(a))
-      .sort();
+    let commonAudienceSet: Set<string> | null = null;
+    for (const [, c] of surviving) {
+      const cleared = new Set(c.audience_scopes.filter((a) => allowedAudiences.has(a)));
+      commonAudienceSet = commonAudienceSet === null
+        ? cleared
+        : new Set([...commonAudienceSet].filter((a) => cleared.has(a)));
+    }
+    const audiences = [...(commonAudienceSet ?? [])].sort();
     const supportingKeys = surviving.map(([k]) => k).sort();
     const first = surviving[0]![1];
     const summaryFields: Record<string, string> = {

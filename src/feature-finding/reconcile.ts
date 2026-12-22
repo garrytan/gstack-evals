@@ -77,7 +77,8 @@ export function reconcileMissingResults(opts: {
       continue;
     }
 
-    const nightlyEnv: TriggerEnvelope = { ...env, trigger_kind: "nightly_reconcile" };
+    const preservedKind = env.trigger_kind === "correction" || env.trigger_kind === "invalidation" ? env.trigger_kind : "nightly_reconcile";
+    const nightlyEnv: TriggerEnvelope = { ...env, trigger_kind: preservedKind };
     const enq = store.enqueuePendingReference(nightlyEnv, entry.authoritative_order, nowUtc);
     if (!enq.ok) {
       skippedInvalid += 1;
@@ -150,9 +151,17 @@ export function runWeeklyCrossSuiteSynthesis(opts: {
       continue;
     }
     const suites = new Set<SuiteId>();
+    let clearedSupportCount = 0;
     for (const k of f.supporting_keys) {
       const c = store.contributions.get(k);
-      if (c && c.scope === scope) suites.add(c.suite);
+      if (c && c.scope === scope && c.audience_scopes.includes(requiredCommonAudience)) {
+        suites.add(c.suite);
+        clearedSupportCount += 1;
+      }
+    }
+    if (clearedSupportCount < f.supporting_keys.length) {
+      excludedAudience += 1;
+      continue;
     }
     if (suites.size < 2) {
       excludedSingleSuite += 1;

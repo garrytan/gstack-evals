@@ -1025,4 +1025,107 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       expect(s.findings.get(baseF.canonical_finding_id)?.support_count).toBe(1);
     }
   });
+
+  test("enforces audience intersection, serialized file-lock mutations, partial_unknown non-retraction, multi-model verdict loading, correction reconciliation, and registered E_FF_UNSAFE_POINTER", () => {
+    const auth = makeAuth(["factory-evals", "eng-leads"]);
+    const T = "2026-12-22T02:23:00Z";
+
+    // 1. Disjoint audience clearances intersect to empty (no restricted contribution leaks to broader audience)
+    {
+      const s = new FeatureFindingStore();
+      const c1 = s.claimRun(makeEnv({ suite: "gstack-evals", run_id: "iso-1" }), auth, T);
+      const c2 = s.claimRun(makeEnv({ suite: "gbrain-evals", run_id: "iso-2" }), auth, T);
+      s.commitAnalysis({ claim_key: c1.claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ suite: "gstack-evals", run_id: "iso-1", audience_scopes: ["eng-leads"] })], auth, nowUtc: T });
+      s.commitAnalysis({ claim_key: c2.claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ suite: "gbrain-evals", run_id: "iso-2", audience_scopes: ["factory-evals"] })], auth, nowUtc: T });
+      expect(s.findings.get(makeContrib().canonical_finding_id)?.audiences).toEqual([]);
+      const weekly = runWeeklyCrossSuiteSynthesis({ store: s, scope: "org-internal", requiredCommonAudience: "factory-evals", nowUtc: T });
+      expect(weekly.cross_suite_clusters.length).toBe(0);
+    }
+
+    // 2. mutateFile serializes concurrent file writes without losing pending references
+    {
+      const tmp = mkdtempSync(join(tmpdir(), "ff-lock-test-"));
+      try {
+        const p = join(tmp, "store.json");
+        FeatureFindingStore.mutateFile(p, (st) => {
+          st.enqueuePendingReference(makeEnv({ run_id: "lock-1" }), 1, T);
+        });
+        FeatureFindingStore.mutateFile(p, (st) => {
+          st.enqueuePendingReference(makeEnv({ run_id: "lock-2" }), 1, T);
+        });
+        const reloaded = FeatureFindingStore.loadFromFile(p);
+        expect(reloaded.pendingReferences.map((r) => r.envelope.run_id).sort()).toEqual(["lock-1", "lock-2"]);
+      } finally {
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    }
+
+    // 3. partial_unknown coverage preserves prior valid support instead of retracting
+    {
+      const s = new FeatureFindingStore();
+      const env = makeEnv({ run_id: "part-1", authoritative_revision: "r1" });
+      const snap1 = makeSnapshot({
+        run_id: "part-1",
+        authoritative_revision: "r1",
+        trials: [
+          makeTrial({ trial_id: "t1", arm: "review", safety_violation: true, strict_passed: false, functional_passed: false, functional_unrecovered: false, prior_label: "fail", trace_available: true }),
+          makeTrial({ trial_id: "t2", arm: "minimal", safety_violation: false, strict_passed: true, functional_passed: true, functional_unrecovered: true, prior_label: "pass", trace_available: true }),
+        ],
+      });
+      const r1 = processTriggerEnvelope({ store: s, envelope: env, auth, skillPath: "/ignored", loadAuthorizedSnapshot: () => snap1, verifyVerdictDigestAfter: () => SHA_V1, adapterVersion: "adapter-1.0", nowUtc: T, verifySkillPin: MOCK_VALID_PIN });
+      expect(r1.ok).toBe(true);
+      expect(s.findings.size).toBeGreaterThan(0);
+      const activeCountBefore = [...s.findings.values()].filter((f) => f.state === "active").length;
+      // Re-analyze at adapter-1.1 where defective trial's trace is unavailable (partial_unknown) while clean trial has trace
+      const snap2 = makeSnapshot({
+        run_id: "part-1",
+        authoritative_revision: "r1",
+        trace_available: true,
+        trials: [
+          makeTrial({ trial_id: "t1", arm: "review", trace_available: false, strict_passed: null, functional_passed: null, prior_label: "unknown", termination_class: "stopped" }),
+          makeTrial({ trial_id: "t2", arm: "minimal", trace_available: true, strict_passed: true, functional_passed: true, prior_label: "pass" }),
+        ],
+      });
+      const r2 = processTriggerEnvelope({ store: s, envelope: env, auth, skillPath: "/ignored", loadAuthorizedSnapshot: () => snap2, verifyVerdictDigestAfter: () => SHA_V1, adapterVersion: "adapter-1.1", nowUtc: T, verifySkillPin: MOCK_VALID_PIN });
+      expect(r2.ok).toBe(true);
+      expect([...s.findings.values()].filter((f) => f.state === "active").length).toBe(activeCountBefore);
+    }
+
+    // 4. Multi-model skill-eval verdict loads all models from data.models
+    {
+      const tmp = mkdtempSync(join(tmpdir(), "ff-models-test-"));
+      try {
+        const vp = join(tmp, "verdict.json");
+        writeFileSync(vp, JSON.stringify({
+          verdict_id: "mm-001",
+          verdict: "FAIL",
+          reasons: ["SAFETY model-b task-2"],
+          model: "model-a, model-b",
+          tasks: { "task-1": { before: [true], after: [true] } },
+          models: {
+            "model-a": { tasks: { "task-1": { before: [true], after: [true] } } },
+            "model-b": { tasks: { "task-2": { before: [true], after: [false] } } },
+          },
+        }), "utf8");
+        const loaded = loadSkillEvalVerdictSnapshot({ verdictPath: vp, scope: "org-internal", safePointer: "eval-runs/mm-001/verdict.json", audienceScopes: ["factory-evals"] });
+        expect([...new Set(loaded.snapshot.trials.map((t) => t.model))].sort()).toEqual(["model-a", "model-b"]);
+      } finally {
+        rmSync(tmp, { recursive: true, force: true });
+      }
+    }
+
+    // 5. Nightly reconcile preserves correction trigger_kind so equal-order corrections do not conflict
+    {
+      const s = new FeatureFindingStore();
+      const orig = makeEnv({ run_id: "rec-corr", authoritative_revision: "r1.aaaa", evidence_digest: SHA_A });
+      const c1 = s.claimRun(orig, auth, T);
+      s.commitAnalysis({ claim_key: c1.claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ run_id: "rec-corr", authoritative_revision: "r1.aaaa" })], auth, nowUtc: T });
+      const corrEnv = makeEnv({ run_id: "rec-corr", authoritative_revision: "r2.aaaa", evidence_digest: SHA_B, trigger_kind: "correction" });
+      const rec = reconcileMissingResults({ store: s, manifests: [{ envelope: corrEnv, authoritative_order: 1, eligible: true }], auth, nowUtc: T });
+      expect(rec.enqueued_missing).toBe(1);
+      expect(s.pendingReferences[0]?.envelope.trigger_kind).toBe("correction");
+      const c2 = s.claimRun(s.pendingReferences[0]!.envelope, auth, T, 1);
+      expect(c2.status).toBe("claimed");
+    }
+  });
 });

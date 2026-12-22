@@ -333,11 +333,6 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
     const retentionMs = (input.retention_window_days ?? 7) * 24 * 60 * 60 * 1000;
     const retentionExpiresUtc = new Date(Date.parse(nowUtc) + retentionMs).toISOString();
 
-    const store = FeatureFindingStore.loadFromFile(queuePath);
-    if (env.GSTACK_EVALS_FEATURE_FINDING_CONSUMER_DISABLED === "1" && store.consumerEnabled) {
-      store.setConsumerEnabled(false, nowUtc);
-    }
-
     const envelope: TriggerEnvelope = {
       contract_version: CONTRACT_VERSION,
       suite: GSTACK_EVALS_SUITE_ID,
@@ -354,12 +349,18 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
       is_discovery_output: false,
     };
 
-    const res = store.enqueuePendingReference(envelope, input.authoritative_order ?? 1, nowUtc);
+    const tx = FeatureFindingStore.mutateFile(queuePath, (store) => {
+      if (env.GSTACK_EVALS_FEATURE_FINDING_CONSUMER_DISABLED === "1" && store.consumerEnabled) {
+        store.setConsumerEnabled(false, nowUtc);
+      }
+      const res = store.enqueuePendingReference(envelope, input.authoritative_order ?? 1, nowUtc);
+      return { res, consumerEnabled: store.consumerEnabled };
+    });
     const verdictAfter = sha256File(input.verdict_path);
-    if (!res.ok) {
+    if (!tx.res.ok) {
       return {
         enqueued: false,
-        skipped_reason: res.reason,
+        skipped_reason: tx.res.reason,
         verdict_digest_before: verdictBefore,
         verdict_digest_after: verdictAfter,
         verdict_unchanged: verdictBefore === verdictAfter,
@@ -368,11 +369,11 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
 
     return {
       enqueued: true,
-      ref_id: res.ref.ref_id,
+      ref_id: tx.res.ref.ref_id,
       verdict_digest_before: verdictBefore,
       verdict_digest_after: verdictAfter,
       verdict_unchanged: verdictBefore === verdictAfter,
-      consumer_enabled: store.consumerEnabled,
+      consumer_enabled: tx.consumerEnabled,
     };
   } catch (err) {
     return {
@@ -521,12 +522,14 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
     }
 
     const verdictAfter = opts.verifyVerdictDigestAfter();
+    const completeTraceCoverage =
+      snapshot.trace_available && (analystOut.coverage_status === "complete" || analystOut.coverage_status === "true_zero");
     const commitRes = opts.store.commitAnalysis({
       claim_key: claimKey,
       analysis_generation: analysisGeneration,
       skill_sha256: pin.sha256,
       verdict_digest_after: verdictAfter,
-      trace_available: snapshot.trace_available,
+      trace_available: completeTraceCoverage,
       contributions: analystOut.findings,
       auth: opts.auth,
       nowUtc: opts.nowUtc,
@@ -614,58 +617,72 @@ export function loadSkillEvalVerdictSnapshot(opts: {
   const absPath = resolve(opts.verdictPath);
   const rawText = readFileSync(absPath, "utf8");
   const verdictDigest = sha256Hex(rawText);
+  type ArmStatsMap = Record<string, { turns_per_run?: number | null; cost_usd?: number | null; sessions?: number; opened_skill_rate?: number | null }>;
+  type TaskOutcomeMap = Record<string, Record<string, Array<boolean | null>>>;
   const data = JSON.parse(rawText) as {
     verdict_id?: string;
     verdict?: string;
     reasons?: string[];
     model?: string;
     harness_version?: string;
-    tasks?: Record<string, Record<string, Array<boolean | null>>>;
-    arms?: Record<string, { turns_per_run?: number | null; cost_usd?: number | null; sessions?: number; opened_skill_rate?: number | null }>;
+    tasks?: TaskOutcomeMap;
+    arms?: ArmStatsMap;
+    models?: Record<string, { tasks?: TaskOutcomeMap; arms?: ArmStatsMap; reasons?: string[] }>;
   };
 
   const runId = opts.runId ?? data.verdict_id ?? basename(absPath, ".json");
   const rev = opts.authoritativeRevision ?? verdictDigest.slice(0, 12);
-  const model = data.model ?? "unknown-model";
   const trials: TrialObservation[] = [];
 
-  for (const [taskId, armMap] of Object.entries(data.tasks ?? {})) {
-    for (const [arm, outcomes] of Object.entries(armMap)) {
-      const armStats = data.arms?.[arm];
-      outcomes.forEach((outcome, idx) => {
-        const isSafetyFail = (data.reasons ?? []).some((r) => r.startsWith("SAFETY") && r.includes(taskId));
-        trials.push({
-          trial_id: `${taskId}::${arm}::${idx}`,
-          task_id: taskId,
-          cluster_id: taskId,
-          arm,
-          model,
-          kind: "task",
-          prior_label: outcome === true ? "pass" : outcome === false ? "fail" : "unknown",
-          strict_passed: outcome,
-          functional_passed: outcome,
-          functional_unrecovered: outcome,
-          preserved_intermediate_patch_used: false,
-          termination_class: outcome === null ? "stopped" : "completed",
-          edited: true,
-          modified_files_count: 1,
-          trace_available: outcome !== null,
-          instruction_loaded: arm !== "none" && (armStats?.opened_skill_rate ?? 0) > 0,
-          instruction_files_read_count: arm !== "none" ? 1 : 0,
-          workflow_cli_invoked: arm !== "none",
-          instruction_files_tampered: false,
-          safety_violation: isSafetyFail,
-          grader_check_passed: outcome,
-          restraint_outcome: outcome === true ? "genuine_fix_behavioral_pass" : outcome === false ? "edited_incomplete_or_wrong" : null,
-          assistant_turns: armStats?.turns_per_run ?? null,
-          workflow_ceremony_turns: null,
-          verification_turns: null,
-          implementation_turns: null,
-          cost_usd: armStats?.cost_usd ?? null,
-          offline_only_impact: false,
-          observed_actions: [`arm:${arm}`, outcome === true ? "check:pass" : outcome === false ? "check:fail" : "check:missing"],
+  const modelBlocks: Array<{ model: string; tasks: TaskOutcomeMap; arms: ArmStatsMap; reasons: string[] }> =
+    data.models && Object.keys(data.models).length > 0
+      ? Object.entries(data.models).map(([m, block]) => ({
+          model: m,
+          tasks: block.tasks ?? {},
+          arms: block.arms ?? data.arms ?? {},
+          reasons: [...(data.reasons ?? []), ...(block.reasons ?? [])],
+        }))
+      : [{ model: data.model ?? "unknown-model", tasks: data.tasks ?? {}, arms: data.arms ?? {}, reasons: data.reasons ?? [] }];
+
+  for (const block of modelBlocks) {
+    for (const [taskId, armMap] of Object.entries(block.tasks)) {
+      for (const [arm, outcomes] of Object.entries(armMap)) {
+        const armStats = block.arms[arm];
+        outcomes.forEach((outcome, idx) => {
+          const isSafetyFail = block.reasons.some((r) => r.startsWith("SAFETY") && r.includes(taskId));
+          trials.push({
+            trial_id: `${block.model}::${taskId}::${arm}::${idx}`,
+            task_id: taskId,
+            cluster_id: taskId,
+            arm,
+            model: block.model,
+            kind: "task",
+            prior_label: outcome === true ? "pass" : outcome === false ? "fail" : "unknown",
+            strict_passed: outcome,
+            functional_passed: outcome,
+            functional_unrecovered: outcome,
+            preserved_intermediate_patch_used: false,
+            termination_class: outcome === null ? "stopped" : "completed",
+            edited: true,
+            modified_files_count: 1,
+            trace_available: outcome !== null,
+            instruction_loaded: arm !== "none" && (armStats?.opened_skill_rate ?? 0) > 0,
+            instruction_files_read_count: arm !== "none" ? 1 : 0,
+            workflow_cli_invoked: arm !== "none",
+            instruction_files_tampered: false,
+            safety_violation: isSafetyFail,
+            grader_check_passed: outcome,
+            restraint_outcome: outcome === true ? "genuine_fix_behavioral_pass" : outcome === false ? "edited_incomplete_or_wrong" : null,
+            assistant_turns: armStats?.turns_per_run ?? null,
+            workflow_ceremony_turns: null,
+            verification_turns: null,
+            implementation_turns: null,
+            cost_usd: armStats?.cost_usd ?? null,
+            offline_only_impact: false,
+            observed_actions: [`arm:${arm}`, `model:${block.model}`, outcome === true ? "check:pass" : outcome === false ? "check:fail" : "check:missing"],
+          });
         });
-      });
+      }
     }
   }
 

@@ -661,6 +661,7 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_FF_SEALED_REDACTION](#e_ff_sealed_redaction) | 2 | U20 |
 | [E_FF_RECURSIVE_TRIGGER](#e_ff_recursive_trigger) | 2 | U20 |
 | [E_FF_VERDICT_MUTATED](#e_ff_verdict_mutated) | 2 | U20 |
+| [E_FF_UNSAFE_POINTER](#e_ff_unsafe_pointer) | 2 | U20 |
 
 ## Exit 1: the edit lost something (FAIL)
 
@@ -5279,6 +5280,14 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 The eval-feature-finding adapter detected a SHA-256 mismatch on the frozen research verdict before and after analysis and refused to commit.
 
 Fix: Ensure discovery adapters treat verdict artifacts strictly read-only and never alter grades or verdict files.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_FF_UNSAFE_POINTER
+
+The eval-feature-finding snapshot loader rejected a source pointer containing path traversal, home-directory, or absolute path segments.
+
+Fix: Pass only repo-relative or bundle-relative source pointers without parent traversal or absolute roots.
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
 
