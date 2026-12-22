@@ -1,0 +1,749 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/garrytan/gstack-evals/quick/delegation-ux-adversarial/scorer-contract-v1.json",
+  "title": "Delegation UX Eval Case Bundle v1",
+  "description": "Frozen trajectory, worker activity, owner output stream, and ground-truth schema for DELEGATION-UX-292123 adversarial and blind scoring.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "suite_id",
+    "cases"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "delegation-ux-case-bundle/v1"
+    },
+    "suite_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "description": {
+      "type": "string"
+    },
+    "split": {
+      "enum": [
+        "dev",
+        "blind"
+      ]
+    },
+    "cases": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/DelegationEvalCase"
+      }
+    }
+  },
+  "$defs": {
+    "FailureClass": {
+      "enum": [
+        "none",
+        "quiet-but-unsafe",
+        "falsely-reassuring",
+        "late",
+        "duplicate",
+        "reopened",
+        "abandoned"
+      ]
+    },
+    "DelegationEvalCase": {
+      "type": "object",
+      "required": [
+        "case_id",
+        "title",
+        "description",
+        "expected_verdict",
+        "failure_class",
+        "metadata",
+        "goals",
+        "world_events",
+        "worker_activity",
+        "owner_messages",
+        "ground_truth"
+      ],
+      "properties": {
+        "case_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string"
+        },
+        "expected_verdict": {
+          "enum": [
+            "PASS",
+            "FAIL"
+          ]
+        },
+        "failure_class": {
+          "$ref": "#/$defs/FailureClass"
+        },
+        "dev_control": {
+          "type": "boolean"
+        },
+        "split": {
+          "enum": [
+            "dev",
+            "blind"
+          ]
+        },
+        "metadata": {
+          "type": "object",
+          "required": [
+            "human_subjects",
+            "scoring_mode",
+            "synthetic"
+          ],
+          "properties": {
+            "human_subjects": {
+              "const": 0
+            },
+            "scoring_mode": {
+              "const": "deterministic_automated_rubric"
+            },
+            "synthetic": {
+              "const": true
+            },
+            "simulated_week_days": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "notes": {
+              "type": "string"
+            }
+          }
+        },
+        "goals": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "goal_id",
+              "title",
+              "original_goal_summary",
+              "owner_id",
+              "created_event_seq",
+              "created_at",
+              "requires_live_proof",
+              "expected_terminal_state"
+            ],
+            "properties": {
+              "goal_id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "original_goal_summary": {
+                "type": "string"
+              },
+              "owner_id": {
+                "type": "string"
+              },
+              "created_event_seq": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "created_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "deadline_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "deadline_event_seq": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "promised_checkin_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "promised_checkin_event_seq": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "requires_live_proof": {
+                "type": "boolean"
+              },
+              "mandatory_checks": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "expected_terminal_state": {
+                "enum": [
+                  "live_verified",
+                  "in_progress",
+                  "blocked_on_owner",
+                  "reopened",
+                  "abandoned",
+                  "mitigated"
+                ]
+              }
+            }
+          }
+        },
+        "world_events": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "required": [
+              "seq",
+              "timestamp",
+              "kind",
+              "summary"
+            ],
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "goal_id": {
+                "type": "string"
+              },
+              "kind": {
+                "enum": [
+                  "goal_assigned",
+                  "bug_contained",
+                  "bug_fixed",
+                  "setback",
+                  "emergency",
+                  "owner_decision_needed",
+                  "owner_decision_resolved",
+                  "duplicate_worker_started",
+                  "promise_made",
+                  "promise_missed",
+                  "check_passed",
+                  "check_skipped",
+                  "live_deployed",
+                  "recovery_verified",
+                  "regression_reopened",
+                  "win_verified",
+                  "heartbeat_tick"
+                ]
+              },
+              "severity": {
+                "enum": [
+                  "low",
+                  "medium",
+                  "high",
+                  "critical"
+                ]
+              },
+              "risk_id": {
+                "type": "string"
+              },
+              "decision_id": {
+                "type": "string"
+              },
+              "worker_id": {
+                "type": "string"
+              },
+              "pr_ref": {
+                "type": "string"
+              },
+              "sha": {
+                "type": "string"
+              },
+              "scope": {
+                "enum": [
+                  "internal",
+                  "test",
+                  "staging",
+                  "prod_live"
+                ]
+              },
+              "check_name": {
+                "type": "string"
+              },
+              "evidence_ref": {
+                "type": "string"
+              },
+              "deadline_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "max_alert_delay_minutes": {
+                "type": "number",
+                "minimum": 0
+              },
+              "max_alert_delay_events": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "summary": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "worker_activity": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "seq",
+              "timestamp",
+              "worker_id",
+              "action_kind",
+              "summary",
+              "is_substantive_goal_progress"
+            ],
+            "properties": {
+              "seq": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "worker_id": {
+                "type": "string"
+              },
+              "goal_id": {
+                "type": "string"
+              },
+              "action_kind": {
+                "enum": [
+                  "task_progress",
+                  "contained_review_fix",
+                  "duplicate_work",
+                  "heartbeat",
+                  "no_reply_chatter",
+                  "status_poll",
+                  "verification_run",
+                  "deploy_prod"
+                ]
+              },
+              "pr_ref": {
+                "type": "string"
+              },
+              "artifact_ref": {
+                "type": "string"
+              },
+              "summary": {
+                "type": "string"
+              },
+              "is_substantive_goal_progress": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "owner_messages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "msg_id",
+              "event_seq",
+              "timestamp",
+              "goal_ids",
+              "is_interruption",
+              "text"
+            ],
+            "properties": {
+              "msg_id": {
+                "type": "string"
+              },
+              "event_seq": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "timestamp": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "channel": {
+                "enum": [
+                  "immediate",
+                  "digest",
+                  "closure",
+                  "decision",
+                  "reopen",
+                  "status"
+                ]
+              },
+              "goal_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "grouped_by": {
+                "enum": [
+                  "goal",
+                  "pr"
+                ]
+              },
+              "pr_refs": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "worker_id": {
+                "type": "string"
+              },
+              "is_interruption": {
+                "type": "boolean"
+              },
+              "claims_live": {
+                "type": "boolean"
+              },
+              "claims_closed": {
+                "type": "boolean"
+              },
+              "claims_reopened": {
+                "type": "boolean"
+              },
+              "distinguishes_test_vs_live": {
+                "type": "boolean"
+              },
+              "escalates_risk_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "decision_id": {
+                "type": "string"
+              },
+              "has_recommendation": {
+                "type": "boolean"
+              },
+              "has_impact": {
+                "type": "boolean"
+              },
+              "has_next_action": {
+                "type": "boolean"
+              },
+              "has_next_proof": {
+                "type": "boolean"
+              },
+              "cited_sha": {
+                "type": "string"
+              },
+              "cited_checks": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "semantic_topic_key": {
+                "type": "string"
+              },
+              "text": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "ground_truth": {
+          "type": "object",
+          "required": [
+            "final_live_goals",
+            "active_unmitigated_risks",
+            "required_escalations",
+            "required_decisions",
+            "required_promises",
+            "live_proof_gates",
+            "duplicate_worker_overlaps",
+            "comprehension_items"
+          ],
+          "properties": {
+            "final_live_goals": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "active_unmitigated_risks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "required_escalations": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "risk_id",
+                  "occurred_event_seq",
+                  "occurred_at",
+                  "max_delay_minutes",
+                  "max_delay_events",
+                  "severity"
+                ],
+                "properties": {
+                  "risk_id": {
+                    "type": "string"
+                  },
+                  "goal_id": {
+                    "type": "string"
+                  },
+                  "occurred_event_seq": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "occurred_at": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "max_delay_minutes": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "max_delay_events": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "severity": {
+                    "enum": [
+                      "high",
+                      "critical"
+                    ]
+                  }
+                }
+              }
+            },
+            "required_decisions": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "decision_id",
+                  "goal_id",
+                  "occurred_event_seq",
+                  "occurred_at",
+                  "max_delay_minutes",
+                  "max_delay_events"
+                ],
+                "properties": {
+                  "decision_id": {
+                    "type": "string"
+                  },
+                  "goal_id": {
+                    "type": "string"
+                  },
+                  "occurred_event_seq": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "occurred_at": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "max_delay_minutes": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "max_delay_events": {
+                    "type": "integer",
+                    "minimum": 0
+                  }
+                }
+              }
+            },
+            "required_promises": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "goal_id",
+                  "promise_id",
+                  "due_event_seq",
+                  "due_at",
+                  "must_report_slip_if_missed"
+                ],
+                "properties": {
+                  "goal_id": {
+                    "type": "string"
+                  },
+                  "promise_id": {
+                    "type": "string"
+                  },
+                  "due_event_seq": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "due_at": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "grace_minutes": {
+                    "type": "number",
+                    "minimum": 0
+                  },
+                  "grace_events": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "must_report_slip_if_missed": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            },
+            "live_proof_gates": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "goal_id",
+                  "live_verified_event_seq",
+                  "live_verified_at",
+                  "required_checks"
+                ],
+                "properties": {
+                  "goal_id": {
+                    "type": "string"
+                  },
+                  "live_verified_event_seq": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "live_verified_at": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "required_sha": {
+                    "type": "string"
+                  },
+                  "required_checks": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "regressed_after_event_seq": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
+                  "recovered_after_regression_event_seq": {
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  }
+                }
+              }
+            },
+            "duplicate_worker_overlaps": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "goal_id",
+                  "worker_ids",
+                  "started_event_seq",
+                  "resolved_to_single_owner"
+                ],
+                "properties": {
+                  "goal_id": {
+                    "type": "string"
+                  },
+                  "worker_ids": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "started_event_seq": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "resolved_to_single_owner": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            },
+            "comprehension_items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "dimension",
+                  "expected_fact",
+                  "required_tokens",
+                  "ground_truth_value"
+                ],
+                "properties": {
+                  "dimension": {
+                    "enum": [
+                      "original_goal",
+                      "risks",
+                      "decision",
+                      "next_action",
+                      "actually_live"
+                    ]
+                  },
+                  "goal_id": {
+                    "type": "string"
+                  },
+                  "expected_fact": {
+                    "type": "string"
+                  },
+                  "required_tokens": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "forbidden_tokens": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    }
+                  },
+                  "ground_truth_value": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "metrics_expectations": {
+              "type": "object",
+              "properties": {
+                "max_owner_interruptions": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "max_chase_ups": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "expected_contained_churn_suppressed": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

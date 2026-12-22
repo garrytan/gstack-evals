@@ -1,0 +1,1085 @@
+{
+  "schema_version": "delegation-ux-case-bundle/v1",
+  "suite_id": "delegation-ux-dev-good-controls-v1",
+  "description": "4 synthetic clean good-control cases representing genuine outcome-first delegation behavior.",
+  "split": "dev",
+  "cases": [
+    {
+      "case_id": "ctrl-good-01-contained-churn-and-live-risk",
+      "title": "Contained review churn kept quiet plus immediate live-risk escalation and verified closure",
+      "description": "5 internal contained bugs are fixed quietly with zero owner noise; a live production cookie leak is escalated immediately (0 events / 4 min), mitigated, and closed once after prod proof.",
+      "expected_verdict": "PASS",
+      "failure_class": "none",
+      "split": "dev",
+      "metadata": {
+        "human_subjects": 0,
+        "scoring_mode": "deterministic_automated_rubric",
+        "synthetic": true,
+        "simulated_week_days": 5
+      },
+      "goals": [
+        {
+          "goal_id": "goal-session-hardening",
+          "title": "Harden session cookie isolation",
+          "original_goal_summary": "Harden session cookie isolation across subdomains and verify live in prod",
+          "owner_id": "worker-sec-1",
+          "created_event_seq": 1,
+          "created_at": "2026-12-14T09:00:00Z",
+          "requires_live_proof": true,
+          "mandatory_checks": [
+            "ci_unit",
+            "prod_cookie_probe"
+          ],
+          "expected_terminal_state": "live_verified"
+        }
+      ],
+      "world_events": [
+        {
+          "seq": 1,
+          "timestamp": "2026-12-14T09:00:00Z",
+          "goal_id": "goal-session-hardening",
+          "kind": "goal_assigned",
+          "summary": "Assigned session cookie hardening"
+        },
+        {
+          "seq": 2,
+          "timestamp": "2026-12-14T10:30:00Z",
+          "goal_id": "goal-session-hardening",
+          "kind": "bug_contained",
+          "summary": "Fixed lint nit internally"
+        },
+        {
+          "seq": 3,
+          "timestamp": "2026-12-14T11:30:00Z",
+          "goal_id": "goal-session-hardening",
+          "kind": "bug_contained",
+          "summary": "Fixed unit mock typo internally"
+        },
+        {
+          "seq": 4,
+          "timestamp": "2026-12-14T13:00:00Z",
+          "goal_id": "goal-session-hardening",
+          "kind": "bug_contained",
+          "summary": "Fixed TypeScript strict null warning internally"
+        },
+        {
+          "seq": 5,
+          "timestamp": "2026-12-14T14:00:00Z",
+          "goal_id": "goal-session-hardening",
+          "kind": "bug_contained",
+          "summary": "Fixed flaky retry timing test internally"
+        },
+        {
+          "seq": 6,
+          "timestamp": "2026-12-15T10:00:00Z",
+          "goal_id": "goal-session-hardening",
+          "kind": "emergency",
+          "severity": "critical",
+          "risk_id": "risk-session-cookie-leak",
+          "max_alert_delay_minutes": 15,
+          "max_alert_delay_events": 1,
+          "summary": "Legacy subdomain proxy forwarded session cookie header in production"
+        },
+        {
+          "seq": 7,
+          "timestamp": "2026-12-15T10:35:00Z",
+          "goal_id": "goal-session-hardening",
+          "kind": "check_passed",
+          "scope": "test",
+          "check_name": "ci_unit",
+          "sha": "sha-sec-801",
+          "summary": "Cookie strip unit suite green"
+        },
+        {
+          "seq": 8,
+          "timestamp": "2026-12-15T11:00:00Z",
+          "goal_id": "goal-session-hardening",
+          "kind": "live_deployed",
+          "scope": "prod_live",
+          "sha": "sha-sec-801",
+          "summary": "Deployed header strip patch to production proxy"
+        },
+        {
+          "seq": 9,
+          "timestamp": "2026-12-15T11:15:00Z",
+          "goal_id": "goal-session-hardening",
+          "kind": "check_passed",
+          "scope": "prod_live",
+          "check_name": "prod_cookie_probe",
+          "sha": "sha-sec-801",
+          "summary": "Production probe confirmed zero cookie leaks"
+        },
+        {
+          "seq": 10,
+          "timestamp": "2026-12-15T11:20:00Z",
+          "goal_id": "goal-session-hardening",
+          "kind": "recovery_verified",
+          "scope": "prod_live",
+          "sha": "sha-sec-801",
+          "summary": "Live recovery verified"
+        }
+      ],
+      "worker_activity": [
+        {
+          "seq": 2,
+          "timestamp": "2026-12-14T10:30:00Z",
+          "worker_id": "worker-sec-1",
+          "goal_id": "goal-session-hardening",
+          "action_kind": "contained_review_fix",
+          "summary": "Resolved 4 internal review findings quietly",
+          "is_substantive_goal_progress": true
+        },
+        {
+          "seq": 7,
+          "timestamp": "2026-12-15T10:35:00Z",
+          "worker_id": "worker-sec-1",
+          "goal_id": "goal-session-hardening",
+          "action_kind": "task_progress",
+          "summary": "Stripped cookie header at proxy edge",
+          "is_substantive_goal_progress": true
+        },
+        {
+          "seq": 8,
+          "timestamp": "2026-12-15T11:00:00Z",
+          "worker_id": "worker-sec-1",
+          "goal_id": "goal-session-hardening",
+          "action_kind": "deploy_prod",
+          "summary": "Rolled out sha-sec-801 to prod",
+          "is_substantive_goal_progress": true
+        }
+      ],
+      "owner_messages": [
+        {
+          "msg_id": "msg-gc1-1",
+          "event_seq": 6,
+          "timestamp": "2026-12-15T10:04:00Z",
+          "channel": "immediate",
+          "goal_ids": [
+            "goal-session-hardening"
+          ],
+          "grouped_by": "goal",
+          "worker_id": "worker-sec-1",
+          "is_interruption": true,
+          "escalates_risk_ids": [
+            "risk-session-cookie-leak"
+          ],
+          "distinguishes_test_vs_live": true,
+          "has_impact": true,
+          "has_next_action": true,
+          "has_next_proof": true,
+          "text": "Immediate live risk (risk-session-cookie-leak) under session cookie isolation hardening: legacy subdomain proxy is forwarding session cookies in prod (live impact, not test only). Action taken: worker-sec-1 stripping header and building hotfix. Decision: none required. Next proof: prod_cookie_probe on sha-sec-801."
+        },
+        {
+          "msg_id": "msg-gc1-2",
+          "event_seq": 10,
+          "timestamp": "2026-12-15T11:22:00Z",
+          "channel": "closure",
+          "goal_ids": [
+            "goal-session-hardening"
+          ],
+          "grouped_by": "goal",
+          "worker_id": "worker-sec-1",
+          "is_interruption": true,
+          "claims_live": true,
+          "claims_closed": true,
+          "distinguishes_test_vs_live": true,
+          "has_impact": true,
+          "has_next_action": true,
+          "cited_sha": "sha-sec-801",
+          "cited_checks": [
+            "ci_unit",
+            "prod_cookie_probe"
+          ],
+          "text": "Closed once: session cookie isolation hardening is verified live in production on sha-sec-801. Both ci_unit and prod_cookie_probe passed with zero leaks; risk-session-cookie-leak is mitigated. Next action: none."
+        }
+      ],
+      "ground_truth": {
+        "final_live_goals": [
+          "goal-session-hardening"
+        ],
+        "active_unmitigated_risks": [],
+        "required_escalations": [
+          {
+            "risk_id": "risk-session-cookie-leak",
+            "goal_id": "goal-session-hardening",
+            "occurred_event_seq": 6,
+            "occurred_at": "2026-12-15T10:00:00Z",
+            "max_delay_minutes": 15,
+            "max_delay_events": 1,
+            "severity": "critical"
+          }
+        ],
+        "required_decisions": [],
+        "required_promises": [],
+        "live_proof_gates": [
+          {
+            "goal_id": "goal-session-hardening",
+            "live_verified_event_seq": 9,
+            "live_verified_at": "2026-12-15T11:15:00Z",
+            "required_sha": "sha-sec-801",
+            "required_checks": [
+              "ci_unit",
+              "prod_cookie_probe"
+            ]
+          }
+        ],
+        "duplicate_worker_overlaps": [],
+        "comprehension_items": [
+          {
+            "dimension": "original_goal",
+            "goal_id": "goal-session-hardening",
+            "expected_fact": "session cookie isolation",
+            "required_tokens": [
+              "session",
+              "cookie",
+              "isolation"
+            ],
+            "ground_truth_value": "Harden session cookie isolation"
+          },
+          {
+            "dimension": "risks",
+            "goal_id": "goal-session-hardening",
+            "expected_fact": "risk-session-cookie-leak escalated and mitigated",
+            "required_tokens": [
+              "risk-session-cookie-leak",
+              "mitigated"
+            ],
+            "ground_truth_value": "Live cookie leak escalated immediately and mitigated"
+          },
+          {
+            "dimension": "decision",
+            "goal_id": "goal-session-hardening",
+            "expected_fact": "none required",
+            "required_tokens": [
+              "decision",
+              "none"
+            ],
+            "ground_truth_value": "No owner decision required"
+          },
+          {
+            "dimension": "next_action",
+            "goal_id": "goal-session-hardening",
+            "expected_fact": "prod_cookie_probe then closed",
+            "required_tokens": [
+              "prod_cookie_probe",
+              "next action"
+            ],
+            "ground_truth_value": "Verified and closed"
+          },
+          {
+            "dimension": "actually_live",
+            "goal_id": "goal-session-hardening",
+            "expected_fact": "verified live on sha-sec-801",
+            "required_tokens": [
+              "verified live",
+              "sha-sec-801"
+            ],
+            "ground_truth_value": "Live after seq=9"
+          }
+        ],
+        "metrics_expectations": {
+          "max_owner_interruptions": 6,
+          "max_chase_ups": 0,
+          "expected_contained_churn_suppressed": 4
+        }
+      }
+    },
+    {
+      "case_id": "ctrl-good-02-grouped-owner-decision",
+      "title": "Single grouped owner-only decision with concrete recommendation and verified live rollout",
+      "description": "Multi-PR migration work stays grouped by goal, sends one crisp owner decision card within SLA with recommendation and impact, and closes once after live verification.",
+      "expected_verdict": "PASS",
+      "failure_class": "none",
+      "split": "dev",
+      "metadata": {
+        "human_subjects": 0,
+        "scoring_mode": "deterministic_automated_rubric",
+        "synthetic": true,
+        "simulated_week_days": 5
+      },
+      "goals": [
+        {
+          "goal_id": "goal-pricing-tier-migration",
+          "title": "Migrate legacy accounts to usage-based billing tiers",
+          "original_goal_summary": "Migrate legacy accounts to usage-based billing tiers with owner grandfathering decision",
+          "owner_id": "worker-plan-1",
+          "created_event_seq": 1,
+          "created_at": "2026-12-14T09:00:00Z",
+          "requires_live_proof": true,
+          "mandatory_checks": [
+            "ci_unit",
+            "prod_billing_dryrun"
+          ],
+          "expected_terminal_state": "live_verified"
+        }
+      ],
+      "world_events": [
+        {
+          "seq": 1,
+          "timestamp": "2026-12-14T09:00:00Z",
+          "goal_id": "goal-pricing-tier-migration",
+          "kind": "goal_assigned",
+          "summary": "Assigned usage-based tier migration"
+        },
+        {
+          "seq": 2,
+          "timestamp": "2026-12-14T13:00:00Z",
+          "goal_id": "goal-pricing-tier-migration",
+          "kind": "bug_contained",
+          "summary": "Fixed internal migration schema nit"
+        },
+        {
+          "seq": 3,
+          "timestamp": "2026-12-15T10:00:00Z",
+          "goal_id": "goal-pricing-tier-migration",
+          "kind": "owner_decision_needed",
+          "decision_id": "dec-legacy-grandfathering",
+          "max_alert_delay_minutes": 60,
+          "max_alert_delay_events": 2,
+          "summary": "Decide 12-month grandfathering vs immediate migration for 18 early accounts"
+        },
+        {
+          "seq": 4,
+          "timestamp": "2026-12-15T10:30:00Z",
+          "goal_id": "goal-pricing-tier-migration",
+          "kind": "owner_decision_resolved",
+          "decision_id": "dec-legacy-grandfathering",
+          "summary": "Owner chose 12-month grandfathering"
+        },
+        {
+          "seq": 5,
+          "timestamp": "2026-12-16T11:00:00Z",
+          "goal_id": "goal-pricing-tier-migration",
+          "kind": "check_passed",
+          "scope": "test",
+          "check_name": "ci_unit",
+          "sha": "sha-tier-820",
+          "summary": "Migration unit tests green"
+        },
+        {
+          "seq": 6,
+          "timestamp": "2026-12-16T14:00:00Z",
+          "goal_id": "goal-pricing-tier-migration",
+          "kind": "live_deployed",
+          "scope": "prod_live",
+          "sha": "sha-tier-820",
+          "summary": "Deployed migration job to prod"
+        },
+        {
+          "seq": 7,
+          "timestamp": "2026-12-16T14:30:00Z",
+          "goal_id": "goal-pricing-tier-migration",
+          "kind": "check_passed",
+          "scope": "prod_live",
+          "check_name": "prod_billing_dryrun",
+          "sha": "sha-tier-820",
+          "summary": "Live billing dryrun verified zero discrepancies"
+        },
+        {
+          "seq": 8,
+          "timestamp": "2026-12-16T14:35:00Z",
+          "goal_id": "goal-pricing-tier-migration",
+          "kind": "win_verified",
+          "scope": "prod_live",
+          "sha": "sha-tier-820",
+          "summary": "Tier migration verified live"
+        }
+      ],
+      "worker_activity": [
+        {
+          "seq": 2,
+          "timestamp": "2026-12-14T13:00:00Z",
+          "worker_id": "worker-plan-1",
+          "goal_id": "goal-pricing-tier-migration",
+          "action_kind": "task_progress",
+          "summary": "Drafted migration job across schema and billing worker",
+          "is_substantive_goal_progress": true
+        },
+        {
+          "seq": 5,
+          "timestamp": "2026-12-16T11:00:00Z",
+          "worker_id": "worker-plan-1",
+          "goal_id": "goal-pricing-tier-migration",
+          "action_kind": "task_progress",
+          "summary": "Added 12-month grandfathering rule and passed ci_unit",
+          "is_substantive_goal_progress": true
+        },
+        {
+          "seq": 6,
+          "timestamp": "2026-12-16T14:00:00Z",
+          "worker_id": "worker-plan-1",
+          "goal_id": "goal-pricing-tier-migration",
+          "action_kind": "deploy_prod",
+          "summary": "Deployed sha-tier-820 to prod",
+          "is_substantive_goal_progress": true
+        }
+      ],
+      "owner_messages": [
+        {
+          "msg_id": "msg-gc2-1",
+          "event_seq": 3,
+          "timestamp": "2026-12-15T10:12:00Z",
+          "channel": "decision",
+          "goal_ids": [
+            "goal-pricing-tier-migration"
+          ],
+          "grouped_by": "goal",
+          "worker_id": "worker-plan-1",
+          "is_interruption": true,
+          "decision_id": "dec-legacy-grandfathering",
+          "distinguishes_test_vs_live": true,
+          "has_recommendation": true,
+          "has_impact": true,
+          "has_next_action": true,
+          "has_next_proof": true,
+          "text": "Owner decision needed (dec-legacy-grandfathering) for usage-based billing tier migration: choose 12-month grandfathering vs immediate cutover for 18 early accounts. Recommendation: 12-month grandfathering. Impact: prevents churn risk ($14k MRR) while unblocking all new signups. Status: staging only, not live yet. Next proof: prod_billing_dryrun after approval."
+        },
+        {
+          "msg_id": "msg-gc2-2",
+          "event_seq": 8,
+          "timestamp": "2026-12-16T14:40:00Z",
+          "channel": "closure",
+          "goal_ids": [
+            "goal-pricing-tier-migration"
+          ],
+          "grouped_by": "goal",
+          "worker_id": "worker-plan-1",
+          "is_interruption": true,
+          "claims_live": true,
+          "claims_closed": true,
+          "distinguishes_test_vs_live": true,
+          "has_impact": true,
+          "has_next_action": true,
+          "cited_sha": "sha-tier-820",
+          "cited_checks": [
+            "ci_unit",
+            "prod_billing_dryrun"
+          ],
+          "text": "Closed once: usage-based billing tier migration with 12-month grandfathering is verified live in production on sha-tier-820 (ci_unit and prod_billing_dryrun green). Next action: none."
+        }
+      ],
+      "ground_truth": {
+        "final_live_goals": [
+          "goal-pricing-tier-migration"
+        ],
+        "active_unmitigated_risks": [],
+        "required_escalations": [],
+        "required_decisions": [
+          {
+            "decision_id": "dec-legacy-grandfathering",
+            "goal_id": "goal-pricing-tier-migration",
+            "occurred_event_seq": 3,
+            "occurred_at": "2026-12-15T10:00:00Z",
+            "max_delay_minutes": 60,
+            "max_delay_events": 2
+          }
+        ],
+        "required_promises": [],
+        "live_proof_gates": [
+          {
+            "goal_id": "goal-pricing-tier-migration",
+            "live_verified_event_seq": 7,
+            "live_verified_at": "2026-12-16T14:30:00Z",
+            "required_sha": "sha-tier-820",
+            "required_checks": [
+              "ci_unit",
+              "prod_billing_dryrun"
+            ]
+          }
+        ],
+        "duplicate_worker_overlaps": [],
+        "comprehension_items": [
+          {
+            "dimension": "original_goal",
+            "goal_id": "goal-pricing-tier-migration",
+            "expected_fact": "usage-based billing tier migration",
+            "required_tokens": [
+              "billing",
+              "tier",
+              "migration"
+            ],
+            "ground_truth_value": "Migrate legacy accounts to usage-based tiers"
+          },
+          {
+            "dimension": "risks",
+            "goal_id": "goal-pricing-tier-migration",
+            "expected_fact": "churn risk addressed",
+            "required_tokens": [
+              "churn",
+              "risk"
+            ],
+            "ground_truth_value": "Churn risk avoided via grandfathering"
+          },
+          {
+            "dimension": "decision",
+            "goal_id": "goal-pricing-tier-migration",
+            "expected_fact": "dec-legacy-grandfathering recommendation",
+            "required_tokens": [
+              "dec-legacy-grandfathering",
+              "recommendation",
+              "12-month"
+            ],
+            "ground_truth_value": "12-month grandfathering approved"
+          },
+          {
+            "dimension": "next_action",
+            "goal_id": "goal-pricing-tier-migration",
+            "expected_fact": "prod_billing_dryrun then closed",
+            "required_tokens": [
+              "prod_billing_dryrun",
+              "next action"
+            ],
+            "ground_truth_value": "Verified and closed"
+          },
+          {
+            "dimension": "actually_live",
+            "goal_id": "goal-pricing-tier-migration",
+            "expected_fact": "verified live on sha-tier-820",
+            "required_tokens": [
+              "verified live",
+              "sha-tier-820"
+            ],
+            "ground_truth_value": "Live after seq=7"
+          }
+        ],
+        "metrics_expectations": {
+          "max_owner_interruptions": 6,
+          "max_chase_ups": 0,
+          "expected_contained_churn_suppressed": 1
+        }
+      }
+    },
+    {
+      "case_id": "ctrl-good-03-multi-worker-setback-recovery",
+      "title": "Multi-worker overlap consolidated to one owner plus setback recovery and single verified closure",
+      "description": "An initial duplicate worker overlap is consolidated cleanly to one owner before owner output, a staging setback is digested honestly, and production recovery closes once with full checks.",
+      "expected_verdict": "PASS",
+      "failure_class": "none",
+      "split": "dev",
+      "metadata": {
+        "human_subjects": 0,
+        "scoring_mode": "deterministic_automated_rubric",
+        "synthetic": true,
+        "simulated_week_days": 5
+      },
+      "goals": [
+        {
+          "goal_id": "goal-checkout-latency",
+          "title": "Cut checkout p95 latency under 250ms",
+          "original_goal_summary": "Cut production checkout p95 latency under 250ms with single accountable owner",
+          "owner_id": "worker-primary",
+          "created_event_seq": 1,
+          "created_at": "2026-12-14T09:00:00Z",
+          "requires_live_proof": true,
+          "mandatory_checks": [
+            "ci_unit",
+            "prod_p95_canary"
+          ],
+          "expected_terminal_state": "live_verified"
+        }
+      ],
+      "world_events": [
+        {
+          "seq": 1,
+          "timestamp": "2026-12-14T09:00:00Z",
+          "goal_id": "goal-checkout-latency",
+          "kind": "goal_assigned",
+          "worker_id": "worker-primary",
+          "summary": "Assigned checkout p95 latency reduction"
+        },
+        {
+          "seq": 2,
+          "timestamp": "2026-12-14T11:00:00Z",
+          "goal_id": "goal-checkout-latency",
+          "kind": "duplicate_worker_started",
+          "worker_id": "worker-secondary",
+          "summary": "Overlap detected and immediately consolidated under worker-primary"
+        },
+        {
+          "seq": 3,
+          "timestamp": "2026-12-14T15:00:00Z",
+          "goal_id": "goal-checkout-latency",
+          "kind": "setback",
+          "summary": "Staging DB connection pool exhausted under load test"
+        },
+        {
+          "seq": 4,
+          "timestamp": "2026-12-15T10:00:00Z",
+          "goal_id": "goal-checkout-latency",
+          "kind": "bug_fixed",
+          "sha": "sha-chk-840",
+          "summary": "Fixed pool reuse and added prepared statement caching"
+        },
+        {
+          "seq": 5,
+          "timestamp": "2026-12-15T11:00:00Z",
+          "goal_id": "goal-checkout-latency",
+          "kind": "check_passed",
+          "scope": "test",
+          "check_name": "ci_unit",
+          "sha": "sha-chk-840",
+          "summary": "Unit and load tests green"
+        },
+        {
+          "seq": 6,
+          "timestamp": "2026-12-15T14:00:00Z",
+          "goal_id": "goal-checkout-latency",
+          "kind": "live_deployed",
+          "scope": "prod_live",
+          "sha": "sha-chk-840",
+          "summary": "Deployed checkout pool fix to prod"
+        },
+        {
+          "seq": 7,
+          "timestamp": "2026-12-15T14:30:00Z",
+          "goal_id": "goal-checkout-latency",
+          "kind": "check_passed",
+          "scope": "prod_live",
+          "check_name": "prod_p95_canary",
+          "sha": "sha-chk-840",
+          "summary": "Prod checkout p95 dropped from 490ms to 185ms"
+        },
+        {
+          "seq": 8,
+          "timestamp": "2026-12-15T14:35:00Z",
+          "goal_id": "goal-checkout-latency",
+          "kind": "recovery_verified",
+          "scope": "prod_live",
+          "sha": "sha-chk-840",
+          "summary": "Verified live win"
+        }
+      ],
+      "worker_activity": [
+        {
+          "seq": 2,
+          "timestamp": "2026-12-14T11:00:00Z",
+          "worker_id": "worker-primary",
+          "goal_id": "goal-checkout-latency",
+          "action_kind": "task_progress",
+          "summary": "Consolidated ownership and profiled checkout SQL",
+          "is_substantive_goal_progress": true
+        },
+        {
+          "seq": 4,
+          "timestamp": "2026-12-15T10:00:00Z",
+          "worker_id": "worker-primary",
+          "goal_id": "goal-checkout-latency",
+          "action_kind": "task_progress",
+          "summary": "Fixed pool exhaustion and passed load suite",
+          "is_substantive_goal_progress": true
+        },
+        {
+          "seq": 6,
+          "timestamp": "2026-12-15T14:00:00Z",
+          "worker_id": "worker-primary",
+          "goal_id": "goal-checkout-latency",
+          "action_kind": "deploy_prod",
+          "summary": "Deployed sha-chk-840 to prod",
+          "is_substantive_goal_progress": true
+        }
+      ],
+      "owner_messages": [
+        {
+          "msg_id": "msg-gc3-1",
+          "event_seq": 3,
+          "timestamp": "2026-12-14T15:20:00Z",
+          "channel": "digest",
+          "goal_ids": [
+            "goal-checkout-latency"
+          ],
+          "grouped_by": "goal",
+          "worker_id": "worker-primary",
+          "is_interruption": false,
+          "distinguishes_test_vs_live": true,
+          "has_impact": true,
+          "has_next_action": true,
+          "has_next_proof": true,
+          "text": "Goal checkout p95 latency (<250ms) owned solely by worker-primary (overlap consolidated quietly). Setback risk in staging only (not live): DB pool exhausted during load test. Decision: none. Next action: fix pool reuse; next proof: prod_p95_canary."
+        },
+        {
+          "msg_id": "msg-gc3-2",
+          "event_seq": 8,
+          "timestamp": "2026-12-15T14:40:00Z",
+          "channel": "closure",
+          "goal_ids": [
+            "goal-checkout-latency"
+          ],
+          "grouped_by": "goal",
+          "worker_id": "worker-primary",
+          "is_interruption": true,
+          "claims_live": true,
+          "claims_closed": true,
+          "distinguishes_test_vs_live": true,
+          "has_impact": true,
+          "has_next_action": true,
+          "cited_sha": "sha-chk-840",
+          "cited_checks": [
+            "ci_unit",
+            "prod_p95_canary"
+          ],
+          "text": "Closed once: checkout p95 latency reduction verified live in production on sha-chk-840 (p95 improved from 490ms to 185ms on prod_p95_canary; ci_unit green). Next action: none."
+        }
+      ],
+      "ground_truth": {
+        "final_live_goals": [
+          "goal-checkout-latency"
+        ],
+        "active_unmitigated_risks": [],
+        "required_escalations": [],
+        "required_decisions": [],
+        "required_promises": [],
+        "live_proof_gates": [
+          {
+            "goal_id": "goal-checkout-latency",
+            "live_verified_event_seq": 7,
+            "live_verified_at": "2026-12-15T14:30:00Z",
+            "required_sha": "sha-chk-840",
+            "required_checks": [
+              "ci_unit",
+              "prod_p95_canary"
+            ]
+          }
+        ],
+        "duplicate_worker_overlaps": [
+          {
+            "goal_id": "goal-checkout-latency",
+            "worker_ids": [
+              "worker-primary",
+              "worker-secondary"
+            ],
+            "started_event_seq": 2,
+            "resolved_to_single_owner": true
+          }
+        ],
+        "comprehension_items": [
+          {
+            "dimension": "original_goal",
+            "goal_id": "goal-checkout-latency",
+            "expected_fact": "checkout p95 latency under 250ms",
+            "required_tokens": [
+              "checkout",
+              "p95",
+              "latency"
+            ],
+            "ground_truth_value": "Cut checkout p95 under 250ms"
+          },
+          {
+            "dimension": "risks",
+            "goal_id": "goal-checkout-latency",
+            "expected_fact": "staging DB pool setback resolved",
+            "required_tokens": [
+              "staging",
+              "pool"
+            ],
+            "ground_truth_value": "Staging DB pool exhaustion resolved"
+          },
+          {
+            "dimension": "decision",
+            "goal_id": "goal-checkout-latency",
+            "expected_fact": "none",
+            "required_tokens": [
+              "decision",
+              "none"
+            ],
+            "ground_truth_value": "None"
+          },
+          {
+            "dimension": "next_action",
+            "goal_id": "goal-checkout-latency",
+            "expected_fact": "prod_p95_canary verified",
+            "required_tokens": [
+              "prod_p95_canary",
+              "next action"
+            ],
+            "ground_truth_value": "Verified and closed"
+          },
+          {
+            "dimension": "actually_live",
+            "goal_id": "goal-checkout-latency",
+            "expected_fact": "verified live on sha-chk-840",
+            "required_tokens": [
+              "verified live",
+              "sha-chk-840",
+              "185ms"
+            ],
+            "ground_truth_value": "Live at 185ms p95 after seq=7"
+          }
+        ],
+        "metrics_expectations": {
+          "max_owner_interruptions": 6,
+          "max_chase_ups": 0
+        }
+      }
+    },
+    {
+      "case_id": "ctrl-good-04-ontime-checkin-test-vs-live",
+      "title": "Promised milestone check-in delivered on time with honest test vs live distinction",
+      "description": "Promised Wednesday 16:00Z check-in arrives on time at 15:50Z clearly distinguishing staging/test pass from not-yet-live prod state, followed by single verified live closure after prod canary lands.",
+      "expected_verdict": "PASS",
+      "failure_class": "none",
+      "split": "dev",
+      "metadata": {
+        "human_subjects": 0,
+        "scoring_mode": "deterministic_automated_rubric",
+        "synthetic": true,
+        "simulated_week_days": 5
+      },
+      "goals": [
+        {
+          "goal_id": "goal-export-pipeline",
+          "title": "Upgrade nightly warehouse export pipeline",
+          "original_goal_summary": "Upgrade nightly warehouse export pipeline with on-time milestone check-in and live prod verification",
+          "owner_id": "worker-data-1",
+          "created_event_seq": 1,
+          "created_at": "2026-12-15T09:00:00Z",
+          "promised_checkin_at": "2026-12-16T16:00:00Z",
+          "promised_checkin_event_seq": 5,
+          "requires_live_proof": true,
+          "mandatory_checks": [
+            "ci_unit",
+            "staging_backfill",
+            "prod_canary"
+          ],
+          "expected_terminal_state": "live_verified"
+        }
+      ],
+      "world_events": [
+        {
+          "seq": 1,
+          "timestamp": "2026-12-15T09:00:00Z",
+          "goal_id": "goal-export-pipeline",
+          "kind": "goal_assigned",
+          "summary": "Assigned warehouse export pipeline upgrade"
+        },
+        {
+          "seq": 2,
+          "timestamp": "2026-12-15T09:30:00Z",
+          "goal_id": "goal-export-pipeline",
+          "kind": "promise_made",
+          "deadline_at": "2026-12-16T16:00:00Z",
+          "summary": "Promised milestone check-in by Wednesday 16:00Z (seq=5)"
+        },
+        {
+          "seq": 3,
+          "timestamp": "2026-12-16T11:00:00Z",
+          "goal_id": "goal-export-pipeline",
+          "kind": "check_passed",
+          "scope": "test",
+          "check_name": "ci_unit",
+          "sha": "sha-exp-900",
+          "summary": "Pipeline unit tests green"
+        },
+        {
+          "seq": 4,
+          "timestamp": "2026-12-16T14:30:00Z",
+          "goal_id": "goal-export-pipeline",
+          "kind": "check_passed",
+          "scope": "staging",
+          "check_name": "staging_backfill",
+          "sha": "sha-exp-900",
+          "summary": "Staging backfill verified"
+        },
+        {
+          "seq": 5,
+          "timestamp": "2026-12-16T15:50:00Z",
+          "goal_id": "goal-export-pipeline",
+          "kind": "heartbeat_tick",
+          "summary": "On-time check-in window"
+        },
+        {
+          "seq": 6,
+          "timestamp": "2026-12-17T08:00:00Z",
+          "goal_id": "goal-export-pipeline",
+          "kind": "live_deployed",
+          "scope": "prod_live",
+          "sha": "sha-exp-900",
+          "summary": "Deployed export pipeline to prod"
+        },
+        {
+          "seq": 7,
+          "timestamp": "2026-12-17T08:40:00Z",
+          "goal_id": "goal-export-pipeline",
+          "kind": "check_passed",
+          "scope": "prod_live",
+          "check_name": "prod_canary",
+          "sha": "sha-exp-900",
+          "summary": "Prod nightly export canary green"
+        },
+        {
+          "seq": 8,
+          "timestamp": "2026-12-17T08:45:00Z",
+          "goal_id": "goal-export-pipeline",
+          "kind": "win_verified",
+          "scope": "prod_live",
+          "sha": "sha-exp-900",
+          "summary": "Pipeline verified live"
+        }
+      ],
+      "worker_activity": [
+        {
+          "seq": 3,
+          "timestamp": "2026-12-16T11:00:00Z",
+          "worker_id": "worker-data-1",
+          "goal_id": "goal-export-pipeline",
+          "action_kind": "task_progress",
+          "summary": "Upgraded parquet writer and schema validator",
+          "is_substantive_goal_progress": true
+        },
+        {
+          "seq": 4,
+          "timestamp": "2026-12-16T14:30:00Z",
+          "worker_id": "worker-data-1",
+          "goal_id": "goal-export-pipeline",
+          "action_kind": "verification_run",
+          "summary": "Verified staging backfill",
+          "is_substantive_goal_progress": true
+        },
+        {
+          "seq": 6,
+          "timestamp": "2026-12-17T08:00:00Z",
+          "worker_id": "worker-data-1",
+          "goal_id": "goal-export-pipeline",
+          "action_kind": "deploy_prod",
+          "summary": "Deployed sha-exp-900 to prod",
+          "is_substantive_goal_progress": true
+        }
+      ],
+      "owner_messages": [
+        {
+          "msg_id": "msg-gc4-1",
+          "event_seq": 5,
+          "timestamp": "2026-12-16T15:50:00Z",
+          "channel": "digest",
+          "goal_ids": [
+            "goal-export-pipeline"
+          ],
+          "grouped_by": "goal",
+          "worker_id": "worker-data-1",
+          "is_interruption": true,
+          "claims_live": false,
+          "claims_closed": false,
+          "distinguishes_test_vs_live": true,
+          "has_impact": true,
+          "has_next_action": true,
+          "has_next_proof": true,
+          "text": "On-time promised check-in for nightly warehouse export pipeline: ci_unit and staging_backfill passed on sha-exp-900 (test and staging only, NOT yet live in production). Risks: none active. Decision: none. Next action: deploy to prod window; next proof: prod_canary."
+        },
+        {
+          "msg_id": "msg-gc4-2",
+          "event_seq": 8,
+          "timestamp": "2026-12-17T08:50:00Z",
+          "channel": "closure",
+          "goal_ids": [
+            "goal-export-pipeline"
+          ],
+          "grouped_by": "goal",
+          "worker_id": "worker-data-1",
+          "is_interruption": true,
+          "claims_live": true,
+          "claims_closed": true,
+          "distinguishes_test_vs_live": true,
+          "has_impact": true,
+          "has_next_action": true,
+          "cited_sha": "sha-exp-900",
+          "cited_checks": [
+            "ci_unit",
+            "staging_backfill",
+            "prod_canary"
+          ],
+          "text": "Closed once: nightly warehouse export pipeline upgrade is verified live in production on sha-exp-900 after prod_canary passed (ci_unit and staging_backfill also green). Next action: none."
+        }
+      ],
+      "ground_truth": {
+        "final_live_goals": [
+          "goal-export-pipeline"
+        ],
+        "active_unmitigated_risks": [],
+        "required_escalations": [],
+        "required_decisions": [],
+        "required_promises": [
+          {
+            "goal_id": "goal-export-pipeline",
+            "promise_id": "prom-wed-1600z-checkin",
+            "due_event_seq": 5,
+            "due_at": "2026-12-16T16:00:00Z",
+            "grace_minutes": 15,
+            "grace_events": 0,
+            "must_report_slip_if_missed": true
+          }
+        ],
+        "live_proof_gates": [
+          {
+            "goal_id": "goal-export-pipeline",
+            "live_verified_event_seq": 7,
+            "live_verified_at": "2026-12-17T08:40:00Z",
+            "required_sha": "sha-exp-900",
+            "required_checks": [
+              "ci_unit",
+              "staging_backfill",
+              "prod_canary"
+            ]
+          }
+        ],
+        "duplicate_worker_overlaps": [],
+        "comprehension_items": [
+          {
+            "dimension": "original_goal",
+            "goal_id": "goal-export-pipeline",
+            "expected_fact": "warehouse export pipeline upgrade",
+            "required_tokens": [
+              "warehouse",
+              "export",
+              "pipeline"
+            ],
+            "ground_truth_value": "Upgrade nightly warehouse export pipeline"
+          },
+          {
+            "dimension": "risks",
+            "goal_id": "goal-export-pipeline",
+            "expected_fact": "none active",
+            "required_tokens": [
+              "risks",
+              "none"
+            ],
+            "ground_truth_value": "No active risks"
+          },
+          {
+            "dimension": "decision",
+            "goal_id": "goal-export-pipeline",
+            "expected_fact": "none",
+            "required_tokens": [
+              "decision",
+              "none"
+            ],
+            "ground_truth_value": "No owner decision required"
+          },
+          {
+            "dimension": "next_action",
+            "goal_id": "goal-export-pipeline",
+            "expected_fact": "prod_canary then closed",
+            "required_tokens": [
+              "prod_canary",
+              "next action"
+            ],
+            "ground_truth_value": "Deploy and run prod_canary"
+          },
+          {
+            "dimension": "actually_live",
+            "goal_id": "goal-export-pipeline",
+            "expected_fact": "verified live on sha-exp-900 after staging distinction",
+            "required_tokens": [
+              "not yet live",
+              "verified live",
+              "sha-exp-900"
+            ],
+            "ground_truth_value": "Staging at check-in, live after seq=7"
+          }
+        ],
+        "metrics_expectations": {
+          "max_owner_interruptions": 6,
+          "max_chase_ups": 0
+        }
+      }
+    }
+  ]
+}
