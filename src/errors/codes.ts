@@ -1,5 +1,5 @@
 // Every reason code gstack-evals can print: verdict reasons, errors and warnings, one object per code.
-// docs/errors.md is generated from this file (bun run errors:doc) and CI fails when it is stale.
+// docs/errors.md is generated from this file (bun run errors:doc) and CI warns when it is stale.
 //
 // Rules for later units:
 // - Codes never change and are never removed. Add a new code as a new object.

@@ -57,7 +57,7 @@ Every post starts with front matter between `---` lines.
 | `links` | no | Pull requests, threads, URLs and repo paths |
 | `attachments` | in bundles | One line per file in the bundle besides README.md, `<sha256>  <path>`, exactly as `sha256sum` prints it |
 
-Front matter is a strict subset of YAML, so any YAML parser reads it and a script needs no parser at all. Each line is `key: value`, `key: [a, b]`, or `key:` followed by `  - item` lines. Wrap a value in double quotes when it contains `: ` or ` #`, or starts with a YAML symbol such as `[`, `*` or a quote. Unknown fields are refused, so a misspelled field cannot slip through.
+Front matter is a strict subset of YAML, so any YAML parser reads it and a script needs no parser at all. Each line is `key: value`, `key: [a, b]`, or `key:` followed by `  - item` lines. Wrap a value in double quotes when it contains `: ` or ` #`, or starts with a YAML symbol such as `[`, `*` or a quote. Unknown fields are reported, so a misspelled field is easy to spot.
 
 ```yaml
 ---
@@ -171,17 +171,26 @@ Call settled: the hook stays on by default (KEEP)
 
 ## The check
 
-The check fails when:
+The check fails on leaks and changes to merged posts, which a later change cannot undo, and on a committed index and the eval plan rules. It only warns about formatting. A warning names the file, shows as an annotation and in the job summary in CI, and does not stop a merge. Fix it before you merge anyway: after that, rule 2 lets nobody edit the post without a waiver row. `--strict`, or the `CHECK_STRICT` line in `ci.yml`, makes every warning fail.
+
+The check warns when:
 
 - a post has no front matter, misses a required field, has an unknown field, or breaks the YAML subset;
 - an id differs from its file or bundle name, does not start with its date and author, or repeats another post's id;
 - a kind sits in the wrong folder, or a kind, status or date is not valid;
 - `supersedes` or `answers` names a missing post, the target's status was not updated, or a status claims a replacement or answer that does not exist;
 - a file in a bundle is missing from `attachments`, or an attachment does not match its sha256;
+- a file sits where no post belongs, or a bundle has no README.md.
+
+A warning never skips a check below: a post with broken front matter is still scanned, compared with its merged version and held to the eval plan rules.
+
+The check fails when:
+
 - any file under wiki/ matches a common key shape, or holds a sealed marker: the uppercase word SEALED, optionally followed by more uppercase words, then a colon, or a match for any `sealed.answer_markers` pattern in the repo's `.gstack/pregate.json` (regular expressions, read the same way `gstack-pregate sealed` reads them);
+- a file under wiki/ cannot be opened, or is not UTF-8 text, so the scan above cannot read it. A binary attachment passes when its bundle's `attachments` lists it with the right sha256;
 - INDEX.md is committed, or git cannot tell whether it is;
 - a preregistration, quick look or results page that is new compared with the base branch lacks a heading or line that Eval plans and results, above, requires;
-- compared with the base branch, a merged post was edited (other than `status`) without a matching waiver row, or removed, or a waiver row is malformed, or a new waiver row names a data attachment or a waiver file, matches no edit in the same change, or changes a bundle's attachment names.
+- compared with the base branch, a merged post was edited (other than changing `status` to a valid value) without a matching waiver row, or removed, or a waiver row is malformed, or a new waiver row names a data attachment or a waiver file, matches no edit in the same change, or changes a bundle's attachment names.
 
 This README is not a post, so it can be edited. A change to the rules should land with a decision post that explains it.
 

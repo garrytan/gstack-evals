@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { isStrict, report, type Problem } from "./check-report.ts";
 
 export const KINDS = ["plan", "design", "research", "decision", "finding", "handoff", "report", "question"];
 export const STATUSES = ["open", "done", "superseded", "answered"];
@@ -15,7 +16,7 @@ const REQUIRED = ["id", "kind", "title", "summary", "author", "date", "status"];
 const SCALARS = new Set([...REQUIRED, "model", "captain", "source"]);
 const LISTS = new Set(["supersedes", "answers", "links", "attachments"]);
 const NAME = /^\d{4}-\d{2}-\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*$/;
-const PREREG_ID = /-prereg(?:-v?\d+)?$/;
+const PREREG_ID = /-prereg(?:-v?\d+)?$/i;
 const PREREG_TITLE = /^preregistration\b/i;
 const SUMMARY_MAX = 200;
 
@@ -34,9 +35,10 @@ export const SECRET_RULES: [string, RegExp][] = [
 ];
 export const SEALED_MARKER = /\bSEALED(?: [A-Z]+)*:/;
 
-export type Problem = { file: string; line?: number; message: string };
 export type FrontMatter = Record<string, string | string[]>;
 export type Entry = { id: string; section: string; path: string; bundle: boolean; fm: FrontMatter };
+/** A file, or a bundle folder with no README.md, that loadWiki could only warn about. checkPractices still reads its text. */
+export type Unread = { id: string; path: string; text: string };
 
 function scalar(raw: string): string | null {
   const v = raw.trim();
@@ -126,55 +128,79 @@ const str = (e: Entry, k: string) => (typeof e.fm[k] === "string" ? (e.fm[k] as 
 const list = (e: Entry, k: string) => (Array.isArray(e.fm[k]) ? (e.fm[k] as string[]) : []);
 const slug = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 
+/** A file's bytes, or null when it cannot be opened, such as a link to nothing. scanText blocks on every such file. */
+function tryRead(path: string): Buffer | null {
+  try {
+    return readFileSync(path);
+  } catch {
+    return null;
+  }
+}
+const isDir = (path: string) => statSync(path, { throwIfNoEntry: false })?.isDirectory() ?? false;
+
 function filesUnder(dir: string, prefix = ""): string[] {
   return readdirSync(dir)
     .sort()
     .flatMap((name) => {
       const rel = prefix ? prefix + "/" + name : name;
-      return statSync(join(dir, name)).isDirectory() ? filesUnder(join(dir, name), rel) : [rel];
+      return isDir(join(dir, name)) ? filesUnder(join(dir, name), rel) : [rel];
     });
 }
 
-export function loadWiki(root: string): { entries: Entry[]; problems: Problem[] } {
+export function loadWiki(root: string): { entries: Entry[]; unread: Unread[]; problems: Problem[] } {
   const wiki = join(root, "wiki");
   const entries: Entry[] = [];
+  const unread: Unread[] = [];
   const problems: Problem[] = [];
-  if (!existsSync(wiki)) return { entries, problems: [{ file: "wiki", message: "no wiki/ folder" }] };
+  if (!existsSync(wiki)) return { entries, unread, problems: [{ file: "wiki", message: "no wiki/ folder", severity: "block" }] };
+  const text = (path: string) => tryRead(join(root, path))?.toString("utf8") ?? "";
   const read = (section: string, id: string, path: string, bundle: boolean) => {
-    const parsed = parseFrontMatter(readFileSync(join(root, path), "utf8"));
-    if ("error" in parsed) problems.push({ file: path, line: parsed.line, message: parsed.error });
-    else entries.push({ id, section, path, bundle, fm: parsed.fm });
+    const parsed = parseFrontMatter(text(path));
+    if ("error" in parsed) {
+      problems.push({ file: path, line: parsed.line, message: parsed.error, severity: "warn" });
+      unread.push({ id, path, text: text(path) });
+    } else entries.push({ id, section, path, bundle, fm: parsed.fm });
+  };
+  const stray = (rel: string, message: string) => {
+    problems.push({ file: rel, message, severity: "warn" });
+    for (const path of isDir(join(root, rel)) ? filesUnder(join(root, rel), rel) : [rel]) {
+      const parts = path.split("/");
+      unread.push({ id: parts.at(parts.at(-1) === "README.md" ? -2 : -1)!.replace(/\.[^.]*$/, ""), path, text: text(path) });
+    }
   };
   for (const name of readdirSync(wiki).sort()) {
     if (name === "README.md" || name === "INDEX.md") continue;
     const rel = "wiki/" + name;
-    if (name === "edits" && statSync(join(wiki, name)).isDirectory()) {
+    if (name === "edits" && isDir(join(wiki, name))) {
       for (const item of readdirSync(join(wiki, name)).sort()) {
-        if (!item.endsWith(".tsv") || statSync(join(wiki, name, item)).isDirectory()) problems.push({ file: rel + "/" + item, message: "unexpected file: wiki/edits/ holds only <name>.tsv waiver files" });
+        if (!item.endsWith(".tsv") || isDir(join(wiki, name, item))) stray(rel + "/" + item, "unexpected file: wiki/edits/ holds only <name>.tsv waiver files");
       }
       continue;
     }
-    if (!(name in SECTIONS) || !statSync(join(wiki, name)).isDirectory()) {
-      problems.push({ file: rel, message: "unexpected file: wiki/ holds README.md, INDEX.md, board/, plans/, research/ and edits/" });
+    if (!(name in SECTIONS) || !isDir(join(wiki, name))) {
+      stray(rel, "unexpected file: wiki/ holds README.md, INDEX.md, board/, plans/, research/ and edits/");
       continue;
     }
     for (const item of readdirSync(join(wiki, name)).sort()) {
       const itemRel = rel + "/" + item;
-      if (statSync(join(root, itemRel)).isDirectory()) {
+      if (isDir(join(root, itemRel))) {
         if (existsSync(join(root, itemRel, "README.md"))) read(name, item, itemRel + "/README.md", true);
-        else problems.push({ file: itemRel, message: "bundle has no README.md" });
+        else {
+          problems.push({ file: itemRel, message: "bundle has no README.md", severity: "warn" });
+          unread.push({ id: item, path: itemRel, text: filesUnder(join(root, itemRel), itemRel).filter((f) => f.endsWith(".md")).map(text).join("\n") });
+        }
       } else if (item.endsWith(".md")) {
         read(name, item.slice(0, -3), itemRel, false);
       } else {
-        problems.push({ file: itemRel, message: "unexpected file: a post is <id>.md or a bundle <id>/README.md" });
+        stray(itemRel, "unexpected file: a post is <id>.md or a bundle <id>/README.md");
       }
     }
   }
-  return { entries, problems };
+  return { entries, unread, problems };
 }
 
 function checkEntry(root: string, e: Entry, problems: Problem[]) {
-  const p = (message: string) => problems.push({ file: e.path, message });
+  const p = (message: string) => problems.push({ file: e.path, message, severity: "warn" });
   for (const k of Object.keys(e.fm)) if (!SCALARS.has(k) && !LISTS.has(k)) p('unknown field "' + k + '"');
   for (const k of REQUIRED) if (!str(e, k)) p('missing required field "' + k + '"');
   for (const k of SCALARS) if (k in e.fm && typeof e.fm[k] !== "string") p('"' + k + '" takes one value, not a list');
@@ -191,7 +217,7 @@ function checkEntry(root: string, e: Entry, problems: Problem[]) {
   }
   if (status && !STATUSES.includes(status)) p('status "' + status + '" is not one of ' + STATUSES.join(", "));
   if (status === "answered" && kind !== "question") p('only a question can have status "answered"');
-  if (date && !(/^\d{4}-\d{2}-\d{2}$/.test(date) && new Date(date + "T00:00:00Z").toISOString().startsWith(date))) p('date "' + date + '" is not a real YYYY-MM-DD date');
+  if (date && !(/^\d{4}-\d{2}-\d{2}$/.test(date) && !Number.isNaN(Date.parse(date + "T00:00:00Z")) && new Date(date + "T00:00:00Z").toISOString().startsWith(date))) p('date "' + date + '" is not a real YYYY-MM-DD date');
   if (date && str(e, "author") && !e.id.startsWith(date + "-" + slug(str(e, "author")) + "-")) {
     p('name must start with "' + date + "-" + slug(str(e, "author")) + '-" (date, then author)');
   }
@@ -213,7 +239,7 @@ function checkEntry(root: string, e: Entry, problems: Problem[]) {
     }
     const [, sha, rel] = m;
     listed.add(rel);
-    if (rel.startsWith("/") || rel.split("/").includes("..") || rel === "README.md") {
+    if (rel.startsWith("/") || rel.split("/").includes("..") || rel === "README.md" || (existsSync(join(root, dir, rel)) && !statSync(join(root, dir, rel)).isFile())) {
       p('attachment path "' + rel + '" must be a file inside the bundle other than README.md');
       continue;
     }
@@ -221,7 +247,7 @@ function checkEntry(root: string, e: Entry, problems: Problem[]) {
       p('attachment "' + rel + '" is listed but missing');
       continue;
     }
-    if (createHash("sha256").update(readFileSync(join(root, dir, rel))).digest("hex") !== sha) {
+    if (sha256(tryRead(join(root, dir, rel)) ?? Buffer.alloc(0)) !== sha) {
       p('attachment "' + rel + '" does not match its sha256');
     }
   }
@@ -234,7 +260,7 @@ function checkLinks(entries: Entry[], problems: Problem[]) {
   const byId = new Map<string, Entry>();
   for (const e of entries) {
     const first = byId.get(e.id);
-    if (first) problems.push({ file: e.path, message: 'duplicate id "' + e.id + '" (also ' + first.path + ")" });
+    if (first) problems.push({ file: e.path, message: 'duplicate id "' + e.id + '" (also ' + first.path + ")", severity: "warn" });
     else byId.set(e.id, e);
   }
   const named = { supersedes: new Set<string>(), answers: new Set<string>() };
@@ -243,21 +269,21 @@ function checkLinks(entries: Entry[], problems: Problem[]) {
       for (const target of list(e, field)) {
         named[field].add(target);
         const t = byId.get(target);
-        if (target === e.id) problems.push({ file: e.path, message: field + " names the post itself" });
-        else if (!t) problems.push({ file: e.path, message: field + ' names "' + target + '", which does not exist' });
+        if (target === e.id) problems.push({ file: e.path, message: field + " names the post itself", severity: "warn" });
+        else if (!t) problems.push({ file: e.path, message: field + ' names "' + target + '", which does not exist', severity: "warn" });
         else if (field === "supersedes" && str(t, "status") !== "superseded") {
-          problems.push({ file: t.path, message: 'status must be "superseded": ' + e.id + " supersedes it" });
+          problems.push({ file: t.path, message: 'status must be "superseded": ' + e.id + " supersedes it", severity: "warn" });
         } else if (field === "answers" && str(t, "kind") !== "question") {
-          problems.push({ file: e.path, message: 'answers names "' + target + '", which is a ' + str(t, "kind") + ", not a question" });
+          problems.push({ file: e.path, message: 'answers names "' + target + '", which is a ' + str(t, "kind") + ", not a question", severity: "warn" });
         } else if (field === "answers" && str(t, "status") !== "answered") {
-          problems.push({ file: t.path, message: 'status must be "answered": ' + e.id + " answers it" });
+          problems.push({ file: t.path, message: 'status must be "answered": ' + e.id + " answers it", severity: "warn" });
         }
       }
     }
   }
   for (const e of entries) {
-    if (str(e, "status") === "superseded" && !named.supersedes.has(e.id)) problems.push({ file: e.path, message: 'status is "superseded" but no post supersedes it' });
-    if (str(e, "status") === "answered" && !named.answers.has(e.id)) problems.push({ file: e.path, message: 'status is "answered" but no post answers it' });
+    if (str(e, "status") === "superseded" && !named.supersedes.has(e.id)) problems.push({ file: e.path, message: 'status is "superseded" but no post supersedes it', severity: "warn" });
+    if (str(e, "status") === "answered" && !named.answers.has(e.id)) problems.push({ file: e.path, message: 'status is "answered" but no post answers it', severity: "warn" });
   }
 }
 
@@ -268,28 +294,53 @@ export function sealedMarkers(root: string): string[] {
   return Array.isArray(markers) ? markers.filter((m: unknown) => typeof m === "string" && m !== "") : [];
 }
 
-function scanText(root: string, markers: string[], problems: Problem[]) {
+const UTF8 = new TextDecoder("utf-8", { fatal: true });
+const isText = (bytes: Buffer) => {
+  try {
+    UTF8.decode(bytes);
+  } catch {
+    return false;
+  }
+  return !bytes.includes(0);
+};
+
+function scanText(root: string, entries: Entry[], markers: string[], problems: Problem[]) {
   const patterns: RegExp[] = [];
   for (const m of markers) {
     try {
       patterns.push(new RegExp(m));
     } catch {
-      problems.push({ file: ".gstack/pregate.json", message: "sealed.answer_markers holds a pattern that does not compile: " + JSON.stringify(m) });
+      problems.push({ file: ".gstack/pregate.json", message: "sealed.answer_markers holds a pattern that does not compile: " + JSON.stringify(m), severity: "block" });
     }
   }
+  const pinned = new Set(entries.filter((e) => e.bundle).flatMap((e) => list(e, "attachments").map((a) => a.replace("  ", "  " + e.path.slice(0, -"README.md".length)))));
   for (const rel of filesUnder(join(root, "wiki"), "wiki")) {
-    const lines = readFileSync(join(root, rel), "utf8").split("\n");
+    const unscanned = (why: string) => problems.push({ file: rel, message: why + ", so it was not scanned for secrets and sealed markers", severity: "block" });
+    const bytes = tryRead(join(root, rel));
+    if (!bytes) {
+      unscanned("cannot be opened");
+      continue;
+    }
+    if (!isText(bytes) && !pinned.has(sha256(bytes) + "  " + rel)) unscanned("is not UTF-8 text");
+    const lines = bytes.toString("utf8").split("\n");
     lines.forEach((line, i) => {
-      for (const [rule, re] of SECRET_RULES) if (re.test(line)) problems.push({ file: rel, line: i + 1, message: "possible secret (" + rule + "); remove it and rotate the key if it was real" });
-      if (SEALED_MARKER.test(line) || patterns.some((re) => re.test(line))) problems.push({ file: rel, line: i + 1, message: "sealed marker: sealed material never goes in wiki/" });
+      for (const [rule, re] of SECRET_RULES) if (re.test(line)) problems.push({ file: rel, line: i + 1, message: "possible secret (" + rule + "); remove it and rotate the key if it was real", severity: "block" });
+      if (SEALED_MARKER.test(line) || patterns.some((re) => re.test(line))) problems.push({ file: rel, line: i + 1, message: "sealed marker: sealed material never goes in wiki/", severity: "block" });
     });
   }
 }
 
-const stripStatus = (text: string) => {
+/** The post without its first status line, and that line. A second status line is never the status, so changing one is an edit. */
+const splitStatus = (text: string) => {
   const lines = text.split("\n");
   const close = lines[0] === "---" ? lines.indexOf("---", 1) : -1;
-  return lines.filter((l, i) => !(i > 0 && i < close && l.startsWith("status:"))).join("\n");
+  const at = lines.findIndex((l, i) => i > 0 && i < close && l.startsWith("status:"));
+  return { rest: lines.filter((_, i) => i !== at).join("\n"), status: lines[at] };
+};
+/** Whether a merged post changed in anything but its status, or its status line became something other than a status. */
+const postEdited = (before: string, now: string) => {
+  const [a, b] = [splitStatus(before), splitStatus(now)];
+  return a.rest !== b.rest || (a.status !== b.status && !STATUSES.includes(scalar(b.status?.slice("status:".length) ?? "") ?? ""));
 };
 
 const isEntryPath = (path: string) => {
@@ -301,20 +352,24 @@ const DIGEST = /^[0-9a-f]{64}$/;
 const sha256 = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const attachmentNames = (bytes: Buffer) => {
   const parsed = parseFrontMatter(bytes.toString("utf8"));
-  const listed = "fm" in parsed ? parsed.fm.attachments : undefined;
-  return (Array.isArray(listed) ? listed : []).map((a) => a.replace(/^[0-9a-f]{64} {2}/, "")).sort().join("\n");
+  if ("error" in parsed || typeof parsed.fm.attachments === "string") return null;
+  return (parsed.fm.attachments ?? []).map((a) => a.replace(/^[0-9a-f]{64} {2}/, "")).sort().join("\n");
 };
 
 export function checkImmutable(root: string, baseFiles: Map<string, Buffer>, problems: Problem[]) {
   const merged = new Set<string>();
   for (const [path, bytes] of baseFiles) if (path.startsWith("wiki/edits/")) for (const line of bytes.toString("utf8").split("\n")) merged.add(line.split("\t").slice(0, 3).join("\t"));
   const waived = new Set<string>();
+  const baseAttachments = (readme: string) => {
+    const dir = readme.slice(0, -"README.md".length);
+    return attachmentNames(baseFiles.get(readme)!) ?? [...baseFiles.keys()].filter((f) => f.startsWith(dir) && f !== readme).map((f) => f.slice(dir.length)).sort().join("\n");
+  };
   const edits = join(root, "wiki", "edits");
   for (const name of existsSync(edits) && statSync(edits).isDirectory() ? readdirSync(edits).sort() : []) {
     if (!name.endsWith(".tsv") || statSync(join(edits, name)).isDirectory()) continue;
     readFileSync(join(edits, name), "utf8").split("\n").forEach((line, i) => {
       if (line === "") return;
-      const p = (message: string) => problems.push({ file: "wiki/edits/" + name, line: i + 1, message });
+      const p = (message: string) => problems.push({ file: "wiki/edits/" + name, line: i + 1, message, severity: "block" });
       const f = line.split("\t");
       if (f.length !== 4) p("a waiver row is four tab-separated fields: path, sha256 before, sha256 after, reason");
       else if (!DIGEST.test(f[1]) || !DIGEST.test(f[2])) p("a waiver digest must be 64 lowercase hex characters");
@@ -323,31 +378,31 @@ export function checkImmutable(root: string, baseFiles: Map<string, Buffer>, pro
       else if (!baseFiles.has(f[0])) p('waiver path "' + f[0] + '" is not a merged file at the base');
       else if (!(f[0].split("/")[1] in SECTIONS) || !f[0].endsWith(".md")) p('waiver path "' + f[0] + '" is not a markdown file in a wiki section; a row may waive a post, a bundle README.md or a .md attachment');
       else if (sha256(baseFiles.get(f[0])!) !== f[1] || !existsSync(join(root, f[0])) || sha256(readFileSync(join(root, f[0]))) !== f[2]) p('waiver row for "' + f[0] + '" matches no edit in this change: before must be its sha256 at the base and after its sha256 now');
-      else if (f[0].split("/").length === 4 && f[0].endsWith("/README.md") && attachmentNames(baseFiles.get(f[0])!) !== attachmentNames(readFileSync(join(root, f[0])))) p('waiver row for "' + f[0] + "\" changes the bundle's attachment names; a waived README keeps the attachments it had at the base");
+      else if (f[0].split("/").length === 4 && f[0].endsWith("/README.md") && baseAttachments(f[0]) !== attachmentNames(readFileSync(join(root, f[0])))) p('waiver row for "' + f[0] + "\" changes the bundle's attachment names; a waived README keeps the attachments it had at the base");
       else waived.add(f.slice(0, 3).join("\t"));
     });
   }
   for (const [path, before] of baseFiles) {
     const abs = join(root, path);
     if (!existsSync(abs)) {
-      problems.push({ file: path, message: "merged file was removed or renamed; merged posts are permanent (supersede instead)" });
+      problems.push({ file: path, message: "merged file was removed or renamed; merged posts are permanent (supersede instead)", severity: "block" });
       continue;
     }
     const now = readFileSync(abs);
-    const changed = isEntryPath(path) ? stripStatus(before.toString("utf8")) !== stripStatus(now.toString("utf8")) : !before.equals(now);
-    if (changed && !waived.has([path, sha256(before), sha256(now)].join("\t"))) problems.push({ file: path, message: "merged post was edited; only its status may change (write a new post that supersedes it)" });
+    const changed = isEntryPath(path) ? postEdited(before.toString("utf8"), now.toString("utf8")) : !before.equals(now);
+    if (changed && !waived.has([path, sha256(before), sha256(now)].join("\t"))) problems.push({ file: path, message: "merged post was edited; only its status may change (write a new post that supersedes it)", severity: "block" });
   }
 }
 
 export type EvalKind = "prereg" | "quick-look" | "results";
 
-export function evalKind(e: Entry): EvalKind | null {
-  const title = str(e, "title");
-  if (/-results(?:-v?\d+)?$/.test(e.id)) return "results";
-  if (e.id.endsWith("-quick-look") || /^quick look\b/i.test(title)) return "quick-look";
-  if (PREREG_ID.test(e.id) || PREREG_TITLE.test(title)) return "prereg";
+const kindOf = (id: string, title: string): EvalKind | null => {
+  if (/-results(?:-v?\d+)?$/i.test(id)) return "results";
+  if (/-quick-look$/i.test(id) || /^quick look\b/i.test(title)) return "quick-look";
+  if (PREREG_ID.test(id) || PREREG_TITLE.test(title)) return "prereg";
   return null;
-}
+};
+export const evalKind = (e: Entry): EvalKind | null => kindOf(e.id, str(e, "title"));
 
 function bodyLines(text: string): string[] {
   const lines = text.split("\n");
@@ -682,13 +737,24 @@ function checkQuickLook(lines: string[], p: (message: string) => void) {
 
 const CALL_SETTLED = /^Call settled: \S/;
 
-export function checkPractices(root: string, entries: Entry[], baseFiles: Map<string, Buffer>, problems: Problem[]) {
-  for (const e of entries) {
-    const kind = evalKind(e);
-    if (!kind || baseFiles.has(e.path)) continue;
-    const lines = bodyLines(readFileSync(join(root, e.path), "utf8"));
-    const p = (message: string) => problems.push({ file: e.path, message });
-    if (kind === "prereg") checkPrereg(lines, str(e, "date"), p);
+/** A front matter value read straight from the text, for a post whose front matter is broken or lacks it. */
+const looseField = (text: string, key: string) => text.match(new RegExp("^" + key + ":[\\s\"'>|-]*(\\S.*)", "m"))?.[1] ?? "";
+
+/** The later of the date a post gives and the date in its name, or the newest rules when it has neither: bad front matter never picks an older, looser rule. */
+const planDate = (id: string, date: string) => [date, id].flatMap((s) => s.match(/^\d{4}-\d{2}-\d{2}/)?.[0] ?? []).sort().at(-1) ?? "9999-12-31";
+
+export function checkPractices(root: string, entries: Entry[], unread: Unread[], baseFiles: Map<string, Buffer>, problems: Problem[]) {
+  const posts = [
+    ...entries.map((e) => ({ id: e.id, path: e.path, text: readFileSync(join(root, e.path), "utf8"), title: str(e, "title"), named: str(e, "id"), date: str(e, "date") })),
+    ...unread.map((u) => ({ ...u, text: u.text.replace(/\r\n?/g, "\n"), title: "", named: looseField(u.text, "id"), date: looseField(u.text, "date") })),
+  ];
+  for (const e of posts) {
+    const titles = e.title ? [e.title] : [looseField(e.text, "title"), e.text.match(/^# +(.+)/m)?.[1] ?? ""];
+    const kind = titles.flatMap((t) => kindOf(e.id, t) ?? kindOf(e.named.replace(/["'\s]+$/, ""), t) ?? [])[0];
+    if (!kind || [...baseFiles.keys()].some((f) => f === e.path || f.startsWith(e.path + "/"))) continue;
+    const lines = bodyLines(e.text);
+    const p = (message: string) => problems.push({ file: e.path, message, severity: "block" });
+    if (kind === "prereg") checkPrereg(lines, planDate(e.id, e.date), p);
     else if (kind === "quick-look") checkQuickLook(lines, p);
     else if (!lines.some((l) => CALL_SETTLED.test(l))) p('practice 12: no "Call settled: <the ship-or-kill call, or none>" line' + HOW);
   }
@@ -733,20 +799,20 @@ export function renderIndex(entries: Entry[]): string {
 }
 
 export function checkWiki(root: string, opts: { baseFiles?: Map<string, Buffer> | null; markers?: string[] } = {}) {
-  const { entries, problems } = loadWiki(root);
-  if (!existsSync(join(root, "wiki", "README.md"))) problems.push({ file: "wiki/README.md", message: "the rules file is missing" });
+  const { entries, unread, problems } = loadWiki(root);
+  if (!existsSync(join(root, "wiki", "README.md"))) problems.push({ file: "wiki/README.md", message: "the rules file is missing", severity: "block" });
   for (const e of entries) checkEntry(root, e, problems);
   checkLinks(entries, problems);
-  if (existsSync(join(root, "wiki"))) scanText(root, opts.markers ?? sealedMarkers(root), problems);
+  if (existsSync(join(root, "wiki"))) scanText(root, entries, opts.markers ?? sealedMarkers(root), problems);
   const tracked = git(root, ["ls-files", "--", "wiki/INDEX.md"]);
   if (!tracked.ok && existsSync(join(root, ".git"))) {
-    problems.push({ file: "wiki/INDEX.md", message: "git ls-files failed, so the check cannot tell whether INDEX.md is committed" });
+    problems.push({ file: "wiki/INDEX.md", message: "git ls-files failed, so the check cannot tell whether INDEX.md is committed", severity: "block" });
   } else if (tracked.out.toString().trim()) {
-    problems.push({ file: "wiki/INDEX.md", message: "generated, so it must not be committed; run git rm --cached wiki/INDEX.md" });
+    problems.push({ file: "wiki/INDEX.md", message: "generated, so it must not be committed; run git rm --cached wiki/INDEX.md", severity: "block" });
   }
   if (opts.baseFiles) {
     checkImmutable(root, opts.baseFiles, problems);
-    checkPractices(root, entries, opts.baseFiles, problems);
+    checkPractices(root, entries, unread, opts.baseFiles, problems);
   }
   return { entries, problems };
 }
@@ -799,15 +865,12 @@ export function gitBaseFiles(root: string, ref: string): Map<string, Buffer> {
 if (import.meta.main) {
   const root = join(import.meta.dir, "..");
   const [command, ...args] = process.argv.slice(2);
-  const report = (problems: Problem[]) => {
-    for (const p of problems) console.error(p.file + (p.line ? ":" + p.line : "") + ": " + p.message);
-  };
+  const strict = isStrict(args);
   if (command === "index") {
     const { entries, problems } = loadWiki(root);
     writeFileSync(join(root, "wiki", "INDEX.md"), renderIndex(entries));
     console.log("wrote wiki/INDEX.md (" + entries.length + " posts)");
-    report(problems);
-    process.exit(problems.length ? 1 : 0);
+    process.exit(report("wiki:index", problems, strict).blocking ? 1 : 0);
   } else if (command === "check") {
     const at = args.indexOf("--base");
     const base = resolveBase(root, (at >= 0 ? args[at + 1] : process.env.WIKI_BASE) || undefined);
@@ -823,11 +886,13 @@ if (import.meta.main) {
       process.exit(1);
     }
     const { entries, problems } = checkWiki(root, { baseFiles });
-    report(problems);
-    console.log((problems.length ? "wiki: " + problems.length + " problem(s)" : "wiki: ok") + ", " + entries.length + " posts; " + base.note);
-    process.exit(problems.length ? 1 : 0);
+    const { blocking, warnings } = report("wiki:check", problems, strict);
+    const found = [...(blocking ? [blocking + " problem(s)"] : []), ...(warnings ? [warnings + " warning(s)"] : [])];
+    console.log("wiki: " + (found.join(", ") || "ok") + ", " + entries.length + " posts; " + base.note);
+    if (warnings) console.error("fix the warnings before you merge: a merged post can't be edited, except for its status, without an owner-directed waiver row (wiki/README.md, rule 2)");
+    process.exit(blocking ? 1 : 0);
   } else {
-    console.error("usage: bun scripts/wiki.ts index | check [--base <ref>|none]");
+    console.error("usage: bun scripts/wiki.ts index | check [--base <ref>|none] [--strict]");
     process.exit(2);
   }
 }

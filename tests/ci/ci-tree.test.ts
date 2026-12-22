@@ -227,6 +227,32 @@ describe("ci-tree.ts record", () => {
   });
 });
 
+describe("ci.yml's errors:check step", () => {
+  const step = workflow.jobs.checks!.steps.find((s) => (s.run ?? "").trim().startsWith("bun run errors:check ")) as Step & { shell?: string };
+  const run = (stdout: string, status = 0) => {
+    const dir = mkdtempSync(join(tmpdir(), "ci-errors-step-"));
+    scratch.push(dir);
+    mkdirSync(join(dir, "bin"));
+    writeFileSync(join(dir, "bin", "bun"), '#!/bin/bash\n[ "$*" = "run errors:check" ] || { echo "unexpected bun $*" >&2; exit 9; }\nprintf "%s\\n" "$STUB_OUT"\nexit "$STUB_STATUS"\n', { mode: 0o755 });
+    const env = { PATH: join(dir, "bin") + ":" + process.env.PATH, RUNNER_TEMP: dir, STUB_OUT: stdout, STUB_STATUS: String(status) };
+    const r = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", step.run!], { cwd: dir, encoding: "utf8", env });
+    const passed = join(dir, "checks-passed.txt");
+    return [r.status, existsSync(passed) ? lines(readFileSync(passed, "utf8")) : []];
+  };
+
+  test("writes the carry entry only when the doc is fresh, and keeps a failure", () => {
+    expect(step.shell).toBe("bash");
+    expect(run("errors: ok, 3 codes, docs/errors.md is fresh")).toEqual([0, ["bun run errors:check"]]);
+    expect(run("errors: 1 warning(s), docs/errors.md is stale")).toEqual([0, []]);
+    expect(run("errors: 1 problem(s), docs/errors.md is stale", 1)).toEqual([1, []]);
+  });
+});
+
+test("one line in ci.yml's checks job sets strict mode, and it is off", () => {
+  const job = workflow.jobs.checks as unknown as { env: Record<string, string> };
+  expect(job.env).toEqual({ CHECK_STRICT: "false" });
+});
+
 describe("ci.yml's wiki:check step", () => {
   const wiki = workflow.jobs.checks!.steps.find((s) => (s.run ?? "").trim().startsWith("bun run wiki:check ")) as Step & { shell?: string };
   const run = (stdout: string, o: { status?: number; baseIsDefault?: string } = {}) => {
@@ -255,6 +281,13 @@ describe("ci.yml's wiki:check step", () => {
     for (const note of ["immutability not checked (--base none)", "immutability not checked: the push created the branch, so there is no previous commit", "immutability not checked: no origin/HEAD, origin/main or origin/master in this clone"]) {
       expect([note, run("wiki: ok, 3 posts; " + note).status, run("wiki: ok, 3 posts; " + note).entries]).toEqual([note, 0, []]);
     }
+  });
+
+  test("passes with no entry when wiki:check only warned", () => {
+    const warned = "wiki: 2 warning(s), 3 posts; immutability checked against base-sha (merge base 0123456789ab)";
+    const r = run(warned);
+    expect([r.status, r.entries]).toEqual([0, []]);
+    expect(r.stdout).toContain(warned);
   });
 
   test("keeps the stacked-PR rule and fails the step, writing nothing, when wiki:check fails", () => {

@@ -16,7 +16,7 @@
 # CI carry (GST-1182; gstack docs/pregate.md#ci-carry): the last steps write tree.json, the tested-tree artifact that lets
 # gstack's /ship and pregate reuse this run at the same clean tree instead of running the lanes again. It names the run, its
 # head and tree, every test file in bun test's JUnit report, and a check:<command> entry that each check step appends only
-# after its command passed. .gstack/pregate.json's run_profiles and ship_lanes_from say which runs and lanes it covers.
+# after its command passed with no warning. .gstack/pregate.json's run_profiles and ship_lanes_from say which runs and lanes it covers.
 # gstack is fetched at the commit sealed.yml pins, because tests/ci/sealed-workflow.test.ts runs sealed.yml's steps with
 # gstack's real sealed checker on scratch repositories.
 # Docs-only pull requests: when every path a pull request into the default branch changes is human-facing docs, typecheck
@@ -133,6 +133,8 @@ jobs:
     # Runs typecheck, the report merge and the small checks, not the tests.
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      CHECK_STRICT: "false" # "true" makes the wiki formatting and stale docs/errors.md warnings fail this job (scripts/check-report.ts)
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -210,8 +212,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - name: Reason-code doc is fresh (docs/errors.md from src/errors/codes.ts)
+        shell: bash
+        # A stale doc only warns, and then writes no check entry, so the errors:check lane does not carry. pipefail keeps a failure.
         run: |
-          bun run errors:check
+          bun run errors:check | tee "$RUNNER_TEMP/errors-check.txt"
+          grep -q '^errors: ok, ' "$RUNNER_TEMP/errors-check.txt" || { echo "errors:check did not pass cleanly: no carry entry"; exit 0; }
           echo 'bun run errors:check' >> "$RUNNER_TEMP/checks-passed.txt"
       - name: One price table (no per-token price literal outside src/runner/pricing/prices.ts)
         run: bun run prices:check
@@ -222,10 +227,10 @@ jobs:
           BASE_IS_DEFAULT: ${{ github.event_name != 'pull_request' || github.base_ref == github.event.repository.default_branch }}
         # Its check entry stands for the ship lane bun run wiki:check, whose default base is the default branch, so a pull request
         # into another branch (a stacked PR) writes no entry and its wiki:check lane cannot carry. Nor does a run that resolved no
-        # base and so did not check merged posts against one. shell: bash runs the step with pipefail, so the tee keeps a failure.
+        # base and so did not check merged posts against one, nor one with warnings, whose line is not "wiki: ok". shell: bash runs the step with pipefail, so the tee keeps a failure.
         run: |
           bun run wiki:check --base "$BASE" | tee "$RUNNER_TEMP/wiki-check.txt"
-          grep -Eq '^wiki: ok, [0-9]+ posts; immutability checked against ' "$RUNNER_TEMP/wiki-check.txt" || { echo "wiki:check did not check immutability against a base: no carry entry"; exit 0; }
+          grep -Eq '^wiki: ok, [0-9]+ posts; immutability checked against ' "$RUNNER_TEMP/wiki-check.txt" || { echo "wiki:check had warnings or did not check immutability against a base: no carry entry"; exit 0; }
           [ "$BASE_IS_DEFAULT" = true ] || { echo "wiki:check ran against $GITHUB_BASE_REF, not the default branch: no carry entry"; exit 0; }
           echo 'bun run wiki:check' >> "$RUNNER_TEMP/checks-passed.txt"
       - name: Record the tested tree for CI carry (tree.json)
