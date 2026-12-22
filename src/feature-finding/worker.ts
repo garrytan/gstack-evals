@@ -112,7 +112,7 @@ function processReference(
   const missing = !needsEvidence
     ? null
     : !ref.verdict_path
-      ? "the record names no result file"
+      ? "the record names no result file; record it again from the run, or reconcile it with runner and verdict_path in its manifest entry"
       : !existsSync(ref.verdict_path)
         ? "its result file is missing"
         : sha256File(ref.verdict_path) !== env.verdict_digest

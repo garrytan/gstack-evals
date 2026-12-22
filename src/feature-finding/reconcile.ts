@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // Nightly missing-result reconciliation and weekly common-audience cross-suite synthesis.
 
+import { resolve } from "node:path";
 import {
   buildClaimKey,
   getScopeAcl,
@@ -18,6 +19,9 @@ export interface TerminalManifestEntry {
   eligible: boolean;
   gap_reason?: string | null;
   audience_scopes?: string[];
+  /** The runner and its result file on this machine. Without them the run is recorded but cannot be read. */
+  runner?: string;
+  verdict_path?: string;
 }
 
 export interface ReconcileReport {
@@ -105,7 +109,7 @@ export function reconcileMissingResults(opts: {
     }
 
     const preservedKind = env.trigger_kind === "correction" || env.trigger_kind === "invalidation" ? env.trigger_kind : "nightly_reconcile";
-    const alreadyPending = store.pendingReferences.some(
+    const alreadyPending = store.pendingReferences.find(
       (r) =>
         !r.processed &&
         r.envelope.scope === env.scope &&
@@ -115,10 +119,17 @@ export function reconcileMissingResults(opts: {
         (preservedKind === "nightly_reconcile" || r.envelope.trigger_kind === preservedKind),
     );
     if (alreadyPending) {
+      if (!alreadyPending.verdict_path && entry.verdict_path) {
+        alreadyPending.verdict_path = resolve(entry.verdict_path);
+        if (entry.runner) alreadyPending.runner = entry.runner;
+      }
       continue;
     }
     const nightlyEnv: TriggerEnvelope = { ...env, trigger_kind: preservedKind };
-    const enq = store.enqueuePendingReference(nightlyEnv, entry.authoritative_order, nowUtc);
+    const enq = store.enqueuePendingReference(nightlyEnv, entry.authoritative_order, nowUtc, {
+      ...(entry.runner ? { runner: entry.runner } : {}),
+      ...(entry.verdict_path ? { verdict_path: resolve(entry.verdict_path) } : {}),
+    });
     if (!enq.ok) {
       skippedInvalid += 1;
       continue;

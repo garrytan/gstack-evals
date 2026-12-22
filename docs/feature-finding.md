@@ -42,6 +42,8 @@ The command exits 0 when every recorded run has a receipt, and 2 when one is sti
 
 Only skill-eval's verdict file lists its trials. The other three runners' result files hold aggregates, so their receipts say `no_evidence`: the run was seen, no trial was read, and nothing is known about it. That is not a clean result.
 
+A run that was missed can be recorded later with `gstack-evals feature-finding:reconcile --manifests <list.json> --auth-policy <policy.json>`. Give each entry its `runner` and `verdict_path`. An entry without them is recorded, but it cannot be read, so it waits until its retention date.
+
 ## Settings
 
 | Setting | Effect |

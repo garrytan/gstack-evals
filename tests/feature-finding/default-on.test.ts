@@ -13,6 +13,7 @@ import { main as reconcileMain } from "../../src/feature-finding/cli-reconcile.t
 import { main as runMain } from "../../src/feature-finding/cli-run.ts";
 import { main as weeklyMain } from "../../src/feature-finding/cli-weekly.ts";
 import { CANONICAL_SKILL_BYTES, CANONICAL_SKILL_SHA256, formatAnalysisGeneration, sha256File } from "../../src/feature-finding/contract.ts";
+import { reconcileMissingResults } from "../../src/feature-finding/reconcile.ts";
 import { FeatureFindingStore } from "../../src/feature-finding/store.ts";
 import { processPendingRuns } from "../../src/feature-finding/worker.ts";
 import { writeTerminalSummary } from "../../src/scoring/shipping-effectiveness/live-runner.ts";
@@ -196,6 +197,17 @@ describe("a recorded run becomes one receipt", () => {
     expect(process_(store, late).receipts).toEqual(read);
   });
 
+  test("a run reconciled with its result file gets a receipt; one without a file waits until a later pass names it", () => {
+    const { path } = skillEval("run-a", "0");
+    const { envelope } = FeatureFindingStore.loadFromFile(store).pendingReferences[0]!;
+    rmSync(store);
+    const reconcile = (over: object) => FeatureFindingStore.mutateFile(store, (s) => reconcileMissingResults({ store: s, manifests: [{ envelope, authoritative_order: 1, eligible: true, ...over }], auth, nowUtc: envelope.enqueued_at_utc }));
+    expect(reconcile({}).enqueued_missing).toBe(1);
+    expect(process_(store).waiting[0]!.reason).toStartWith("the record names no result file");
+    expect(reconcile({ runner: "skill-eval", verdict_path: path }).enqueued_missing).toBe(0);
+    expect(process_(store).receipts.map((r) => [r.runner, r.record?.coverage.status])).toEqual([["skill-eval", "complete"]]);
+  });
+
   test("the off switch still records and processes nothing until it is turned back on", () => {
     process.env.GSTACK_EVALS_FEATURE_FINDING_CONSUMER_DISABLED = "1";
     expect(skillEval("run-a", "0").stderr[0]).toContain("processing is switched off");
@@ -241,7 +253,8 @@ describe("a killed process", () => {
   test("a kill inside a transaction leaves the store as it was and frees the lock at once", () => {
     skillEval("run-a", "0");
     const before = readFileSync(store, "utf8");
-    const script = `import { FeatureFindingStore } from ${JSON.stringify(join(REPO, "src/feature-finding/store.ts"))};
+    const script = `import { reconcileMissingResults } from "../../src/feature-finding/reconcile.ts";
+import { FeatureFindingStore } from ${JSON.stringify(join(REPO, "src/feature-finding/store.ts"))};
       FeatureFindingStore.mutateFile(${JSON.stringify(store)}, (s) => { s.markReferenceProcessed("ref_1", "2026-12-22T00:00:00Z"); s.setConsumerEnabled(false, "2026-12-22T00:00:00Z"); process.kill(process.pid, "SIGKILL"); });`;
     expect(spawnSync(process.execPath, ["-e", script]).signal).toBe("SIGKILL");
     expect(readFileSync(store, "utf8")).toBe(before);
