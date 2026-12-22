@@ -592,6 +592,8 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_PANEL_KAPPA](#e_panel_kappa) | 3 | U20 |
 | [E_PANEL_CACHE](#e_panel_cache) | warning | U20 |
 | [E_PANEL_ANCHOR_FLAG](#e_panel_anchor_flag) | warning | U20 |
+| [E_BLIND_ANSWERS](#e_blind_answers) | 2 | U1 |
+| [E_BLIND_SCAN](#e_blind_scan) | 2 | U1 |
 | [E_PRICE_LITERAL](#e_price_literal) | 2 | U20 |
 | [E_PRICE_ALLOW](#e_price_allow) | 2 | U20 |
 | [E_BATCH_REQUEST](#e_batch_request) | 2 | U20 |
@@ -4814,6 +4816,22 @@ The R131/R138 panel check is incomplete: more than 15% of the labelled items hav
 Fix: Read result.json's per-voter failures and per-arm table. Label more items, or fix the failure that left voters without votes, in a new run; never rerun the same items to change the verdict.
 
 Exit 2. Side effects: The run finished and its spend is settled in the ledger. Retry safe: no. Resumable: no. Owner: U20.
+
+### E_BLIND_ANSWERS
+
+scripts/blind-answers.ts, which the pre-push hook and sealed.yml run, found a blind, held-out or sealed case beside its expected verdict, label, class or answer in a file version a push would publish.
+
+Fix: Keep the per-case file outside the repo, commit only counts and a sha256 digest, and rewrite the commit that added it, because every commit in a push is public. For a deliberate exception, first land the sealed.blind_answers line the error prints on main in .gstack/sealed-allow.tsv.
+
+Exit 2. Side effects: None: the hook stops the push. In CI the commits are already public, so treat the case as leaked. Retry safe: yes. Resumable: no. Owner: U1.
+
+### E_BLIND_SCAN
+
+scripts/blind-answers.ts could not check what a push would publish because a git command failed, or could not install its pre-push hook beside one that is already there.
+
+Fix: Fix the git error the message names, then push again. For the hook, follow the message: call the script from the existing hook, or unset core.hooksPath.
+
+Exit 2. Side effects: None: nothing is pushed or overwritten. Retry safe: yes. Resumable: no. Owner: U1.
 
 ### E_PRICE_LITERAL
 
