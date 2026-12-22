@@ -253,14 +253,15 @@ export async function runFeatureFindingCli(
           : loadSkillEvalVerdictSnapshot({ verdictPath: verdictPath!, scope, safePointer: "eval-runs/verdict.json", audienceScopes: audiences });
       const loaded = load();
       const res = withStore((store) => {
-        if (readerView(store, reader).unread(loaded) === "audience") throw new Error("E_FF_AUTH_FAIL_CLOSED unauthorized_audience_scope");
+        const view = readerView(store, reader), audience_scopes = view.audiencesFor(loaded.envelope);
+        if (view.unread(loaded) === "audience") throw new Error("E_FF_AUTH_FAIL_CLOSED unauthorized_audience_scope");
         return processTriggerEnvelope({
           store,
           envelope: loaded.envelope,
           auth,
           skillPath,
           scopeSource,
-          loadAuthorizedSnapshot: () => loaded.snapshot,
+          loadAuthorizedSnapshot: () => ({ ...loaded.snapshot, audience_scopes }),
           verifyVerdictDigestAfter: () => {
             const after = load();
             // The error leaves the transaction before anything is saved, so the next read starts clean

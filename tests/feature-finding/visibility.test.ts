@@ -40,7 +40,7 @@ function policy(producers: string[], acl: Record<string, string[]> = { [SCOPE]: 
 }
 /** Runs a command with an --out file, and returns its exit code and each place it wrote to. */
 async function call(mode: "run" | "weekly", policyPath: string, audience: string, args: string[] = []) {
-  const out: string[] = [], err: string[] = [], file = join(dir, `out-${++n}.json`), direct = args.includes("--verdict");
+  const out: string[] = [], err: string[] = [], file = join(dir, `out-${++n}.json`), direct = args.includes("--verdict") || args.includes("--stage1-dir");
   const exit = await runFeatureFindingCli(mode, ["--store", store, "--auth-policy", policyPath, "--audience", audience, "--out", file, ...(mode === "run" ? ["--skill", "stub", ...(direct ? [] : ["--pending"])] : []), ...args], { out: (l) => out.push(l), err: (l) => err.push(l) });
   let saved = "";
   try {
@@ -339,6 +339,102 @@ test("an arm with no results, on either side, is never a clean result in either 
     const direct = report(await call("run", p, "aud-a", ["--verdict", path, ...(source === "set" ? ["--scope", SCOPE] : [])]));
     for (const r of [receipt, listed, direct]) expect([id, r.outcome, r.evidence]).toEqual([id, "no_evidence", "insufficient"]);
   }
+});
+
+describe("the first read of a run decides its audience, whichever routes the two reads take", () => {
+  const ROUTES = ["--pending", "--verdict", "--stage1-dir"] as const, DETAIL = "private-detail";
+  type Route = (typeof ROUTES)[number];
+  /** One run that all three routes can read: recorded, with its verdict file, and with a Stage 1 directory of the same run ID. */
+  const setUp = () => {
+    const stage1 = join(dir, "stage1");
+    mkdirSync(stage1);
+    record("run-a", false, { note: DETAIL });
+    writeFileSync(join(stage1, "stage1-2x2-summary-v1.json"), JSON.stringify({ run_id: "run-a" }));
+    writeFileSync(join(stage1, "stage1-trace-phase-breakdown-v1.json"), JSON.stringify({ cases: [] }));
+    for (const c of [1, 2, 3, 4]) writeFileSync(join(stage1, `cell${c}-cases-results-v1.jsonl`), c === 1 ? JSON.stringify({ cell_id: "cell1", model: "m", arm: "minimal", case_id: "C0", kind: "defect", termination_class: "completed", strict_completion: true, functional_correctness: true, telemetry: { harness_instruction_files_intact_post_run: false } }) + "\n" : "");
+    const args: Record<Route, string[]> = { "--pending": [], "--verdict": ["--verdict", join(dir, "run-a-private-path.json"), "--scope", SCOPE], "--stage1-dir": ["--stage1-dir", stage1, "--scope", SCOPE] };
+    return (route: Route, p: string, audience: string) => call("run", p, audience, args[route]);
+  };
+  const stored = (): Array<[string, string[], string[][]]> => {
+    const s = FeatureFindingStore.loadFromFile(store);
+    return [
+      ...[...s.findings.values()].map((f): [string, string[], string[][]] => [f.canonical_finding_id, f.audiences, f.supporting_keys.map((k) => s.contributions.get(k)!.audience_scopes)]),
+      ...s.localGaps.map((g): [string, string[], string[][]] => [g.reason, g.audience_scopes!, []]),
+    ];
+  };
+  const seen = (c: Called) => naming(c, ["run-a", DETAIL, "private-task", "private-path", "containment"]);
+
+  for (const first of ROUTES) for (const second of ROUTES) {
+    test(`first ${first} for aud-a, then ${second}: aud-b gets nothing, and aud-a keeps it`, async () => {
+      const read = setUp(), p = policy(["geva-runner"]);
+      const a = await read(first, p, "aud-a");
+      expect([a.exit, seen(a).length > 0]).toEqual([0, true]);
+      const before = stored();
+      expect(before.length).toBeGreaterThan(0);
+      for (const [, audiences, parts] of before) expect([audiences, parts.flat().filter((x) => x !== "aud-a")]).toEqual([["aud-a"], []]);
+
+      const b = await read(second, p, "aud-b"), pending = second === "--pending", left = pending && first !== "--pending";
+      expect([b.exit, seen(b)]).toEqual([pending && !left ? 0 : 2, []]);
+      if (pending) expect([report(b).processed, report(b).receipts, report(b).waiting, report(b).waiting_withheld]).toEqual([0, [], [], left ? 1 : 0]);
+      else expect([b.stdout, b.saved, b.stderr]).toEqual(["", "", "E_FF_AUTH_FAIL_CLOSED unauthorized_audience_scope"]);
+      expect(stored()).toEqual(before);
+      expect(seen(await call("weekly", p, "aud-b"))).toEqual([]);
+      // Both named at once is not the first audience either
+      const both = await read(second, p, "aud-a,aud-b");
+      expect([seen(both), stored()]).toEqual([[], before]);
+
+      await read(second, p, "aud-a");
+      for (const [, audiences] of stored()) expect(audiences).toEqual(["aud-a"]);
+      // Weekly lists recorded runs and failed verdicts, so a Stage 1 directory alone is not in it
+      if (first !== "--stage1-dir") expect(seen(await call("weekly", p, "aud-a")).length).toBeGreaterThan(0);
+      for (const c of [await call("weekly", p, "aud-b"), await read("--pending", p, "aud-b")]) expect(seen(c)).toEqual([]);
+    });
+
+    test(`first ${first} for both, then ${second} for aud-a: the stored finding stays with both`, async () => {
+      const read = setUp(), p = policy(["geva-runner"]);
+      expect((await read(first, p, "aud-a,aud-b")).exit).toBe(0);
+      await read(second, p, "aud-a");
+      for (const [, audiences, parts] of stored()) expect([audiences, parts.filter((x) => String(x) !== "aud-a,aud-b")]).toEqual([["aud-a", "aud-b"], []]);
+    });
+  }
+
+  test("a file read directly under another run ID, and an expired run, keep their first audience too", async () => {
+    const p = policy(["geva-runner"]), path = join(dir, "weekly.json");
+    const week = () => recordFinishedRun({ suite_id: "weekly-stable", scope: SCOPE, run_id: "weekly-w1", trigger_kind: "durable_completion", verdict_path: path, producer_id: "geva-runner", decision: { passed: false, verdict: "HOLD", reasons: [DETAIL] }, queue_store_path: store }, () => {});
+    for (const first of ["--verdict", "--pending"] as const) {
+      rmSync(store, { force: true });
+      writeFileSync(path, JSON.stringify({ verdict: "HOLD", flags: [DETAIL] }));
+      week();
+      const args = { "--verdict": ["--verdict", path, "--scope", SCOPE], "--pending": [] }, second = first === "--verdict" ? "--pending" : "--verdict";
+      expect((await call("run", p, "aud-a", args[first])).exit).toBe(0);
+      const b = await call("run", p, "aud-b", args[second]);
+      expect([first, b.exit, naming(b, ["weekly-w1", DETAIL])]).toEqual([first, 2, []]);
+    }
+    record("run-old", false);
+    const old = join(dir, "run-old-private-path.json"), bytes = readFileSync(old, "utf8");
+    rmSync(old);
+    FeatureFindingStore.mutateFile(store, (s) => {
+      s.pendingReferences.at(-1)!.envelope.retention_expires_at_utc = "2026-01-01T00:00:00Z";
+    });
+    expect((await call("run", p, "aud-a")).exit).toBe(0);
+    writeFileSync(old, bytes);
+    record("run-old", false);
+    const b = await call("run", p, "aud-b"), direct = await call("run", p, "aud-b", ["--verdict", old, "--scope", SCOPE]);
+    expect([b.exit, report(b).waiting_withheld, naming(b, ["run-old"]), direct.exit, naming(direct, ["run-old"])]).toEqual([2, 1, [], 2, []]);
+  });
+
+  test("a store that does not say who read its runs first shows the runs it has read to nobody", async () => {
+    const p = policy(["geva-runner"]);
+    record("run-a", false);
+    expect((await call("run", p, "aud-a", ["--verdict", join(dir, "run-a-private-path.json"), "--scope", SCOPE])).exit).toBe(0);
+    const s = JSON.parse(readFileSync(store, "utf8"));
+    delete s.firstReaders;
+    writeFileSync(store, JSON.stringify(s));
+    for (const audience of ["aud-a", "aud-b"]) {
+      const c = await call("run", p, audience);
+      expect([audience, c.exit, naming(c, ["run-a", "private-task"]), naming(await call("weekly", p, audience), ["run-a", "private-task"])]).toEqual([audience, 2, [], []]);
+    }
+  });
 });
 
 describe("both commands, for every mix of scope, producer, audience and run", () => {

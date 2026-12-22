@@ -2,7 +2,7 @@
 // What one reader may see in a store, and how much of it. feature-finding:run and feature-finding:weekly print and save
 // nothing else.
 
-import { getScopeAcl, isNamedScope, type AuthPolicy, type CanonicalFindingState, type LocalGapRecord, type PendingReference, type RunReceipt, type ScopeSource } from "./contract.ts";
+import { getScopeAcl, isNamedScope, type AuthPolicy, type CanonicalFindingState, type LocalGapRecord, type PendingReference, type RunReceipt, type ScopeSource, type TriggerEnvelope } from "./contract.ts";
 import type { ProcessRunResult } from "./adapter.ts";
 import { EVAL_STATES, RUNNERS } from "./outcome.ts";
 import type { FeatureFindingStore } from "./store.ts";
@@ -32,30 +32,28 @@ export const DETAILS_WITHHELD =
 
 export interface ReaderView {
   receipt(r: RunReceipt): Access;
-  /** A result nobody has read yet, so only an earlier receipt of the same run says who it is for. */
+  /** A result with no receipt yet, so only an earlier read of the same run says who it is for. */
   unread(ref: Pick<PendingReference, "envelope" | "scope_source">): Access;
   gap(g: LocalGapRecord): Access;
   /** What a finding rests on: hidden if any part is, and details only from the parts whose scope was set. */
   finding(f: CanonicalFindingState): { access: Access; status: string; proposed_change: string; owner: string };
-  /** Who a run's next receipt is for: whoever the policy still clears among its first receipt's readers, else this reader. */
-  receiptAudiences(run_id: string): string[];
+  /** Who the next read of a run is for: whoever the policy still clears among those it was first read for, else this reader. */
+  audiencesFor(env: TriggerEnvelope): string[];
 }
 
 export function readerView(store: FeatureFindingStore, reader: Reader): ReaderView {
   const { scope, audiences, auth } = reader;
   const refused = readerRefusal(reader) !== null;
   const covers = (written: readonly string[]) => audiences.every((a) => written.includes(a));
-  const firstReaders = new Map<string, readonly string[]>();
-  for (const r of store.receipts) if (r.scope === scope && !firstReaders.has(r.run_id)) firstReaders.set(r.run_id, r.audience_scopes);
   const refs = new Map(store.pendingReferences.map((r) => [r.ref_id, r]));
   const claimOf = new Map([...store.claims.values()].flatMap((c) => c.active_contribution_keys.map((k) => [k, c] as const)));
 
-  // The one rule: the policy lists the producer today, and the run's first receipt and the item itself were written for
-  // this reader. Whoever recorded the run then decides, by naming a scope or not, whether its details are shown.
-  const access = (item: { scope: string; run_id?: string }, producer: string | undefined, source: ScopeSource | undefined, writtenFor: readonly string[]): Access => {
+  // The one rule: the policy lists the producer today, and the run was first read for this reader, and so was the item
+  // itself. Whoever recorded the run then decides, by naming a scope or not, whether its details are shown.
+  const access = (item: { scope: string; run_id?: string; verdict_digest?: string }, producer: string | undefined, source: ScopeSource | undefined, writtenFor: readonly string[]): Access => {
     if (refused || item.scope !== scope) return "audience";
     if (producer === undefined || !auth.allowedProducers.has(producer)) return "producer";
-    if (!covers(firstReaders.get(item.run_id ?? "") ?? audiences) || !covers(writtenFor)) return "audience";
+    if (!covers(store.readersOf(scope, item.run_id ?? "", item.verdict_digest) ?? audiences) || !covers(writtenFor)) return "audience";
     return source === "set" ? "details" : "outline";
   };
   return {
@@ -78,8 +76,8 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
       const from = hidden || !open ? {} : all.includes("outline") ? open : f.summary_fields;
       return { access: hidden ?? (open ? "details" : "outline"), status: from.status ?? f.summary_fields.status ?? "unknown", proposed_change: from.proposed_change ?? "", owner: from.owner ?? WITHHELD };
     },
-    receiptAudiences(run_id) {
-      const acl = getScopeAcl(auth, scope), first = firstReaders.get(run_id);
+    audiencesFor(env) {
+      const acl = getScopeAcl(auth, scope), first = store.readersOf(scope, env.run_id, env.verdict_digest);
       return first ? first.filter((a) => acl?.has(a)) : [...audiences];
     },
   };
