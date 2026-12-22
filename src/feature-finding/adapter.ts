@@ -522,12 +522,29 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
     }
 
     const verdictAfter = opts.verifyVerdictDigestAfter();
-    const hasPriorCommit = opts.store.claims.get(claimKey)?.active_generation !== null;
+    const currentClaim = opts.store.claims.get(claimKey);
+    const currentOrder = currentClaim?.authoritative_order ?? opts.authoritativeOrder ?? 1;
+    let hasPriorActiveSupport = currentClaim?.active_generation !== null;
+    if (!hasPriorActiveSupport) {
+      for (const other of opts.store.claims.values()) {
+        if (
+          other.scope === opts.envelope.scope &&
+          other.suite === opts.envelope.suite &&
+          other.run_id === opts.envelope.run_id &&
+          !other.invalidated &&
+          other.authoritative_order <= currentOrder &&
+          other.active_contribution_keys.length > 0
+        ) {
+          hasPriorActiveSupport = true;
+          break;
+        }
+      }
+    }
     const completeTraceCoverage =
       snapshot.trace_available &&
       (analystOut.coverage.status === "complete" ||
         analystOut.coverage.status === "true_zero" ||
-        (!hasPriorCommit &&
+        (!hasPriorActiveSupport &&
           analystOut.coverage.status === "partial_unknown" &&
           analystOut.findings.length > 0 &&
           analystOut.coverage.inspected_traces > 0));

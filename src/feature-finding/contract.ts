@@ -3,13 +3,18 @@
 // Aligned verbatim with the canonical v1.0.0 event-record-contract schema without forking SKILL.md.
 
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 
 export const CONTRACT_VERSION = "1.0.0" as const;
 export const CANONICAL_SKILL_NAME = "eval-feature-finding" as const;
 export const CANONICAL_SKILL_VERSION = "1.0.0" as const;
 export const CANONICAL_SKILL_BYTES = 7920 as const;
 export const CANONICAL_SKILL_SHA256 = "23f4e1c51e078be8b76d191aeaad0394647f218e4080086e956b2e4a6a53c097" as const;
+export const REFERENCE_ENGINE_VERSION = "1.0.1" as const;
+export const CANONICAL_CONTRACT_PIN_SHA256 = "17b9c36a8d59c228c7dda05c007a34585b50b8899d84ebf12b9dd5ee996c2db0" as const;
+export const CANONICAL_SCHEMA_SHA256 = "6e2e154f9a1181348e195701a4327ae644bf994339f4bf1c816e3b8a362eab02" as const;
+export const CANONICAL_REFERENCE_ENGINE_SHA256 = "02fa651044ad7ef20ea8b95d4f6702875efd06fbeef449c9277de8629fd29190" as const;
 export const GSTACK_EVALS_SUITE_ID = "gstack-evals" as const;
 export const GSTACK_EVALS_ADAPTER_VERSION = "gstack-evals-adapter-1.0.0" as const;
 
@@ -385,6 +390,67 @@ export function sha256Hex(text: string | Buffer): string {
 
 export function sha256File(filePath: string): string {
   return sha256Hex(readFileSync(filePath));
+}
+
+export interface CanonicalContractBundleCheck {
+  ok: boolean;
+  skill_sha256: string;
+  contract_pin_sha256: string;
+  schema_sha256: string;
+  reference_engine_sha256: string;
+  reference_engine_version: string | null;
+  reason?: string;
+}
+
+/** Verify all four sealed v1.0.1 canonical contract artifacts in a bundle directory without forking. */
+export function verifyCanonicalContractBundle(bundleDir: string): CanonicalContractBundleCheck {
+  const skill = verifyCanonicalSkillPin(join(bundleDir, "SKILL.md"));
+  const pinPath = join(bundleDir, "contract-pin.json");
+  const schemaPath = join(bundleDir, "event-record-contract.schema.json");
+  const refPath = join(bundleDir, "contract-reference.ts");
+  if (!skill.ok) {
+    return {
+      ok: false,
+      skill_sha256: skill.sha256,
+      contract_pin_sha256: "",
+      schema_sha256: "",
+      reference_engine_sha256: "",
+      reference_engine_version: null,
+      reason: skill.reason,
+    };
+  }
+  for (const [label, p] of [
+    ["contract-pin.json", pinPath],
+    ["event-record-contract.schema.json", schemaPath],
+    ["contract-reference.ts", refPath],
+  ] as const) {
+    if (!existsSync(p)) {
+      return {
+        ok: false,
+        skill_sha256: skill.sha256,
+        contract_pin_sha256: "",
+        schema_sha256: "",
+        reference_engine_sha256: "",
+        reference_engine_version: null,
+        reason: `missing_${label}`,
+      };
+    }
+  }
+  const pinSha = sha256File(pinPath);
+  const schemaSha = sha256File(schemaPath);
+  const refSha = sha256File(refPath);
+  const pinJson = JSON.parse(readFileSync(pinPath, "utf8")) as { reference_engine_version?: string };
+  const refVersion = pinJson.reference_engine_version ?? null;
+  if (pinSha !== CANONICAL_CONTRACT_PIN_SHA256 || refVersion !== REFERENCE_ENGINE_VERSION) {
+    return { ok: false, skill_sha256: skill.sha256, contract_pin_sha256: pinSha, schema_sha256: schemaSha, reference_engine_sha256: refSha, reference_engine_version: refVersion, reason: "contract_pin_v1_0_1_mismatch" };
+  }
+  if (schemaSha !== CANONICAL_SCHEMA_SHA256) {
+    return { ok: false, skill_sha256: skill.sha256, contract_pin_sha256: pinSha, schema_sha256: schemaSha, reference_engine_sha256: refSha, reference_engine_version: refVersion, reason: "event_record_schema_mismatch" };
+  }
+  if (refSha !== CANONICAL_REFERENCE_ENGINE_SHA256) {
+    return { ok: false, skill_sha256: skill.sha256, contract_pin_sha256: pinSha, schema_sha256: schemaSha, reference_engine_sha256: refSha, reference_engine_version: refVersion, reason: "contract_reference_v1_0_1_mismatch" };
+  }
+  return { ok: true, skill_sha256: skill.sha256, contract_pin_sha256: pinSha, schema_sha256: schemaSha, reference_engine_sha256: refSha, reference_engine_version: refVersion };
 }
 
 export function verifyCanonicalSkillPin(skillPath: string): SkillPinCheck {

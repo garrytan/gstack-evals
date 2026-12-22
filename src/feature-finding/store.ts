@@ -590,7 +590,7 @@ export class FeatureFindingStore {
       if (olderByExplicitOrder || olderByName) {
         this.appendHistory({
           at_utc: nowUtc,
-          event: "stale_generation_rejected",
+          event: "ignored_stale_generation",
           scope: claim.scope,
           claim_key,
           detail: {
@@ -599,7 +599,7 @@ export class FeatureFindingStore {
           },
         });
         this.save();
-        return { ok: false, status: "stale_generation_rejected", reason: "stale_analysis_generation_cannot_clobber_newer" };
+        return { ok: true, status: "ignored_stale_generation", reason: "stale_analysis_generation_cannot_clobber_newer" };
       }
     }
 

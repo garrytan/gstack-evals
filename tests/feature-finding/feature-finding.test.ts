@@ -1018,8 +1018,8 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       const a = s.claimRun(makeEnv({ run_id: "gen-x", authoritative_revision: "r1.aaaa" }), auth, T);
       expect(s.commitAnalysis({ claim_key: a.claim_key!, analysis_generation: "g2", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [baseF], auth, nowUtc: T }).ok).toBe(true);
       const stale = s.commitAnalysis({ claim_key: a.claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [], auth, nowUtc: T });
-      expect(stale.ok).toBe(false);
-      expect(stale.status).toBe("stale_generation_rejected");
+      expect(stale.ok).toBe(true);
+      expect(stale.status).toBe("ignored_stale_generation");
       expect(s.claims.get(a.claim_key!)?.active_generation).toBe("g2");
       expect(s.findings.get(baseF.canonical_finding_id)?.state).toBe("active");
       expect(s.findings.get(baseF.canonical_finding_id)?.support_count).toBe(1);
@@ -1102,6 +1102,12 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       const r3 = processTriggerEnvelope({ store: s, envelope: env, auth, skillPath: "/ignored", loadAuthorizedSnapshot: () => snap3, verifyVerdictDigestAfter: () => SHA_V1, adapterVersion: "adapter-1.2", nowUtc: T, verifySkillPin: MOCK_VALID_PIN });
       expect(r3.ok).toBe(true);
       expect([...s.findings.values()].filter((f) => f.state === "active").length).toBe(activeCountBefore);
+      // Also verify a newer revision (r2.bbbb, order 2) with partial_unknown trace loss does NOT retract findings from superseded r1.aaaa
+      const env2 = makeEnv({ run_id: "part-1", authoritative_revision: "r2.bbbb", evidence_digest: SHA_B, trigger_kind: "correction" });
+      const snapRev2Partial = makeSnapshot({ ...snap3, authoritative_revision: "r2.bbbb", authoritative_order: 2, evidence_digest: SHA_B });
+      const r4 = processTriggerEnvelope({ store: s, envelope: env2, auth, skillPath: "/ignored", loadAuthorizedSnapshot: () => snapRev2Partial, verifyVerdictDigestAfter: () => SHA_V1, adapterVersion: "adapter-1.3", authoritativeOrder: 2, nowUtc: T, verifySkillPin: MOCK_VALID_PIN });
+      expect(r4.ok).toBe(true);
+      expect([...s.findings.values()].filter((f) => f.state === "active").length).toBe(activeCountBefore);
     }
 
     // 4. Multi-model skill-eval verdict loads all models from data.models
@@ -1139,6 +1145,64 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       expect(s.pendingReferences[0]?.envelope.trigger_kind).toBe("correction");
       const c2 = s.claimRun(s.pendingReferences[0]!.envelope, auth, T, 1);
       expect(c2.status).toBe("claimed");
+    }
+  });
+
+  test("semantic generation checks preserve bit-identical evaluation verdict across upgrades, stale out-of-order generations, missing traces, corrections, and material edits", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ff-semantic-gen-"));
+    try {
+      const verdictPath = join(tmp, "verdict.json");
+      writeFileSync(verdictPath, JSON.stringify({ verdict_id: "sem-gen-001", verdict: "PASS", arms: { before: { sessions: 4 }, after: { sessions: 4 } } }, null, 2) + "\n", "utf8");
+      const verdictDigestBefore = sha256File(verdictPath);
+      const auth = makeAuth(["factory-evals", "eng-leads"]);
+      const T = "2026-12-22T02:32:00Z";
+      const store = new FeatureFindingStore();
+      const baseC = makeContrib({ run_id: "sem-gen-001", authoritative_revision: "r1.aaaa", audience_scopes: ["factory-evals"] });
+      const fid = baseC.canonical_finding_id;
+
+      // 1. Initial generation g1 (1.0.0+23f4e1c51e07+adapter-1.0) -> upgrade to g2 (1.0.1+23f4e1c51e07+adapter-1.1) replaces support without double-counting
+      const c1 = store.claimRun(makeEnv({ run_id: "sem-gen-001", authoritative_revision: "r1.aaaa", verdict_digest: verdictDigestBefore }), auth, T);
+      expect(c1.status).toBe("claimed");
+      const gen1 = "1.0.0+23f4e1c51e07+adapter-1.0";
+      const gen2 = "1.0.1+23f4e1c51e07+adapter-1.1";
+      const gen3 = "1.0.1+23f4e1c51e07+adapter-1.2";
+      expect(store.commitAnalysis({ claim_key: c1.claim_key!, analysis_generation: gen1, skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: sha256File(verdictPath), trace_available: true, contributions: [baseC], auth, nowUtc: T }).status).toBe("committed");
+      expect(store.commitAnalysis({ claim_key: c1.claim_key!, analysis_generation: gen2, skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: sha256File(verdictPath), trace_available: true, contributions: [makeContrib({ ...baseC, observed: "updated mechanism detail in gen2" })], auth, nowUtc: T }).status).toBe("committed");
+      expect(store.findings.get(fid)?.support_count).toBe(1);
+      expect(store.findings.get(fid)?.version).toBe(2);
+      expect(store.claims.get(c1.claim_key!)?.active_generation).toBe(gen2);
+
+      // 2. Out-of-order older generation arriving after newer returns ignored_stale_generation without clobbering
+      const stale = store.commitAnalysis({ claim_key: c1.claim_key!, analysis_generation: gen1, skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: sha256File(verdictPath), trace_available: true, contributions: [], auth, nowUtc: T });
+      expect(stale.ok).toBe(true);
+      expect(stale.status).toBe("ignored_stale_generation");
+      expect(store.claims.get(c1.claim_key!)?.active_generation).toBe(gen2);
+      expect(store.findings.get(fid)?.state).toBe("active");
+      expect(store.findings.get(fid)?.support_count).toBe(1);
+
+      // 3. Expired/missing trace on newer generation records unknown without withdrawing valid prior support
+      const missing = store.commitAnalysis({ claim_key: c1.claim_key!, analysis_generation: gen3, skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: sha256File(verdictPath), trace_available: false, contributions: [], auth, nowUtc: T });
+      expect(missing.ok).toBe(true);
+      expect(missing.status).toBe("unknown_trace_preserved_prior_support");
+      expect(store.claims.get(c1.claim_key!)?.unknown_generations).toContain(gen3);
+      expect(store.findings.get(fid)?.state).toBe("active");
+      expect(store.findings.get(fid)?.support_count).toBe(1);
+
+      // 4. Corrected run revision supersedes older sibling without double-count; material edits bump version + outbox
+      const outboxBeforeEdit = store.outbox.length;
+      const c2 = store.claimRun(makeEnv({ run_id: "sem-gen-001", authoritative_revision: "r2.bbbb", evidence_digest: SHA_B, verdict_digest: verdictDigestBefore, trigger_kind: "correction" }), auth, T);
+      expect(c2.status).toBe("claimed");
+      expect(store.commitAnalysis({ claim_key: c2.claim_key!, analysis_generation: gen2, skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: sha256File(verdictPath), trace_available: true, contributions: [makeContrib({ ...baseC, authoritative_revision: "r2.bbbb", expected: "revised expected contract", kind: "defect", red_green_regression: "Red/green proof for corrected run" })], auth, nowUtc: T }).status).toBe("committed");
+      expect(store.findings.get(fid)?.support_count).toBe(1);
+      expect(store.findings.get(fid)?.version).toBe(3);
+      expect(store.findings.get(fid)?.delivered_fields_version.expected).toBe(2);
+      expect(store.findings.get(fid)?.delivered_fields_version.kind).toBe(2);
+      expect(store.outbox.length).toBeGreaterThan(outboxBeforeEdit);
+
+      // 5. Underlying evaluation verdict on disk is 100% bit-identical before & after
+      expect(sha256File(verdictPath)).toBe(verdictDigestBefore);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
   });
 });
