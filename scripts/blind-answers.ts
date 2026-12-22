@@ -5,7 +5,7 @@
 //   bun scripts/blind-answers.ts                       what pushing HEAD to origin would publish
 //   bun scripts/blind-answers.ts --range <a>..<b>      a pull request's or a push's commits (sealed.yml)
 //   bun scripts/blind-answers.ts --tree <commit>       every file at one commit
-//   bun scripts/blind-answers.ts --pre-push <remote>   git's pre-push hook, with the pushed refs on stdin
+//   bun scripts/blind-answers.ts --pre-push <remote> <url>   git's pre-push hook, with the pushed refs on stdin
 //   bun scripts/blind-answers.ts install               write that hook; .capy/setup.json and bun install both run this
 // It prints "blind-answers: ok" and exits 0, or one E_BLIND_ANSWERS line per finding (file, line and field names, never an ID or
 // an answer) and exits 2. A git failure is E_BLIND_SCAN, exit 2: what could not be read was not checked.
@@ -63,8 +63,7 @@ function judge(rec: Fields, ctx: Context): string[] {
   const keys = Object.keys(rec);
   const named = keys.find((k) => blindId(rec[k], k));
   const answers = keys.filter((k) => k !== named && isAnswer(k) && filled(rec[k]));
-  const count = (k: string) => /^\d+$/.test(plain(rec[k]));
-  if (named || ctx.id) return /[-_#. ]\d+[a-z]?$/i.test(plain(named ? rec[named] : ctx.id)) ? answers : answers.filter((k) => !count(k));
+  if (named || ctx.id) return answers;
   if (!blindContext(rec, ctx) || !keys.some((k) => ID_FIELD.test(fieldName(k)) && !GROUP_FIELD.test(fieldName(k)) && filled(rec[k]))) return [];
   return answers.filter(isKeyOnly);
 }
@@ -114,12 +113,24 @@ function lineFinder(text: string, first: number): (id: string) => number {
   };
 }
 
-function cells(line: string, sep: string): string[] {
-  if (sep !== ",") return line.split(sep);
-  return [...line.matchAll(/(?:^|,)(?:"((?:[^"]|"")*)"|([^,]*))/g)].map((m) => (m[1] ?? m[2] ?? "").replaceAll('""', '"'));
+type Row = { line: number; cells: string[] };
+
+/** CSV records, each at the line it starts on. A quoted cell may hold commas and line breaks. */
+function csvRows(text: string, first: number): Row[] {
+  const rows: Row[] = [];
+  let line = first;
+  let row: Row = { line, cells: [] };
+  for (const m of text.matchAll(/(?:"((?:[^"]|"")*)"|([^,\r\n"][^,\r\n]*|))(,|\r?\n|$|(?=[^]))/g)) {
+    row.cells.push((m[1] ?? m[2] ?? "").replaceAll('""', '"'));
+    line += m[0].split("\n").length - 1;
+    if (m[3] === ",") continue;
+    rows.push(row);
+    row = { line, cells: [] };
+  }
+  return rows;
 }
 
-function scanRows(header: string[], rows: { line: number; cells: string[] }[], ctx: Context): Hit[] {
+function scanRows(header: string[], rows: Row[], ctx: Context): Hit[] {
   const headless = header.some((h) => blindId(h, "id"));
   return rows.flatMap(({ line, cells: row }) => {
     const rec: Fields = Object.fromEntries(row.map((c, i) => [headless ? (VERDICT.test(plain(c)) ? "verdict " : "column ") + (i + 1) : header[i] || "column " + (i + 1), c]));
@@ -129,7 +140,8 @@ function scanRows(header: string[], rows: { line: number; cells: string[] }[], c
 }
 
 function scanTable(text: string, sep: string, ctx: Context, first: number): Hit[] {
-  const lines = text.split(/\r?\n/).map((l, i) => ({ line: first + i, cells: cells(l, sep), comment: l.startsWith("#"), blank: !l.trim() })).filter((l) => !l.blank);
+  const rows = sep === "," ? csvRows(text, first) : text.split(/\r?\n/).map((l, i) => ({ line: first + i, cells: l.split(sep) }));
+  const lines = rows.filter((r) => r.cells.some((c) => c.trim())).map((r) => ({ ...r, comment: r.cells[0]!.startsWith("#") }));
   const start = lines.findIndex((l) => !l.comment);
   const body = lines[start];
   if (!body || body.cells.length < 2) return [];
@@ -152,7 +164,7 @@ function scanMarkdown(text: string, path: string, ctx: Context): Hit[] {
       hits.push(...scanText(lines.slice(from, i).join("\n"), path + "." + kind, ctx, from + 1));
     } else if (lines[i]!.includes("|") && /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/.test(lines[i + 1] ?? "") && lines[i + 1]!.includes("|")) {
       const header = row(lines[i]!);
-      const rows: { line: number; cells: string[] }[] = [];
+      const rows: Row[] = [];
       for (i += 2; i < lines.length && lines[i]!.includes("|"); i++) rows.push({ line: i + 1, cells: row(lines[i]!) });
       i--;
       hits.push(...scanRows(header, rows, ctx));
@@ -289,7 +301,7 @@ function install(): number {
   return 0;
 }
 
-const USAGE = "E_USAGE usage: bun scripts/blind-answers.ts [install | --range <a>..<b> | --tree <commit> | --pre-push <remote>] [--base <commit>]";
+const USAGE = "E_USAGE usage: bun scripts/blind-answers.ts [install | --range <a>..<b> | --tree <commit> | --pre-push <remote> <url>] [--base <commit>]";
 
 export function main(argv: string[]): number {
   let base = "refs/remotes/origin/main";
@@ -305,7 +317,8 @@ export function main(argv: string[]): number {
     else if (mode === "--range" && args.length === 2 && /^[^-.][^ ]*[^.]\.\.[^.-][^ ]*$/.test(value!)) blobs = published([value!]);
     else if (mode === "--tree" && args.length === 2 && !value!.startsWith("-")) blobs = treeBlobs(value!);
     else if (mode === "--pre-push" && value) {
-      const known = tryGit(["config", "remote." + value + ".url"]).status === 0;
+      // Tracking refs say what the fetch URL holds, so they count only when the push goes to that same URL.
+      const known = tryGit(["remote", "get-url", value]).stdout.trim() === args[2];
       blobs = readFileSync(0, "utf8").split("\n").filter(Boolean).flatMap((l) => {
         const [, local, , remote] = l.split(" ");
         if (/^0+$/.test(local!)) return [];

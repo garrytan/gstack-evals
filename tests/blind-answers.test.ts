@@ -16,6 +16,7 @@ describe("a blind, held-out or sealed case beside its answer is refused", () => 
   test("in TSV and CSV, with the shape of the file that leaked", () => {
     expect(flagged("wiki/board/x/verdicts.tsv", LEAK)).toEqual([2, 3]);
     expect(flagged("a.csv", 'id,note,label\n"heldout-7","a, b",bug\n')).toEqual([2]);
+    expect(flagged("a.csv", 'id,note,expected\nopen-1,"a ""b""",x\nBLIND-01,"two\nlines",FAIL\nBLIND-02,,PASS\n')).toEqual([3, 5]);
     expect(flagged("a.txt", "# made-up cases\n# case\tverdict\nsealed_12\tPASS\n")).toEqual([3]);
     expect(flagged("no-header.tsv", LEAK.split("\n").slice(1).join("\n"))).toEqual([1, 2]);
   });
@@ -24,6 +25,7 @@ describe("a blind, held-out or sealed case beside its answer is refused", () => 
     expect(flagged("a.json", JSON.stringify({ cases: [{ id: "BLIND-01", expectedVerdict: "FAIL" }, { id: "open-1", expectedVerdict: "FAIL" }] }, null, 2))).toEqual([4]);
     expect(flagged("a.json", JSON.stringify({ id: "held-out-3", truth: { label: "bug" } }))).toEqual([1]);
     expect(flagged("a.json", JSON.stringify({ expected: { "BLIND-01": "refund", "BLIND-02": "keep" } }))).toHaveLength(2);
+    expect(flagged("a.json", JSON.stringify({ id: "BLIND-alpha", expected: 1 }))).toEqual([1]);
     expect(flagged("a.json", JSON.stringify({ "BLIND-01": "PASS" }))).toEqual([1]);
     expect(flagged("a.json", JSON.stringify({ held_out: [{ id: "c1", expected: "PASS" }], dev: [{ id: "c2", expected: "PASS" }] }))).toHaveLength(1);
   });
@@ -103,6 +105,15 @@ describe("the pre-push hook", () => {
     sh(repo, "git rm -q scripts/blind-answers.ts && git commit -qm old && git push -q origin work");
     commit(repo, { "cases.tsv": LEAK });
     expect(run(repo, "git push origin work").stderr).toContain("E_BLIND_ANSWERS cases.tsv:2: ");
+  }, 60_000);
+
+  test("scans commits it fetched from one place before pushing them to another", () => {
+    const repo = fixture();
+    sh(repo, "git init -q --bare -b main ../public.git");
+    commit(repo, { "cases.tsv": LEAK });
+    sh(repo, "git push -q --no-verify origin work && git remote set-url --push origin ../public.git");
+    expect(run(repo, "git push origin work").stderr).toContain("E_BLIND_ANSWERS cases.tsv:2: ");
+    expect(sh(repo, "git ls-remote ../public.git")).toBe("");
   }, 60_000);
 
   test("honours a waiver for those exact bytes only once it is on main, and says so", () => {
