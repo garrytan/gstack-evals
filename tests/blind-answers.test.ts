@@ -16,16 +16,25 @@ describe("a blind, held-out or sealed case beside its answer is refused", () => 
   test("in TSV and CSV, with the shape of the file that leaked", () => {
     expect(flagged("wiki/board/x/verdicts.tsv", LEAK)).toEqual([2, 3]);
     expect(flagged("a.csv", 'id,note,label\n"heldout-7","a, b",bug\n')).toEqual([2]);
-    expect(flagged("a.csv", 'id,note,expected\nopen-1,"a ""b""",x\nBLIND-01,"two\nlines",FAIL\nBLIND-02,,PASS\n')).toEqual([3, 5]);
-    expect(flagged("a.csv", 'id,note,expected\nBLIND-01,"two"words,FAIL\r\n')).toEqual([2]);
-    expect(flagged("a.csv", 'id,note,expected\nBLIND-02,5" pipe,PASS\nopen-1,x,PASS\n')).toEqual([2]);
-    expect(flagged("a.csv", 'id,note,expected\nopen-1,5" pipe,x\nBLIND-01,x,FAIL\nopen-2,6" pipe,x\n')).toEqual([3]);
-    expect(flagged("a.csv", 'id,note,expected\nBLIND-01,5" pipe,FAIL\nBLIND-02,"two\nlines",PASS\n')).toEqual([2, 3]);
-    expect(flagged("a.csv", 'id,note,expected\nBLIND-01,"say ""a"", then\nb",FAIL\n')).toEqual([2]);
-    expect(flagged("a.csv", 'id, note, expected\nBLIND-01, "two\nlines", FAIL\n')).toEqual([2]);
-    expect(flagged("a.csv", 'id,note,expected\nopen-1,"never closed,x\nBLIND-01,x,FAIL\n')).toEqual([3]);
     expect(flagged("a.txt", "# made-up cases\n# case\tverdict\nsealed_12\tPASS\n")).toEqual([3]);
     expect(flagged("no-header.tsv", LEAK.split("\n").slice(1).join("\n"))).toEqual([1, 2]);
+  });
+
+  test("in CSV whatever its quotes do, since a line that can't be read is refused rather than passed", () => {
+    const csv = (body: string, header = "id,note,expected") => flagged("a.csv", header + "\n" + body + "\n");
+    expect(csv('open-1,"a ""b""",x\nBLIND-01,"two\nlines",FAIL\nBLIND-02,,PASS')).toEqual([3, 5]);
+    expect(csv('BLIND-01,"two"words,FAIL\r')).toEqual([2]);
+    expect(csv('BLIND-02,5" pipe,PASS\nopen-1,x,PASS')).toEqual([2]);
+    expect(csv('open-1,5" pipe,x\nBLIND-01,x,FAIL\nopen-2,6" pipe,x')).toEqual([3]);
+    expect(csv('BLIND-01,5" pipe,FAIL\nBLIND-02,"two\nlines",PASS')).toEqual([2, 3]);
+    expect(csv('BLIND-01,"say ""a"", then\nb",FAIL')).toEqual([2]);
+    expect(csv('BLIND-01, "two\nlines", FAIL')).toEqual([2]);
+    expect(csv('open-1,"never closed,x\nBLIND-01,x,FAIL')).toEqual([3]);
+    expect(csv('open-1, "stray\nBLIND-01,"a\nb",FAIL')).toEqual([3]);
+    expect(csv('a,"two\nlines",FAIL,BLIND-01', "a,note,expected,id")).toEqual([3]);
+    expect(csv("BLIND-01,x,FAIL", 'id,"two\nlines",expected')).toEqual([3]);
+    expect(csv('BLIND-01,"a\nb",90', "id,note,v1_score")).toEqual([]);
+    expect(csv('open-1,"a, b\nc",FAIL')).toEqual([]);
   });
 
   test("in JSON, nested, keyed by case or grouped under a held-out key", () => {
