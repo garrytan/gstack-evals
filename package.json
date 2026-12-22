@@ -12,7 +12,7 @@
     "gstack-evals": "bin/gstack-evals"
   },
   "scripts": {
-    "prepare": "[ ! -e .git ] || bun scripts/blind-answers.ts install",
+    "prepare": "[ ! -e .git ] || bun scripts/blind-answers.ts install || true",
     "blind:check": "bun scripts/blind-answers.ts",
     "test": "bun test",
     "test:core": "bun scripts/ci-tree.ts test --core",
