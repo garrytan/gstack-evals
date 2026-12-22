@@ -4417,7 +4417,7 @@ export function writeTerminalSummary(o: {
   writeSha256Sums(o.outDir);
   recordFinishedRun({
     suite_id: "shipping-effectiveness",
-    scope: process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE ?? "org-internal",
+    scope: process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE,
     run_id: o.runId,
     authoritative_revision: o.gstackSha.slice(0, 12),
     trigger_kind: o.stoppedEarly ? "early_stop" : "durable_completion",

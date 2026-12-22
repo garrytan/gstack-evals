@@ -30,6 +30,10 @@ export type FindingKind = "urgent_harm" | "defect" | "opportunity";
 export type FindingStatus = "historical" | "suspected" | "confirmed_current" | "fixed" | "invalid" | "unknown";
 export type CoverageStatus = "complete" | "partial_unknown" | "no_evidence" | "true_zero";
 
+/** Whether whoever recorded a run named its scope. A record without one of these counts as defaulted. */
+export type ScopeSource = "set" | "defaulted";
+export const DEFAULT_SCOPE = "org-internal";
+
 export interface TriggerEnvelope {
   contract_version: "1.0.0";
   suite: SuiteId;
@@ -182,6 +186,9 @@ export interface ClaimRecord {
   scope: string;
   suite: SuiteId;
   run_id: string;
+  /** Who recorded the run. A claim without one is hidden from every reader. */
+  producer_id?: string;
+  scope_source?: ScopeSource;
   authoritative_revision: string;
   authoritative_order: number;
   manifest_digest: string;
@@ -235,6 +242,7 @@ export interface PendingReference {
   runner?: string;
   /** The absolute path of the result file on the machine that ran it. Local to the store. */
   verdict_path?: string;
+  scope_source?: ScopeSource;
   /** What the runner decided. Local to the store. A record without one never reads as passed. */
   decision?: RunnerDecision;
   outcome?: "receipt" | "superseded" | "evidence_expired";
@@ -246,26 +254,24 @@ export type ReceiptOutcome = "evaluation_failed" | "findings" | "no_evidence" | 
 /** What the runner's verdict means. It explains an outcome, never decides one, and never says passed when the outcome is evaluation_failed. */
 export type EvalState = "passed" | "failed" | "held" | "undecided" | "unknown";
 
-/** How much of a run was read. Only the weekly summary can say unread. */
-export type EvidenceState = "full" | "insufficient" | "expired" | "unread";
+/** How much of a run was read. */
+export type EvidenceState = "full" | "insufficient" | "expired";
 
 /** The five fields a receipt and the weekly summary share. */
 export interface RunStanding {
-  /** Null in the weekly summary while nobody has read a run whose runner recorded a pass. */
-  outcome: ReceiptOutcome | null;
+  outcome: ReceiptOutcome;
   eval_state: EvalState;
   /** The runner's verdict as it wrote it, or null when it recorded none. */
   eval_verdict: string | null;
   /** Null in the weekly summary for a failed verdict file read with --verdict, because the store keeps no count for it. */
   evidence: EvidenceState | null;
-  /** Why the outcome is evaluation_failed or no_evidence, else null. Always null for an unread run, which has no audience yet. */
+  /** Why the outcome is evaluation_failed or no_evidence, else null. */
   outcome_reason: string | null;
 }
 
 /** What one recorded run became. The store holds at most one per claim and analysis generation. */
 export interface RunReceipt extends RunStanding {
-  outcome: ReceiptOutcome;
-  evidence: Exclude<EvidenceState, "unread">;
+  evidence: EvidenceState;
   receipt_id: string;
   ref_id: string;
   runner: string;
@@ -280,6 +286,11 @@ export interface RunReceipt extends RunStanding {
   recorded_at_utc: string;
   processed_at_utc: string;
   record: RunDiscoveryRecord | null;
+  scope_source: ScopeSource;
+  /** Only in a receipt shown without its details, in place of its record. */
+  details_withheld?: string;
+  coverage?: CoverageSummary | null;
+  finding_kinds?: FindingKind[];
 }
 
 export interface HistoryEntry {
@@ -306,6 +317,9 @@ export interface LocalGapRecord {
   reason: string;
   at_utc: string;
   audience_scopes?: string[];
+  /** Both are set when the line has no claim to take them from. */
+  producer_id?: string;
+  scope_source?: ScopeSource;
 }
 
 export type TrialTerminationClass =
@@ -576,6 +590,11 @@ export function verifyCanonicalSkillPin(skillPath: string): SkillPinCheck {
 
 export function isValidScope(scope: string): boolean {
   return SCOPE_RE.test(scope) && !scope.includes("::") && !scope.endsWith(":");
+}
+
+/** A scope somebody can mean. "unknown" is what a caller writes when it has none. */
+export function isNamedScope(scope: string): boolean {
+  return isValidScope(scope) && scope.toLowerCase() !== "unknown";
 }
 
 export function getScopeAcl(auth: AuthPolicy, scope: string): ReadonlySet<string> | null {

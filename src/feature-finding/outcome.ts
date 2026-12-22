@@ -12,6 +12,9 @@ const PASSED: Readonly<Record<string, readonly string[]>> = {
   "shipping-effectiveness": ["AA_GATE_PASSED"],
 };
 
+/** The runners that record. */
+export const RUNNERS: readonly string[] = Object.keys(PASSED);
+
 /** Every verdict word a runner can write. No word means two things, so the runner is not part of the key. */
 export const EVAL_STATES: Readonly<Record<string, EvalState>> = {
   PASS: "passed",

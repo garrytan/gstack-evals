@@ -9,6 +9,7 @@ import { analyzeRunSnapshot } from "./analyst.ts";
 import {
   CANONICAL_SKILL_SHA256,
   CONTRACT_VERSION,
+  DEFAULT_SCOPE,
   GSTACK_EVALS_ADAPTER_VERSION,
   GSTACK_EVALS_SUITE_ID,
   canonicalJson,
@@ -16,6 +17,7 @@ import {
   formatAnalysisGeneration,
   getScopeAcl,
   hasPathTraversalOrUnsafePointer,
+  isNamedScope,
   sanitizeUntrustedText,
   sha256File,
   sha256Hex,
@@ -26,6 +28,7 @@ import {
   type RunEvidenceSnapshot,
   type RunnerDecision,
   type RunReceipt,
+  type ScopeSource,
   type SkillPinCheck,
   type TriggerEnvelope,
   type TriggerKind,
@@ -290,7 +293,8 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
 
 export interface PostResultHookInput {
   suite_id: string;
-  scope: string;
+  /** Undefined when nobody named one. The run is then recorded in the default scope and shown without its details. */
+  scope: string | undefined;
   run_id: string;
   authoritative_revision?: string;
   authoritative_order?: number;
@@ -314,6 +318,8 @@ export interface PostResultHookOutcome {
   verdict_digest_after?: string;
   verdict_unchanged?: boolean;
   ref_id?: string;
+  scope?: string;
+  scope_source?: ScopeSource;
   duplicate?: boolean;
   store_path?: string;
   consumer_enabled?: boolean;
@@ -338,6 +344,10 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
     }
     const env = input.env ?? process.env;
     const queuePath = input.queue_store_path ?? featureFindingStorePath(env);
+    const scope = input.scope ?? DEFAULT_SCOPE;
+    if (!isNamedScope(scope)) {
+      return { enqueued: false, skipped_reason: "invalid_scope: the scope that was set is empty, malformed or \"unknown\"" };
+    }
     if (containsSealedOrSecretMaterial(input.run_id)) {
       return { enqueued: false, skipped_reason: "sealed_or_secret_disclosure_blocked" };
     }
@@ -353,7 +363,7 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
     const envelope: TriggerEnvelope = {
       contract_version: CONTRACT_VERSION,
       suite: GSTACK_EVALS_SUITE_ID,
-      scope: input.scope,
+      scope,
       run_id: input.run_id,
       authoritative_revision: input.authoritative_revision || verdictBefore.slice(0, 12),
       trigger_kind: input.trigger_kind,
@@ -369,7 +379,7 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
     const tx = FeatureFindingStore.mutateFile(queuePath, (store) => {
       store.applyConsumerSwitch(env.GSTACK_EVALS_FEATURE_FINDING_CONSUMER_DISABLED, nowUtc);
       const d = input.decision;
-      const source = { runner: input.suite_id, verdict_path: resolve(input.verdict_path), ...(d ? { decision: { ...d, verdict: sanitizeUntrustedText(d.verdict), reasons: d.reasons.map((r) => sanitizeUntrustedText(r, 2_000)) } } : {}) };
+      const source = { runner: input.suite_id, verdict_path: resolve(input.verdict_path), scope_source: input.scope === undefined ? "defaulted" as const : "set" as const, ...(d ? { decision: { ...d, verdict: sanitizeUntrustedText(d.verdict), reasons: d.reasons.map((r) => sanitizeUntrustedText(r, 2_000)) } } : {}) };
       const explicit = input.authoritative_order !== undefined || input.trigger_kind === "correction" || input.trigger_kind === "invalidation";
       const res = explicit
         ? store.enqueuePendingReference(envelope, input.authoritative_order ?? 1, nowUtc, source)
@@ -390,6 +400,8 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
     return {
       enqueued: true,
       ref_id: tx.res.ref.ref_id,
+      scope,
+      scope_source: tx.res.ref.scope_source ?? "defaulted",
       duplicate: tx.res.duplicate,
       store_path: queuePath,
       verdict_digest_before: verdictBefore,
@@ -414,7 +426,8 @@ export function recordFinishedRun(input: PostResultHookInput & { decision: Runne
   } else {
     const state = res.duplicate ? "already recorded" : "recorded";
     const next = res.consumer_enabled ? "gstack-evals feature-finding:run --pending turns it into a receipt" : "processing is switched off";
-    err(`feature-finding: ${run} ${state} as ${res.ref_id} in ${res.store_path}; ${next}`);
+    const shown = res.scope_source === "set" ? "" : "; what others read leaves its details out until GSTACK_EVALS_FEATURE_FINDING_SCOPE is set";
+    err(`feature-finding: ${run} ${state} as ${res.ref_id} in scope ${res.scope} (${res.scope_source}), in ${res.store_path}; ${next}${shown}`);
   }
   return res;
 }
@@ -429,6 +442,7 @@ export interface ProcessRunOptions {
   adapterVersion?: string;
   workerId?: string;
   authoritativeOrder?: number;
+  scopeSource?: ScopeSource;
   leaseTtlMs?: number;
   nowUtc: string;
   nowMs?: number;
@@ -472,7 +486,7 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
     };
   }
 
-  const claimRes = opts.store.claimRun(opts.envelope, opts.auth, opts.nowUtc, opts.authoritativeOrder ?? 1);
+  const claimRes = opts.store.claimRun(opts.envelope, opts.auth, opts.nowUtc, opts.authoritativeOrder ?? 1, opts.scopeSource);
   if (claimRes.status === "rejected" || claimRes.status === "quarantined" || claimRes.status === "stale_rejected") {
     return {
       ok: false,
@@ -724,11 +738,11 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
 }
 
 /** The parser's own message repeats a word of the file, so it is not passed on. */
-function parseVerdict(text: string): unknown {
+function parseJson(text: string, name: string): unknown {
   try {
     return JSON.parse(text);
   } catch {
-    throw new Error("E_USAGE the verdict file is not valid JSON");
+    throw new Error(`E_USAGE the ${name} is not valid JSON`);
   }
 }
 
@@ -754,7 +768,7 @@ export function loadSkillEvalVerdictSnapshot(opts: {
   type ArmStatsMap = Record<string, { turns_per_run?: number | null; cost_usd?: number | null; sessions?: number; opened_skill_rate?: number | null }>;
   type TaskOutcomeMap = Record<string, Record<string, Array<boolean | null>>>;
   type ModelBlockRaw = { model?: string; tasks?: TaskOutcomeMap; arms?: ArmStatsMap; reasons?: string[] };
-  const data = parseVerdict(rawText) as {
+  const data = parseJson(rawText, "verdict file") as {
     verdict_id?: string;
     verdict?: string;
     trials?: number;
@@ -812,6 +826,8 @@ export function loadSkillEvalVerdictSnapshot(opts: {
   // The runner writes every task and arm for every model, so one that any model lists is owed by all of them
   const taskIds = [...new Set(modelBlocks.flatMap((b) => Object.keys(b.tasks)))];
   const arms = [...new Set(modelBlocks.flatMap((b) => [...Object.keys(b.arms), ...Object.values(b.tasks).flatMap((armMap) => Object.keys(armMap))]))];
+  // A skill-eval always compares two arms, so a file that lists one owes the other
+  if (arms.length === 1) arms.push(arms[0] === "after" ? "before" : "after");
   for (const block of modelBlocks) {
     for (const taskId of taskIds) {
       const armMap = Object.hasOwn(block.tasks, taskId) ? block.tasks[taskId]! : {};
@@ -994,7 +1010,7 @@ export function loadStage1PermittedSnapshot(opts: {
   const phaseRaw = readFileSync(phasePath, "utf8");
   allInputDigests["stage1-trace-phase-breakdown-v1.json"] = sha256Hex(phaseRaw);
 
-  const summary = JSON.parse(summaryRaw) as {
+  const summary = parseJson(summaryRaw, "Stage 1 summary") as {
     run_id: string;
     frozen_provenance?: {
       runner_sha_turn3_recovery_and_cell3_suffix_cell4?: string;
@@ -1002,7 +1018,7 @@ export function loadStage1PermittedSnapshot(opts: {
       gym_v1_3_sha256sums?: string;
     };
   };
-  const phaseData = JSON.parse(phaseRaw) as { cases?: RawPhaseCaseEntry[] };
+  const phaseData = parseJson(phaseRaw, "Stage 1 phase file") as { cases?: RawPhaseCaseEntry[] };
   const phaseByKey = new Map<string, RawPhaseCaseEntry>();
   for (const c of phaseData.cases ?? []) {
     phaseByKey.set(`${c.cell_id}::${c.case_id}`, c);
@@ -1015,7 +1031,7 @@ export function loadStage1PermittedSnapshot(opts: {
     allInputDigests[cf] = sha256Hex(text);
     for (const line of text.split("\n")) {
       if (!line.trim()) continue;
-      const r = JSON.parse(line) as RawStage1CaseRow;
+      const r = parseJson(line, "Stage 1 row") as RawStage1CaseRow;
       const ph = phaseByKey.get(`${r.cell_id}::${r.case_id}`)?.turns_by_phase;
       const term: TrialObservation["termination_class"] = r.policy_abstention_detected
         ? "policy_abstention"

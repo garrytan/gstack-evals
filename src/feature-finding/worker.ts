@@ -7,7 +7,6 @@ import {
   CANONICAL_SKILL_SHA256,
   formatAnalysisGeneration,
   buildClaimKey,
-  getScopeAcl,
   sha256File,
   sha256Hex,
   validateTriggerEnvelope,
@@ -16,18 +15,34 @@ import {
   type PendingReference,
   type RunEvidenceSnapshot,
   type RunReceipt,
+  type ScopeSource,
   type SkillPinCheck,
 } from "./contract.ts";
 import { loadSkillEvalVerdictSnapshot, processTriggerEnvelope } from "./adapter.ts";
 import { missingEvidence, receiptOutcome, recordedFailure, recordedVerdictFields, settleEvalOutcome } from "./outcome.ts";
 import { FeatureFindingStore } from "./store.ts";
+import { DETAILS_WITHHELD, isHidden, readerRefusal, readerView, shownReason, shownReceipt, shownRun } from "./visibility.ts";
 
 export interface WaitingRun {
   ref_id: string;
   runner: string;
   run_id: string;
   reason: string;
+  scope_source: ScopeSource;
+  details_withheld?: string;
 }
+
+/** Every reason written here. None quotes a run, so each can be shown for a run whose details are withheld. */
+const WAITING = {
+  closed: "another process closed it",
+  off: "processing is switched off",
+  late: "it was recorded while this command was running; run the command again",
+  otherReader: "it was first read for another audience",
+  noFile: "the record names no result file, and a missed run cannot be added later yet",
+  gone: "its result file is missing",
+  changed: "its result file changed after the run was recorded",
+  unreadable: "its result file, or the store, could not be read or written",
+} as const;
 
 export interface PendingRunReport {
   store_path: string;
@@ -36,8 +51,11 @@ export interface PendingRunReport {
   /** Pending runs this call finished. */
   processed: number;
   waiting: WaitingRun[];
+  /** Waiting runs this reader may not see, so they are counted and never named. */
+  waiting_withheld: number;
   /** Every receipt the store holds for this scope that every named audience may read, so a report lost to a crash is complete on the next call. */
   receipts: RunReceipt[];
+  receipts_withheld: number;
 }
 
 function readResult(path: string): unknown {
@@ -97,6 +115,10 @@ function processReference(
   // Every path below can close the record or publish its reasons, so a record the policy refuses goes no further
   const allowed = validateTriggerEnvelope(env, opts.auth);
   if (!allowed.ok) return allowed.reason;
+  const view = readerView(store, { scope: env.scope, audiences: opts.audiences, auth: opts.auth });
+  if (isHidden(view.unread(ref))) return WAITING.otherReader;
+  // A correction stays with everyone its run was first read for, whoever reads it
+  const audiences = view.receiptAudiences(env.run_id);
   const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
   const generation = formatAnalysisGeneration();
   const recorded = recordedVerdictFields(ref.runner ?? "unknown-runner", ref.decision);
@@ -110,7 +132,7 @@ function processReference(
     ref_id: ref.ref_id,
     runner: ref.runner ?? "unknown-runner",
     scope: env.scope,
-    audience_scopes: [...opts.audiences],
+    audience_scopes: audiences,
     run_id: env.run_id,
     authoritative_revision: env.authoritative_revision,
     claim_key: claimKey,
@@ -119,6 +141,7 @@ function processReference(
     recorded_at_utc: ref.enqueued_at_utc,
     processed_at_utc: opts.nowUtc,
     record,
+    scope_source: ref.scope_source ?? "defaulted",
   });
 
   const needsEvidence = env.trigger_kind !== "invalidation";
@@ -134,11 +157,11 @@ function processReference(
   const missing = !needsEvidence
     ? null
     : !ref.verdict_path
-      ? "the record names no result file, and a missed run cannot be added later yet"
+      ? WAITING.noFile
       : !existsSync(ref.verdict_path)
-        ? "its result file is missing"
+        ? WAITING.gone
         : sha256File(ref.verdict_path) !== env.verdict_digest
-          ? "its result file changed after the run was recorded"
+          ? WAITING.changed
           : null;
   if (missing) {
     if (Date.parse(opts.nowUtc) <= Date.parse(env.retention_expires_at_utc)) return missing;
@@ -155,7 +178,8 @@ function processReference(
     auth: opts.auth,
     skillPath: opts.skillPath,
     authoritativeOrder: ref.authoritative_order,
-    loadAuthorizedSnapshot: () => loadSnapshot(ref, opts.audiences),
+    scopeSource: ref.scope_source,
+    loadAuthorizedSnapshot: () => loadSnapshot(ref, audiences),
     verifyVerdictDigestAfter: () => sha256File(ref.verdict_path!),
     nowUtc: opts.nowUtc,
     ...(opts.verifySkillPin ? { verifySkillPin: opts.verifySkillPin } : {}),
@@ -182,10 +206,8 @@ export function processPendingRuns(opts: {
 }): PendingRunReport {
   const pin = (opts.verifySkillPin ?? verifyCanonicalSkillPin)(opts.skillPath);
   if (!pin.ok || pin.sha256 !== CANONICAL_SKILL_SHA256) throw new Error("E_FF_SKILL_PIN " + (pin.reason ?? "skill_sha256_mismatch"));
-  const acl = getScopeAcl(opts.auth, opts.scope);
-  if (!acl || opts.audiences.length === 0 || opts.audiences.some((a) => !acl.has(a))) {
-    throw new Error("E_FF_AUTH_FAIL_CLOSED " + (acl ? "unauthorized_audience_scope" : "scope_acl_unavailable"));
-  }
+  const refusal = readerRefusal(opts);
+  if (refusal) throw new Error("E_FF_AUTH_FAIL_CLOSED " + refusal);
 
   const reasons = new Map<string, string>();
   let processed = 0;
@@ -195,13 +217,14 @@ export function processPendingRuns(opts: {
     try {
       reason = FeatureFindingStore.mutateFile(opts.storePath, (store) => {
         const ref = store.pendingReferences.find((r) => r.ref_id === ref_id);
-        if (!ref || ref.processed) return "another process closed it";
+        if (!ref || ref.processed) return WAITING.closed;
         store.applyConsumerSwitch(process.env.GSTACK_EVALS_FEATURE_FINDING_CONSUMER_DISABLED, new Date().toISOString());
-        if (!store.consumerEnabled) return "processing is switched off";
+        if (!store.consumerEnabled) return WAITING.off;
         return processReference(store, ref, { ...opts, nowUtc: opts.nowUtc ?? new Date().toISOString() });
       });
     } catch (err) {
-      reason = err instanceof Error ? err.message : String(err);
+      // A file error's message holds the path the runner recorded
+      reason = (err as NodeJS.ErrnoException).syscall ? WAITING.unreadable : err instanceof Error ? err.message : String(err);
     }
     if (reason === null) processed += 1;
     else reasons.set(ref_id, reason);
@@ -209,15 +232,22 @@ export function processPendingRuns(opts: {
 
   // A runner can record or correct a run while this call works, so what is left comes from the store as it is now
   const final = FeatureFindingStore.loadFromFile(opts.storePath);
-  const waiting: WaitingRun[] = unread(final).map(({ ref_id, runner = "unknown-runner", envelope }) => ({
-    ref_id, runner, run_id: envelope.run_id, reason: reasons.get(ref_id) ?? "it was recorded while this command was running; run the command again",
-  }));
+  const view = readerView(final, opts), left = unread(final);
+  const waiting = left.flatMap((ref): WaitingRun[] => {
+    const access = view.unread(ref), { ref_id, runner = "unknown-runner", envelope } = ref;
+    if (isHidden(access)) return [];
+    const reason = shownReason(reasons.get(ref_id) ?? WAITING.late, access, Object.values(WAITING));
+    return [{ ref_id, ...shownRun({ run_id: envelope.run_id, runner }, access), reason, scope_source: access === "details" ? "set" : "defaulted", ...(access === "details" ? {} : { details_withheld: DETAILS_WITHHELD }) }];
+  });
+  const inScope = final.receipts.filter((r) => r.scope === opts.scope), receipts = inScope.map((r) => [r, view.receipt(r)] as const).filter(([, a]) => !isHidden(a)).map(([r, a]) => shownReceipt(r, a));
   return {
     store_path: opts.storePath,
     scope: opts.scope,
     consumer_enabled: final.consumerEnabled,
     processed,
     waiting,
-    receipts: final.receipts.filter((r) => r.scope === opts.scope && opts.audiences.every((a) => r.audience_scopes.includes(a))),
+    waiting_withheld: left.length - waiting.length,
+    receipts,
+    receipts_withheld: inScope.length - receipts.length,
   };
 }

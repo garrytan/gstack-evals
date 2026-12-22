@@ -1573,7 +1573,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       // Authorized audience-tagged gap is hidden from non-cleared audience in weekly synthesis
       const recOk = reconcileMissingResults({
         store: s,
-        manifests: [{ envelope: makeEnv({ run_id: "aud-gap" }), authoritative_order: 1, eligible: false, gap_reason: "eng_only_gap", audience_scopes: ["eng-leads"] }],
+        manifests: [{ envelope: makeEnv({ run_id: "aud-gap" }), authoritative_order: 1, eligible: false, gap_reason: "eng_only_gap", audience_scopes: ["eng-leads"], scope_source: "set" }],
         auth,
         nowUtc: T,
       });
@@ -1617,7 +1617,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       // 1. store.ts:619: commitAnalysis rejects unauthorized/invalid contributions BEFORE mutating localGaps or history, never stores wildcard gaps, and revokeAudience scrubs localGaps
       {
         const s = new FeatureFindingStore();
-        const c1 = s.claimRun(makeEnv({ run_id: "gap-order-1", authoritative_revision: "r1.aaaa" }), auth, T);
+        const c1 = s.claimRun(makeEnv({ run_id: "gap-order-1", authoritative_revision: "r1.aaaa" }), auth, T, 1, "set");
         const histBefore = s.historyLog.length;
         const badContrib = makeContrib({ run_id: "gap-order-1", authoritative_revision: "r1.aaaa", audience_scopes: ["unapproved-aud"] });
         const rej = s.commitAnalysis({

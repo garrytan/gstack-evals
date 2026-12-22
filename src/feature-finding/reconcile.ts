@@ -9,11 +9,13 @@ import {
   validateTriggerEnvelope,
   type AuthPolicy,
   type RunStanding,
+  type ScopeSource,
   type SuiteId,
   type TriggerEnvelope,
 } from "./contract.ts";
-import { readNotPassedLine, recordedFailure, recordedVerdictFields, verdictFields } from "./outcome.ts";
+import { readNotPassedLine, recordedFailure, verdictFields } from "./outcome.ts";
 import { FeatureFindingStore } from "./store.ts";
+import { DETAILS_WITHHELD, isHidden, readerRefusal, readerView, shownRun, shownStanding, WITHHELD, type Access, type HiddenBy, type ReaderView } from "./visibility.ts";
 
 export interface TerminalManifestEntry {
   envelope: TriggerEnvelope;
@@ -24,6 +26,8 @@ export interface TerminalManifestEntry {
   /** The runner and its result file on this machine. Without them the run is recorded but cannot be read. */
   runner?: string;
   verdict_path?: string;
+  /** "set" when somebody named the envelope's scope. Anything else counts as defaulted. */
+  scope_source?: ScopeSource;
 }
 
 export interface ReconcileReport {
@@ -84,6 +88,8 @@ export function reconcileMissingResults(opts: {
           reason,
           at_utc: nowUtc,
           audience_scopes: clearedGapAudiences,
+          producer_id: env.producer_id,
+          scope_source: entry.scope_source,
         });
         localGaps += 1;
       }
@@ -129,6 +135,7 @@ export function reconcileMissingResults(opts: {
     }
     const nightlyEnv: TriggerEnvelope = { ...env, trigger_kind: preservedKind };
     const enq = store.enqueuePendingReference(nightlyEnv, entry.authoritative_order, nowUtc, {
+      ...(entry.scope_source ? { scope_source: entry.scope_source } : {}),
       ...(entry.runner ? { runner: entry.runner } : {}),
       ...(entry.verdict_path ? { verdict_path: resolve(entry.verdict_path) } : {}),
     });
@@ -163,6 +170,7 @@ export interface WeeklyCrossSuiteCluster {
   suites: SuiteId[];
   support_count: number;
   finding_version: number;
+  kind: string;
   status: string;
   proposed_change: string;
   owner: string;
@@ -172,6 +180,15 @@ export interface WeeklyCrossSuiteCluster {
 export interface ListedRun extends RunStanding {
   run_id: string;
   runner: string;
+  /** Its record in the store, or null for a verdict file read directly. */
+  ref_id: string | null;
+  scope_source: ScopeSource;
+  details_withheld?: string;
+}
+
+export interface RunCount {
+  runs: number;
+  not_passed: number;
 }
 
 export interface WeeklySynthesisReport {
@@ -179,50 +196,49 @@ export interface WeeklySynthesisReport {
   generated_at_utc: string;
   scope: string;
   required_common_audience: string;
-  /** Every recorded run this audience may see, read or not. The ones that did not pass come first. */
+  /** Every run that was read and that this audience may see. The ones that did not pass come first. */
   runs: ListedRun[];
+  /** Recorded runs nobody has read yet. They have no audience, so they are counted and never named. */
+  unread_runs: RunCount;
   active_findings_inspected: number;
   cross_suite_clusters: WeeklyCrossSuiteCluster[];
   excluded_single_suite: number;
   excluded_missing_audience_clearance: number;
+  excluded_unlisted_producer: number;
   evidence_gaps: string[];
+  /** Lines left out of evidence_gaps: this audience may not see their run, or nobody named the run's scope. */
+  evidence_gaps_withheld: number;
 }
 
-/** Every run in one scope by its newest record, and how many of them only another audience may read. */
-function listRuns(store: FeatureFindingStore, scope: string, audience: string): { runs: ListedRun[]; withheld: number; withheld_failed: number } {
-  const runs: ListedRun[] = [];
-  let withheld = 0, withheld_failed = 0;
+/** Every run in one scope by its newest record: the ones this reader may see by name, the rest as counts. */
+function listRuns(store: FeatureFindingStore, scope: string, view: ReaderView): { runs: ListedRun[]; unread: RunCount; withheld: Record<HiddenBy, RunCount> } {
+  const runs: ListedRun[] = [], none = (): RunCount => ({ runs: 0, not_passed: 0 });
+  const unread = none(), withheld = { producer: none(), audience: none() };
+  const list = (standing: Parameters<typeof shownStanding>[0], run: { run_id: string; runner: string }, ref_id: string | null, access: Access): void => {
+    if (isHidden(access)) count(withheld[access], standing.outcome !== "evaluation_failed");
+    else runs.push({ ...shownStanding(standing, access), ...shownRun(run, access), ref_id, scope_source: access === "details" ? "set" : "defaulted" });
+  };
+  const count = (into: RunCount, passed: boolean): void => {
+    into.runs += 1;
+    if (!passed) into.not_passed += 1;
+  };
   const latest = new Map(store.pendingReferences.filter((r) => r.envelope.scope === scope && r.envelope.trigger_kind !== "invalidation").map((r) => [r.envelope.run_id, r]));
   for (const [run_id, ref] of latest) {
     const runner = ref.runner ?? "unknown-runner", env = ref.envelope;
     const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
     const receipt = ref.processed ? store.receipts.findLast((r) => r.claim_key === claimKey) : undefined;
-    if (!receipt) {
-      // Nobody has said who may read this run yet, so its reasons stay out: they can name tasks, repositories and paths
-      const outcome = recordedFailure(runner, ref.decision) === null ? null : "evaluation_failed";
-      runs.push({ outcome, ...recordedVerdictFields(runner, ref.decision), evidence: "unread", outcome_reason: null, run_id, runner });
-    } else if (receipt.audience_scopes.includes(audience)) {
-      const { outcome, eval_state, eval_verdict, evidence, outcome_reason } = receipt;
-      runs.push({ outcome, eval_state, eval_verdict, evidence, outcome_reason, run_id, runner });
-    } else {
-      withheld += 1;
-      if (receipt.outcome === "evaluation_failed") withheld_failed += 1;
-    }
+    if (receipt) list(receipt, { run_id, runner }, receipt.ref_id, view.receipt(receipt));
+    else count(unread, recordedFailure(runner, ref.decision) === null);
   }
   // A verdict file read directly with --verdict leaves a claim and no record
   for (const g of store.localGaps) {
     const run_id = store.claims.get(g.claim_key)?.run_id;
     if (g.scope !== scope || run_id === undefined || latest.has(run_id) || !g.reason.startsWith("eval_not_passed: ")) continue;
-    if (g.audience_scopes?.includes(audience)) {
-      const said = readNotPassedLine(g.reason);
-      runs.push({ outcome: "evaluation_failed", ...verdictFields(said.verdict, false, said.reasons), evidence: null, outcome_reason: g.reason, run_id, runner: "skill-eval" });
-    } else {
-      withheld += 1;
-      withheld_failed += 1;
-    }
+    const said = readNotPassedLine(g.reason);
+    list({ outcome: "evaluation_failed", ...verdictFields(said.verdict, false, said.reasons), evidence: null, outcome_reason: g.reason }, { run_id, runner: "skill-eval" }, null, view.gap(g));
   }
   const failedFirst = (r: ListedRun) => (r.outcome === "evaluation_failed" ? 0 : 1);
-  return { runs: runs.sort((a, b) => failedFirst(a) - failedFirst(b)), withheld, withheld_failed };
+  return { runs: runs.sort((a, b) => failedFirst(a) - failedFirst(b)), unread, withheld };
 }
 
 /**
@@ -237,25 +253,30 @@ export function runWeeklyCrossSuiteSynthesis(opts: {
   auth: AuthPolicy;
 }): WeeklySynthesisReport {
   const { store, scope, requiredCommonAudience, nowUtc, auth } = opts;
-  const scopeAcl = auth ? getScopeAcl(auth, scope) : null;
-  if (!auth || !auth.available || !scopeAcl || !scopeAcl.has(requiredCommonAudience)) {
+  const reader = { scope, audiences: [requiredCommonAudience], auth };
+  if (!auth || readerRefusal(reader)) {
     return {
       authorized: false,
       generated_at_utc: nowUtc,
       scope,
       required_common_audience: requiredCommonAudience,
       runs: [],
+      unread_runs: { runs: 0, not_passed: 0 },
       active_findings_inspected: 0,
       cross_suite_clusters: [],
       excluded_single_suite: 0,
       excluded_missing_audience_clearance: 0,
+      excluded_unlisted_producer: 0,
+      evidence_gaps_withheld: 0,
       evidence_gaps: [!auth || !auth.available ? "auth_unavailable_fail_closed" : "audience_not_authorized_for_scope"],
     };
   }
+  const view = readerView(store, reader);
   const clusters: WeeklyCrossSuiteCluster[] = [];
   let activeInspected = 0;
   let excludedSingleSuite = 0;
   let excludedAudience = 0;
+  let excludedProducer = 0;
 
   for (const f of store.findings.values()) {
     if (f.scope !== scope || f.state !== "active") continue;
@@ -264,33 +285,26 @@ export function runWeeklyCrossSuiteSynthesis(opts: {
       excludedAudience += 1;
       continue;
     }
-    const suites = new Set<SuiteId>();
-    let clearedSupportCount = 0;
-    for (const k of f.supporting_keys) {
-      const c = store.contributions.get(k);
-      if (c && c.scope === scope && c.audience_scopes.includes(requiredCommonAudience)) {
-        suites.add(c.suite);
-        clearedSupportCount += 1;
-      }
-    }
-    if (clearedSupportCount < f.supporting_keys.length) {
-      excludedAudience += 1;
+    const { access, ...shown } = view.finding(f);
+    if (isHidden(access)) {
+      if (access === "producer") excludedProducer += 1;
+      else excludedAudience += 1;
       continue;
     }
+    const suites = new Set(f.supporting_keys.map((k) => store.contributions.get(k)!.suite));
     if (suites.size < 2) {
       excludedSingleSuite += 1;
       continue;
     }
     clusters.push({
-      canonical_finding_id: f.canonical_finding_id,
+      canonical_finding_id: access === "details" ? f.canonical_finding_id : WITHHELD,
       scope,
       common_audience: requiredCommonAudience,
       suites: [...suites].sort() as SuiteId[],
       support_count: f.support_count,
       finding_version: f.version,
-      status: f.summary_fields.status ?? "unknown",
-      proposed_change: f.summary_fields.proposed_change ?? "",
-      owner: f.summary_fields.owner ?? "unassigned",
+      kind: f.summary_fields.kind ?? "unknown",
+      ...shown,
     });
   }
 
@@ -300,12 +314,15 @@ export function runWeeklyCrossSuiteSynthesis(opts: {
     return a.canonical_finding_id < b.canonical_finding_id ? -1 : 1;
   });
 
-  const gaps = store.localGaps
-    .filter((g) => g.scope === scope && Array.isArray(g.audience_scopes) && g.audience_scopes.includes(requiredCommonAudience))
-    .map((g) => `${g.claim_key}: ${g.reason}`);
+  const scopeGaps = store.localGaps.filter((g) => g.scope === scope), gapAccess = scopeGaps.map((g) => view.gap(g));
+  const gaps = scopeGaps.filter((_, i) => gapAccess[i] === "details").map((g) => `${g.claim_key}: ${g.reason}`), shownGaps = gaps.length;
 
-  const { runs, withheld, withheld_failed } = listRuns(store, scope, requiredCommonAudience);
-  if (withheld > 0) gaps.push(`runs_withheld: ${withheld} run(s), ${withheld_failed} of which did not pass, are cleared only for another audience`);
+  const { runs, unread, withheld } = listRuns(store, scope, view);
+  for (const [why, said] of [["audience", "are cleared only for another audience"], ["producer", "were recorded by a producer the policy does not list"]] as const) {
+    const { runs: n, not_passed } = withheld[why];
+    if (n > 0) gaps.push(`runs_withheld: ${n} run(s), ${not_passed} of which did not pass, ${said}`);
+  }
+  if (gapAccess.includes("outline") || runs.some((r) => r.details_withheld)) gaps.push(DETAILS_WITHHELD);
 
   return {
     authorized: true,
@@ -313,10 +330,13 @@ export function runWeeklyCrossSuiteSynthesis(opts: {
     scope,
     required_common_audience: requiredCommonAudience,
     runs,
+    unread_runs: unread,
     active_findings_inspected: activeInspected,
     cross_suite_clusters: clusters,
     excluded_single_suite: excludedSingleSuite,
     excluded_missing_audience_clearance: excludedAudience,
+    excluded_unlisted_producer: excludedProducer,
     evidence_gaps: gaps,
+    evidence_gaps_withheld: scopeGaps.length - shownGaps,
   };
 }

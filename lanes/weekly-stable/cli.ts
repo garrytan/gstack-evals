@@ -1177,7 +1177,7 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
     writeJson(join(out, RECORD.asset), rec);
     recordFinishedRun({
       suite_id: "weekly-stable",
-      scope: process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE ?? "org-internal",
+      scope: process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE,
       run_id: "weekly-" + rec.week,
       authoritative_revision: rec.candidate.sha.slice(0, 12),
       trigger_kind: rec.stopped_early ? "early_stop" : "durable_completion",

@@ -31,6 +31,7 @@ import {
   type PendingReference,
   type QuarantineRecord,
   type RunReceipt,
+  type ScopeSource,
   type SuiteId,
   type TriggerEnvelope,
 } from "./contract.ts";
@@ -175,7 +176,14 @@ export class FeatureFindingStore {
   static loadFromFile(filePath: string, opts: { maxRetries?: number } = {}): FeatureFindingStore {
     const store = new FeatureFindingStore({ filePath, maxRetries: opts.maxRetries });
     if (!existsSync(filePath)) return store;
-    const raw = JSON.parse(readFileSync(filePath, "utf8")) as SerializedStoreState;
+    const text = readFileSync(filePath, "utf8");
+    let raw: SerializedStoreState;
+    try {
+      raw = JSON.parse(text) as SerializedStoreState;
+    } catch {
+      // The parser's own message repeats a word of the store
+      throw new Error("E_USAGE the store file is not valid JSON");
+    }
     store.consumerEnabled = raw.consumerEnabled;
     store.outboxSeq = raw.outboxSeq;
     store.historySeq = raw.historySeq;
@@ -295,7 +303,7 @@ export class FeatureFindingStore {
     envelope: TriggerEnvelope,
     authoritativeOrder = 1,
     nowUtc: string = envelope.enqueued_at_utc,
-    source: Pick<PendingReference, "runner" | "verdict_path" | "decision"> = {},
+    source: Pick<PendingReference, "runner" | "verdict_path" | "decision" | "scope_source"> = {},
   ): { ok: true; ref: PendingReference; duplicate: boolean } | { ok: false; reason: string } {
     if (envelope.is_discovery_output !== false) {
       return { ok: false, reason: "recursive_discovery_output_forbidden" };
@@ -344,7 +352,7 @@ export class FeatureFindingStore {
   recordRun(
     envelope: TriggerEnvelope,
     nowUtc: string,
-    source: Pick<PendingReference, "runner" | "verdict_path" | "decision">,
+    source: Pick<PendingReference, "runner" | "verdict_path" | "decision" | "scope_source">,
   ): { ok: true; ref: PendingReference; duplicate: boolean } | { ok: false; reason: string } {
     const latest = this.pendingReferences.findLast(
       (r) => r.envelope.scope === envelope.scope && r.envelope.suite === envelope.suite && r.envelope.run_id === envelope.run_id,
@@ -357,8 +365,13 @@ export class FeatureFindingStore {
       }
       // The same bytes with two decisions: a recorded failure is never lifted by a later pass
       const decision = latest.decision?.passed === false ? latest.decision : (source.decision ?? latest.decision);
-      if (!latest.processed && (latest.verdict_path !== source.verdict_path || latest.decision !== decision)) {
-        Object.assign(latest, source, decision ? { decision } : {});
+      const { authoritative_revision } = latest.envelope, claim = this.claims.get(buildClaimKey(envelope.scope, envelope.suite, envelope.run_id, authoritative_revision));
+      // Naming the scope later opens the same result. Leaving it out later closes nothing
+      const scope_source = source.scope_source === "set" ? "set" : latest.scope_source;
+      const changed = !latest.processed && (latest.verdict_path !== source.verdict_path || latest.decision !== decision);
+      if (changed || latest.scope_source !== scope_source) {
+        Object.assign(latest, changed ? { ...source, ...(decision ? { decision } : {}) } : {}, { scope_source });
+        if (claim) claim.scope_source = scope_source;
         this.save();
       }
       return { ok: true, ref: latest, duplicate: true };
@@ -504,6 +517,7 @@ export class FeatureFindingStore {
     auth: AuthPolicy,
     nowUtc: string,
     authoritativeOrder = 1,
+    scopeSource?: ScopeSource,
   ): ClaimRunResult {
     const v = validateTriggerEnvelope(env, auth);
     if (!v.ok) {
@@ -580,6 +594,8 @@ export class FeatureFindingStore {
         scope: env.scope,
         suite: env.suite,
         run_id: env.run_id,
+        producer_id: env.producer_id,
+        ...(scopeSource ? { scope_source: scopeSource } : {}),
         authoritative_revision: env.authoritative_revision,
         authoritative_order: effectiveOrder,
         manifest_digest: env.manifest_digest,
@@ -640,6 +656,7 @@ export class FeatureFindingStore {
       return { status: "quarantined", claim_key: claimKey, reason: "conflicting_evidence_digest" };
     }
 
+    if (scopeSource === "set") existing.scope_source = "set";
     return { status: "existing", claim_key: claimKey, superseded_claim_key: null };
   }
 

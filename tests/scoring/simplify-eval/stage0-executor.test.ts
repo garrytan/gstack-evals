@@ -4197,7 +4197,10 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     const store = JSON.parse(readFileSync(join(state, "gstack-evals", "feature-finding", "store.json"), "utf8")) as { pendingReferences: { runner: string; verdict_path: string; envelope: { run_id: string } }[] };
     const runId = `ff-default-${fx.revision_sha256.slice(0, 12)}-${createHash("sha256").update(ok.report).digest("hex").slice(0, 12)}`;
     expect(store.pendingReferences.map((r) => [r.runner, r.envelope.run_id, r.verdict_path])).toEqual([["simplify-eval", runId, ok.path]]);
-    expect(ok.lines.filter((l) => l.startsWith(`feature-finding: simplify-eval run ${runId} recorded as ref_1`))).toHaveLength(1);
+    expect(ok.lines.filter((l) => l.startsWith(`feature-finding: simplify-eval run ${runId} recorded as ref_1 in scope org-internal (defaulted), in `))).toHaveLength(1);
+
+    const badScope = await run({ GSTACK_EVALS_FEATURE_FINDING_STORE: "", XDG_STATE_HOME: state, GSTACK_EVALS_FEATURE_FINDING_SCOPE: "unknown" }, true);
+    expect([badScope.report === ok.report, badScope.lines.filter((l) => l.startsWith(`E_FF_RECORD_FAILED simplify-eval run ${runId} was not recorded for feature finding: invalid_scope: `)).length]).toEqual([true, 1]);
 
     const failed = await run({ GSTACK_EVALS_FEATURE_FINDING_STORE: join(blocked, "store.json") }, true);
     expect(failed.lines.filter((l) => l.startsWith("E_FF_RECORD_FAILED simplify-eval run " + runId))).toHaveLength(1);

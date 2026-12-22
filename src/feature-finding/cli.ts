@@ -1,9 +1,9 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // Shared CLI handler for feature-finding:run, feature-finding:reconcile, and feature-finding:weekly.
 
-import { readFileSync, readdirSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fstatSync, ftruncateSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { getScopeAcl, isValidScope, type AuthPolicy } from "./contract.ts";
+import { DEFAULT_SCOPE, isValidScope, type AuthPolicy, type RunEvidenceSnapshot, type TriggerEnvelope } from "./contract.ts";
 import {
   GSTACK_EVALS_SUITE_INVENTORY,
   featureFindingStorePath,
@@ -13,6 +13,7 @@ import {
 } from "./adapter.ts";
 import { runWeeklyCrossSuiteSynthesis } from "./reconcile.ts";
 import { FeatureFindingStore } from "./store.ts";
+import { readerRefusal, readerView, shownResult } from "./visibility.ts";
 import { processPendingRuns } from "./worker.ts";
 
 export interface FeatureFindingIo {
@@ -92,15 +93,24 @@ function sameFile(a: string, b: string): boolean {
     }
   };
   if (real(a) === real(b)) return true;
-  const x = statSync(a, { throwIfNoEntry: false }), y = statSync(b, { throwIfNoEntry: false });
-  return x !== undefined && y !== undefined && x.dev === y.dev && x.ino === y.ino;
+  const x = statSync(a, { throwIfNoEntry: false });
+  try {
+    const y = statSync(b);
+    return x !== undefined && x.dev === y.dev && x.ino === y.ino;
+  } catch {
+    // The error would name b, which can be a path from the store
+    return false;
+  }
 }
 
 /** Every file a save of the store writes, including the temporary one it renames into place. */
 const storeFiles = (store: string): string[] => [store, store + ".tmp", store + ".history.jsonl", store + ".lockdb"];
 
-/** Refuses an --out or --store that would replace a file this command reads. */
-function refuseOverwrite(argv: string[], storePath: string | null): void {
+/**
+ * Refuses an --out or --store that would replace a file this command reads. The message names only the path that was
+ * typed, because the file it matched can be one the store recorded for somebody else.
+ */
+function refuseOverwrite(argv: string[], storePath: string | null, recorded: (store: string) => string[]): void {
   const stage1Dir = flag(argv, "--stage1-dir");
   const inputs = [
     flag(argv, "--verdict"),
@@ -109,15 +119,31 @@ function refuseOverwrite(argv: string[], storePath: string | null): void {
     ...(stage1Dir ? readdirSync(stage1Dir).map((f) => join(stage1Dir, f)) : []),
   ].filter((p): p is string => Boolean(p));
   const refuse = (name: string, path: string, kept: string[]): void => {
-    const hit = kept.find((k) => sameFile(path, k));
-    if (hit) throw new Error(`E_FF_OUTPUT_IS_INPUT ${name} ${path} is ${hit === path ? "a file this command reads" : hit + ", which this command reads"}; nothing was written`);
+    if (kept.some((k) => sameFile(path, k))) throw new Error(`E_FF_OUTPUT_IS_INPUT ${name} ${path} is a file this command reads; nothing was written`);
   };
   if (storePath) for (const p of storeFiles(storePath)) refuse("--store", p, inputs);
   const outPath = flag(argv, "--out");
   if (!outPath) return;
   const store = storePath ?? featureFindingStorePath();
-  refuse("--out", outPath, [...inputs, ...storeFiles(store)]);
-  refuse("--out", outPath, FeatureFindingStore.loadFromFile(store).pendingReferences.flatMap((r) => (r.verdict_path ? [r.verdict_path] : [])));
+  refuse("--out", outPath, [...inputs, ...storeFiles(store), ...recorded(store)]);
+}
+
+/** Prints a result and saves it to --out, readable by its owner only before the first byte is written. */
+function deliver(io: FeatureFindingIo, outPath: string | null, result: unknown, newFileOnly = false): void {
+  const json = JSON.stringify(result, null, 2) + "\n";
+  if (outPath) {
+    const fd = openSync(outPath, constants.O_WRONLY | constants.O_CREAT | (newFileOnly ? constants.O_EXCL : 0), 0o600);
+    try {
+      if (fstatSync(fd).isFile()) {
+        fchmodSync(fd, 0o600);
+        ftruncateSync(fd);
+      }
+      writeFileSync(fd, json, "utf8");
+    } finally {
+      closeSync(fd);
+    }
+  }
+  io.out(json);
 }
 
 export async function runFeatureFindingCli(
@@ -136,7 +162,7 @@ export async function runFeatureFindingCli(
         "  --verdict <verdict.json>      Path to skill-eval verdict.json (run mode)",
         "  --stage1-dir <dir>            Path to permitted stage1 live-run directory (run mode)",
         "  --auth-policy <policy.json>   Required authorization policy JSON (or GSTACK_EVALS_FEATURE_FINDING_AUTH_POLICY)",
-        "  --scope <scope>               Authorization scope (default: org-internal)",
+        "  --scope <scope>               Authorization scope (default: org-internal); --verdict and --stage1-dir leave the details out unless you name it",
         "  --audience <aud>              Common audience for run/weekly (default: factory-evals); weekly takes one",
         "  --out <file.json>             Optional JSON output file; it may not name a file the command reads",
         "  --inventory                   Print gstack-evals suite inventory and lineage JSON",
@@ -153,13 +179,12 @@ export async function runFeatureFindingCli(
   try {
     const pending = mode === "run" && argv.includes("--pending");
     const storePath = flag(argv, "--store") ?? (pending || mode !== "run" ? featureFindingStorePath() : null);
-    refuseOverwrite(argv, storePath);
+    const outPath = flag(argv, "--out");
 
     if (argv.includes("--inventory")) {
-      const json = JSON.stringify(GSTACK_EVALS_SUITE_INVENTORY, null, 2) + "\n";
-      const outPath = flag(argv, "--out");
-      if (outPath) writeFileSync(outPath, json, "utf8");
-      io.out(json);
+      // It needs no policy, so it opens no store. It cannot know which files the store recorded, so it replaces none
+      refuseOverwrite(argv, storePath, () => []);
+      deliver(io, outPath, GSTACK_EVALS_SUITE_INVENTORY, true);
       return 0;
     }
 
@@ -169,7 +194,7 @@ export async function runFeatureFindingCli(
       return 2;
     }
     const auth = loadAuthPolicyFile(authPolicyPath);
-    const scope = flag(argv, "--scope") ?? "org-internal";
+    const scope = flag(argv, "--scope") ?? DEFAULT_SCOPE, scopeSource = argv.includes("--scope") ? ("set" as const) : ("defaulted" as const);
     const audienceRaw = flag(argv, "--audience") ?? "factory-evals";
     const audiences = audienceRaw.split(",").map((s) => s.trim()).filter(Boolean);
     if (audiences.length === 0) {
@@ -180,8 +205,12 @@ export async function runFeatureFindingCli(
       io.err("E_USAGE feature-finding:weekly reports for one audience; run it once for each --audience");
       return 2;
     }
-    const primaryAudience = audiences[0]!;
-    const outPath = flag(argv, "--out");
+    const reader = { scope, audiences, auth }, refusal = readerRefusal(reader);
+    if (refusal) {
+      io.err("E_FF_AUTH_FAIL_CLOSED " + refusal);
+      return 2;
+    }
+    refuseOverwrite(argv, storePath, (store) => FeatureFindingStore.loadFromFile(store).pendingReferences.flatMap((r) => r.verdict_path ?? []));
     const nowUtc = new Date().toISOString();
     const withStore = <T>(fn: (s: FeatureFindingStore) => T): T =>
       storePath ? FeatureFindingStore.mutateFile(storePath, fn) : fn(new FeatureFindingStore());
@@ -198,11 +227,6 @@ export async function runFeatureFindingCli(
     };
 
     if (mode === "run") {
-      const scopeAcl = getScopeAcl(auth, scope);
-      if (!scopeAcl || audiences.some((a) => !scopeAcl.has(a))) {
-        io.err("E_FF_AUTH_FAIL_CLOSED " + (!scopeAcl ? "scope_acl_unavailable" : "unauthorized_audience_scope"));
-        return 2;
-      }
       const skillPath = flag(argv, "--skill");
       if (!skillPath) {
         io.err("E_FF_SKILL_PIN --skill <SKILL.md> is required to verify the canonical skill pin");
@@ -217,100 +241,45 @@ export async function runFeatureFindingCli(
 
       if (pending) {
         const report = processPendingRuns({ storePath: storePath!, scope, audiences, auth, skillPath });
-        const json = JSON.stringify(report, null, 2) + "\n";
-        if (outPath) writeFileSync(outPath, json, "utf8");
-        io.out(json);
-        for (const w of report.waiting) io.err(`E_FF_PENDING_LEFT ${w.runner} run ${w.run_id} has no receipt yet: ${w.reason}`);
-        return report.waiting.length > 0 ? 2 : 0;
+        deliver(io, outPath, report);
+        for (const w of report.waiting) io.err(`E_FF_PENDING_LEFT ${w.runner} run ${w.details_withheld ? w.ref_id : w.run_id} has no receipt yet: ${w.reason}`);
+        if (report.waiting_withheld > 0) io.err(`E_FF_PENDING_LEFT ${report.waiting_withheld} other run(s) have no receipt yet; this policy and audience may not see which`);
+        return report.waiting.length + report.waiting_withheld > 0 ? 2 : 0;
       }
 
-      if (stage1Dir) {
-        const loaded = loadStage1PermittedSnapshot({
-          stage1Dir,
-          scope,
-          safePointers: ["stage1-live-run-v1_3/stage1-2x2-summary-v1.json", "stage1-live-run-v1_3/stage1-trace-phase-breakdown-v1.json"],
-          audienceScopes: audiences,
-          nowUtc,
-        });
-        const res = withStore((store) =>
-          processTriggerEnvelope({
-            store,
-            envelope: loaded.envelope,
-            auth,
-            skillPath,
-            loadAuthorizedSnapshot: () => loaded.snapshot,
-            verifyVerdictDigestAfter: () => {
-              const after = loadStage1PermittedSnapshot({
-                stage1Dir,
-                scope,
-                safePointers: ["stage1-live-run-v1_3/stage1-2x2-summary-v1.json"],
-                audienceScopes: audiences,
-                nowUtc,
-              });
-              // The error leaves the transaction before anything is saved, so the next read starts clean
-              if (after.envelope.manifest_digest !== loaded.envelope.manifest_digest) throw new Error("E_FF_VERDICT_MUTATED a Stage 1 file changed while it was being read; nothing was saved, so run the command again");
-              return after.verdictDigest;
-            },
-            nowUtc,
-          }),
-        );
-        const json = JSON.stringify(res, null, 2) + "\n";
-        if (outPath) writeFileSync(outPath, json, "utf8");
-        io.out(json);
-        if (!res.ok) {
-          io.err(mapErrorCode(res.reason ?? res.status) + " " + (res.reason ?? res.status));
-          return 2;
-        }
-        return 0;
-      }
-
-      const loaded = loadSkillEvalVerdictSnapshot({
-        verdictPath: verdictPath!,
-        scope,
-        safePointer: "eval-runs/verdict.json",
-        audienceScopes: audiences,
-      });
-      const res = withStore((store) =>
-        processTriggerEnvelope({
+      const load = (): { snapshot: RunEvidenceSnapshot; envelope: TriggerEnvelope; verdictDigest: string } =>
+        stage1Dir
+          ? loadStage1PermittedSnapshot({ stage1Dir, scope, safePointers: ["stage1-live-run-v1_3/stage1-2x2-summary-v1.json", "stage1-live-run-v1_3/stage1-trace-phase-breakdown-v1.json"], audienceScopes: audiences, nowUtc })
+          : loadSkillEvalVerdictSnapshot({ verdictPath: verdictPath!, scope, safePointer: "eval-runs/verdict.json", audienceScopes: audiences });
+      const loaded = load();
+      const res = withStore((store) => {
+        if (readerView(store, reader).unread(loaded) === "audience") throw new Error("E_FF_AUTH_FAIL_CLOSED unauthorized_audience_scope");
+        return processTriggerEnvelope({
           store,
           envelope: loaded.envelope,
           auth,
           skillPath,
+          scopeSource,
           loadAuthorizedSnapshot: () => loaded.snapshot,
-          verifyVerdictDigestAfter: () => loadSkillEvalVerdictSnapshot({
-            verdictPath: verdictPath!,
-            scope,
-            safePointer: "eval-runs/verdict.json",
-            audienceScopes: audiences,
-          }).verdictDigest,
+          verifyVerdictDigestAfter: () => {
+            const after = load();
+            // The error leaves the transaction before anything is saved, so the next read starts clean
+            if (stage1Dir && after.envelope.manifest_digest !== loaded.envelope.manifest_digest) throw new Error("E_FF_VERDICT_MUTATED a Stage 1 file changed while it was being read; nothing was saved, so run the command again");
+            return after.verdictDigest;
+          },
           nowUtc,
-        }),
-      );
-      const json = JSON.stringify(res, null, 2) + "\n";
-      if (outPath) writeFileSync(outPath, json, "utf8");
-      io.out(json);
+        });
+      });
+      const shown = shownResult(res, scope, scopeSource);
+      deliver(io, outPath, shown);
       if (!res.ok) {
-        io.err(mapErrorCode(res.reason ?? res.status) + " " + (res.reason ?? res.status));
+        io.err(mapErrorCode(res.reason ?? res.status) + " " + String(shown.reason ?? res.status));
         return 2;
       }
       return 0;
     }
 
-    const store = storePath ? FeatureFindingStore.loadFromFile(storePath) : new FeatureFindingStore();
-    const report = runWeeklyCrossSuiteSynthesis({
-      store,
-      scope,
-      requiredCommonAudience: primaryAudience,
-      nowUtc,
-      auth,
-    });
-    const json = JSON.stringify(report, null, 2) + "\n";
-    if (outPath) writeFileSync(outPath, json, "utf8");
-    io.out(json);
-    if (!report.authorized) {
-      io.err("E_FF_AUTH_FAIL_CLOSED " + (report.evidence_gaps[0] ?? "audience_not_authorized_for_scope"));
-      return 2;
-    }
+    deliver(io, outPath, runWeeklyCrossSuiteSynthesis({ store: FeatureFindingStore.loadFromFile(storePath!), scope, requiredCommonAudience: audiences[0]!, nowUtc, auth }));
     return 0;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

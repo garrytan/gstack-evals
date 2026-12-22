@@ -5297,7 +5297,7 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 
 ### E_FF_OUTPUT_IS_INPUT
 
-A feature-finding command was given an --out or --store that names a file it reads: the result file, the skill, the policy, the store, a Stage 1 file or a recorded run's result file. Links count as the file they point to. It stopped before writing anything.
+A feature-finding command was given an --out or --store that names a file it reads: the result file, the skill, the policy, the store, a Stage 1 file or a recorded run's result file. Links count as the file they point to. The line names only the path that was typed. It stopped before writing anything.
 
 Fix: Give --out and --store paths of their own.
 
@@ -5313,9 +5313,9 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: no. Resumable:
 
 ### E_FF_PENDING_LEFT
 
-gstack-evals feature-finding:run --pending finished, but a recorded run still has no receipt. The line gives the reason: its result file is missing or changed, the authorization policy refuses it, or processing is switched off. The run stays recorded.
+gstack-evals feature-finding:run --pending finished, but a recorded run still has no receipt. The line gives the reason: its result file is missing or changed, or processing is switched off. Runs the policy or the named audience may not see are only counted, on a line of their own. The run stays recorded.
 
-Fix: Fix the reason on the line and run the same command again; runs that already have a receipt are not read twice. A run whose result file stays missing past its retention date gets a receipt that says its evidence expired.
+Fix: Fix the reason on the line and run the same command again. For a line that only counts, list the producer in the policy or name the audience the run was first read for; runs that already have a receipt are not read twice. A run whose result file stays missing past its retention date gets a receipt that says its evidence expired.
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: yes. Owner: U20.
 
@@ -5885,8 +5885,8 @@ Warning. Owner: U9.
 
 ### E_FF_RECORD_FAILED
 
-An eval runner finished and wrote its result, but could not record the run for feature finding. The line gives the reason, such as a store that is locked, unreadable or not writable. The eval's result, exit code and spend are unaffected.
+An eval runner finished and wrote its result, but could not record the run for feature finding. The line gives the reason, such as a store that is locked, unreadable or not writable, or a scope that is set but empty, malformed or "unknown". The eval's result, exit code and spend are unaffected.
 
-Fix: Fix the reason on the line, or point GSTACK_EVALS_FEATURE_FINDING_STORE at a writable file. Then report the week again to record it, or read a skill-eval verdict directly with gstack-evals feature-finding:run --verdict &lt;verdict.json>.
+Fix: Fix the reason on the line: point GSTACK_EVALS_FEATURE_FINDING_STORE at a writable file, or give GSTACK_EVALS_FEATURE_FINDING_SCOPE a scope your policy lists. Then report the week again to record it, or read a skill-eval verdict directly with gstack-evals feature-finding:run --verdict &lt;verdict.json>.
 
 Warning. Owner: U20.

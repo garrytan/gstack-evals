@@ -650,7 +650,7 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
       const candidateRevision = (offline.pinned_revision_sha256 ?? SIMPLIFY_CONTRACT_SHA256).slice(0, 12);
       recordFinishedRun({
         suite_id: "simplify-eval",
-        scope: (opts.env ?? process.env).GSTACK_EVALS_FEATURE_FINDING_SCOPE ?? "org-internal",
+        scope: (opts.env ?? process.env).GSTACK_EVALS_FEATURE_FINDING_SCOPE,
         // Runs share a program id by default, so the report's own digest tells them apart. A record's id holds 128 characters.
         run_id: `${runIdPart(programId)}-${candidateRevision}-${custody["stage0-report.json"]!.slice(0, 12)}`,
         authoritative_revision: candidateRevision,

@@ -47,6 +47,8 @@ beforeEach(() => {
   dir = join(root, "t" + ++n);
   mkdirSync(dir);
   process.env.XDG_STATE_HOME = join(dir, "state");
+  // Most tests read a run's details, so its scope is named. visibility.test.ts covers a run without one
+  process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE = SCOPE;
   store = join(dir, "state", "gstack-evals", "feature-finding", "store.json");
 });
 afterEach(() => {
@@ -103,6 +105,7 @@ const notPassed = (r: RunReceipt) => r.record!.evidence_gaps.filter((g) => g.sta
 
 describe("recording is on by default", () => {
   test("skill-eval, weekly-stable and shipping-effectiveness each record a finished run with no setting, in private files", async () => {
+    delete process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE;
     const runs = [skillEval("run-a", "0"), await weeklyRecord("week"), shipping("ship")];
     const saved = FeatureFindingStore.loadFromFile(store);
     expect(saved.pendingReferences.map((r) => [r.runner, r.envelope.run_id, r.verdict_path])).toEqual([
@@ -114,8 +117,28 @@ describe("recording is on by default", () => {
       expect(saved.pendingReferences[i]!.envelope.verdict_digest).toBe(sha256File(r.path));
       expect(r.stderr.filter((l) => l.startsWith("feature-finding: ") && l.includes("recorded as ref_" + (i + 1)))).toHaveLength(1);
     }
+    expect(saved.pendingReferences.map((r) => [r.envelope.scope, r.scope_source])).toEqual(runs.map(() => [SCOPE, "defaulted"]));
+    // The records are the only new files outside the runners' own output
+    expect(readdirSync(join(dir, "state"), { recursive: true, encoding: "utf8" }).filter((f) => f.includes("store")).sort()).toEqual(["store.json", "store.json.history.jsonl", "store.json.lockdb"].map((f) => join("gstack-evals", "feature-finding", f)));
+    expect(readdirSync(dir).sort()).toEqual(["run-a", "ship", "state", "week"]);
     expect(statSync(join(store, "..")).mode & 0o077).toBe(0);
     for (const f of readdirSync(join(store, ".."))) expect([f, statSync(join(store, "..", f)).mode & 0o077]).toEqual([f, 0]);
+  });
+
+  test("a scope that is set but empty, malformed or \"unknown\" is not recorded; the result, stdout and exit code are the same", async () => {
+    const good = [skillEval("run-a", "0", join(dir, "good")), await weeklyRecord("week-good"), shipping("ship-good")];
+    for (const [i, r] of good.entries()) expect(r.stderr.filter((l) => l.includes(`recorded as ref_${i + 1} in scope ${SCOPE} (set), in `))).toHaveLength(1);
+    const before = readFileSync(store, "utf8");
+    for (const [n, scope] of ["", " ", "unknown", "Unknown", "a::b", "../up"].entries()) {
+      process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE = scope;
+      const bad = [skillEval("run-a", "0", join(dir, "bad" + n)), await weeklyRecord("week-bad" + n), shipping("ship-bad" + n)];
+      for (const [i, b] of bad.entries()) {
+        expect([scope, b.exit, b.stderr.filter((l) => l.startsWith("E_FF_RECORD_FAILED ") && l.includes("invalid_scope: ")).length]).toEqual([scope, good[i]!.exit, 1]);
+        expect(readFileSync(b.path, "utf8")).toBe(readFileSync(good[i]!.path, "utf8"));
+      }
+      expect((bad[0] as ReturnType<typeof skillEval>).stdout).toEqual((good[0] as ReturnType<typeof skillEval>).stdout);
+    }
+    expect(readFileSync(store, "utf8")).toBe(before);
   });
 
   test("a store that cannot be written prints one coded line; the result bytes, stdout and exit code are the same", async () => {
@@ -284,9 +307,10 @@ describe("a recorded run becomes one receipt", () => {
     };
     /** Receipts by run ID, and that each one is clean exactly when the case expects a pass. */
     const expectReceipts = (cases: Map<string, { passed: boolean; says?: string[]; state?: string }>) => {
-      const states = () => Object.fromEntries(runWeeklyCrossSuiteSynthesis({ store: FeatureFindingStore.loadFromFile(store), scope: SCOPE, requiredCommonAudience: "factory-evals", nowUtc: new Date().toISOString(), auth }).runs.map((r) => [r.run_id, [r.eval_state, r.eval_verdict]]));
-      const unread = states(), report = process_(store);
-      expect([Object.keys(unread).length, states()]).toEqual([cases.size, unread]);
+      const summary = () => runWeeklyCrossSuiteSynthesis({ store: FeatureFindingStore.loadFromFile(store), scope: SCOPE, requiredCommonAudience: "factory-evals", nowUtc: new Date().toISOString(), auth });
+      const unread = summary(), report = process_(store), read = summary();
+      expect([unread.runs, unread.unread_runs]).toEqual([[], { runs: cases.size, not_passed: read.runs.filter((r) => r.outcome === "evaluation_failed").length }]);
+      expect([read.unread_runs.runs, Object.fromEntries(read.runs.map((r) => [r.run_id, [r.eval_state, r.eval_verdict]]))]).toEqual([0, Object.fromEntries(report.receipts.map((r) => [r.run_id, [r.eval_state, r.eval_verdict]]))]);
       expect([report.waiting, report.receipts.length]).toEqual([[], cases.size]);
       for (const r of report.receipts) {
         const want = cases.get(r.run_id)!, said = notPassed(r);
@@ -415,12 +439,12 @@ describe("a recorded run becomes one receipt", () => {
       expect(weekly().runs.map((f) => [f.run_id, f.outcome, f.evidence, f.outcome_reason])).toEqual([...failed, ...passed].map(([id, w]) => [id, w[0], "expired", w[1]]));
     });
 
-    test("the weekly summary before --pending names every failed run and every unread one; after it, the failures stay", async () => {
+    test("the weekly summary before --pending counts the unread runs and how many failed; after it, the failures are named", async () => {
       const held = await weeklyRecord("week"), passed = join(dir, "pass.json");
       writeFileSync(passed, JSON.stringify({ gate3_passed: true }));
       record(passed, { suite_id: "shipping-effectiveness", run_id: "aa", decision: { passed: true, verdict: "AA_GATE_PASSED", reasons: [] } });
       const before = weekly();
-      expect(before.runs.map((f) => [f.run_id, f.runner, f.outcome, f.eval_state, f.eval_verdict, f.evidence])).toEqual([["weekly-2026-W49", "weekly-stable", "evaluation_failed", "undecided", "INCOMPLETE", "unread"], ["aa", "shipping-effectiveness", null, "passed", "AA_GATE_PASSED", "unread"]]);
+      expect([before.runs, before.unread_runs]).toEqual([[], { runs: 2, not_passed: 1 }]);
       expect(existsSync(held.path)).toBe(true);
       process_(store);
       expect(weekly().runs.map((f) => [f.run_id, f.outcome, f.evidence, f.outcome_reason?.includes("no gated candidate")])).toEqual([["weekly-2026-W49", "evaluation_failed", "insufficient", true], ["aa", "no_evidence", "insufficient", false]]);
@@ -437,8 +461,8 @@ describe("a recorded run becomes one receipt", () => {
         return out.join("");
       };
       const before = await summary();
-      expect(JSON.parse(before).runs).toEqual([{ outcome: "evaluation_failed", eval_state: "failed", eval_verdict: "FAIL", evidence: "unread", outcome_reason: null, run_id: "run-a", runner: "skill-eval" }]);
-      expect(["task-private-billing", "/srv/repos", "acme"].filter((w) => before.includes(w))).toEqual([]);
+      expect([JSON.parse(before).runs, JSON.parse(before).unread_runs]).toEqual([[], { runs: 1, not_passed: 1 }]);
+      expect(["task-private-billing", "/srv/repos", "acme", "run-a", "skill-eval", "FAIL"].filter((w) => before.includes(w))).toEqual([]);
       process_(store);
       expect(JSON.parse(await summary()).runs[0].outcome_reason).toContain(reason);
     });
@@ -456,8 +480,8 @@ describe("a recorded run becomes one receipt", () => {
       expect(weekly().runs.map((r) => [r.run_id, r.outcome, r.eval_state, r.eval_verdict, r.evidence])).toEqual([
         ["w2", "evaluation_failed", "undecided", "INCOMPLETE", "insufficient"],
         ["w1", "no_evidence", "passed", "GAIN", "insufficient"],
-        ["w3", null, "passed", "GAIN", "unread"],
       ]);
+      expect(weekly().unread_runs).toEqual({ runs: 1, not_passed: 0 });
     });
 
     test("the state is never passed when the eval did not pass: the worst named part wins, and an unexplained one is unknown", () => {
@@ -485,7 +509,7 @@ describe("a recorded run becomes one receipt", () => {
     test("a verdict file read directly with --verdict says its outcome first and reaches the weekly summary", () => {
       const { path } = skillEval("run-a", "0"), loaded = loadSkillEvalVerdictSnapshot({ verdictPath: path, scope: SCOPE, safePointer: "eval-runs/verdict.json", audienceScopes: ["factory-evals"] });
       rmSync(store);
-      const res = FeatureFindingStore.mutateFile(store, (s) => processTriggerEnvelope({ store: s, envelope: loaded.envelope, auth, skillPath: "stub", verifySkillPin, loadAuthorizedSnapshot: () => loaded.snapshot, verifyVerdictDigestAfter: () => loaded.verdictDigest, nowUtc: loaded.envelope.enqueued_at_utc }));
+      const res = FeatureFindingStore.mutateFile(store, (s) => processTriggerEnvelope({ store: s, scopeSource: "set", envelope: loaded.envelope, auth, skillPath: "stub", verifySkillPin, loadAuthorizedSnapshot: () => loaded.snapshot, verifyVerdictDigestAfter: () => loaded.verdictDigest, nowUtc: loaded.envelope.enqueued_at_utc }));
       expect(Object.entries(res).slice(0, 4)).toEqual([["outcome", "evaluation_failed"], ["eval_state", "failed"], ["eval_verdict", "FAIL"], ["evidence", "full"]]);
       expect(weekly().runs.map((f) => [f.run_id, f.outcome, f.eval_state, f.eval_verdict, f.evidence])).toEqual([["run-a", "evaluation_failed", "failed", "FAIL", null]]);
     });
@@ -539,7 +563,7 @@ describe("a recorded run becomes one receipt", () => {
       for (const verdict of ["AA_GATE_MOSTLY_PASSED", "constructor"]) record(path, { suite_id: "shipping-effectiveness", run_id: verdict, decision: { passed: true, verdict, reasons: [] } });
       const seen = () => weekly().runs.map((r) => [r.eval_verdict, r.eval_state, r.outcome, r.evidence]);
       const want = (evidence: string) => ["AA_GATE_MOSTLY_PASSED", "constructor"].map((v) => [v, "unknown", "evaluation_failed", evidence]);
-      expect(seen()).toEqual(want("unread"));
+      expect([seen(), weekly().unread_runs]).toEqual([[], { runs: 2, not_passed: 2 }]);
       rmSync(path);
       process_(store, late);
       expect(seen()).toEqual(want("expired"));
@@ -703,7 +727,7 @@ describe("a recorded run becomes one receipt", () => {
     const { path } = skillEval("run-a", "0");
     const { envelope } = FeatureFindingStore.loadFromFile(store).pendingReferences[0]!;
     rmSync(store);
-    const reconcile = (over: object) => FeatureFindingStore.mutateFile(store, (s) => reconcileMissingResults({ store: s, manifests: [{ envelope, authoritative_order: 1, eligible: true, ...over }], auth, nowUtc: envelope.enqueued_at_utc }));
+    const reconcile = (over: object) => FeatureFindingStore.mutateFile(store, (s) => reconcileMissingResults({ store: s, manifests: [{ envelope, authoritative_order: 1, eligible: true, scope_source: "set", ...over }], auth, nowUtc: envelope.enqueued_at_utc }));
     expect(reconcile({}).enqueued_missing).toBe(1);
     expect(process_(store).waiting[0]!.reason).toStartWith("the record names no result file");
     expect(reconcile({ runner: "skill-eval", verdict_path: path }).enqueued_missing).toBe(0);
@@ -723,19 +747,19 @@ describe("a recorded run becomes one receipt", () => {
     const refused = (nowUtc?: string) => {
       const report = processPendingRuns({ storePath: store, scope: SCOPE, audiences: ["factory-evals"], auth: { ...auth, allowedProducers: new Set<string>() }, skillPath: "stub", verifySkillPin, ...(nowUtc ? { nowUtc } : {}) });
       const kept = FeatureFindingStore.loadFromFile(store);
-      return [report.processed, report.waiting.map((w) => w.reason), kept.receipts.length, kept.pendingReferences.filter((r) => !r.processed).length];
+      return [report.processed, report.waiting, report.waiting_withheld, kept.receipts.length, kept.pendingReferences.filter((r) => !r.processed).length];
     };
-    expect(refused()).toEqual([0, ["unauthorized_producer"], 0, 1]);
+    expect(refused()).toEqual([0, [], 1, 0, 1]);
     writeFileSync(path, "{}");
-    expect(refused(late)).toEqual([0, ["unauthorized_producer"], 0, 1]);
+    expect(refused(late)).toEqual([0, [], 1, 0, 1]);
     rmSync(path);
-    expect(refused(late)).toEqual([0, ["unauthorized_producer"], 0, 1]);
+    expect(refused(late)).toEqual([0, [], 1, 0, 1]);
     // The same record gets its receipt once the policy lists its producer
     writeFileSync(path, bytes);
     expect(process_(store).receipts).toHaveLength(1);
     const done = FeatureFindingStore.loadFromFile(store).pendingReferences[0]!;
     for (const trigger_kind of ["nightly_reconcile", "invalidation"] as const) FeatureFindingStore.mutateFile(store, (s) => s.enqueuePendingReference({ ...done.envelope, trigger_kind }));
-    expect(refused(late)).toEqual([0, ["unauthorized_producer", "unauthorized_producer"], 1, 2]);
+    expect(refused(late)).toEqual([0, [], 2, 1, 2]);
   });
 
   test("a run corrected or recorded while --pending works is reported as waiting, and the next call reads it", () => {

@@ -81,7 +81,7 @@ export function finishRun(run: FakeRun, context: VerdictContext, out: string, io
   const path = writeVerdict(out, verdict);
   if (context.harness.host_version !== "fake") recordFinishedRun({
     suite_id: "skill-eval",
-    scope: process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE ?? "org-internal",
+    scope: process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE,
     run_id: context.verdict_id,
     // Default authoritative_revision to verdict SHA-256 prefix (matches loadSkillEvalVerdictSnapshot)
     trigger_kind: run.stopped ? "early_stop" : "durable_completion",
