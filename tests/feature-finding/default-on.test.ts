@@ -272,8 +272,7 @@ describe("a killed process", () => {
   test("a kill inside a transaction leaves the store as it was and frees the lock at once", () => {
     skillEval("run-a", "0");
     const before = readFileSync(store, "utf8");
-    const script = `import { reconcileMissingResults } from "../../src/feature-finding/reconcile.ts";
-import { FeatureFindingStore } from ${JSON.stringify(join(REPO, "src/feature-finding/store.ts"))};
+    const script = `import { FeatureFindingStore } from ${JSON.stringify(join(REPO, "src/feature-finding/store.ts"))};
       FeatureFindingStore.mutateFile(${JSON.stringify(store)}, (s) => { s.markReferenceProcessed("ref_1", "2026-12-22T00:00:00Z"); s.setConsumerEnabled(false, "2026-12-22T00:00:00Z"); process.kill(process.pid, "SIGKILL"); });`;
     expect(spawnSync(process.execPath, ["-e", script]).signal).toBe("SIGKILL");
     expect(readFileSync(store, "utf8")).toBe(before);

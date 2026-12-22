@@ -195,7 +195,7 @@ export class FeatureFindingStore {
     store.consumerState = new Map(raw.consumerState);
     store.localGaps = raw.localGaps;
     store.historyLog = raw.historyLog;
-    store.receipts = raw.receipts ?? [];
+    store.receipts = (raw.receipts ?? []).map((r) => ({ ...r, audience_scopes: r.audience_scopes ?? [] }));
     return store;
   }
 
