@@ -2,7 +2,7 @@
 // What one reader may see in a store, and how much of it. feature-finding:run and feature-finding:weekly print and save
 // nothing else.
 
-import { buildClaimKey, claimKeyRun, getScopeAcl, isNamedScope, type AuthPolicy, type CanonicalFindingState, type LocalGapRecord, type PendingReference, type RunReceipt, type RunStanding, type ScopeSource } from "./contract.ts";
+import { claimKeyRun, getScopeAcl, isNamedScope, type AuthPolicy, type CanonicalFindingState, type LocalGapRecord, type PendingReference, type RunReceipt, type RunStanding, type ScopeSource, type TriggerEnvelope } from "./contract.ts";
 import type { ProcessRunResult } from "./adapter.ts";
 import { EVAL_STATES, RUNNERS } from "./outcome.ts";
 import type { FeatureFindingStore } from "./store.ts";
@@ -37,63 +37,78 @@ export interface ReaderView {
   gap(g: LocalGapRecord): Access;
   /** What a finding rests on: hidden if any part is, and details only from the parts whose scope was set. */
   finding(f: CanonicalFindingState): { access: Access; status: string; proposed_change: string; owner: string };
-  /** Who a run's next receipt is for: whoever the policy and the run's limits still clear among its first receipt's readers, else this reader. */
-  receiptAudiences(run_id: string): string[];
+  /** Who this result's receipt is for: whoever the policy and the run's limits still clear among its first readers, else this reader. */
+  receiptAudiences(envelope: TriggerEnvelope): string[];
 }
 
 export function readerView(store: FeatureFindingStore, reader: Reader): ReaderView {
   const { scope, audiences, auth } = reader;
   const refused = readerRefusal(reader) !== null;
   const covers = (written: readonly string[]) => audiences.every((a) => written.includes(a));
-  const firstReaders = new Map<string, readonly string[]>();
-  for (const r of store.receipts) if (r.scope === scope && !firstReaders.has(r.run_id)) firstReaders.set(r.run_id, r.audience_scopes);
   const refs = new Map(store.pendingReferences.map((r) => [r.ref_id, r]));
-  // The same result under another run's name stays with whoever it was first read for. A withdrawal's receipt replaces
-  // the one it takes back, so the results are found by claim and not by the receipt's own reference.
-  const resultsOf = new Map<string, string[]>();
-  for (const { envelope: e } of store.pendingReferences) {
-    const key = buildClaimKey(e.scope, e.suite, e.run_id, e.authoritative_revision);
-    if (e.trigger_kind !== "invalidation") resultsOf.set(key, [...(resultsOf.get(key) ?? []), e.verdict_digest]);
+  // Who each run, and each result file, was first read for. The history says which results a claim's receipts were made
+  // from: a withdrawal's receipt replaces the one it takes back, and a refused result under the same claim never had one.
+  const runReaders = new Map<string, readonly string[]>(), resultReaders = new Map<string, readonly string[]>(), readFrom = new Map<string, string[]>();
+  const receipts = new Map(store.receipts.filter((r) => r.scope === scope).map((r) => [r.receipt_id, r]));
+  for (const r of receipts.values()) if (!runReaders.has(r.run_id)) runReaders.set(r.run_id, r.audience_scopes);
+  for (const { event, detail } of store.historyLog) {
+    const r = event === "receipt_recorded" ? receipts.get(detail.receipt_id as string) : undefined, read = refs.get(detail.ref_id as string)?.envelope;
+    if (!r || !read || read.trigger_kind === "invalidation") continue;
+    readFrom.set(r.claim_key, [...(readFrom.get(r.claim_key) ?? []), read.verdict_digest]);
+    if (!resultReaders.has(read.verdict_digest)) resultReaders.set(read.verdict_digest, r.audience_scopes);
   }
-  const index = store.resultIndex(scope), firstReadersOf = new Map<string, readonly string[]>();
-  for (const r of store.receipts) if (r.scope === scope) for (const result of resultsOf.get(r.claim_key) ?? []) if (!firstReadersOf.has(result)) firstReadersOf.set(result, r.audience_scopes);
-  const first = (run: string) => [firstReaders.get(run), ...index.results(run).map((result) => firstReadersOf.get(result))].filter((l) => l !== undefined);
+  // The same result under another name stays with the readers of the first, and so does a result waiting to be read for a
+  // run that has readers. One can settle the next, so this repeats until nothing changes.
+  for (let settled = false; !settled; ) {
+    settled = true;
+    for (const { envelope: e } of store.pendingReferences) {
+      if (e.scope !== scope || e.trigger_kind === "invalidation") continue;
+      const run = runReaders.get(e.run_id), result = resultReaders.get(e.verdict_digest);
+      if ((run === undefined) === (result === undefined)) continue;
+      if (run) resultReaders.set(e.verdict_digest, run);
+      else runReaders.set(e.run_id, result!);
+      settled = false;
+    }
+  }
+  const index = store.resultIndex(scope);
+  // A withdrawal shows nothing of the result it names, and must reach the run whatever that result was
+  const resultOf = (x: Pick<TriggerEnvelope, "trigger_kind" | "verdict_digest">) => (x.trigger_kind === "invalidation" ? [] : [x.verdict_digest]);
   const claimOf = new Map([...store.claims.values()].flatMap((c) => c.active_contribution_keys.map((k) => [k, c] as const)));
 
-  // The one rule: the policy lists the producer today, the run is not limited to other readers, and its first receipt and
-  // the item itself were written for this reader. Whoever recorded the run then decides, by naming a scope or not,
-  // whether its details are shown.
-  const access = (item: { scope: string; run_id: string | null }, producer: string | undefined, source: ScopeSource | undefined, writtenFor: readonly string[]): Access => {
+  // The one rule: the policy lists the producer today, the run is not limited to other readers, and its first receipt, the
+  // results the item was made from and the item itself were written for this reader. Whoever recorded the run then
+  // decides, by naming a scope or not, whether its details are shown.
+  const access = (item: { scope: string; run_id: string | null }, results: readonly string[], producer: string | undefined, source: ScopeSource | undefined, writtenFor: readonly string[]): Access => {
     if (refused || item.scope !== scope) return "audience";
     if (producer === undefined || !auth.allowedProducers.has(producer)) return "producer";
     const run = item.run_id;
     // A line whose run can't be told may belong to a limited one
-    if (run === null || !covers(store.runLimit(scope, run, index) ?? audiences) || !first(run).every(covers) || !covers(writtenFor)) return "audience";
+    if (run === null || !covers(store.runLimit(scope, run, index) ?? audiences) || ![runReaders.get(run), ...results.map((d) => resultReaders.get(d)), writtenFor].every((l) => covers(l ?? audiences))) return "audience";
     return source === "set" ? "details" : "outline";
   };
   return {
     receipt(r) {
       const ref = refs.get(r.ref_id);
-      return access(r, ref?.envelope.producer_id, ref?.scope_source, r.audience_scopes);
+      return access(r, readFrom.get(r.claim_key) ?? [], ref?.envelope.producer_id, ref?.scope_source, r.audience_scopes);
     },
-    unread: ({ envelope, scope_source }) => access(envelope, envelope.producer_id, scope_source, audiences),
+    unread: ({ envelope, scope_source }) => access(envelope, resultOf(envelope), envelope.producer_id, scope_source, audiences),
     gap(g) {
-      const claim = store.claims.get(g.claim_key);
-      return access({ scope: g.scope, run_id: claimKeyRun(g.claim_key) }, g.producer_id ?? claim?.producer_id, g.scope_source ?? claim?.scope_source, g.audience_scopes ?? []);
+      const claim = store.claims.get(g.claim_key), run_id = claimKeyRun(g.claim_key);
+      return access({ scope: g.scope, run_id }, claim ? resultOf(claim) : index.results(run_id ?? ""), g.producer_id ?? claim?.producer_id, g.scope_source ?? claim?.scope_source, g.audience_scopes ?? []);
     },
     finding(f) {
       const parts = f.supporting_keys.map((k) => {
         const c = store.contributions.get(k), claim = claimOf.get(k);
-        return { c, access: c ? access(c, claim?.producer_id, claim?.scope_source, c.audience_scopes) : ("audience" as const) };
+        return { c, access: c ? access(c, claim ? resultOf(claim) : [], claim?.producer_id, claim?.scope_source, c.audience_scopes) : ("audience" as const) };
       });
       const all = parts.map((p) => p.access), hidden = all.find((a) => a === "producer") ?? all.find((a) => a === "audience");
       const open = parts.find((p) => p.access === "details")?.c;
       const from = hidden || !open ? {} : all.includes("outline") ? open : f.summary_fields;
       return { access: hidden ?? (open ? "details" : "outline"), status: from.status ?? f.summary_fields.status ?? "unknown", proposed_change: from.proposed_change ?? "", owner: from.owner ?? WITHHELD };
     },
-    receiptAudiences(run_id) {
-      const acl = getScopeAcl(auth, scope), limit = store.runLimit(scope, run_id, index), [readers, ...others] = first(run_id);
-      return readers ? readers.filter((a) => acl?.has(a) && (limit?.includes(a) ?? true) && others.every((l) => l.includes(a))) : [...audiences];
+    receiptAudiences(envelope) {
+      const acl = getScopeAcl(auth, scope), lists = [runReaders.get(envelope.run_id), ...resultOf(envelope).map((d) => resultReaders.get(d)), store.runLimit(scope, envelope.run_id, index)];
+      return (lists[0] ?? audiences).filter((a) => acl?.has(a) && lists.every((l) => l?.includes(a) ?? true));
     },
   };
 }

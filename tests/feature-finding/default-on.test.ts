@@ -1091,6 +1091,48 @@ describe("a recorded run becomes one receipt", () => {
       expect([read("aud-a"), weekly("aud-a")]).toEqual([[[], 1, 1], [[], false]]);
     });
 
+    test("keeps its readers when another run's record of it is refused, and takes that run's own readers from nobody", () => {
+      const { path } = skillEval("run-one", "0"), other = join(dir, "other");
+      read("aud-a");
+      skillEval("run-two", "1", other);
+      expect(read("aud-b")).toEqual([["run-two"], 0, 1]);
+      FeatureFindingStore.mutateFile(store, (s) => {
+        const [one, two] = s.pendingReferences.map((r) => r.envelope);
+        const { verdict_digest, evidence_digest } = two!;
+        s.enqueuePendingReference({ ...one!, verdict_digest, evidence_digest }, 2, now, { runner: "skill-eval", verdict_path: join(other, "verdict.json"), scope_source: "set" });
+      });
+      for (const audience of ["aud-a", "aud-b"]) expect([audience, read(audience)]).toEqual([audience, [[audience === "aud-a" ? "run-one" : "run-two"], 1, 1]]);
+      same(join(other, "verdict.json"), "run-three");
+      expect(read("aud-a")).toEqual([["run-one"], 2, 1]);
+      expect(read("aud-b")).toEqual([["run-two", "run-three"], 1, 1]);
+      // The refused record holds up nothing that comes after it
+      skillEval("run-one", "0", join(path, ".."), "3.0.0");
+      expect(read("aud-a")).toEqual([["run-one", "run-one"], 0, 2]);
+    });
+
+    test("waits for the readers of the run it corrects, whichever name it is recorded under", () => {
+      const { path } = skillEval("run-one", "0");
+      read("aud-a");
+      skillEval("run-one", "1", join(path, ".."));
+      same(path);
+      expect([read("aud-b"), weekly("aud-b")]).toEqual([[[], 2, 1], [[], false]]);
+      // So does a correction of the second name, which nobody has read either, and the same file under a third
+      same(skillEval("run-two", "0", join(dir, "other"), "2.0.0").path, "run-three");
+      expect(read("aud-b")).toEqual([[], 3, 1]);
+      expect(read("aud-a")).toEqual([["run-one", "run-one", "run-two", "run-three"], 0, 0]);
+      expect(read("aud-b")).toEqual([[], 0, 4]);
+    });
+
+    test("stays with its readers when it then corrects a run that has others", () => {
+      const { path } = skillEval("run-one", "0"), other = join(dir, "other");
+      read("aud-a");
+      const { path: second } = skillEval("run-two", "1", other);
+      read("aud-b");
+      writeFileSync(path, readFileSync(second));
+      record(path, { run_id: "run-one", scope: SCOPE });
+      expect([read("aud-a"), read("aud-b")]).toEqual([[["run-one"], 1, 1], [["run-two"], 1, 1]]);
+    });
+
     test("counts until it is withdrawn under every name", () => {
       const { path } = skillEval("run-one", "0");
       same(path);
