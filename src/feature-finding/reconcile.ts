@@ -74,13 +74,8 @@ export function reconcileMissingResults(opts: {
       continue;
     }
 
-    // Every way on from here can leave an earlier record of this run in place, so its readers are limited first
-    if (entry.audience_scopes) {
-      for (const r of store.pendingReferences) {
-        if (r.envelope.scope !== env.scope || r.envelope.run_id !== env.run_id) continue;
-        r.audience_scopes = entry.audience_scopes.filter((a) => r.audience_scopes?.includes(a) ?? true);
-      }
-    }
+    // Every way on from here can leave an earlier record of this run in place, or none, so its readers are limited first
+    if (entry.audience_scopes) store.limitRun(env.scope, env.run_id, entry.audience_scopes, auth, nowUtc);
 
     const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
     if (!entry.eligible) {
@@ -97,6 +92,7 @@ export function reconcileMissingResults(opts: {
           reason,
           at_utc: nowUtc,
           audience_scopes: clearedGapAudiences,
+          run_id: env.run_id,
           producer_id: env.producer_id,
           scope_source: entry.scope_source,
         });
@@ -146,7 +142,6 @@ export function reconcileMissingResults(opts: {
     const enq = store.enqueuePendingReference(nightlyEnv, entry.authoritative_order, nowUtc, {
       ...(entry.scope_source ? { scope_source: entry.scope_source } : {}),
       ...(entry.runner ? { runner: entry.runner } : {}),
-      ...(entry.audience_scopes ? { audience_scopes: [...entry.audience_scopes] } : {}),
       ...(entry.verdict_path ? { verdict_path: resolve(entry.verdict_path) } : {}),
     });
     if (!enq.ok) {

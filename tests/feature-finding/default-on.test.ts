@@ -813,6 +813,94 @@ describe("a recorded run becomes one receipt", () => {
     expect([read("factory-evals"), read("eng-leads")]).toEqual([[0, 0, 1, []], [0, 0, 1, []]]);
   });
 
+  test("a run's limit holds for what is written before it and after it: its other records, gap lines, findings and deliveries", () => {
+    const { path } = skillEval("run-a", "0"), { envelope } = FeatureFindingStore.loadFromFile(store).pendingReferences[0]!, nowUtc = envelope.enqueued_at_utc;
+    const both = { ...auth, allowedAudiencesByScope: { [SCOPE]: new Set(["factory-evals", "eng-leads"]) } }, only = ["eng-leads"], all = ["factory-evals", "eng-leads"];
+    const load = () => FeatureFindingStore.loadFromFile(store);
+    const reconcile = (audience_scopes: string[], over: object = {}) => FeatureFindingStore.mutateFile(store, (s) => reconcileMissingResults({ store: s, manifests: [{ envelope, authoritative_order: 1, eligible: true, scope_source: "set", runner: "skill-eval", verdict_path: path, audience_scopes, ...over }], auth: both, nowUtc }));
+    const read = (...audiences: string[]) => processPendingRuns({ storePath: store, scope: SCOPE, audiences, auth: both, skillPath: "stub", verifySkillPin });
+    // Runs, whether a finding was open to this group (one suite makes no cluster), and whether the gap line was
+    const shown = (audience: string) => {
+      const w = runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: audience, nowUtc, auth: both });
+      return [w.runs.length, w.excluded_single_suite > 0, w.evidence_gaps.some((g) => g.includes("no_budget"))];
+    };
+    const gap = { eligible: false, gap_reason: "no_budget" };
+
+    // Listed as not eligible before anything was recorded. The runner then records it and names no limit
+    rmSync(store);
+    reconcile(only, gap);
+    expect(load().pendingReferences).toEqual([]);
+    skillEval("run-a", "0", join(path, ".."));
+    expect([read("factory-evals").waiting_withheld, load().receipts]).toEqual([1, []]);
+    expect([shown("factory-evals"), shown("eng-leads")]).toEqual([[0, false, false], [0, false, true]]);
+
+    // A gap line written for both groups is taken from one of them, and a wider manifest does not give it back
+    rmSync(store);
+    reconcile(all, gap);
+    expect(shown("factory-evals")).toEqual([0, false, true]);
+    for (const audiences of [only, all]) {
+      reconcile(audiences, gap);
+      expect([shown("factory-evals"), shown("eng-leads")]).toEqual([[0, false, false], [0, false, true]]);
+    }
+
+    // A run both groups were cleared for is read, one delivery is made, and then the run is limited to one group
+    rmSync(store);
+    skillEval("run-a", "0", join(path, ".."));
+    expect(read(...all).receipts.map((r) => r.audience_scopes)).toEqual([all]);
+    expect([shown("factory-evals"), shown("eng-leads")]).toEqual([[1, true, false], [1, true, false]]);
+    FeatureFindingStore.mutateFile(store, (s) => s.applyOutboxRecord(s.outbox.find((o) => o.audience === "factory-evals")!));
+    expect([...load().consumerState.keys()].map((k) => k.split("::")[0])).toEqual(["factory-evals"]);
+    reconcile(only);
+    expect([shown("factory-evals"), shown("eng-leads")]).toEqual([[0, false, false], [1, true, false]]);
+    expect(load().outbox.filter((o) => o.audience === "factory-evals" && !o.cancelled)).toEqual([]);
+    expect([...load().consumerState.keys()]).toEqual([]);
+    const kept = readFileSync(store, "utf8");
+    for (const audiences of [only, all]) {
+      reconcile(audiences);
+      expect(readFileSync(store, "utf8")).toBe(kept);
+    }
+    FeatureFindingStore.mutateFile(store, (s) => s.drainOutboxForConsumer());
+    expect(new Set([...load().consumerState.keys()].map((k) => k.split("::")[0]))).toEqual(new Set(only));
+
+    // Nothing can be committed for a group outside the limit, whoever asks
+    rmSync(store);
+    reconcile(only);
+    const direct = (audienceScopes: string[]) => {
+      const loaded = loadSkillEvalVerdictSnapshot({ verdictPath: path, scope: SCOPE, safePointer: "eval-runs/verdict.json", audienceScopes });
+      return FeatureFindingStore.mutateFile(store, (s) => processTriggerEnvelope({ store: s, envelope: loaded.envelope, auth: both, skillPath: "stub", verifySkillPin, loadAuthorizedSnapshot: () => loaded.snapshot, verifyVerdictDigestAfter: () => loaded.verdictDigest, nowUtc }));
+    };
+    expect([direct(all).reason, load().findings.size, direct(only).ok]).toEqual(["unauthorized_audience_scope", 0, true]);
+  });
+
+  test("an audience taken off a scope stays off a limited run when the policy lists it again", () => {
+    const { path } = skillEval("run-a", "0"), { envelope } = FeatureFindingStore.loadFromFile(store).pendingReferences[0]!, nowUtc = envelope.enqueued_at_utc;
+    const both = { ...auth, allowedAudiencesByScope: { [SCOPE]: new Set(["factory-evals", "eng-leads"]) } };
+    const reconcile = () => FeatureFindingStore.mutateFile(store, (s) => reconcileMissingResults({ store: s, manifests: [{ envelope, authoritative_order: 1, eligible: true, scope_source: "set", runner: "skill-eval", verdict_path: path, audience_scopes: ["factory-evals", "eng-leads"] }], auth: both, nowUtc }));
+    const read = (audience: string) => processPendingRuns({ storePath: store, scope: SCOPE, audiences: [audience], auth: both, skillPath: "stub", verifySkillPin });
+    reconcile();
+    FeatureFindingStore.mutateFile(store, (s) => s.revokeAudience(SCOPE, "factory-evals", both, nowUtc));
+    reconcile();
+    expect([read("factory-evals").waiting_withheld, read("eng-leads").processed]).toEqual([1, 1]);
+  });
+
+  test("a second record of a result read under older instructions leaves the real receipt alone once its file is gone and expired", () => {
+    const { path } = skillEval("run-a", "0"), late = new Date(Date.now() + 8 * 86_400_000).toISOString();
+    process_(store);
+    const again = (over: object = {}) => FeatureFindingStore.mutateFile(store, (s) => {
+      const { envelope, runner } = s.pendingReferences[0]!;
+      s.receipts[0]!.receipt_id = "read-under-older-instructions";
+      s.enqueuePendingReference({ ...envelope, trigger_kind: "nightly_reconcile", ...over }, 1, envelope.enqueued_at_utc, { runner, verdict_path: path, scope_source: "set" });
+    });
+    again();
+    rmSync(path);
+    const same = process_(store, late);
+    expect([same.receipts.map((r) => r.receipt_id), same.waiting]).toEqual([["read-under-older-instructions"], []]);
+    // The same verdict with other evidence behind it is a change, so it is not closed
+    again({ evidence_digest: "f".repeat(64) });
+    const changed = process_(store, late);
+    expect([changed.receipts.map((r) => r.receipt_id), changed.waiting.map((w) => w.reason)]).toEqual([["read-under-older-instructions"], ["conflicting_evidence_digest"]]);
+  });
+
   test("a run that cannot be published stays visible with its real reason, however often it is retried", () => {
     const path = join(dir, "verdict.json");
     writeFileSync(path, JSON.stringify({ verdict_id: "leaky", verdict: "FAIL", reasons: ["SAFETY t"], model: "m", harness_version: "someone@example.com", tasks: { t: { before: [true], after: [false] } }, arms: {} }));

@@ -243,8 +243,6 @@ export interface PendingReference {
   /** The absolute path of the result file on the machine that ran it. Local to the store. */
   verdict_path?: string;
   scope_source?: ScopeSource;
-  /** The only audiences this run may reach, when whoever recorded it named some. It holds for the run's other records too. */
-  audience_scopes?: string[];
   /** What the runner decided. Local to the store. A record without one never reads as passed. */
   decision?: RunnerDecision;
   outcome?: "receipt" | "superseded" | "evidence_expired";
@@ -311,13 +309,21 @@ export interface AccessRevocationEvent {
   at_utc: string;
 }
 
+/** The only audiences one run may ever reach, whatever is recorded about it. */
+export interface RunLimit {
+  scope: string;
+  run_id: string;
+  audience_scopes: string[];
+}
+
 export interface LocalGapRecord {
   claim_key: string;
   scope: string;
   reason: string;
   at_utc: string;
   audience_scopes?: string[];
-  /** Both are set when the line has no claim to take them from. */
+  /** All three are set when the line has no claim to take them from. */
+  run_id?: string;
   producer_id?: string;
   scope_source?: ScopeSource;
 }

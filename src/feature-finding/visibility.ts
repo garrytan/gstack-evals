@@ -47,10 +47,7 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
   const covers = (written: readonly string[]) => audiences.every((a) => written.includes(a));
   const firstReaders = new Map<string, readonly string[]>();
   for (const r of store.receipts) if (r.scope === scope && !firstReaders.has(r.run_id)) firstReaders.set(r.run_id, r.audience_scopes);
-  const limits = new Map<string, readonly string[]>();
-  for (const { envelope, audience_scopes } of store.pendingReferences) {
-    if (envelope.scope === scope && audience_scopes) limits.set(envelope.run_id, (limits.get(envelope.run_id) ?? audience_scopes).filter((a) => audience_scopes.includes(a)));
-  }
+  const limits = new Map(store.runLimits.filter((l) => l.scope === scope).map((l) => [l.run_id, l.audience_scopes]));
   const refs = new Map(store.pendingReferences.map((r) => [r.ref_id, r]));
   const claimOf = new Map([...store.claims.values()].flatMap((c) => c.active_contribution_keys.map((k) => [k, c] as const)));
 
@@ -72,7 +69,7 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
     unread: ({ envelope, scope_source }) => access(envelope, envelope.producer_id, scope_source, audiences),
     gap(g) {
       const claim = store.claims.get(g.claim_key);
-      return access({ scope: g.scope, run_id: claim?.run_id }, g.producer_id ?? claim?.producer_id, g.scope_source ?? claim?.scope_source, g.audience_scopes ?? []);
+      return access({ scope: g.scope, run_id: g.run_id ?? claim?.run_id }, g.producer_id ?? claim?.producer_id, g.scope_source ?? claim?.scope_source, g.audience_scopes ?? []);
     },
     finding(f) {
       const parts = f.supporting_keys.map((k) => {

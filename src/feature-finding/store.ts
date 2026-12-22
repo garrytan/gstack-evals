@@ -30,6 +30,7 @@ import {
   type OutboxDeliveryRecord,
   type PendingReference,
   type QuarantineRecord,
+  type RunLimit,
   type RunReceipt,
   type ScopeSource,
   type SuiteId,
@@ -91,6 +92,7 @@ export interface SerializedStoreState {
   localGaps: LocalGapRecord[];
   historyLog: HistoryEntry[];
   receipts?: RunReceipt[];
+  runLimits?: RunLimit[];
 }
 
 function runIndexKey(scope: string, suite: SuiteId, runId: string): string {
@@ -115,6 +117,7 @@ export class FeatureFindingStore {
   public localGaps: LocalGapRecord[] = [];
   public historyLog: HistoryEntry[] = [];
   public receipts: RunReceipt[] = [];
+  public runLimits: RunLimit[] = [];
   public maxRetries: number;
 
   private outboxSeq = 0;
@@ -209,6 +212,7 @@ export class FeatureFindingStore {
     store.localGaps = raw.localGaps;
     store.historyLog = raw.historyLog;
     store.receipts = (raw.receipts ?? []).map((r) => ({ ...r, audience_scopes: r.audience_scopes ?? [] }));
+    store.runLimits = raw.runLimits ?? [];
     return store;
   }
 
@@ -237,6 +241,7 @@ export class FeatureFindingStore {
       localGaps: [...this.localGaps],
       historyLog: [...this.historyLog],
       receipts: [...this.receipts],
+      runLimits: [...this.runLimits],
     };
   }
 
@@ -313,7 +318,7 @@ export class FeatureFindingStore {
     envelope: TriggerEnvelope,
     authoritativeOrder = 1,
     nowUtc: string = envelope.enqueued_at_utc,
-    source: Pick<PendingReference, "runner" | "verdict_path" | "decision" | "scope_source" | "audience_scopes"> = {},
+    source: Pick<PendingReference, "runner" | "verdict_path" | "decision" | "scope_source"> = {},
   ): { ok: true; ref: PendingReference; duplicate: boolean } | { ok: false; reason: string } {
     if (envelope.is_discovery_output !== false) {
       return { ok: false, reason: "recursive_discovery_output_forbidden" };
@@ -752,6 +757,7 @@ export class FeatureFindingStore {
     }
 
     // Validate ALL contributions and audience clearances BEFORE mutating localGaps or history
+    const limit = this.runLimits.find((l) => l.scope === claim.scope && l.run_id === claim.run_id)?.audience_scopes;
     for (const c of contributions) {
       if (c.scope !== claim.scope || !c.canonical_finding_id.startsWith(`${claim.scope}::`)) {
         return { ok: false, status: "rejected", reason: "cross_scope_merge_forbidden" };
@@ -761,7 +767,7 @@ export class FeatureFindingStore {
       }
       const cv = validateFindingContribution(c);
       if (!cv.ok) return { ok: false, status: "rejected", reason: cv.reason };
-      if (c.audience_scopes.some((a) => !allowedAudiences.has(a))) {
+      if (c.audience_scopes.some((a) => !allowedAudiences.has(a) || limit?.includes(a) === false)) {
         return { ok: false, status: "rejected", reason: "unauthorized_audience_scope" };
       }
     }
@@ -942,6 +948,24 @@ export class FeatureFindingStore {
     return { ok: true, affected: locks };
   }
 
+  /**
+   * Keeps one run to these audiences from now on, and takes what is already recorded about it away from everyone else.
+   * A later call can narrow the limit and never widen it. The caller saves.
+   */
+  limitRun(scope: string, runId: string, audiences: readonly string[], auth: AuthPolicy, nowUtc: string): void {
+    const held = this.runLimits.find((l) => l.scope === scope && l.run_id === runId);
+    const kept = [...new Set(audiences)].filter((a) => held?.audience_scopes.includes(a) ?? true).sort();
+    if (held) held.audience_scopes = kept;
+    else this.runLimits.push({ scope, run_id: runId, audience_scopes: kept });
+    const affected = new Set<string>();
+    for (const c of this.contributions.values()) {
+      if (c.scope !== scope || c.run_id !== runId || c.audience_scopes.every((a) => kept.includes(a))) continue;
+      c.audience_scopes = c.audience_scopes.filter((a) => kept.includes(a));
+      affected.add(c.canonical_finding_id);
+    }
+    for (const fid of canonicalLockOrder([...affected])) this.recomputeFinding(fid, scope, getScopeAcl(auth, scope) ?? new Set(), nowUtc);
+  }
+
   revokeAudience(
     scope: string,
     removedAudience: string,
@@ -992,6 +1016,9 @@ export class FeatureFindingStore {
     }
     for (const r of this.receipts) {
       if (r.scope === scope) r.audience_scopes = r.audience_scopes.filter((a) => a !== removedAudience);
+    }
+    for (const l of this.runLimits) {
+      if (l.scope === scope) l.audience_scopes = l.audience_scopes.filter((a) => a !== removedAudience);
     }
     for (const g of this.localGaps) {
       if (g.scope === scope && Array.isArray(g.audience_scopes)) {

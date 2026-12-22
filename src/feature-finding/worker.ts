@@ -165,9 +165,13 @@ function processReference(
           : null;
   if (missing) {
     if (Date.parse(opts.nowUtc) <= Date.parse(env.retention_expires_at_utc)) return missing;
-    // An expired receipt would replace the real one, and closing the record would hide that the result changed
-    const read = store.receipts.some((r) => r.claim_key === claimKey && r.status !== "evidence_expired");
-    if (read && store.claims.get(claimKey)?.verdict_digest !== env.verdict_digest) return "conflicting_evidence_digest";
+    // An expired receipt would hide the real one. The same result needs no second one, and a changed one must stay in sight.
+    if (store.receipts.some((r) => r.claim_key === claimKey && r.status !== "evidence_expired")) {
+      const claim = store.claims.get(claimKey);
+      if (claim?.verdict_digest !== env.verdict_digest || claim.evidence_digest !== env.evidence_digest || claim.manifest_digest !== env.manifest_digest) return "conflicting_evidence_digest";
+      store.markReferenceProcessed(ref.ref_id, opts.nowUtc);
+      return null;
+    }
     const failure = recordedFailure(ref.runner ?? "unknown-runner", ref.decision);
     store.recordReceipt(receipt("evidence_expired", null, { outcome: receiptOutcome(failure === null, null), evidence: "expired", outcome_reason: failure ?? `nobody read the run in time: ${missing}` }));
     return null;
