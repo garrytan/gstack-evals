@@ -12,7 +12,6 @@ import {
   buildContributionKey,
   canonicalJson,
   canonicalLockOrder,
-  claimKeyRun,
   compareAnalysisGeneration,
   getScopeAcl,
   sanitizeUntrustedText,
@@ -98,6 +97,12 @@ function runIndexKey(scope: string, suite: SuiteId, runId: string): string {
   return `${scope}::run::${suite}::${runId}`;
 }
 
+/**
+ * First line of a store that limits a run. A version from before the limits would show and record that run for anyone, and
+ * this makes it refuse the file as invalid JSON, so it changes nothing. A store without limits stays plain JSON.
+ */
+const LIMITS_LINE = "// This store limits who may see some runs. Update gstack-evals to open it.\n";
+
 export class FeatureFindingStore {
   public claims = new Map<string, ClaimRecord>();
   public latestClaimByRun = new Map<string, { claim_key: string; authoritative_order: number }>();
@@ -116,7 +121,7 @@ export class FeatureFindingStore {
   public localGaps: LocalGapRecord[] = [];
   public historyLog: HistoryEntry[] = [];
   public receipts: RunReceipt[] = [];
-  /** Kept as history entries: an older version that rewrites the file drops a field it does not know, and never an entry. */
+  /** Kept in the file as history entries. */
   private runLimits = new Map<string, readonly string[]>();
   public maxRetries: number;
 
@@ -185,7 +190,7 @@ export class FeatureFindingStore {
     store.savedDigest = sha256Hex(text);
     let raw: SerializedStoreState;
     try {
-      raw = JSON.parse(text) as SerializedStoreState;
+      raw = JSON.parse(text.startsWith(LIMITS_LINE) ? text.slice(LIMITS_LINE.length) : text) as SerializedStoreState;
     } catch {
       // The parser's own message repeats a word of the store
       throw new Error("E_USAGE the store file is not valid JSON");
@@ -253,7 +258,7 @@ export class FeatureFindingStore {
 
   private writeState(): void {
     if (!this.filePath) return;
-    const tmp = this.filePath + ".tmp", text = JSON.stringify(this.serialize(), null, 2) + "\n";
+    const tmp = this.filePath + ".tmp", text = (this.runLimits.size > 0 ? LIMITS_LINE : "") + JSON.stringify(this.serialize(), null, 2) + "\n";
     const fd = openSync(tmp, "w", 0o600);
     try {
       writeFileSync(fd, text, "utf8");
@@ -974,20 +979,14 @@ export class FeatureFindingStore {
 
   /**
    * Keeps one run to these audiences from now on, and takes what is already recorded about it away from everyone else.
-   * A later call can narrow the limit and never widen it. False, with nothing changed, when the policy can't be read.
-   * The caller saves.
+   * A later call can narrow the limit and never widen it. False, with nothing changed, when the policy can't be read or no
+   * run is named. The caller saves.
    */
   limitRun(scope: string, runId: string, audiences: readonly string[], auth: AuthPolicy, nowUtc: string): boolean {
     const acl = getScopeAcl(auth, scope);
-    if (!acl) return false;
+    if (!acl || !scope || !runId) return false;
     const held = this.runLimit(scope, runId), kept = this.narrowLimit(scope, runId, audiences);
     if (kept.length !== held?.length) this.appendHistory({ at_utc: nowUtc, event: "run_limited", scope, detail: { run_id: runId, audience_scopes: [...kept] } });
-    // An older version knows no limits and goes by the audiences on each record
-    for (const r of this.receipts) if (r.scope === scope && r.run_id === runId) r.audience_scopes = r.audience_scopes.filter((a) => kept.includes(a));
-    for (const g of this.localGaps) {
-      const run = claimKeyRun(g.claim_key);
-      if (g.scope === scope && (run === runId || run === null)) g.audience_scopes = (g.audience_scopes ?? []).filter((a) => kept.includes(a));
-    }
     const affected = new Set<string>();
     for (const c of this.contributions.values()) {
       if (c.scope !== scope || c.run_id !== runId || c.audience_scopes.every((a) => kept.includes(a))) continue;
@@ -1017,6 +1016,7 @@ export class FeatureFindingStore {
     if (!scopeAcl) {
       return { ok: false, revoked_findings: [], cancelled_deliveries: 0, reason: "scope_acl_unavailable" };
     }
+    if (!scope || !removedAudience) return { ok: false, revoked_findings: [], cancelled_deliveries: 0, reason: "missing_scope_or_audience" };
     const effectiveAllowed = new Set([...scopeAcl].filter((a) => a !== removedAudience));
 
     const affectedSet = new Set<string>();
