@@ -1,8 +1,6 @@
 # Feature finding
 
-An eval answers one question. Its runs often show something else: a skill that breaks a guard, or a workflow that costs turns and changes nothing. Feature finding records each finished run, reads it later, and writes a receipt that says what it found. It never changes the eval's result.
-
-There are two steps. Recording is automatic. Reading is a command someone has to run.
+An eval answers one question. Its runs often show something else: a skill that breaks a guard, or a workflow that costs turns and changes nothing. Feature finding records each finished run by itself. A command that someone has to run then reads the record and writes a receipt that says what it found. Neither step changes the eval's result.
 
 ## 1. Recording, on by default
 
@@ -42,7 +40,13 @@ The command exits 0 when every recorded run has a receipt, and 2 when one is sti
 
 Only skill-eval's verdict file lists its trials. The other three runners' result files hold aggregates, so their receipts say `no_evidence`: the run was seen, no trial was read, and nothing is known about it. That is not a clean result.
 
-A run that was missed can be recorded later with `gstack-evals feature-finding:reconcile --manifests <list.json> --auth-policy <policy.json>`. Give each entry its `runner` and `verdict_path`. An entry without them is recorded, but it cannot be read, so it waits until its retention date.
+A receipt says `true_zero`, nothing found, only when every trial was read and the eval passed. When an eval failed, was held, was stopped or never reached a decision, its receipt has an `eval_not_passed` line with the eval's own verdict and reasons, for all four runners. A failed skill-eval also gets a finding that lists what failed.
+
+A skill-eval result holds one average cost and turn count per arm, not one per task, so its receipts make no claim about what a task cost.
+
+`--out` and `--store` may not name a file the command reads. It stops with [E_FF_OUTPUT_IS_INPUT](errors.md#e_ff_output_is_input) before it writes anything.
+
+`gstack-evals feature-finding:reconcile` is meant to add runs that were missed when they finished. It is not ready and is switched off: it exits 2 with [E_FF_RECONCILE_OFF](errors.md#e_ff_reconcile_off) and opens no store. Until it works, a missed run cannot be added later.
 
 ## Settings
 

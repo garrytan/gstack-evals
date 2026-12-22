@@ -1168,7 +1168,7 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
       suite_id: "weekly-stable",
       scope: process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE ?? "org-internal",
       run_id: "weekly-" + rec.week,
-      authoritative_revision: w.candidate.slice(0, 12),
+      authoritative_revision: rec.candidate.sha.slice(0, 12),
       trigger_kind: rec.stopped_early ? "early_stop" : "durable_completion",
       verdict_path: join(out, RECORD.asset),
       producer_id: "geva-runner",

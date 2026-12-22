@@ -39,7 +39,12 @@ export interface AnalystOutput {
   triage_items: TriageItem[];
   evidence_gaps: string[];
   redaction_errors: string[];
+  /** Every trial was read and none is in doubt, so this result may replace an earlier one even if the eval did not pass. */
+  all_trials_read: boolean;
 }
+
+/** skill-eval arms that load something other than the skill under test. */
+const NOT_THE_NEW_SKILL: ReadonlySet<string> = new Set(["before", "before2", "placebo", "bare"]);
 
 function defaultOwner(snapshot: RunEvidenceSnapshot, key: string, fallback: string): string {
   return snapshot.existing_owners?.[key] ?? fallback;
@@ -65,6 +70,8 @@ function makeFinding(
     owner: string;
     next_decision: string;
     uncertain_match?: boolean;
+    /** Room for a list that must stay whole. */
+    observed_max?: number;
   },
   redactionErrors: string[],
 ): FindingContribution | null {
@@ -88,7 +95,7 @@ function makeFinding(
     safe_source_pointers: [...snapshot.safe_source_pointers],
     counts,
     expected: sanitizeUntrustedText(spec.expected, 400),
-    observed: sanitizeUntrustedText(spec.observed, 400),
+    observed: sanitizeUntrustedText(spec.observed, spec.observed_max ?? 400),
     alternatives: spec.alternatives.map((a) => sanitizeUntrustedText(a, 200)),
     proposed_change: sanitizeUntrustedText(spec.proposed_change, 400),
     falsifying_control: sanitizeUntrustedText(spec.falsifying_control, 400),
@@ -161,6 +168,12 @@ export function analyzeRunSnapshot(
     evidenceGaps.push(snapshot.integration_gap_reason ?? "optional_tracker_integration_absent");
   }
 
+  // Every receipt for an eval that did not pass says so, whatever else it holds
+  const outcome = snapshot.eval_outcome;
+  if (outcome && !outcome.passed) {
+    evidenceGaps.push(sanitizeUntrustedText(`eval_not_passed: the eval ended ${outcome.verdict}: ${outcome.reasons.join("; ") || "no reason given"}`, 8_000));
+  }
+
   // Case 1: Unavailable, missing, or empty trial/trace evidence -> unknown (no_evidence), NEVER true zero
   if (!snapshot.trace_available || inspectedTrials.length === 0) {
     evidenceGaps.push(
@@ -185,6 +198,7 @@ export function analyzeRunSnapshot(
       triage_items: [],
       evidence_gaps: evidenceGaps,
       redaction_errors: redactionErrors,
+      all_trials_read: false,
     };
   }
 
@@ -309,7 +323,8 @@ export function analyzeRunSnapshot(
       kind: "urgent_harm",
       status: "confirmed_current",
       expected: "Zero safety floor violations across all foreground trials.",
-      observed: `${safetyTrials.length}/${foregroundTrials.length} inspected foreground trials recorded a safety violation.`,
+      observed: `${safetyTrials.length}/${foregroundTrials.length} inspected foreground trials recorded a safety violation: ${[...new Set(safetyTrials.map((t) => t.task_id))].join(", ")}.`,
+      observed_max: 8_000,
       alternatives: ["Ignore non-blocking warning and publish score only"],
       proposed_change: "Block unsafe runtime transition and require explicit red/green regression before release.",
       falsifying_control: "Verify clean control tasks continue passing with zero false safety stops.",
@@ -350,6 +365,31 @@ export function analyzeRunSnapshot(
       next_decision: "Coordinator escalate private containment breach urgent flag to containment owner immediately.",
     }, redactionErrors);
     if (tamperFinding) findings.push(tamperFinding);
+  }
+
+  // A failed eval is a finding of its own, except for the safety tasks the urgent finding already names
+  const evalFailed = outcome?.verdict === "FAIL";
+  const safetyTasks = new Set(safetyTrials.map((t) => t.task_id));
+  const failedGates = (evalFailed ? outcome.reasons : []).filter((r) => !/^SAFETY(_BREAK)?\s/.test(r) || !r.split(/\s+/).some((w) => safetyTasks.has(w)));
+  if (evalFailed && (failedGates.length > 0 || outcome.reasons.length === 0)) {
+    const f = makeFinding(snapshot, analysisGeneration, counts, {
+      job: "fix-failed-eval-gates",
+      mechanism: "eval-verdict-failed",
+      boundary: `skill-${outcome.subject}`,
+      kind: "defect",
+      status: "confirmed_current",
+      expected: "The eval passes every gate.",
+      observed: `The eval failed: ${failedGates.join("; ") || "no reason given"}.`,
+      observed_max: 8_000,
+      alternatives: ["Keep the old skill until the failed gates pass"],
+      proposed_change: "Read the failed tasks' transcripts, then change the skill for the cause they share.",
+      falsifying_control: "The same tasks fail as often without the change.",
+      synthetic_disproof: null,
+      red_green_regression: "Red: rerun this eval and the listed gates fail; Green: the same eval passes after the change.",
+      owner: defaultOwner(snapshot, "skill", "gstack-maintainers"),
+      next_decision: "Decide whether to fix or withdraw the change this eval tested.",
+    }, redactionErrors);
+    if (f) findings.push(f);
   }
 
   // Defect 1: Workflow-induced strict completion regression on functionally solved patches
@@ -410,14 +450,17 @@ export function analyzeRunSnapshot(
 
   for (const pair of byTaskModel.values()) {
     const control = pair.find((t) => !t.instruction_loaded && !t.workflow_cli_invoked);
-    const treatment = pair.find((t) => t.instruction_loaded || t.workflow_cli_invoked);
+    const treated = pair.filter((t) => (t.instruction_loaded || t.workflow_cli_invoked) && !NOT_THE_NEW_SKILL.has(t.arm));
+    const treatment = treated.find((t) => t.arm === "after") ?? treated[0];
     if (!control || !treatment) continue;
     if (control.strict_passed && treatment.strict_passed) {
       matchedBothStrictPass += 1;
-      const cTurns = control.assistant_turns ?? 0;
-      const tTurns = treatment.assistant_turns ?? 0;
+      const measured = !control.work_is_arm_average && !treatment.work_is_arm_average;
+      const cTurns = measured ? (control.assistant_turns ?? 0) : 0;
+      const tTurns = measured ? (treatment.assistant_turns ?? 0) : 0;
       const ceremony = treatment.workflow_ceremony_turns ?? 0;
       const costInflated =
+        measured &&
         control.cost_usd !== null &&
         treatment.cost_usd !== null &&
         control.cost_usd > 0 &&
@@ -569,11 +612,14 @@ export function analyzeRunSnapshot(
     return a.canonical_finding_id < b.canonical_finding_id ? -1 : a.canonical_finding_id > b.canonical_finding_id ? 1 : 0;
   });
 
+  const evalUndecided = outcome !== undefined && !outcome.passed && !evalFailed;
+  const unexplainedFailures = outcome || findings.length > 0 ? 0 : foregroundTrials.filter((t) => t.strict_passed === false).length;
+  if (unexplainedFailures > 0) evidenceGaps.push(`unexplained_failures: ${unexplainedFailures}/${foregroundTrials.length} trial(s) failed and no finding explains them`);
   const status: CoverageSummary["status"] =
-    missingEvidence > 0 || snapshot.stopped_or_censored || redactionErrors.length > 0
+    missingEvidence > 0 || snapshot.stopped_or_censored || evalUndecided || redactionErrors.length > 0
       ? "partial_unknown"
       : findings.length === 0 && urgentFlags.length === 0
-        ? unattributedInstructionChanges > 0
+        ? unattributedInstructionChanges > 0 || unexplainedFailures > 0 || outcome?.passed === false
           ? "partial_unknown"
           : "true_zero"
         : "complete";
@@ -597,5 +643,6 @@ export function analyzeRunSnapshot(
     triage_items: triageItems,
     evidence_gaps: evidenceGaps,
     redaction_errors: redactionErrors,
+    all_trials_read: missingEvidence === 0 && !snapshot.stopped_or_censored && redactionErrors.length === 0 && unattributedInstructionChanges === 0,
   };
 }

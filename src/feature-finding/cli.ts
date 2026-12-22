@@ -1,7 +1,8 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // Shared CLI handler for feature-finding:run, feature-finding:reconcile, and feature-finding:weekly.
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { getScopeAcl, isValidScope, type AuthPolicy } from "./contract.ts";
 import {
   GSTACK_EVALS_SUITE_INVENTORY,
@@ -10,11 +11,7 @@ import {
   loadStage1PermittedSnapshot,
   processTriggerEnvelope,
 } from "./adapter.ts";
-import {
-  reconcileMissingResults,
-  runWeeklyCrossSuiteSynthesis,
-  type TerminalManifestEntry,
-} from "./reconcile.ts";
+import { runWeeklyCrossSuiteSynthesis } from "./reconcile.ts";
 import { FeatureFindingStore } from "./store.ts";
 import { processPendingRuns } from "./worker.ts";
 
@@ -70,6 +67,45 @@ export function loadAuthPolicyFile(policyPath: string): AuthPolicy {
   };
 }
 
+/** Same file on disk, through links too, or the same path when neither exists yet. */
+function sameFile(a: string, b: string): boolean {
+  const real = (p: string): string => {
+    try {
+      return realpathSync(p);
+    } catch {
+      try {
+        return join(realpathSync(dirname(resolve(p))), basename(p));
+      } catch {
+        return resolve(p);
+      }
+    }
+  };
+  if (real(a) === real(b)) return true;
+  const x = statSync(a, { throwIfNoEntry: false }), y = statSync(b, { throwIfNoEntry: false });
+  return x !== undefined && y !== undefined && x.dev === y.dev && x.ino === y.ino;
+}
+
+/** Refuses an --out or --store that would replace a file this command reads. */
+function refuseOverwrite(argv: string[], storePath: string | null): void {
+  const stage1Dir = flag(argv, "--stage1-dir");
+  const inputs = [
+    flag(argv, "--verdict"),
+    flag(argv, "--skill"),
+    flag(argv, "--auth-policy") ?? process.env.GSTACK_EVALS_FEATURE_FINDING_AUTH_POLICY,
+    ...(stage1Dir ? readdirSync(stage1Dir).map((f) => join(stage1Dir, f)) : []),
+  ].filter((p): p is string => Boolean(p));
+  const refuse = (name: string, path: string, kept: string[]): void => {
+    const hit = kept.find((k) => sameFile(path, k));
+    if (hit) throw new Error(`E_FF_OUTPUT_IS_INPUT ${name} ${path} is ${hit === path ? "a file this command reads" : hit + ", which this command reads"}; nothing was written`);
+  };
+  if (storePath) for (const p of [storePath, storePath + ".history.jsonl", storePath + ".lockdb"]) refuse("--store", p, inputs);
+  const outPath = flag(argv, "--out");
+  if (!outPath) return;
+  const store = storePath ?? featureFindingStorePath();
+  refuse("--out", outPath, [...inputs, store, store + ".history.jsonl", store + ".lockdb"]);
+  refuse("--out", outPath, FeatureFindingStore.loadFromFile(store).pendingReferences.flatMap((r) => (r.verdict_path ? [r.verdict_path] : [])));
+}
+
 export async function runFeatureFindingCli(
   mode: "run" | "reconcile" | "weekly",
   argv: string[],
@@ -79,23 +115,32 @@ export async function runFeatureFindingCli(
     io.out(
       [
         `Usage: gstack-evals feature-finding:${mode} [options]`,
-        "  --store <state.json>          Durable store file (--pending, reconcile and weekly default to the one the runners record to)",
+        mode === "reconcile" ? "  Not ready and switched off: it exits 2 and opens no store. A missed run cannot be added later yet." : "  Nothing runs this command for you, and no schedule comes with it.",
+        "  --store <state.json>          Durable store file (--pending and weekly default to the one the runners record to)",
         "  --pending                     Turn every recorded run into a receipt (run mode)",
         "  --skill <SKILL.md>            Path to pinned canonical eval-feature-finding SKILL.md (run mode)",
         "  --verdict <verdict.json>      Path to skill-eval verdict.json (run mode)",
         "  --stage1-dir <dir>            Path to permitted stage1 live-run directory (run mode)",
-        "  --manifests <manifests.json>  Terminal manifests list JSON (reconcile mode)",
         "  --auth-policy <policy.json>   Required authorization policy JSON (or GSTACK_EVALS_FEATURE_FINDING_AUTH_POLICY)",
         "  --scope <scope>               Authorization scope (default: org-internal)",
         "  --audience <aud>              Common audience for run/weekly (default: factory-evals)",
-        "  --out <file.json>             Optional JSON output file",
+        "  --out <file.json>             Optional JSON output file; it may not name a file the command reads",
         "  --inventory                   Print gstack-evals suite inventory and lineage JSON",
       ].join("\n"),
     );
     return 0;
   }
 
+  if (mode === "reconcile") {
+    io.err("E_FF_RECONCILE_OFF feature-finding:reconcile is not ready and is switched off; no store was opened and nothing changed. A missed run cannot be added later yet.");
+    return 2;
+  }
+
   try {
+    const pending = mode === "run" && argv.includes("--pending");
+    const storePath = flag(argv, "--store") ?? (pending || mode !== "run" ? featureFindingStorePath() : null);
+    refuseOverwrite(argv, storePath);
+
     if (argv.includes("--inventory")) {
       const json = JSON.stringify(GSTACK_EVALS_SUITE_INVENTORY, null, 2) + "\n";
       const outPath = flag(argv, "--out");
@@ -104,8 +149,6 @@ export async function runFeatureFindingCli(
       return 0;
     }
 
-    const pending = mode === "run" && argv.includes("--pending");
-    const storePath = flag(argv, "--store") ?? (pending || mode !== "run" ? featureFindingStorePath() : null);
     const authPolicyPath = flag(argv, "--auth-policy") ?? process.env.GSTACK_EVALS_FEATURE_FINDING_AUTH_POLICY ?? null;
     if (!authPolicyPath) {
       io.err("E_FF_AUTH_FAIL_CLOSED --auth-policy <policy.json> (or GSTACK_EVALS_FEATURE_FINDING_AUTH_POLICY) is required");
@@ -230,18 +273,6 @@ export async function runFeatureFindingCli(
         io.err(mapErrorCode(res.reason ?? res.status) + " " + (res.reason ?? res.status));
         return 2;
       }
-      return 0;
-    }
-
-    if (mode === "reconcile") {
-      const manifestsPath = flag(argv, "--manifests");
-      const manifests: TerminalManifestEntry[] = manifestsPath
-        ? (JSON.parse(readFileSync(manifestsPath, "utf8")) as TerminalManifestEntry[])
-        : [];
-      const report = withStore((store) => reconcileMissingResults({ store, manifests, auth, nowUtc }));
-      const json = JSON.stringify(report, null, 2) + "\n";
-      if (outPath) writeFileSync(outPath, json, "utf8");
-      io.out(json);
       return 0;
     }
 

@@ -48,6 +48,8 @@ export interface CommitAnalysisParams {
   skill_sha256: string;
   verdict_digest_after: string;
   trace_available: boolean;
+  /** False when nothing was found but the eval did not pass. Defaults to true. */
+  true_zero?: boolean;
   contributions: FindingContribution[];
   auth: AuthPolicy;
   nowUtc: string;
@@ -347,10 +349,12 @@ export class FeatureFindingStore {
     const latest = this.pendingReferences.findLast(
       (r) => r.envelope.scope === envelope.scope && r.envelope.suite === envelope.suite && r.envelope.run_id === envelope.run_id,
     );
-    if (!latest || latest.outcome === "evidence_expired") {
-      return this.enqueuePendingReference(envelope, latest?.authoritative_order ?? 1, nowUtc, source);
-    }
+    if (!latest) return this.enqueuePendingReference(envelope, 1, nowUtc, source);
     if (latest.envelope.evidence_digest === envelope.evidence_digest && latest.envelope.verdict_digest === envelope.verdict_digest) {
+      if (latest.outcome === "evidence_expired") {
+        const { authoritative_revision, trigger_kind } = latest.envelope;
+        return this.enqueuePendingReference({ ...envelope, authoritative_revision, trigger_kind }, latest.authoritative_order, nowUtc, source);
+      }
       if (!latest.processed && latest.verdict_path !== source.verdict_path) {
         Object.assign(latest, source);
         this.save();
@@ -645,6 +649,7 @@ export class FeatureFindingStore {
       verdict_digest_after,
       trace_available,
       contributions,
+      true_zero = true,
       auth,
       nowUtc,
       fence_token,
@@ -653,6 +658,7 @@ export class FeatureFindingStore {
       budget_or_permission_gap,
       gap_audiences,
     } = params;
+    const emptyStatus = true_zero ? "committed_true_zero" : "committed_without_findings";
 
     if (!auth.available) return { ok: false, status: "failed_closed", reason: "auth_unavailable_fail_closed" };
     if (skill_sha256 !== CANONICAL_SKILL_SHA256) return { ok: false, status: "rejected", reason: "skill_sha256_mismatch" };
@@ -817,7 +823,7 @@ export class FeatureFindingStore {
 
     this.appendHistory({
       at_utc: nowUtc,
-      event: contributions.length === 0 ? "committed_true_zero" : "committed_analysis",
+      event: contributions.length === 0 ? emptyStatus : "committed_analysis",
       scope: claim.scope,
       claim_key,
       detail: {
@@ -831,7 +837,7 @@ export class FeatureFindingStore {
       if (f.claim_key === claim_key && !f.cleared) f.cleared = true;
     }
     this.save();
-    return { ok: true, status: contributions.length === 0 ? "committed_true_zero" : "committed" };
+    return { ok: true, status: contributions.length === 0 ? emptyStatus : "committed" };
   }
 
   invalidateSource(

@@ -5,7 +5,7 @@
 
 import { existsSync, readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
-import { analyzeRunSnapshot, type AnalystOutput } from "./analyst.ts";
+import { analyzeRunSnapshot } from "./analyst.ts";
 import {
   CANONICAL_SKILL_SHA256,
   CONTRACT_VERSION,
@@ -28,6 +28,7 @@ import {
   type TrialObservation,
 } from "./contract.ts";
 import { stateRoot } from "../trial/image.ts";
+import { readEvalOutcome } from "./outcome.ts";
 import { FeatureFindingStore } from "./store.ts";
 
 export interface SuiteLineageEntry {
@@ -346,7 +347,7 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
       suite: GSTACK_EVALS_SUITE_ID,
       scope: input.scope,
       run_id: input.run_id,
-      authoritative_revision: input.authoritative_revision ?? verdictBefore.slice(0, 12),
+      authoritative_revision: input.authoritative_revision || verdictBefore.slice(0, 12),
       trigger_kind: input.trigger_kind,
       manifest_digest: input.manifest_digest ?? verdictBefore,
       evidence_digest: input.evidence_digest ?? verdictBefore,
@@ -434,7 +435,6 @@ export interface ProcessRunResult {
   skill_pin?: SkillPinCheck;
   analysis_generation?: string;
   record?: RunDiscoveryRecord;
-  analyst_detail?: AnalystOutput;
 }
 
 /**
@@ -657,7 +657,8 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
     }
     const completeTraceCoverage =
       snapshot.trace_available &&
-      (analystOut.coverage.status === "complete" ||
+      (analystOut.all_trials_read ||
+        analystOut.coverage.status === "complete" ||
         analystOut.coverage.status === "true_zero" ||
         (!hasPriorActiveSupport &&
           analystOut.coverage.status === "partial_unknown" &&
@@ -670,6 +671,7 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
       verdict_digest_after: verdictAfter,
       trace_available: completeTraceCoverage,
       contributions: analystOut.findings,
+      true_zero: analystOut.coverage.status === "true_zero",
       auth: opts.auth,
       nowUtc: opts.nowUtc,
       fence_token: fenceToken,
@@ -697,7 +699,6 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
       skill_pin: pin,
       analysis_generation: analysisGeneration,
       record,
-      analyst_detail: analystOut,
     };
   } finally {
     if (!opts.simulateCrashBeforeCommit) {
@@ -824,6 +825,7 @@ export function loadSkillEvalVerdictSnapshot(opts: {
             verification_turns: null,
             implementation_turns: null,
             cost_usd: perTrialCost,
+            work_is_arm_average: true,
             offline_only_impact: false,
             observed_actions: [`arm:${arm}`, `model:${block.model}`, outcome === true ? "check:pass" : outcome === false ? "check:fail" : "check:missing"],
           });
@@ -850,6 +852,7 @@ export function loadSkillEvalVerdictSnapshot(opts: {
     stopped_or_censored: (data.reasons ?? []).some((r) => r.startsWith("CAP_STOP") || r.startsWith("UPSTREAM") || r.startsWith("TIMEOUTS")),
     trace_available: trials.some((t) => t.trace_available),
     integration_available: true,
+    eval_outcome: readEvalOutcome("skill-eval", data),
     trials,
   };
 

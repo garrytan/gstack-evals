@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // Turns the runs the eval runners recorded into receipts, one store transaction per run.
 
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
 import {
   CANONICAL_SKILL_SHA256,
@@ -18,6 +18,7 @@ import {
   type SkillPinCheck,
 } from "./contract.ts";
 import { loadSkillEvalVerdictSnapshot, processTriggerEnvelope } from "./adapter.ts";
+import { readEvalOutcome } from "./outcome.ts";
 import { FeatureFindingStore } from "./store.ts";
 
 export interface WaitingRun {
@@ -36,6 +37,14 @@ export interface PendingRunReport {
   waiting: WaitingRun[];
   /** Every receipt the store holds for this scope that every named audience may read, so a report lost to a crash is complete on the next call. */
   receipts: RunReceipt[];
+}
+
+function readResult(path: string): unknown {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    return null;
+  }
 }
 
 /** Only skill-eval's verdict file lists its trials. The other runners' result files hold aggregates. */
@@ -70,6 +79,7 @@ function loadSnapshot(ref: PendingReference, audiences: string[]): RunEvidenceSn
     stopped_or_censored: env.trigger_kind === "early_stop",
     trace_available: false,
     integration_available: false,
+    eval_outcome: readEvalOutcome(runner, readResult(ref.verdict_path!)),
     integration_gap_reason: `no_trial_loader: a ${runner} result file holds aggregates only, so no trial was read and nothing is known about this run`,
     trials: [],
   };

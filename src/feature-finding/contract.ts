@@ -322,9 +322,19 @@ export interface TrialObservation {
   verification_turns: number | null;
   implementation_turns: number | null;
   cost_usd: number | null;
+  /** assistant_turns and cost_usd are the arm's average over all its tasks, so they say nothing about this task. */
+  work_is_arm_average?: boolean;
   offline_only_impact: boolean;
   observed_actions: string[];
   untrusted_trace_notes?: string[];
+}
+
+export interface EvalOutcome {
+  passed: boolean;
+  verdict: string;
+  /** The skill the eval tested, when the file names it. */
+  subject: string;
+  reasons: string[];
 }
 
 export interface RunEvidenceSnapshot {
@@ -346,6 +356,8 @@ export interface RunEvidenceSnapshot {
   integration_gap_reason?: string | null;
   current_pin_snapshot?: Record<string, string>;
   existing_owners?: Record<string, string>;
+  /** The eval's own decision, when its result file carries one. */
+  eval_outcome?: EvalOutcome;
   trials: TrialObservation[];
 }
 

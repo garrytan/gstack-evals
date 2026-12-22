@@ -1945,3 +1945,14 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     }
   });
 });
+
+describe("measured cost comparison", () => {
+  const trial = (arm: string, cost_usd: number) => makeTrial({ trial_id: arm, task_id: "t1", arm, cost_usd, strict_passed: true, instruction_loaded: arm !== "none", workflow_cli_invoked: arm !== "none" });
+  const overhead = (trials: TrialObservation[]) => analyzeRunSnapshot(makeSnapshot({ trials }), formatAnalysisGeneration()).findings.filter((f) => f.kind === "opportunity").map((f) => f.observed.split(" ")[0]);
+
+  test("compares the new skill with no skill, never the old skill", () => {
+    expect(overhead([trial("before", 4), trial("before2", 4), trial("after", 1), trial("none", 1)])).toEqual([]);
+    expect(overhead([trial("before", 1), trial("after", 4), trial("none", 1)])).toEqual(["1/1"]);
+    expect(overhead([trial("before", 4), trial("none", 1)])).toEqual([]);
+  });
+});

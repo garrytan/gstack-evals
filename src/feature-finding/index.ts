@@ -2,6 +2,7 @@
 export * from "./contract.ts";
 export * from "./store.ts";
 export * from "./analyst.ts";
+export * from "./outcome.ts";
 export * from "./adapter.ts";
 export * from "./reconcile.ts";
 export * from "./worker.ts";

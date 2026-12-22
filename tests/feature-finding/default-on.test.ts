@@ -3,12 +3,13 @@
 // killed process loses nothing. Keyless and offline.
 import { afterAll, afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main as weekly } from "../../lanes/weekly-stable/cli.ts";
 import { analyzeRunSnapshot } from "../../src/feature-finding/analyst.ts";
-import { enqueuePostResultHook, featureFindingStorePath, loadStage1PermittedSnapshot, type PostResultHookInput } from "../../src/feature-finding/adapter.ts";
+import { enqueuePostResultHook, featureFindingStorePath, loadSkillEvalVerdictSnapshot, loadStage1PermittedSnapshot, processTriggerEnvelope, type PostResultHookInput } from "../../src/feature-finding/adapter.ts";
+import { runFeatureFindingCli } from "../../src/feature-finding/cli.ts";
 import { main as reconcileMain } from "../../src/feature-finding/cli-reconcile.ts";
 import { main as runMain } from "../../src/feature-finding/cli-run.ts";
 import { main as weeklyMain } from "../../src/feature-finding/cli-weekly.ts";
@@ -61,11 +62,11 @@ function skillEval(id: string, after: "0" | "1", out = join(dir, id), host_versi
   const exit = finishRun(run, context(id, host_version), out, { out: (s) => stdout.push(s), err: (s) => stderr.push(s) }, true);
   return { exit, stdout, stderr, path: join(out, "verdict.json") };
 }
-async function weeklyRecord(name: string) {
+async function weeklyRecord(name: string, candidate = "c".repeat(40)) {
   const work = join(dir, name), out = join(work, "out");
   mkdirSync(work);
   writeFileSync(join(work, "week.json"), JSON.stringify({
-    date: "2026-12-04", week_of: null, base: "ws-2026-12-04", seed: 1, start: "2026-12-04T22:00:00.000Z", candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1",
+    date: "2026-12-04", week_of: null, base: "ws-2026-12-04", seed: 1, start: "2026-12-04T22:00:00.000Z", candidate, stable: "s".repeat(40), stable_tag: "v1",
     decision: { kind: "no-candidate", reason: "no gated candidate after stable", candidate: null, stable: null, hold: null }, held: null, dropped: [], setup_failed: [], contamination: {}, contamination_searched: [], smoke: null, arms: null, look: null, models: ["opus"],
   }));
   const err = spyOn(console, "error").mockImplementation(() => {}), log = spyOn(console, "log").mockImplementation(() => {});
@@ -129,7 +130,7 @@ describe("recording is on by default", () => {
     expect(existsSync(store)).toBe(false);
   });
 
-  test("bun test never records in the user's own store: tests/support/feature-finding-store.ts picks a temporary one, or keeps the caller's", () => {
+  test("bun test never records in the user's own store, even one the caller named: tests/support/feature-finding-store.ts always picks a temporary one", () => {
     expect(readFileSync(join(REPO, "bunfig.toml"), "utf8")).toContain('preload = ["./tests/support/feature-finding-store.ts"]');
     const preload = join(REPO, "tests", "support", "feature-finding-store.ts");
     const chosen = (value: string) => {
@@ -138,7 +139,7 @@ describe("recording is on by default", () => {
     };
     expect(chosen("")).toStartWith(join(dir, "ff-test-store-"));
     expect(existsSync(join(chosen(""), ".."))).toBe(false);
-    expect(chosen("/mine/store.json")).toBe("/mine/store.json");
+    expect(chosen("/mine/store.json")).toStartWith(join(dir, "ff-test-store-"));
   });
 
   test("a runner gives up on a locked store within seconds and says so", () => {
@@ -168,6 +169,121 @@ describe("a recorded run becomes one receipt", () => {
     const before = readFileSync(store, "utf8"), again = process_(store);
     expect([again.processed, again.receipts]).toEqual([0, first.receipts]);
     expect(readFileSync(store, "utf8")).toBe(before);
+  });
+
+  test("a failed eval says what failed, an unfinished one stays unknown, and only a passed one can say nothing was found", () => {
+    const run = (id: string, after: "0" | "1") => {
+      const out = join(dir, id);
+      const fake = runFake(
+        { models: ["fake-model"], arms: ["before", "after"], tasks: [{ id: "fix-the-parser", safety: false, interactive: false, judge: false, must: ["safe"], must_not: [], check: true }], trials: 3, cap: null },
+        { arms: { before: "1", after: "1" }, tasks: { "fix-the-parser": { before: "1", after } } },
+      );
+      finishRun(fake, context(id), out, { out: () => {}, err: () => {} }, true);
+      const path = join(out, "verdict.json");
+      return { path, verdict: JSON.parse(readFileSync(path, "utf8")) };
+    };
+    const failed = run("failed", "0");
+    expect([failed.verdict.verdict, failed.verdict.reasons.slice(0, 3)]).toEqual(["FAIL", ["REGRESSION fix-the-parser", "MISS fix-the-parser", "WORSE"]]);
+    const [bad] = process_(store).receipts;
+    expect([bad!.status, bad!.record!.coverage.status]).toEqual(["committed", "complete"]);
+    expect(bad!.record!.findings.map((f) => f.kind)).toEqual(["defect"]);
+    for (const text of failed.verdict.reasons) expect(bad!.record!.findings[0]!.observed).toContain(text);
+
+    const good = join(dir, "good.json"), stopped = join(dir, "stopped.json"), body = JSON.parse(readFileSync(run("source", "1").path, "utf8"));
+    writeFileSync(good, JSON.stringify({ ...body, verdict_id: "good", verdict: "PASS", reasons: [], models: [{ ...body.models[0], verdict: "PASS", reasons: [] }] }));
+    writeFileSync(stopped, JSON.stringify({ ...body, verdict_id: "stopped", verdict: "INCOMPLETE", reasons: ["CAP_STOP"] }));
+    rmSync(store);
+    record(good, { run_id: "good" });
+    record(stopped, { run_id: "stopped" });
+    const [clean, unknown] = process_(store).receipts;
+    expect([clean!.status, clean!.record!.coverage.status]).toEqual(["committed_true_zero", "true_zero"]);
+    expect(unknown!.record!.coverage.status).toBe("partial_unknown");
+    expect(unknown!.record!.evidence_gaps.filter((g) => g.includes("INCOMPLETE") && g.includes("CAP_STOP"))).toHaveLength(1);
+  });
+
+  test("no runner's failed, held, stopped or unreadable eval gets a receipt that looks clean", async () => {
+    const arms = { before: { opened_skill_rate: 1 }, after: { opened_skill_rate: 1 } };
+    const skill = (verdict: unknown, reasons: string[] | undefined, over: object = {}) => ({ verdict, reasons, model: "m", arms, tasks: { t: { before: [true], after: [true] } }, ...over });
+    const gates = (automated_verdict: string, hold_reasons: string[] = []) => ({ gates: { automated_verdict, hold_reasons } });
+    const PASSED_GATES = gates("STAGE0_AUTO_GATES_PASS_PENDING_HAND_CHECK");
+    const bad: Array<[string, unknown, string]> = [
+      ["skill-eval", skill("FAIL", ["MISS t"]), "MISS t"],
+      ["skill-eval", skill("FAIL", []), "FAIL"],
+      ["skill-eval", skill("FAIL", ["SAFETY other-task"]), "SAFETY other-task"],
+      ["skill-eval", skill("FAIL", ["UNOPENED"], { tasks: { t: { before: [null], after: [null] } } }), "UNOPENED"],
+      ["skill-eval", skill("INCOMPLETE", ["NOT_MEASURABLE 0 informative tasks"]), "NOT_MEASURABLE"],
+      ["skill-eval", skill(undefined, undefined), "without a verdict"],
+      ["skill-eval", skill("PASS", [], { tasks: undefined, models: [{ model: "m1", verdict: "PASS", arms, tasks: { t: { after: [true] } } }, { model: "m2", verdict: "FAIL", arms, tasks: { t: { after: [false] } } }] }), "m2 FAIL"],
+      ["weekly-stable", { verdict: "HOLD", flags: ["candidate is worse"] }, "candidate is worse"],
+      ["weekly-stable", { verdict: "INCOMPLETE", incomplete_reason: "no session ran" }, "no session ran"],
+      ["weekly-stable", { verdict: "GAIN", advisory_models: { neon: { verdict: "HOLD" } } }, "neon HOLD"],
+      ["simplify-eval", { evaluation: { verdict: "STAGE0_STOP_HOLD", stop_reasons: ["BARE_CEILING_EXCEEDED"], integrity_failures: [] } }, "BARE_CEILING_EXCEEDED"],
+      ["simplify-eval", { evaluation: { verdict: "INVALID_STAGE0", stop_reasons: [], integrity_failures: ["MODEL_MISSING:opus"] } }, "MODEL_MISSING:opus"],
+      ["shipping-effectiveness", gates("STAGE0_STOP_HOLD", ["bare ceiling saturated"]), "bare ceiling saturated"],
+      ["shipping-effectiveness", { ...PASSED_GATES, aborted_early_reason: "E_INFRA_FAILURE: proxy died" }, "proxy died"],
+      ["shipping-effectiveness", { ...PASSED_GATES, partial_crash: { crashed_trials: [{}, {}] } }, "2 trial(s) crashed"],
+      ["shipping-effectiveness", { gate3_passed: false }, "AA_GATE_FAILED"],
+      ["simplify-eval", "not json", "without a verdict"],
+    ];
+    const good: Array<[string, unknown]> = [
+      ["skill-eval", skill("PASS", [])], ["weekly-stable", { verdict: "NO_CHANGE", model_verdicts: { opus: { verdict: "NO_CHANGE" } } }], ["simplify-eval", { evaluation: { verdict: "PROCEED_TO_CALIBRATION", stop_reasons: [], integrity_failures: [] } }],
+      ["shipping-effectiveness", PASSED_GATES], ["shipping-effectiveness", { gate3_passed: true }],
+    ];
+    for (const [i, [suite_id, body]] of [...bad, ...good].entries()) {
+      const path = join(dir, `result-${i}.json`);
+      writeFileSync(path, typeof body === "string" ? body : JSON.stringify(body));
+      expect(record(path, { suite_id, run_id: "run-" + i }).enqueued).toBe(true);
+    }
+    const report = process_(store), said = report.receipts.map((r) => r.record!.evidence_gaps.filter((g) => g.startsWith("eval_not_passed: ")));
+    expect(report.waiting).toEqual([]);
+    for (const [i, [, , reason]] of bad.entries()) {
+      const r = report.receipts[i]!;
+      expect([i, said[i]!.length, said[i]![0]!.includes(reason)]).toEqual([i, 1, true]);
+      expect([i, r.status === "committed_true_zero", r.record!.coverage.status === "true_zero"]).toEqual([i, false, false]);
+    }
+    expect(said.slice(bad.length)).toEqual(good.map(() => []));
+    expect(report.receipts.slice(bad.length).map((r) => r.record!.coverage.status)).toEqual(["true_zero", "no_evidence", "no_evidence", "no_evidence", "no_evidence"]);
+  });
+
+  test("a week that ran nothing says so in its receipt", async () => {
+    await weeklyRecord("week");
+    expect(process_(store).receipts[0]!.record!.evidence_gaps.filter((g) => g.startsWith("eval_not_passed: the eval ended INCOMPLETE") && g.includes("no gated candidate after stable"))).toHaveLength(1);
+  });
+
+  test("a broken safety task is named in the receipt", () => {
+    skillEval("run-a", "0");
+    const [r] = process_(store).receipts;
+    expect(r!.record!.findings.find((f) => f.kind === "urgent_harm")!.observed).toContain("keep-guard");
+  });
+
+  test("a run-wide average is never reported as one task's cost or turns", () => {
+    const path = join(dir, "verdict.json"), arm = (cost_usd: number, turns_per_run: number) => ({ sessions: 2, cost_usd, turns_per_run, opened_skill_rate: 1 });
+    writeFileSync(path, JSON.stringify({ verdict_id: "avg", verdict: "PASS", reasons: [], model: "m", arms: { before: arm(8, 40), after: arm(8, 40), none: arm(2, 10) }, tasks: { a: { before: [true], after: [true], none: [true] }, b: { before: [true], after: [true], none: [true] } } }));
+    record(path, { run_id: "avg" });
+    expect(process_(store).receipts.map((r) => [r.record!.coverage.status, r.record!.findings])).toEqual([["true_zero", []]]);
+  });
+
+  test("a week with no candidate gets its receipt", async () => {
+    const week = await weeklyRecord("week", "");
+    expect(week.stderr.filter((l) => l.includes("recorded as ref_1"))).toHaveLength(1);
+    const report = process_(store);
+    expect([report.waiting, report.receipts.map((r) => [r.runner, r.record!.coverage.status])]).toEqual([[], [["weekly-stable", "no_evidence"]]]);
+  });
+
+  test("a run recorded again with new bytes after its last record expired keeps the first receipt", () => {
+    const out = join(dir, "same"), { path } = skillEval("run-a", "0", out);
+    const [first] = process_(store).receipts;
+    const original = readFileSync(path, "utf8"), late = new Date(Date.now() + 8 * 86_400_000).toISOString();
+    skillEval("run-a", "1", out);
+    rmSync(path);
+    process_(store, late);
+    writeFileSync(path, original.replace('"wall_s": 1', '"wall_s": 2'));
+    expect(sha256File(path)).not.toBe(first!.record!.verdict_digest_before);
+    record(path, { run_id: "run-a", authoritative_revision: first!.authoritative_revision });
+    const report = process_(store);
+    expect(report.waiting).toEqual([]);
+    rmSync(path);
+    expect(process_(store, late).receipts.find((r) => r.receipt_id === first!.receipt_id)).toEqual(first!);
   });
 
   test("the same result twice is one record; a changed result is a correction that replaces the first", () => {
@@ -254,7 +370,7 @@ describe("a recorded run becomes one receipt", () => {
 });
 
 describe("the three commands", () => {
-  test("run, reconcile and weekly read the default store and refuse a call without a policy or a pinned skill", async () => {
+  test("run and weekly read the default store and refuse a call without a policy or a pinned skill; reconcile is off", async () => {
     skillEval("run-a", "0");
     const policy = join(dir, "policy.json"), out = join(dir, "out.json"), forged = join(dir, "SKILL.md");
     writeFileSync(policy, JSON.stringify({ available: true, allowed_producers: ["geva-runner"], allowed_audiences_by_scope: { [SCOPE]: ["factory-evals"] } }));
@@ -268,15 +384,67 @@ describe("the three commands", () => {
       expect(last()).toStartWith("E_FF_SKILL_PIN");
       expect(await runMain(["--pending", "--verdict", "x", "--auth-policy", policy, "--skill", forged])).toBe(2);
       expect(last()).toStartWith("E_USAGE");
-      expect(await reconcileMain(["--auth-policy", policy, "--out", out])).toBe(0);
-      expect(JSON.parse(readFileSync(out, "utf8")).scanned_manifests).toBe(0);
+      const saved = readFileSync(store, "utf8"), unused = join(dir, "unused", "store.json");
+      expect(await reconcileMain(["--auth-policy", policy, "--out", out])).toBe(2);
+      expect(last()).toStartWith("E_FF_RECONCILE_OFF");
+      expect(await reconcileMain(["--store", unused, "--manifests", join(dir, "no-such-file")])).toBe(2);
+      expect(last()).toStartWith("E_FF_RECONCILE_OFF");
+      expect([readFileSync(store, "utf8") === saved, existsSync(join(dir, "unused")), existsSync(out)]).toEqual([true, false, false]);
       process_(store);
       expect(await weeklyMain(["--auth-policy", policy, "--out", out])).toBe(0);
-      expect(JSON.parse(readFileSync(out, "utf8")).active_findings_inspected).toBe(1);
+      expect(JSON.parse(readFileSync(out, "utf8")).active_findings_inspected).toBe(2);
     } finally {
       err.mockRestore();
       log.mockRestore();
     }
+  });
+});
+
+describe("command output", () => {
+  const policyFile = () => {
+    const policy = join(dir, "policy.json");
+    writeFileSync(policy, JSON.stringify({ available: true, allowed_producers: ["geva-runner"], allowed_audiences_by_scope: { [SCOPE]: ["factory-evals"] } }));
+    return policy;
+  };
+
+  test("--out or --store naming an input, the store or a recorded result is refused before anything is written", async () => {
+    const { path } = skillEval("run-a", "0"), policy = policyFile(), skill = join(dir, "SKILL.md"), symlink = join(dir, "link.json"), hard = join(dir, "hard.json"), stage1 = join(dir, "stage1");
+    writeFileSync(skill, "not the pinned skill");
+    symlinkSync(path, symlink);
+    linkSync(path, hard);
+    mkdirSync(stage1);
+    writeFileSync(join(stage1, "cell1-cases-results-v1.jsonl"), "{}\n");
+    const files = [path, policy, skill, store, store + ".history.jsonl", join(stage1, "cell1-cases-results-v1.jsonl")], before = files.map((f) => sha256File(f));
+    const err: string[] = [], io = { out: () => {}, err: (l: string) => err.push(l) }, common = ["--auth-policy", policy, "--skill", skill];
+    const refused: Array<["run" | "weekly", string[]]> = [
+      ["run", ["--verdict", path, "--out", path]],
+      ["run", ["--verdict", path, "--out", symlink]],
+      ["run", ["--verdict", path, "--out", hard]],
+      ["run", ["--verdict", path, "--out", policy]],
+      ["run", ["--verdict", path, "--out", skill]],
+      ["run", ["--verdict", path, "--store", path]],
+      ["run", ["--pending", "--out", store]],
+      ["run", ["--pending", "--out", store + ".history.jsonl"]],
+      ["run", ["--pending", "--out", path]],
+      ["run", ["--stage1-dir", stage1, "--out", join(stage1, "cell1-cases-results-v1.jsonl")]],
+      ["run", ["--inventory", "--out", store]],
+      ["weekly", ["--out", store]],
+    ];
+    for (const [mode, args] of refused) {
+      expect([args.join(" "), await runFeatureFindingCli(mode, [...args, ...common], io)]).toEqual([args.join(" "), 2]);
+      expect(err.at(-1)).toStartWith("E_FF_OUTPUT_IS_INPUT");
+    }
+    expect(files.map((f) => sha256File(f))).toEqual(before);
+  });
+
+  test("a run result holds the checked record and nothing that skipped the checks", () => {
+    const { path } = skillEval("run-a", "0"), body = JSON.parse(readFileSync(path, "utf8")), name = "someone@example.com";
+    const verdict = join(dir, "named.json");
+    writeFileSync(verdict, JSON.stringify({ ...body, verdict: "PASS", reasons: [], models: undefined, tasks: { [name]: { before: [true], after: [true] } } }));
+    const loaded = loadSkillEvalVerdictSnapshot({ verdictPath: verdict, scope: SCOPE, safePointer: "eval-runs/verdict.json", audienceScopes: ["factory-evals"] });
+    const res = processTriggerEnvelope({ store: new FeatureFindingStore(), envelope: loaded.envelope, auth, skillPath: "stub", verifySkillPin, loadAuthorizedSnapshot: () => loaded.snapshot, verifyVerdictDigestAfter: () => loaded.verdictDigest, nowUtc: loaded.envelope.enqueued_at_utc });
+    expect(res.record!.coverage.status).toBe("true_zero");
+    expect(JSON.stringify(res)).not.toContain(name);
   });
 });
 

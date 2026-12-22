@@ -67,9 +67,9 @@ export const COMMANDS: Command[] = [
   { name: "dtu", summary: "Digital-twin and behavior-first testing benchmark: check --example, admit, transplant, stage0, pilot, run, score and dryrun.", module: "lanes/dtu-e2e/cli.ts", owner: "U20" },
   { name: "shipping-eff", summary: "End-to-end shipping effectiveness harness on pinned openai/gpt-6.3-astra in Codex CLI 0.170.0: selftest, preflight, capture, stage0, aa, verify-bundle, and verify-aa.", module: "src/scoring/shipping-effectiveness/cli.ts", owner: "shipping-eff" },
   { name: "seal", summary: "Seal a held-out set: digests and metadata into sealed/<set>/MANIFEST.json.", module: "src/runner/seal.ts", owner: "v1.1" },
-  { name: "feature-finding:run", summary: "Run the eval-feature-finding adapter on a permitted eval verdict or sealed result directory without mutating frozen verdicts.", module: "src/feature-finding/cli-run.ts", owner: "U20" },
-  { name: "feature-finding:reconcile", summary: "Reconcile missing terminal eval manifests against the eval-feature-finding store (nightly catch-up).", module: "src/feature-finding/cli-reconcile.ts", owner: "U20" },
-  { name: "feature-finding:weekly", summary: "Run weekly cross-suite eval-feature-finding synthesis over active common-audience cleared findings.", module: "src/feature-finding/cli-weekly.ts", owner: "U20" },
+  { name: "feature-finding:run", summary: "Turn recorded eval runs, or one verdict or Stage 1 directory, into receipts of what they showed. Nothing runs it for you.", module: "src/feature-finding/cli-run.ts", owner: "U20" },
+  { name: "feature-finding:reconcile", summary: "Not ready and switched off: exits 2. It will add runs that were missed when they finished.", module: "src/feature-finding/cli-reconcile.ts", owner: "U20" },
+  { name: "feature-finding:weekly", summary: "Summarize the active findings one audience may read. Nothing schedules it, whatever its name says.", module: "src/feature-finding/cli-weekly.ts", owner: "U20" },
 ];
 
 export interface Io {

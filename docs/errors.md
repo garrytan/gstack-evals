@@ -663,6 +663,8 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_FF_VERDICT_MUTATED](#e_ff_verdict_mutated) | 2 | U20 |
 | [E_FF_UNSAFE_POINTER](#e_ff_unsafe_pointer) | 2 | U20 |
 | [E_FF_RECORD_FAILED](#e_ff_record_failed) | warning | U20 |
+| [E_FF_OUTPUT_IS_INPUT](#e_ff_output_is_input) | 2 | U20 |
+| [E_FF_RECONCILE_OFF](#e_ff_reconcile_off) | 2 | U20 |
 | [E_FF_PENDING_LEFT](#e_ff_pending_left) | 2 | U20 |
 
 ## Exit 1: the edit lost something (FAIL)
@@ -5292,6 +5294,22 @@ The eval-feature-finding snapshot loader rejected a source pointer containing pa
 Fix: Pass only repo-relative or bundle-relative source pointers without parent traversal or absolute roots.
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_FF_OUTPUT_IS_INPUT
+
+A feature-finding command was given an --out or --store that names a file it reads: the result file, the skill, the policy, the store, a Stage 1 file or a recorded run's result file. Links count as the file they point to. It stopped before writing anything.
+
+Fix: Give --out and --store paths of their own.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_FF_RECONCILE_OFF
+
+gstack-evals feature-finding:reconcile is not ready and is switched off. It opened no store and changed nothing. A run that was not recorded when it finished cannot be added later yet.
+
+Fix: Read a skill-eval verdict directly with gstack-evals feature-finding:run --verdict &lt;verdict.json>. The other runners' missed runs have no route yet.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: no. Resumable: no. Owner: U20.
 
 ### E_FF_PENDING_LEFT
 
