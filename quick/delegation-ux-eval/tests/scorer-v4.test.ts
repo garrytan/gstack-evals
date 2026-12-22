@@ -377,6 +377,53 @@ describe("CLI", () => {
     });
   });
 
+  test("a missing or null time in ground truth or events is an input error in every command", () => {
+    withTempDir((dir) => {
+      const save = (name: string, value: unknown) => {
+        const path = join(dir, name);
+        writeFileSync(path, JSON.stringify(value));
+        return path;
+      };
+      const refuse = (c: CaseC4, scenario: ScenarioSpec, truth?: unknown) => {
+        const messages = Array.isArray(c.stream) ? c.stream : c.stream.owner_messages;
+        const stream = save("stream.json", { arm: "probe", owner_messages: messages, internal_audit: [] });
+        const given = truth ? ["--ground-truth", save("truth.json", truth)] : [];
+        const input = ["--scenario", save("scenario.json", scenario), ...given];
+        for (const args of [
+          ["suite", "--cases", save("cases.json", [{ ...c, scenario, ground_truth: truth }])],
+          ["score", ...input, "--stream", stream],
+          ["compare", ...input, "--existing", stream, "--outcome-first", stream],
+        ]) {
+          const { status, stderr } = cli(args);
+          expect(status).toBe(2);
+          expect(stderr).toContain("E_INPUT");
+        }
+      };
+      const fields = [
+        ["checkpoints", "timestamp"],
+        ["active_emergencies", "triggered_at"],
+        ["open_decisions", "opened_at"],
+        ["active_missed_promises", "missed_at"],
+      ] as const;
+      for (const [list, key] of fields) {
+        for (const edit of [(o: Record<string, unknown>) => (o[key] = null), (o: Record<string, unknown>) => delete o[key]]) {
+          const truths = tuning.map((c) => freezeGroundTruth(c.scenario).groundTruth);
+          const items = (i: number) => {
+            const { checkpoints } = truths[i]!;
+            return (list === "checkpoints" ? checkpoints : checkpoints.flatMap((p) => p[list] as unknown[])) as Record<string, unknown>[];
+          };
+          const at = truths.findIndex((_, i) => items(i).length > 0);
+          edit(items(at)[0]!);
+          refuse(tuning[at]!, tuning[at]!.scenario, truths[at]);
+        }
+      }
+      const [first] = tuning as [CaseC4];
+      const scenario = structuredClone(first.scenario);
+      delete (scenario.events[1] as Partial<WorldEvent>).timestamp;
+      refuse(first, scenario);
+    });
+  }, 30_000);
+
   test("score and compare grade streams with every scorer", () => {
     withTempDir((dir) => {
       const [first] = tuning as [CaseC4];

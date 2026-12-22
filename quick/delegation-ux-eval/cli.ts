@@ -117,6 +117,12 @@ function checkTimestamps(
   check("week_end", scenario.week_end);
   for (const e of [...scenario.events, ...scenario.checkpoint_timestamps]) check("timestamp", e.timestamp);
   for (const m of messages) check("sent_at", m.sent_at);
+  for (const c of truth?.checkpoints ?? []) {
+    check("ground truth timestamp", c.timestamp);
+    for (const e of c.active_emergencies) check("ground truth triggered_at", e.triggered_at);
+    for (const d of c.open_decisions) check("ground truth opened_at", d.opened_at);
+    for (const p of c.active_missed_promises) check("ground truth missed_at", p.missed_at);
+  }
   checkAll([scenario, messages, truth]);
 }
 
@@ -500,10 +506,12 @@ function chosenScorer(flags: Flags): ScorerVersion | "all" {
   return fail(`E_USAGE: --scorer must be v1, v2, v3, v4 or all (got ${value})`);
 }
 
-function readScenario(flags: Flags): [ScenarioSpec, GroundTruthBundle] {
+function readScenario(flags: Flags, messages: ChronologicalMessage[]): [ScenarioSpec, GroundTruthBundle] {
   const scenario = readJson<ScenarioSpec>(required(flags, "scenario"));
-  const truth = text(flags, "ground-truth");
-  return [scenario, truth ? readJson<GroundTruthBundle>(truth) : freezeGroundTruth(scenario).groundTruth];
+  const path = text(flags, "ground-truth");
+  const truth = path ? readJson<GroundTruthBundle>(path) : undefined;
+  checkTimestamps("the input", scenario, messages, truth);
+  return [scenario, truth ?? freezeGroundTruth(scenario).groundTruth];
 }
 
 function cmdSuite(flags: Flags): void {
@@ -527,9 +535,8 @@ function cmdSuite(flags: Flags): void {
 
 function cmdScore(flags: Flags): void {
   const scorer = chosenScorer(flags);
-  const [scenario, truth] = readScenario(flags);
   const { messages, audit, arm } = readStream(readJson(required(flags, "stream")));
-  checkTimestamps("the input", scenario, messages, truth);
+  const [scenario, truth] = readScenario(flags, messages);
   const run = (v: ScorerVersion) => {
     const scorecard = SCORE[v](scenario, truth, messages, { arm, internalAudit: audit });
     return { scorecard, adjudication: adjudicateScorecard(scorecard) };
@@ -539,10 +546,9 @@ function cmdScore(flags: Flags): void {
 
 function cmdCompare(flags: Flags): void {
   const scorer = chosenScorer(flags);
-  const [scenario, truth] = readScenario(flags);
   const existing = readJson<PolicyRunOutput>(required(flags, "existing"));
   const outcomeFirst = readJson<PolicyRunOutput>(required(flags, "outcome-first"));
-  checkTimestamps("the input", scenario, [...existing.owner_messages, ...outcomeFirst.owner_messages], truth);
+  const [scenario, truth] = readScenario(flags, [...existing.owner_messages, ...outcomeFirst.owner_messages]);
   const run = (v: ScorerVersion) => COMPARE[v](scenario, truth, existing, outcomeFirst);
   if (scorer !== "all") return emit(flags, run(scorer));
   const versions = byVersion(run);
