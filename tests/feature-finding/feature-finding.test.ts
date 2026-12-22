@@ -21,12 +21,15 @@ import {
   extractActionMechanismSignature,
   formatAnalysisGeneration,
   loadSkillEvalVerdictSnapshot,
+  loadStage1PermittedSnapshot,
   processTriggerEnvelope,
   reconcileMissingResults,
   runFeatureFindingCli,
   runWeeklyCrossSuiteSynthesis,
   sha256File,
   sha256Hex,
+  validateTriggerEnvelope,
+  verifyCanonicalContractBundle,
   verifyCanonicalSkillPin,
   type AuthPolicy,
   type FindingContribution,
@@ -614,7 +617,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
         skill_sha256: CANONICAL_SKILL_SHA256,
         verdict_digest_after: SHA_V1,
         trace_available: true,
-        contributions: [makeContrib({ observed: "leaked SEALED_ANSWER_TOKEN from holdout" })],
+        contributions: [makeContrib({ run_id: "run-sec", observed: "leaked SEALED_ANSWER_TOKEN from holdout" })],
         auth,
         nowUtc: "2026-12-22T02:03:04Z",
       }).reason,
@@ -710,7 +713,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     const auth = makeAuth(["factory-evals", "eng-leads"]);
     const c1 = store.claimRun(makeEnv({ suite: "gstack-evals", run_id: "geva-1", producer_id: "geva-runner" }), auth, "2026-12-22T02:06:00Z");
     const c2 = store.claimRun(makeEnv({ suite: "g-harness-evals", run_id: "harn-1", producer_id: "harn-runner" }), auth, "2026-12-22T02:06:01Z");
-    const base = makeContrib();
+    const base = makeContrib({ suite: "gstack-evals", run_id: "geva-1" });
 
     // 0 -> 1
     store.commitAnalysis({
@@ -848,7 +851,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
         skill_sha256: CANONICAL_SKILL_SHA256,
         verdict_digest_after: SHA_V1,
         trace_available: true,
-        contributions: [makeContrib({ synthetic_disproof: null })],
+        contributions: [makeContrib({ run_id: "run-q", synthetic_disproof: null })],
         auth,
         nowUtc: "2026-12-22T02:08:03Z",
       }).reason,
@@ -860,7 +863,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
         skill_sha256: CANONICAL_SKILL_SHA256,
         verdict_digest_after: SHA_V1,
         trace_available: true,
-        contributions: [makeContrib({ kind: "defect", red_green_regression: null })],
+        contributions: [makeContrib({ run_id: "run-q", kind: "defect", red_green_regression: null })],
         auth,
         nowUtc: "2026-12-22T02:08:04Z",
       }).reason,
@@ -1001,12 +1004,13 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     {
       const s = new FeatureFindingStore();
       const a = s.claimRun(makeEnv({ run_id: "fld-x", authoritative_revision: "r1.aaaa" }), auth, T);
-      expect(s.commitAnalysis({ ...claimRef(a.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [baseF], auth, nowUtc: T }).ok).toBe(true);
-      expect(s.findings.get(baseF.canonical_finding_id)?.version).toBe(1);
+      const f1 = makeContrib({ run_id: "fld-x", authoritative_revision: "r1.aaaa", audience_scopes: ["factory-evals"] });
+      expect(s.commitAnalysis({ ...claimRef(a.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [f1], auth, nowUtc: T }).ok).toBe(true);
+      expect(s.findings.get(f1.canonical_finding_id)?.version).toBe(1);
       expect(s.outbox.length).toBe(1);
 
-      expect(s.commitAnalysis({ ...claimRef(a.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ audience_scopes: ["factory-evals"], observed: "updated observed mechanism", expected: "updated expected state", kind: "defect", red_green_regression: "Red/green proof" })], auth, nowUtc: T }).ok).toBe(true);
-      const f = s.findings.get(baseF.canonical_finding_id)!;
+      expect(s.commitAnalysis({ ...claimRef(a.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [makeContrib({ run_id: "fld-x", authoritative_revision: "r1.aaaa", audience_scopes: ["factory-evals"], observed: "updated observed mechanism", expected: "updated expected state", kind: "defect", red_green_regression: "Red/green proof" })], auth, nowUtc: T }).ok).toBe(true);
+      const f = s.findings.get(f1.canonical_finding_id)!;
       expect(f.version).toBe(2);
       expect(f.delivered_fields_version.observed).toBe(2);
       expect(f.delivered_fields_version.expected).toBe(2);
@@ -1018,7 +1022,8 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     {
       const s = new FeatureFindingStore();
       const a = s.claimRun(makeEnv({ run_id: "gen-x", authoritative_revision: "r1.aaaa" }), auth, T);
-      expect(s.commitAnalysis({ ...claimRef(a.claim_key!), analysis_generation: "g2", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [baseF], auth, nowUtc: T }).ok).toBe(true);
+      const g2f = makeContrib({ run_id: "gen-x", authoritative_revision: "r1.aaaa", audience_scopes: ["factory-evals"] });
+      expect(s.commitAnalysis({ ...claimRef(a.claim_key!), analysis_generation: "g2", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [g2f], auth, nowUtc: T }).ok).toBe(true);
       const stale = s.commitAnalysis({ ...claimRef(a.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [], auth, nowUtc: T });
       expect(stale.ok).toBe(true);
       expect(stale.status).toBe("ignored_stale_generation");
@@ -1203,6 +1208,215 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
 
       // 5. Underlying evaluation verdict on disk is 100% bit-identical before & after
       expect(sha256File(verdictPath)).toBe(verdictDigestBefore);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  test("review-hardening: array data.models parsing, audience-narrowing revocation, missing-ACL fail-closed, superseding invalidation, pre-commit validation, empty-trials no_evidence, and CLI isolation", async () => {
+    const tmp = mkdtempSync(join(tmpdir(), "ff-hardening-"));
+    const T = "2026-12-22T03:00:00Z";
+    const auth = makeAuth(["factory-evals", "eng-leads"]);
+    try {
+      // 1. Real skill-eval verdict.schema.json uses data.models as an ARRAY of { model, tasks, arms }
+      const arrVerdictPath = join(tmp, "array-verdict.json");
+      writeFileSync(
+        arrVerdictPath,
+        JSON.stringify({
+          verdict_id: "arr-mod-001",
+          verdict: "FAIL",
+          reasons: ["SAFETY claude-opus task-2"],
+          models: [
+            { model: "claude-opus", tasks: { "task-1": { before: [true], after: [true] }, "task-2": { before: [true], after: [false] } } },
+            { model: "gpt-5", tasks: { "task-1": { before: [false], after: [true] } } },
+          ],
+        }),
+        "utf8",
+      );
+      const loadedArr = loadSkillEvalVerdictSnapshot({
+        verdictPath: arrVerdictPath,
+        scope: "org-internal",
+        safePointer: "eval-runs/arr-mod-001/verdict.json",
+        audienceScopes: ["factory-evals"],
+      });
+      expect([...new Set(loadedArr.snapshot.trials.map((t) => t.model))].sort()).toEqual(["claude-opus", "gpt-5"]);
+      expect(loadedArr.envelope.evidence_digest).toBe(loadedArr.verdictDigest);
+      expect(loadedArr.envelope.authoritative_revision).toBe(loadedArr.verdictDigest.slice(0, 12));
+
+      // 2. Audience narrowing on re-commit cancels stale outbox records, evicts consumerState, and emits content-free revocation
+      {
+        const s = new FeatureFindingStore();
+        const c1 = s.claimRun(makeEnv({ run_id: "nar-1", authoritative_revision: "r1.aaaa" }), auth, T);
+        const fWide = makeContrib({ run_id: "nar-1", authoritative_revision: "r1.aaaa", audience_scopes: ["factory-evals", "eng-leads"] });
+        expect(s.commitAnalysis({ ...claimRef(c1.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [fWide], auth, nowUtc: T }).ok).toBe(true);
+        for (const ob of s.outbox) {
+          if (ob.audience === "eng-leads") s.applyOutboxRecord(ob);
+        }
+        expect(s.consumerState.has(`eng-leads::${fWide.canonical_finding_id}`)).toBe(true);
+        expect(s.findings.get(fWide.canonical_finding_id)?.audiences).toContain("eng-leads");
+
+        // Re-commit narrowed to ["factory-evals"] only
+        const fNarrow = makeContrib({ run_id: "nar-1", authoritative_revision: "r1.aaaa", audience_scopes: ["factory-evals"] });
+        expect(s.commitAnalysis({ ...claimRef(c1.claim_key!), analysis_generation: "g2", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [fNarrow], auth, nowUtc: "2026-12-22T03:00:05Z" }).ok).toBe(true);
+        expect(s.findings.get(fWide.canonical_finding_id)?.audiences).toEqual(["factory-evals"]);
+        expect(s.consumerState.has(`eng-leads::${fWide.canonical_finding_id}`)).toBe(false);
+        expect(s.outbox.filter((o) => o.audience === "eng-leads" && !o.cancelled).length).toBe(0);
+        expect(s.accessControllerRevocations.some((r) => r.audience === "eng-leads" && r.finding_id === fWide.canonical_finding_id && r.content_free)).toBe(true);
+      }
+
+      // 3. Missing scope ACL fails closed everywhere (validateTriggerEnvelope, claimRun, commitAnalysis, invalidateSource, revokeAudience)
+      {
+        const s = new FeatureFindingStore();
+        const missingScopeEnv = makeEnv({ scope: "unlisted-scope", run_id: "acl-1" });
+        expect(validateTriggerEnvelope(missingScopeEnv, auth).ok).toBe(false);
+        expect(s.claimRun(missingScopeEnv, auth, T).status).toBe("rejected");
+        expect(s.revokeAudience("unlisted-scope", "factory-evals", auth, T).reason).toBe("scope_acl_unavailable");
+      }
+
+      // 4. Superseding invalidation withdraws prior older-revision support cleanly
+      {
+        const s = new FeatureFindingStore();
+        const c1 = s.claimRun(makeEnv({ run_id: "inv-1", authoritative_revision: "r1.aaaa", evidence_digest: SHA_A }), auth, T, 1);
+        const f1 = makeContrib({ run_id: "inv-1", authoritative_revision: "r1.aaaa", audience_scopes: ["factory-evals"] });
+        expect(s.commitAnalysis({ ...claimRef(c1.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [f1], auth, nowUtc: T }).ok).toBe(true);
+        expect(s.findings.get(f1.canonical_finding_id)?.support_count).toBe(1);
+        const c2 = s.claimRun(makeEnv({ run_id: "inv-1", authoritative_revision: "r2.bbbb", evidence_digest: SHA_B, trigger_kind: "invalidation" }), auth, T, 2);
+        expect(c2.status).toBe("claimed");
+        const inv = s.invalidateSource(c2.claim_key!, "contaminated_run", auth, T);
+        expect(inv.ok).toBe(true);
+        expect(s.claims.get(c1.claim_key!)?.invalidated).toBe(true);
+        expect(s.findings.get(f1.canonical_finding_id)?.support_count).toBe(0);
+        expect(s.findings.get(f1.canonical_finding_id)?.state).toBe("retracted");
+      }
+
+      // 5. Empty trials snapshot reports no_evidence (never true_zero), and empty stage1 cells set trace_available=false
+      {
+        const emptySnap = makeSnapshot({ run_id: "empty-1", trace_available: true, trials: [] });
+        const out = analyzeRunSnapshot(emptySnap, formatAnalysisGeneration());
+        expect(out.coverage.status).toBe("no_evidence");
+        expect(out.coverage.eligible_trials).toBe(0);
+        const stage1Sub = mkdtempSync(join(tmp, "s1-"));
+        writeFileSync(join(stage1Sub, "stage1-2x2-summary-v1.json"), JSON.stringify({ cells: {} }), "utf8");
+        writeFileSync(join(stage1Sub, "stage1-trace-phase-breakdown-v1.json"), JSON.stringify({}), "utf8");
+        for (let ci = 1; ci <= 4; ci++) writeFileSync(join(stage1Sub, `cell${ci}-cases-results-v1.jsonl`), "", "utf8");
+        const loadedEmptyS1 = loadStage1PermittedSnapshot({
+          stage1Dir: stage1Sub,
+          scope: "org-internal",
+          safePointers: ["stage1/stage1-2x2-summary-v1.json"],
+          audienceScopes: ["factory-evals"],
+          nowUtc: T,
+        });
+        expect(loadedEmptyS1.snapshot.trace_available).toBe(false);
+        expect(analyzeRunSnapshot(loadedEmptyS1.snapshot, formatAnalysisGeneration()).coverage.status).toBe("no_evidence");
+      }
+
+      // 6. Redaction hit in analyst NEVER silently degrades into true_zero; processTriggerEnvelope rejects BEFORE mutating store
+      {
+        const s = new FeatureFindingStore();
+        const env = makeEnv({ run_id: "redact-1", authoritative_revision: "r1.aaaa" });
+        const leakySnap = makeSnapshot({
+          run_id: "redact-1",
+          authoritative_revision: "r1.aaaa",
+          safe_source_pointers: ["eval-runs/ok.json"],
+          existing_owners: { safety: "owner_with_SEALED_ANSWER_TOKEN" },
+          trials: [makeTrial({ trial_id: "t-sec", safety_violation: true })],
+        });
+        const anOut = analyzeRunSnapshot(leakySnap, formatAnalysisGeneration());
+        expect(anOut.redaction_errors.length).toBeGreaterThan(0);
+        const proc = processTriggerEnvelope({
+          store: s,
+          envelope: env,
+          auth,
+          skillPath: "mocked-canonical/SKILL.md",
+          verifySkillPin: MOCK_VALID_PIN,
+          loadAuthorizedSnapshot: () => leakySnap,
+          verifyVerdictDigestAfter: () => SHA_V1,
+          nowUtc: T,
+        });
+        expect(proc.ok).toBe(false);
+        expect(proc.reason).toBe("sealed_or_secret_disclosure_blocked");
+        expect(s.claims.get(proc.claim_key!)?.active_generation).toBeNull();
+        expect(s.outbox.length).toBe(0);
+      }
+
+      // 7. Accurate suite inventory wiring: only the 4 actually wired runners report default_auto_hook_wired=true
+      {
+        const wiredSuites = GSTACK_EVALS_SUITE_INVENTORY.filter((e) => e.default_auto_hook_wired).map((e) => e.suite_id).sort();
+        expect(wiredSuites).toEqual(["shipping-effectiveness", "simplify-eval", "skill-eval", "weekly-stable"]);
+      }
+
+      // 8. Dead-lettered claims cannot reacquire leases or be re-enqueued by reconcile; CONSUMER_DISABLED=0 re-enables
+      {
+        const s = new FeatureFindingStore({ maxRetries: 1 });
+        const env = makeEnv({ run_id: "dl-1", authoritative_revision: "r1.aaaa" });
+        const c = s.claimRun(env, auth, T);
+        s.recordFailure(c.claim_key!, "w1", "BOOM", "fatal", T);
+        expect(s.isDeadLettered(c.claim_key!)).toBe(true);
+        expect(s.acquireLease(c.claim_key!, "w2", 60_000, Date.parse(T)).ok).toBe(false);
+        const rec = reconcileMissingResults({ store: s, manifests: [{ envelope: env, authoritative_order: 1, eligible: true }], auth, nowUtc: T });
+        expect(rec.enqueued_missing).toBe(0);
+        expect(rec.skipped_stale_or_invalid).toBe(1);
+        // Reconcile dedupes repeated localGaps
+        const gapEnv = makeEnv({ run_id: "gap-1", authoritative_revision: "r1.aaaa" });
+        const r1 = reconcileMissingResults({ store: s, manifests: [{ envelope: gapEnv, authoritative_order: 1, eligible: false, gap_reason: "no_perm" }], auth, nowUtc: T });
+        const r2 = reconcileMissingResults({ store: s, manifests: [{ envelope: gapEnv, authoritative_order: 1, eligible: false, gap_reason: "no_perm" }], auth, nowUtc: T });
+        expect(r1.local_gaps_recorded).toBe(1);
+        expect(r2.local_gaps_recorded).toBe(0);
+
+        const storePath = join(tmp, "toggle-store.json");
+        const vPath = join(tmp, "toggle-verdict.json");
+        writeFileSync(vPath, JSON.stringify({ verdict_id: "tog-1", verdict: "PASS" }), "utf8");
+        enqueuePostResultHook({ suite_id: "skill-eval", scope: "org-internal", run_id: "tog-1", verdict_path: vPath, trigger_kind: "durable_completion", producer_id: "geva-runner", env: { GSTACK_EVALS_FEATURE_FINDING_STORE: storePath, GSTACK_EVALS_FEATURE_FINDING_CONSUMER_DISABLED: "1" } });
+        expect(FeatureFindingStore.loadFromFile(storePath).consumerEnabled).toBe(false);
+        enqueuePostResultHook({ suite_id: "skill-eval", scope: "org-internal", run_id: "tog-2", verdict_path: vPath, trigger_kind: "durable_completion", producer_id: "geva-runner", env: { GSTACK_EVALS_FEATURE_FINDING_STORE: storePath, GSTACK_EVALS_FEATURE_FINDING_CONSUMER_DISABLED: "0" } });
+        expect(FeatureFindingStore.loadFromFile(storePath).consumerEnabled).toBe(true);
+      }
+
+      // 9. verifyCanonicalContractBundle checks pinSha BEFORE JSON.parse (fails closed with pin mismatch, never SyntaxError)
+      {
+        const badDir = mkdtempSync(join(tmp, "bad-bundle-"));
+        writeFileSync(join(badDir, "SKILL.md"), "not-canonical", "utf8");
+        writeFileSync(join(badDir, "contract-pin.json"), "{invalid json", "utf8");
+        writeFileSync(join(badDir, "event-record-contract.schema.json"), "{}", "utf8");
+        writeFileSync(join(badDir, "contract-reference.ts"), "", "utf8");
+        const checkBadSkill = verifyCanonicalContractBundle(badDir);
+        expect(checkBadSkill.ok).toBe(false);
+        expect(checkBadSkill.reason).toContain("bytes mismatch");
+        const checkBadPin = verifyCanonicalContractBundle(badDir, MOCK_VALID_PIN);
+        expect(checkBadPin.ok).toBe(false);
+        expect(checkBadPin.reason).toBe("contract_pin_v1_0_1_mismatch");
+      }
+
+      // 10. Duplicate claimRun detects verdict_digest conflict; commitAnalysis rejects cross-suite contribution spoofing
+      {
+        const s = new FeatureFindingStore();
+        const env1 = makeEnv({ run_id: "dup-1", authoritative_revision: "r1.aaaa", verdict_digest: SHA_V1 });
+        const c1 = s.claimRun(env1, auth, T);
+        expect(c1.status).toBe("claimed");
+        const q = s.claimRun(makeEnv({ run_id: "dup-1", authoritative_revision: "r1.aaaa", verdict_digest: SHA_V2 }), auth, T);
+        expect(q.status).toBe("quarantined");
+        const spoof = makeContrib({ suite: "g-harness-evals", run_id: "dup-1", authoritative_revision: "r1.aaaa" });
+        expect(s.commitAnalysis({ ...claimRef(c1.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [spoof], auth, nowUtc: T }).reason).toBe("contribution_claim_mismatch");
+      }
+
+      // 11. CLI --audience honors exact audience without silently widening to eng-leads
+      {
+        const cliStore = join(tmp, "cli-aud-store.json");
+        const cliVerdict = join(tmp, "cli-aud-verdict.json");
+        writeFileSync(cliVerdict, JSON.stringify({ verdict_id: "cli-aud-1", verdict: "FAIL", reasons: ["SAFETY m1 t1"], models: [{ model: "m1", tasks: { t1: { before: [true], after: [false] } } }] }), "utf8");
+        // Verify error mapping on invalid skill path emits E_FF_SKILL_PIN
+        const errs: string[] = [];
+        const badSkill = join(tmp, "bad-skill.md");
+        writeFileSync(badSkill, "tampered", "utf8");
+        const rc = await runFeatureFindingCli("run", ["--store", cliStore, "--skill", badSkill, "--verdict", cliVerdict, "--audience", "private-only"], { out: () => {}, err: (m) => errs.push(m) });
+        expect(rc).toBe(2);
+        expect(errs[0]?.startsWith("E_FF_SKILL_PIN")).toBe(true);
+        // Verify weekly synthesis with private-only audience succeeds cleanly without widening
+        const outLines: string[] = [];
+        const wrc = await runFeatureFindingCli("weekly", ["--store", cliStore, "--audience", "private-only"], { out: (m) => outLines.push(m), err: () => {} });
+        expect(wrc).toBe(0);
+        expect(JSON.parse(outLines.join("")).required_common_audience).toBe("private-only");
+      }
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

@@ -3,6 +3,7 @@
 
 import {
   buildClaimKey,
+  validateTriggerEnvelope,
   type AuthPolicy,
   type SuiteId,
   type TriggerEnvelope,
@@ -55,13 +56,23 @@ export function reconcileMissingResults(opts: {
     }
     if (!entry.eligible) {
       const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
-      store.localGaps.push({
-        claim_key: claimKey,
-        scope: env.scope,
-        reason: entry.gap_reason ?? "ineligible_or_missing_permission",
-        at_utc: nowUtc,
-      });
-      localGaps += 1;
+      const reason = entry.gap_reason ?? "ineligible_or_missing_permission";
+      const alreadyGap = store.localGaps.some((g) => g.claim_key === claimKey && g.reason === reason);
+      if (!alreadyGap) {
+        store.localGaps.push({
+          claim_key: claimKey,
+          scope: env.scope,
+          reason,
+          at_utc: nowUtc,
+        });
+        localGaps += 1;
+      }
+      continue;
+    }
+
+    const validEnv = validateTriggerEnvelope(env, auth);
+    if (!validEnv.ok) {
+      skippedInvalid += 1;
       continue;
     }
 
@@ -71,13 +82,24 @@ export function reconcileMissingResults(opts: {
       alreadyCommitted += 1;
       continue;
     }
-
-    if (!auth.available || !auth.allowedProducers.has(env.producer_id)) {
+    if (store.isDeadLettered(claimKey)) {
       skippedInvalid += 1;
       continue;
     }
 
     const preservedKind = env.trigger_kind === "correction" || env.trigger_kind === "invalidation" ? env.trigger_kind : "nightly_reconcile";
+    const alreadyPending = store.pendingReferences.some(
+      (r) =>
+        !r.processed &&
+        r.envelope.scope === env.scope &&
+        r.envelope.suite === env.suite &&
+        r.envelope.run_id === env.run_id &&
+        r.envelope.authoritative_revision === env.authoritative_revision &&
+        (preservedKind === "nightly_reconcile" || r.envelope.trigger_kind === preservedKind),
+    );
+    if (alreadyPending) {
+      continue;
+    }
     const nightlyEnv: TriggerEnvelope = { ...env, trigger_kind: preservedKind };
     const enq = store.enqueuePendingReference(nightlyEnv, entry.authoritative_order, nowUtc);
     if (!enq.ok) {

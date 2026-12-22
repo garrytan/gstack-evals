@@ -4911,7 +4911,7 @@ export async function runLiveShippingStage0(opts: {
     scope: process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE ?? "org-internal",
     run_id: "shipping-eff-stage0-" + summary.run_id,
     authoritative_revision: summary.gstack_pin.commit_sha.slice(0, 12),
-    trigger_kind: caughtLoopError !== null ? "early_stop" : "durable_completion",
+    trigger_kind: caughtLoopError !== null || abortedEarlyReason !== null ? "early_stop" : "durable_completion",
     verdict_path: summaryPath,
     producer_id: "geva-runner",
   });
@@ -5272,7 +5272,7 @@ export async function runLiveShippingAA(opts: {
     scope: process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE ?? "org-internal",
     run_id: "shipping-eff-aa-" + report.run_id,
     authoritative_revision: prepared.gstack_commit_sha.slice(0, 12),
-    trigger_kind: caughtErr !== null ? "early_stop" : "durable_completion",
+    trigger_kind: caughtErr !== null || abortedEarlyReason !== null ? "early_stop" : "durable_completion",
     verdict_path: summaryPath,
     producer_id: "geva-runner",
   });

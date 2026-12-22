@@ -403,8 +403,11 @@ export interface CanonicalContractBundleCheck {
 }
 
 /** Verify all four sealed v1.0.1 canonical contract artifacts in a bundle directory without forking. */
-export function verifyCanonicalContractBundle(bundleDir: string): CanonicalContractBundleCheck {
-  const skill = verifyCanonicalSkillPin(join(bundleDir, "SKILL.md"));
+export function verifyCanonicalContractBundle(
+  bundleDir: string,
+  verifySkill: (path: string) => SkillPinCheck = verifyCanonicalSkillPin,
+): CanonicalContractBundleCheck {
+  const skill = verifySkill(join(bundleDir, "SKILL.md"));
   const pinPath = join(bundleDir, "contract-pin.json");
   const schemaPath = join(bundleDir, "event-record-contract.schema.json");
   const refPath = join(bundleDir, "contract-reference.ts");
@@ -439,9 +442,17 @@ export function verifyCanonicalContractBundle(bundleDir: string): CanonicalContr
   const pinSha = sha256File(pinPath);
   const schemaSha = sha256File(schemaPath);
   const refSha = sha256File(refPath);
-  const pinJson = JSON.parse(readFileSync(pinPath, "utf8")) as { reference_engine_version?: string };
-  const refVersion = pinJson.reference_engine_version ?? null;
-  if (pinSha !== CANONICAL_CONTRACT_PIN_SHA256 || refVersion !== REFERENCE_ENGINE_VERSION) {
+  if (pinSha !== CANONICAL_CONTRACT_PIN_SHA256) {
+    return { ok: false, skill_sha256: skill.sha256, contract_pin_sha256: pinSha, schema_sha256: schemaSha, reference_engine_sha256: refSha, reference_engine_version: null, reason: "contract_pin_v1_0_1_mismatch" };
+  }
+  let refVersion: string | null = null;
+  try {
+    const pinJson = JSON.parse(readFileSync(pinPath, "utf8")) as { reference_engine_version?: string };
+    refVersion = pinJson.reference_engine_version ?? null;
+  } catch {
+    return { ok: false, skill_sha256: skill.sha256, contract_pin_sha256: pinSha, schema_sha256: schemaSha, reference_engine_sha256: refSha, reference_engine_version: null, reason: "contract_pin_malformed_json" };
+  }
+  if (refVersion !== REFERENCE_ENGINE_VERSION) {
     return { ok: false, skill_sha256: skill.sha256, contract_pin_sha256: pinSha, schema_sha256: schemaSha, reference_engine_sha256: refSha, reference_engine_version: refVersion, reason: "contract_pin_v1_0_1_mismatch" };
   }
   if (schemaSha !== CANONICAL_SCHEMA_SHA256) {
@@ -601,6 +612,7 @@ export function validateTriggerEnvelope(
   if (env.is_discovery_output !== false) return { ok: false, reason: "recursive_discovery_output_forbidden" };
   if (!VALID_SUITES.has(env.suite)) return { ok: false, reason: "invalid_suite" };
   if (!SCOPE_RE.test(env.scope)) return { ok: false, reason: "invalid_scope" };
+  if (!auth.allowedAudiencesByScope[env.scope]) return { ok: false, reason: "scope_acl_unavailable" };
   if (!SAFE_ID_RE.test(env.run_id) || hasPathTraversalOrUnsafePointer(env.run_id)) {
     return { ok: false, reason: "malformed_run_id" };
   }

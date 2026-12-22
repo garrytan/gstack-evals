@@ -126,17 +126,19 @@ export class FeatureFindingStore {
     const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
     for (;;) {
       try {
+        const ownerId = randomUUID();
         const fd = openSync(lockPath, "wx", 0o600);
         try {
-          writeFileSync(fd, JSON.stringify({ pid: process.pid, at_ms: Date.now() }) + "\n", "utf8");
+          writeFileSync(fd, JSON.stringify({ pid: process.pid, owner: ownerId, at_ms: Date.now() }) + "\n", "utf8");
         } finally {
           closeSync(fd);
         }
         return () => {
           try {
-            unlinkSync(lockPath);
+            const current = JSON.parse(readFileSync(lockPath, "utf8")) as { owner?: string };
+            if (current.owner === ownerId) unlinkSync(lockPath);
           } catch {
-            // already unlinked
+            // already unlinked or replaced
           }
         };
       } catch (err) {
@@ -335,12 +337,19 @@ export class FeatureFindingStore {
     this.save();
   }
 
+  isDeadLettered(claimKey: string): boolean {
+    return this.failures.some((f) => f.claim_key === claimKey && f.dead_letter);
+  }
+
   acquireLease(
     claimKey: string,
     workerId: string,
     ttlMs: number,
     nowMs: number,
   ): { ok: true; lease: LeaseRecord } | { ok: false; reason: string } {
+    if (this.isDeadLettered(claimKey)) {
+      return { ok: false, reason: "claim_dead_lettered" };
+    }
     const existing = this.leases.get(claimKey);
     if (existing && existing.active && existing.expires_at_ms > nowMs && existing.worker_id !== workerId) {
       return { ok: false, reason: "lease_held_by_other_worker" };
@@ -507,7 +516,15 @@ export class FeatureFindingStore {
       return { status: "claimed", claim_key: claimKey, superseded_claim_key: supersededKey };
     }
 
-    if (existing.evidence_digest !== env.evidence_digest) {
+    if (env.trigger_kind === "invalidation") {
+      return { status: "existing", claim_key: claimKey, superseded_claim_key: null };
+    }
+
+    if (
+      existing.evidence_digest !== env.evidence_digest ||
+      existing.verdict_digest !== env.verdict_digest ||
+      existing.manifest_digest !== env.manifest_digest
+    ) {
       this.quarantine.push({
         claim_key: claimKey,
         scope: env.scope,
@@ -625,6 +642,9 @@ export class FeatureFindingStore {
       if (c.scope !== claim.scope || !c.canonical_finding_id.startsWith(`${claim.scope}::`)) {
         return { ok: false, status: "rejected", reason: "cross_scope_merge_forbidden" };
       }
+      if (c.suite !== claim.suite || c.run_id !== claim.run_id || c.authoritative_revision !== claim.authoritative_revision) {
+        return { ok: false, status: "rejected", reason: "contribution_claim_mismatch" };
+      }
       const cv = validateFindingContribution(c);
       if (!cv.ok) return { ok: false, status: "rejected", reason: cv.reason };
       if (c.audience_scopes.some((a) => !allowedAudiences.has(a))) {
@@ -714,17 +734,33 @@ export class FeatureFindingStore {
     if (!auth.available) return { ok: false, affected: [], reason: "auth_unavailable_fail_closed" };
     const claim = this.claims.get(claimKey);
     if (!claim) return { ok: false, affected: [], reason: "unknown_claim" };
-    const allowedAudiences = auth.allowedAudiencesByScope[claim.scope] ?? new Set<string>();
+    const allowedAudiences = auth.allowedAudiencesByScope[claim.scope];
+    if (!allowedAudiences) return { ok: false, affected: [], reason: "scope_acl_unavailable" };
+
+    const targets: ClaimRecord[] = [claim];
+    for (const other of this.claims.values()) {
+      if (
+        other.claim_key !== claimKey &&
+        other.scope === claim.scope &&
+        other.suite === claim.suite &&
+        other.run_id === claim.run_id &&
+        other.authoritative_order <= claim.authoritative_order
+      ) {
+        targets.push(other);
+      }
+    }
 
     const affected = new Set<string>();
-    for (const k of claim.active_contribution_keys) {
-      const c = this.contributions.get(k);
-      if (c) affected.add(c.canonical_finding_id);
-      this.contributions.delete(k);
+    for (const t of targets) {
+      for (const k of t.active_contribution_keys) {
+        const c = this.contributions.get(k);
+        if (c) affected.add(c.canonical_finding_id);
+        this.contributions.delete(k);
+      }
+      t.active_contribution_keys = [];
+      t.invalidated = true;
+      t.invalidation_reason = reason;
     }
-    claim.active_contribution_keys = [];
-    claim.invalidated = true;
-    claim.invalidation_reason = reason;
 
     const locks = canonicalLockOrder([...affected]);
     this.lockHistory.push(locks);
@@ -752,13 +788,25 @@ export class FeatureFindingStore {
     if (!auth.available) {
       return { ok: false, revoked_findings: [], cancelled_deliveries: 0, reason: "auth_unavailable_fail_closed" };
     }
-    const affected: string[] = [];
+    const scopeAcl = auth.allowedAudiencesByScope[scope];
+    if (!scopeAcl) {
+      return { ok: false, revoked_findings: [], cancelled_deliveries: 0, reason: "scope_acl_unavailable" };
+    }
+    const effectiveAllowed = new Set([...scopeAcl].filter((a) => a !== removedAudience));
+
+    const affectedSet = new Set<string>();
     for (const f of this.findings.values()) {
       if (f.scope === scope && f.audiences.includes(removedAudience)) {
-        affected.push(f.canonical_finding_id);
+        affectedSet.add(f.canonical_finding_id);
       }
     }
-    const locks = canonicalLockOrder(affected);
+    for (const c of this.contributions.values()) {
+      if (c.scope === scope && c.audience_scopes.includes(removedAudience)) {
+        c.audience_scopes = c.audience_scopes.filter((a) => a !== removedAudience);
+        affectedSet.add(c.canonical_finding_id);
+      }
+    }
+    const locks = canonicalLockOrder([...affectedSet]);
     this.lockHistory.push(locks);
 
     let cancelled = 0;
@@ -769,12 +817,17 @@ export class FeatureFindingStore {
       }
     }
 
-    // Invalidate cached consumer view for removed audience immediately
+    // Evict all cached consumer views for removedAudience in this scope even if finding audiences previously narrowed
+    const scopePrefix = `${removedAudience}::${scope}::`;
+    for (const key of [...this.consumerState.keys()]) {
+      if (key.startsWith(scopePrefix)) {
+        this.consumerState.delete(key);
+      }
+    }
     for (const fid of locks) {
       this.consumerState.delete(`${removedAudience}::${fid}`);
     }
 
-    const allowedAudiences = auth.allowedAudiencesByScope[scope] ?? new Set<string>();
     for (const fid of locks) {
       this.accessControllerRevocations.push({
         scope,
@@ -783,7 +836,7 @@ export class FeatureFindingStore {
         content_free: true,
         at_utc: nowUtc,
       });
-      this.recomputeFinding(fid, scope, allowedAudiences, nowUtc);
+      this.recomputeFinding(fid, scope, effectiveAllowed, nowUtc);
     }
 
     this.appendHistory({
@@ -905,6 +958,36 @@ export class FeatureFindingStore {
       summary_fields: summaryFields,
     };
     this.findings.set(findingId, nextState);
+
+    if (prev) {
+      const droppedAudiences = prev.audiences.filter((a) => !audiences.includes(a));
+      for (const dropped of droppedAudiences) {
+        for (const ob of this.outbox) {
+          if (
+            ob.scope === scope &&
+            ob.canonical_finding_id === findingId &&
+            ob.audience === dropped &&
+            ob.event_kind !== "content_free_revocation" &&
+            !ob.cancelled
+          ) {
+            ob.cancelled = true;
+          }
+        }
+        this.consumerState.delete(`${dropped}::${findingId}`);
+        const alreadyRevoked = this.accessControllerRevocations.some(
+          (r) => r.scope === scope && r.finding_id === findingId && r.audience === dropped && r.at_utc === nowUtc,
+        );
+        if (!alreadyRevoked) {
+          this.accessControllerRevocations.push({
+            scope,
+            finding_id: findingId,
+            audience: dropped,
+            content_free: true,
+            at_utc: nowUtc,
+          });
+        }
+      }
+    }
 
     for (const aud of audiences) {
       this.outbox.push({

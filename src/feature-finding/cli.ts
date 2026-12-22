@@ -71,12 +71,24 @@ export async function runFeatureFindingCli(
 
     const storePath = flag(argv, "--store");
     const scope = flag(argv, "--scope") ?? "org-internal";
-    const audience = flag(argv, "--audience") ?? "factory-evals";
+    const audienceRaw = flag(argv, "--audience") ?? "factory-evals";
+    const audiences = audienceRaw.split(",").map((s) => s.trim()).filter(Boolean);
+    const primaryAudience = audiences[0] ?? "factory-evals";
     const outPath = flag(argv, "--out");
     const nowUtc = new Date().toISOString();
-    const auth = defaultAuth(scope, [audience, "eng-leads"]);
+    const auth = defaultAuth(scope, audiences);
     const withStore = <T>(fn: (s: FeatureFindingStore) => T): T =>
       storePath ? FeatureFindingStore.mutateFile(storePath, fn) : fn(new FeatureFindingStore());
+    const mapErrorCode = (reason?: string): string => {
+      if (!reason) return "E_FF_SKILL_PIN";
+      if (reason.includes("verdict_mutated")) return "E_FF_VERDICT_MUTATED";
+      if (reason.includes("conflicting_evidence_digest")) return "E_FF_DIGEST_CONFLICT";
+      if (reason.includes("sealed_or_secret") || reason.includes("validation_failed")) return "E_FF_SEALED_REDACTION";
+      if (reason.includes("recursive_discovery")) return "E_FF_RECURSIVE_TRIGGER";
+      if (reason.includes("unsafe_source_pointer")) return "E_FF_UNSAFE_POINTER";
+      if (reason.includes("auth_") || reason.includes("unauthorized") || reason.includes("scope_acl")) return "E_FF_AUTH_FAIL_CLOSED";
+      return "E_FF_SKILL_PIN";
+    };
 
     if (mode === "run") {
       const skillPath = flag(argv, "--skill");
@@ -96,7 +108,7 @@ export async function runFeatureFindingCli(
           stage1Dir,
           scope,
           safePointers: ["stage1-live-run-v1_3/stage1-2x2-summary-v1.json", "stage1-live-run-v1_3/stage1-trace-phase-breakdown-v1.json"],
-          audienceScopes: [audience, "eng-leads"],
+          audienceScopes: audiences,
           nowUtc,
         });
         const res = withStore((store) =>
@@ -111,7 +123,7 @@ export async function runFeatureFindingCli(
                 stage1Dir,
                 scope,
                 safePointers: ["stage1-live-run-v1_3/stage1-2x2-summary-v1.json"],
-                audienceScopes: [audience, "eng-leads"],
+                audienceScopes: audiences,
                 nowUtc,
               });
               return after.verdictDigest;
@@ -123,7 +135,7 @@ export async function runFeatureFindingCli(
         if (outPath) writeFileSync(outPath, json, "utf8");
         io.out(json);
         if (!res.ok) {
-          io.err("E_FF_SKILL_PIN " + (res.reason ?? res.status));
+          io.err(mapErrorCode(res.reason ?? res.status) + " " + (res.reason ?? res.status));
           return 2;
         }
         return 0;
@@ -133,7 +145,7 @@ export async function runFeatureFindingCli(
         verdictPath: verdictPath!,
         scope,
         safePointer: "eval-runs/verdict.json",
-        audienceScopes: [audience, "eng-leads"],
+        audienceScopes: audiences,
       });
       const res = withStore((store) =>
         processTriggerEnvelope({
@@ -146,7 +158,7 @@ export async function runFeatureFindingCli(
             verdictPath: verdictPath!,
             scope,
             safePointer: "eval-runs/verdict.json",
-            audienceScopes: [audience, "eng-leads"],
+            audienceScopes: audiences,
           }).verdictDigest,
           nowUtc,
         }),
@@ -155,7 +167,7 @@ export async function runFeatureFindingCli(
       if (outPath) writeFileSync(outPath, json, "utf8");
       io.out(json);
       if (!res.ok) {
-        io.err("E_FF_SKILL_PIN " + (res.reason ?? res.status));
+        io.err(mapErrorCode(res.reason ?? res.status) + " " + (res.reason ?? res.status));
         return 2;
       }
       return 0;
@@ -177,7 +189,7 @@ export async function runFeatureFindingCli(
     const report = runWeeklyCrossSuiteSynthesis({
       store,
       scope,
-      requiredCommonAudience: audience,
+      requiredCommonAudience: primaryAudience,
       nowUtc,
     });
     const json = JSON.stringify(report, null, 2) + "\n";
@@ -185,7 +197,8 @@ export async function runFeatureFindingCli(
     io.out(json);
     return 0;
   } catch (err) {
-    io.err("E_USAGE " + (err instanceof Error ? err.message : String(err)));
+    const msg = err instanceof Error ? err.message : String(err);
+    io.err(/^E_[A-Z0-9_]+/.test(msg) ? msg : "E_USAGE " + msg);
     return 2;
   }
 }

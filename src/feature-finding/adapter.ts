@@ -63,7 +63,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     terminal_completion_hook: "scoreDeleteInsteadBatch / scoreDontAskMeBatch / scoreWalkAwayBatch completion",
     early_stop_hook: "Zero-LLM floor guard stop or incomplete batch report",
     invalidation_or_correction_hook: "Re-scored batch with incremented authoritative_order",
-    default_auto_hook_wired: true,
+    default_auto_hook_wired: false,
   },
   {
     suite_id: "review-patch-eval",
@@ -77,7 +77,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     terminal_completion_hook: "runFiveArmComparison() and buildBlindValidationBundle() completion",
     early_stop_hook: "Admission gate refusal or anti-leakage halt (E_PATCH_EVAL_LEAKAGE)",
     invalidation_or_correction_hook: "Dedup exclusion update or re-admitted cohort manifest",
-    default_auto_hook_wired: true,
+    default_auto_hook_wired: false,
   },
   {
     suite_id: "simplify-eval",
@@ -101,7 +101,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     terminal_completion_hook: "Stage-0 gate verdict and marginal quote completion",
     early_stop_hook: "Safety-floor breach or budget ceiling stop",
     invalidation_or_correction_hook: "Closed prior study guard or revised ablation manifest",
-    default_auto_hook_wired: true,
+    default_auto_hook_wired: false,
   },
   {
     suite_id: "compiler-matrix",
@@ -111,7 +111,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     terminal_completion_hook: "live-runner terminal report commit",
     early_stop_hook: "Budget cap stop or provider halt",
     invalidation_or_correction_hook: "Corrected matrix readout revision",
-    default_auto_hook_wired: true,
+    default_auto_hook_wired: false,
   },
   {
     suite_id: "shipping-effectiveness",
@@ -131,7 +131,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     terminal_completion_hook: "scoreArm / compareArmPair / scoreCrossJudgeBlindedComparison completion",
     early_stop_hook: "Blinding leak halt or rubric validation failure",
     invalidation_or_correction_hook: "Adjudicated label correction revision",
-    default_auto_hook_wired: true,
+    default_auto_hook_wired: false,
   },
   {
     suite_id: "weekly-stable",
@@ -151,7 +151,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     terminal_completion_hook: "stage0 / stage-b terminal score write",
     early_stop_hook: "Saturation shelf stop or sandbox failure",
     invalidation_or_correction_hook: "Drift correction or transplant re-score",
-    default_auto_hook_wired: true,
+    default_auto_hook_wired: false,
   },
   {
     suite_id: "epochal-eval",
@@ -161,7 +161,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     terminal_completion_hook: "Trial completion and leak-gate score output",
     early_stop_hook: "Leak-gate halt or budget stop",
     invalidation_or_correction_hook: "Post-audit contamination invalidation",
-    default_auto_hook_wired: true,
+    default_auto_hook_wired: false,
   },
   {
     suite_id: "workbench-compare-smoke",
@@ -171,7 +171,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     terminal_completion_hook: "Loop graduation/close, tier-1 smoke completion, or blind panel kappa check",
     early_stop_hook: "Try-cap exhaustion or >15% cant_tell calibration failure",
     invalidation_or_correction_hook: "Loop rerun or superseded panel adjudication",
-    default_auto_hook_wired: true,
+    default_auto_hook_wired: false,
   },
   {
     suite_id: "multisession-stage0",
@@ -181,7 +181,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     terminal_completion_hook: "run-stage0.ts summary output",
     early_stop_hook: "Blinding/hygiene gate failure",
     invalidation_or_correction_hook: "Corrected quick-look readout",
-    default_auto_hook_wired: true,
+    default_auto_hook_wired: false,
   },
   {
     suite_id: "fastci-replay",
@@ -191,7 +191,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     terminal_completion_hook: "Replay summary emission",
     early_stop_hook: "Replay mismatch halt",
     invalidation_or_correction_hook: "Revised replay table",
-    default_auto_hook_wired: true,
+    default_auto_hook_wired: false,
   },
   {
     suite_id: "eng-build",
@@ -201,7 +201,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     terminal_completion_hook: "Pipeline verdict and frozen reading emission",
     early_stop_hook: "Pilot or exposure gate stop",
     invalidation_or_correction_hook: "Recount correction revision",
-    default_auto_hook_wired: true,
+    default_auto_hook_wired: false,
   },
   {
     suite_id: "eng-planted",
@@ -211,7 +211,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     terminal_completion_hook: "Readings verdict emission",
     early_stop_hook: "Exposure or judge check stop",
     invalidation_or_correction_hook: "Rerun log correction revision",
-    default_auto_hook_wired: true,
+    default_auto_hook_wired: false,
   },
   {
     suite_id: "harness-mechanics",
@@ -221,7 +221,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     terminal_completion_hook: "Session table and analysis completion",
     early_stop_hook: "Leak or custody check stop",
     invalidation_or_correction_hook: "Replay adjudication correction",
-    default_auto_hook_wired: true,
+    default_auto_hook_wired: false,
   },
   {
     suite_id: "outcome-skills",
@@ -231,7 +231,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     terminal_completion_hook: "Session driver and readout completion",
     early_stop_hook: "Containment or lease cap stop",
     invalidation_or_correction_hook: "Exposure correction revision",
-    default_auto_hook_wired: true,
+    default_auto_hook_wired: false,
   },
   {
     suite_id: "tbv-and-review-units",
@@ -241,7 +241,7 @@ export const GSTACK_EVALS_SUITE_INVENTORY: readonly SuiteLineageEntry[] = [
     terminal_completion_hook: "TBV report driver and CEO outcome readings",
     early_stop_hook: "Contamination or cap stop",
     invalidation_or_correction_hook: "Post-run adjudication correction",
-    default_auto_hook_wired: true,
+    default_auto_hook_wired: false,
   },
   {
     suite_id: "frozen-historical-lanes",
@@ -285,7 +285,7 @@ export interface PostResultHookInput {
   suite_id: string;
   scope: string;
   run_id: string;
-  authoritative_revision: string;
+  authoritative_revision?: string;
   authoritative_order?: number;
   trigger_kind: TriggerKind;
   verdict_path: string;
@@ -338,7 +338,7 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
       suite: GSTACK_EVALS_SUITE_ID,
       scope: input.scope,
       run_id: input.run_id,
-      authoritative_revision: input.authoritative_revision,
+      authoritative_revision: input.authoritative_revision ?? verdictBefore.slice(0, 12),
       trigger_kind: input.trigger_kind,
       manifest_digest: input.manifest_digest ?? verdictBefore,
       evidence_digest: input.evidence_digest ?? verdictBefore,
@@ -352,6 +352,8 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
     const tx = FeatureFindingStore.mutateFile(queuePath, (store) => {
       if (env.GSTACK_EVALS_FEATURE_FINDING_CONSUMER_DISABLED === "1" && store.consumerEnabled) {
         store.setConsumerEnabled(false, nowUtc);
+      } else if (env.GSTACK_EVALS_FEATURE_FINDING_CONSUMER_DISABLED === "0" && !store.consumerEnabled) {
+        store.setConsumerEnabled(true, nowUtc);
       }
       const res = store.enqueuePendingReference(envelope, input.authoritative_order ?? 1, nowUtc);
       return { res, consumerEnabled: store.consumerEnabled };
@@ -522,6 +524,62 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
     }
 
     const verdictAfter = opts.verifyVerdictDigestAfter();
+    if (verdictAfter !== opts.envelope.verdict_digest) {
+      opts.store.recordFailure(claimKey, workerId, "COMMIT_REJECTED", "verdict_mutated_forbidden", opts.nowUtc);
+      return {
+        ok: false,
+        status: "rejected",
+        reason: "verdict_mutated_forbidden",
+        claim_key: claimKey,
+        skill_pin: pin,
+        analysis_generation: analysisGeneration,
+      };
+    }
+    if (analystOut.redaction_errors.length > 0) {
+      opts.store.recordFailure(claimKey, workerId, "SEALED_REDACTION", analystOut.redaction_errors.join("; "), opts.nowUtc);
+      return {
+        ok: false,
+        status: "rejected",
+        reason: "sealed_or_secret_disclosure_blocked",
+        claim_key: claimKey,
+        skill_pin: pin,
+        analysis_generation: analysisGeneration,
+      };
+    }
+
+    // Build and validate RunDiscoveryRecord BEFORE mutating store or emitting outbox records
+    const record: RunDiscoveryRecord = {
+      contract_version: CONTRACT_VERSION,
+      suite: opts.envelope.suite,
+      scope: opts.envelope.scope,
+      run_id: opts.envelope.run_id,
+      authoritative_revision: opts.envelope.authoritative_revision,
+      analysis_generation: analysisGeneration,
+      skill_sha256: pin.sha256,
+      adapter_version: adapterVersion,
+      verdict_digest_before: opts.envelope.verdict_digest,
+      verdict_digest_after: verdictAfter,
+      verdict_unchanged: true,
+      coverage: analystOut.coverage,
+      urgent_flags: analystOut.urgent_flags,
+      findings: analystOut.findings,
+      triage_items: analystOut.triage_items,
+      evidence_gaps: analystOut.evidence_gaps,
+    };
+
+    const valid = validateRunDiscoveryRecord(record);
+    if (!valid.ok) {
+      opts.store.recordFailure(claimKey, workerId, "SCHEMA_VALIDATION", valid.errors.join("; "), opts.nowUtc);
+      return {
+        ok: false,
+        status: "validation_failed",
+        reason: valid.errors.join("; "),
+        claim_key: claimKey,
+        skill_pin: pin,
+        analysis_generation: analysisGeneration,
+      };
+    }
+
     const currentClaim = opts.store.claims.get(claimKey);
     const currentOrder = currentClaim?.authoritative_order ?? opts.authoritativeOrder ?? 1;
     let hasPriorActiveSupport = currentClaim?.active_generation !== null;
@@ -574,38 +632,6 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
       };
     }
 
-    const record: RunDiscoveryRecord = {
-      contract_version: CONTRACT_VERSION,
-      suite: opts.envelope.suite,
-      scope: opts.envelope.scope,
-      run_id: opts.envelope.run_id,
-      authoritative_revision: opts.envelope.authoritative_revision,
-      analysis_generation: analysisGeneration,
-      skill_sha256: pin.sha256,
-      adapter_version: adapterVersion,
-      verdict_digest_before: opts.envelope.verdict_digest,
-      verdict_digest_after: verdictAfter,
-      verdict_unchanged: true,
-      coverage: analystOut.coverage,
-      urgent_flags: analystOut.urgent_flags,
-      findings: analystOut.findings,
-      triage_items: analystOut.triage_items,
-      evidence_gaps: analystOut.evidence_gaps,
-    };
-
-    const valid = validateRunDiscoveryRecord(record);
-    if (!valid.ok) {
-      opts.store.recordFailure(claimKey, workerId, "SCHEMA_VALIDATION", valid.errors.join("; "), opts.nowUtc);
-      return {
-        ok: false,
-        status: "validation_failed",
-        reason: valid.errors.join("; "),
-        claim_key: claimKey,
-        skill_pin: pin,
-        analysis_generation: analysisGeneration,
-      };
-    }
-
     return {
       ok: true,
       status: commitRes.status,
@@ -643,6 +669,7 @@ export function loadSkillEvalVerdictSnapshot(opts: {
   const verdictDigest = sha256Hex(rawText);
   type ArmStatsMap = Record<string, { turns_per_run?: number | null; cost_usd?: number | null; sessions?: number; opened_skill_rate?: number | null }>;
   type TaskOutcomeMap = Record<string, Record<string, Array<boolean | null>>>;
+  type ModelBlockRaw = { model?: string; tasks?: TaskOutcomeMap; arms?: ArmStatsMap; reasons?: string[] };
   const data = JSON.parse(rawText) as {
     verdict_id?: string;
     verdict?: string;
@@ -651,7 +678,7 @@ export function loadSkillEvalVerdictSnapshot(opts: {
     harness_version?: string;
     tasks?: TaskOutcomeMap;
     arms?: ArmStatsMap;
-    models?: Record<string, { tasks?: TaskOutcomeMap; arms?: ArmStatsMap; reasons?: string[] }>;
+    models?: ModelBlockRaw[] | Record<string, ModelBlockRaw>;
   };
 
   const runId = opts.runId ?? data.verdict_id ?? basename(absPath, ".json");
@@ -659,14 +686,21 @@ export function loadSkillEvalVerdictSnapshot(opts: {
   const trials: TrialObservation[] = [];
 
   const modelBlocks: Array<{ model: string; tasks: TaskOutcomeMap; arms: ArmStatsMap; reasons: string[] }> =
-    data.models && Object.keys(data.models).length > 0
-      ? Object.entries(data.models).map(([m, block]) => ({
-          model: m,
+    Array.isArray(data.models) && data.models.length > 0
+      ? data.models.map((block, idx) => ({
+          model: block.model ?? data.model ?? `model-${idx}`,
           tasks: block.tasks ?? {},
           arms: block.arms ?? data.arms ?? {},
           reasons: [...(data.reasons ?? []), ...(block.reasons ?? [])],
         }))
-      : [{ model: data.model ?? "unknown-model", tasks: data.tasks ?? {}, arms: data.arms ?? {}, reasons: data.reasons ?? [] }];
+      : data.models && !Array.isArray(data.models) && Object.keys(data.models).length > 0
+        ? Object.entries(data.models).map(([m, block]) => ({
+            model: block.model ?? m,
+            tasks: block.tasks ?? {},
+            arms: block.arms ?? data.arms ?? {},
+            reasons: [...(data.reasons ?? []), ...(block.reasons ?? [])],
+          }))
+        : [{ model: data.model ?? "unknown-model", tasks: data.tasks ?? {}, arms: data.arms ?? {}, reasons: data.reasons ?? [] }];
 
   for (const block of modelBlocks) {
     for (const [taskId, armMap] of Object.entries(block.tasks)) {
@@ -711,7 +745,7 @@ export function loadSkillEvalVerdictSnapshot(opts: {
   }
 
   const nowUtc = new Date().toISOString();
-  const evidenceDigest = sha256Hex(canonicalJson({ verdictDigest, trial_count: trials.length }));
+  const evidenceDigest = verdictDigest;
   const snapshot: RunEvidenceSnapshot = {
     suite: GSTACK_EVALS_SUITE_ID,
     scope: opts.scope,
@@ -931,7 +965,7 @@ export function loadStage1PermittedSnapshot(opts: {
     safe_source_pointers: [...opts.safePointers],
     audience_scopes: [...opts.audienceScopes],
     stopped_or_censored: false,
-    trace_available: true,
+    trace_available: trials.some((t) => t.trace_available),
     integration_available: true,
     trials,
   };

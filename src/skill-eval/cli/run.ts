@@ -83,7 +83,7 @@ export function finishRun(run: FakeRun, context: VerdictContext, out: string, io
     suite_id: "skill-eval",
     scope: process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE ?? "org-internal",
     run_id: context.verdict_id,
-    authoritative_revision: context.harness_version.length >= 7 ? context.harness_version : "skill-eval-v1",
+    // Default authoritative_revision to verdict SHA-256 prefix (matches loadSkillEvalVerdictSnapshot)
     trigger_kind: run.stopped ? "early_stop" : "durable_completion",
     verdict_path: path,
     producer_id: "geva-runner",

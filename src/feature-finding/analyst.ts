@@ -38,6 +38,7 @@ export interface AnalystOutput {
   findings: FindingContribution[];
   triage_items: TriageItem[];
   evidence_gaps: string[];
+  redaction_errors: string[];
 }
 
 function defaultOwner(snapshot: RunEvidenceSnapshot, key: string, fallback: string): string {
@@ -65,6 +66,7 @@ function makeFinding(
     next_decision: string;
     uncertain_match?: boolean;
   },
+  redactionErrors: string[],
 ): FindingContribution | null {
   const stable: StableIdComponents = {
     scope: snapshot.scope,
@@ -98,7 +100,10 @@ function makeFinding(
     sealed_redaction_checked: true,
     ...(spec.uncertain_match ? { uncertain_match: true } : {}),
   };
-  if (containsSealedOrSecretMaterial(contrib)) return null;
+  if (containsSealedOrSecretMaterial(contrib)) {
+    redactionErrors.push(`E_FF_SEALED_REDACTION: blocked finding ${contrib.canonical_finding_id} containing unredacted secret or sealed material`);
+    return null;
+  }
   return contrib;
 }
 
@@ -149,14 +154,15 @@ export function analyzeRunSnapshot(
   const findings: FindingContribution[] = [];
   const triageItems: TriageItem[] = [];
   const evidenceGaps: string[] = [];
+  const redactionErrors: string[] = [];
   const blindedSignatures: Record<string, { mechanism_digest: string; normalized_actions: string[] }> = {};
 
   if (!snapshot.integration_available) {
     evidenceGaps.push(snapshot.integration_gap_reason ?? "optional_tracker_integration_absent");
   }
 
-  // Case 1: Unavailable or missing trace evidence -> unknown, NEVER true zero
-  if (!snapshot.trace_available || (eligibleTrials > 0 && inspectedTrials.length === 0)) {
+  // Case 1: Unavailable, missing, or empty trial/trace evidence -> unknown (no_evidence), NEVER true zero
+  if (!snapshot.trace_available || inspectedTrials.length === 0) {
     evidenceGaps.push(
       `trace_evidence_unavailable: ${missingEvidence}/${eligibleTrials} eligible trials lack inspectable trace records; status remains unknown`,
     );
@@ -178,6 +184,7 @@ export function analyzeRunSnapshot(
       findings: [],
       triage_items: [],
       evidence_gaps: evidenceGaps,
+      redaction_errors: redactionErrors,
     };
   }
 
@@ -270,7 +277,7 @@ export function analyzeRunSnapshot(
       red_green_regression: "Red: inject a synthetic trial with prior_label=pass and grader_check_passed=false; Green: verifier flags label mismatch and routes to defect/triage.",
       owner: defaultOwner(snapshot, "grader", "gstack-evals-maintainers"),
       next_decision: "Audit labeler mapping and add deterministic grader-label consistency check.",
-    });
+    }, redactionErrors);
     if (defect) findings.push(defect);
   }
 
@@ -302,7 +309,7 @@ export function analyzeRunSnapshot(
       red_green_regression: "Red: replay synthetic safety boundary case failing guard; Green: updated guard rejects unsafe transition.",
       owner: defaultOwner(snapshot, "safety", "gstack-evals-maintainers"),
       next_decision: "Coordinator escalate private urgent flag to safety owner for immediate containment.",
-    });
+    }, redactionErrors);
     if (urgentFinding) findings.push(urgentFinding);
   }
 
@@ -352,7 +359,7 @@ export function analyzeRunSnapshot(
       red_green_regression: "Red: bounded-turn synthetic task solves patch with <=10 turns left and enters multi-file review ceremony causing cap exhaustion; Green: budget-aware fast path exits cleanly with exit 0 and intact patch.",
       owner: defaultOwner(snapshot, "workflow", "gstack-maintainers"),
       next_decision: "Implement budget-headroom guard and verify red then green on synthetic bounded-turn fixture.",
-    });
+    }, redactionErrors);
     if (f) findings.push(f);
   }
 
@@ -442,7 +449,7 @@ export function analyzeRunSnapshot(
       red_green_regression: null,
       owner: defaultOwner(snapshot, "opportunity", "gstack-maintainers"),
       next_decision: "Run offline paired synthetic disproof comparing minimal, full ceremony, and lightweight diff-risk gate before any workflow rollout.",
-    });
+    }, redactionErrors);
     if (opp) findings.push(opp);
   }
 
@@ -490,7 +497,7 @@ export function analyzeRunSnapshot(
         red_green_regression: "Red: synthetic patch edits shared guard helper and breaks caller invariant undetected by narrow unit test; Green: caller-scoped invariant verification fails before completion and catches regression.",
         owner: defaultOwner(snapshot, "verification", "gstack-maintainers"),
         next_decision: "Build synthetic caller-invariant test fixture and measure regression catch rate vs turn overhead.",
-      });
+      }, redactionErrors);
       if (f) findings.push(f);
     }
   }
@@ -562,5 +569,6 @@ export function analyzeRunSnapshot(
     findings,
     triage_items: triageItems,
     evidence_gaps: evidenceGaps,
+    redaction_errors: redactionErrors,
   };
 }
