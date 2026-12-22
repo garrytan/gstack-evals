@@ -1,18 +1,19 @@
 // Value: protects=the RAM-backed HOME and /tmp the day-one sessions get: they seed and take writes when the runner is not root.
 import { describe, expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { buildTrialImage } from "../../src/trial/image.ts";
 import { dockerSandbox } from "../../src/trial/sandbox.ts";
 
-const image = spawnSync("docker", ["images", "--format", "{{.Repository}}:{{.Tag}}", "gstack-evals-trial"], { encoding: "utf8" }).stdout?.split("\n").find((l) => l.trim()) ?? null;
-
-describe.skipIf(!image || process.getuid?.() === 0)("docker sandbox ram", () => {
+describe.skipIf(process.env.GSTACK_EVALS_DOCKER !== "1" || process.getuid?.() === 0)("docker sandbox ram", () => {
   test("a non-root runner's agent gets a seeded RAM-backed HOME and /tmp it owns", () => {
     const work = mkdtempSync(join(tmpdir(), "sandbox-ram-"));
+    const state = mkdtempSync(join(tmpdir(), "sandbox-ram-state-"));
     try {
-      const sandbox = dockerSandbox({ trialImage: image! });
+      const built = buildTrialImage({ state });
+      if (!built.ok) throw new Error(built.message);
+      const sandbox = dockerSandbox({ trialImage: built.tag });
       const dirs = sandbox.homePath(work) + " /tmp";
       const session = sandbox.agent("app", { work, env: {}, ram: { size: "64m" } });
       try {
@@ -24,8 +25,9 @@ describe.skipIf(!image || process.getuid?.() === 0)("docker sandbox ram", () => 
       }
     } finally {
       rmSync(work, { recursive: true, force: true });
+      rmSync(state, { recursive: true, force: true });
     }
-  }, 180_000);
+  }, 900_000);
 });
 
 // Value: protects=a gstack arm's session: its image's HOME holds the whole install (1.2 GB for /autoplan's arm), and seeding it into the RAM-backed HOME must stream it, not hold it in memory; fails_when=the seed buffers the home archive (Node's spawnSync limit refused anything over 1 GiB, so every A session failed before its agent started) or swallows a failed copy; why_new=the day-one smoke, where all three A review sessions failed to seed their home; seam=dockerSandbox's agent with ram; no_claim=the real docker daemon, which the test above covers
