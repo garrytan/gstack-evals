@@ -1157,7 +1157,7 @@ describe("a recorded run becomes one receipt", () => {
         const { path } = skillEval("run-two", "1");
         FeatureFindingStore.mutateFile(store, (s) => {
           const [one, two] = s.pendingReferences.map((r) => r.envelope), { verdict_digest, evidence_digest } = two!;
-          s.enqueuePendingReference({ ...one!, verdict_digest, evidence_digest, ...over }, 0, now, { runner: "skill-eval", verdict_path: path, scope_source: "set" });
+          s.enqueuePendingReference({ ...one!, verdict_digest, evidence_digest, ...over }, "producer_id" in over ? 2 : 0, now, { runner: "skill-eval", verdict_path: path, scope_source: "set" });
         });
         expect([over, read("aud-b"), read("aud-a")]).toEqual([over, [["run-two"], 1, 1], [["run-one"], 1, 1]]);
         rmSync(store);
