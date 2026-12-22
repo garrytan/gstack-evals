@@ -639,6 +639,7 @@ describe("which plan rules block", () => {
     ["an unreadable scored model", ID, swap(PLAN, "scores anthropic/claude-opus-5-5", "scores Opus")],
     ["no Judge line", ID, swap(PLAN, /^Judge: .*\n/m, "")],
     ["no Judge check section", ID, without("Judge check")],
+    ["a second Judge check section in a panel plan", ID, PANEL_PLAN + "\n## Judge check\n\nJudge: anthropic/claude-opus-5-6 scores anthropic/claude-opus-5-5\nLabelled outputs: 1\nKappa at least: 0.1\n"],
     ["too few labelled outputs", ID, swap(PLAN, "Labelled outputs: 100", "Labelled outputs: 99")],
     ["too low a kappa", ID, swap(PLAN, "Kappa at least: 0.6", "Kappa at least: 0.5")],
     ["a quick look with no section", LOOK, "# Quick look\n"],

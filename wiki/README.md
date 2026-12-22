@@ -119,7 +119,7 @@ Some of these rules fail the check and the rest only warn. A rule fails when it 
 - a quick look's paid cap, at most $100;
 - the judge's lab, the number of labelled outputs and the kappa.
 
-A missing section, line or row that leaves one of these unread fails too. Everything else below warns, even where it says a plan needs it.
+A missing section, line or row that leaves one of these unread fails too, and so does a second Judge check section in a plan with a panel, because only the first is read. Everything else below warns, even where it says a plan needs it.
 
 A preregistration has four sections. A heading may carry a number and a note in brackets, such as `## 2. Pilots (R111)`. Labelled lines start the line, as `Label: value`. Lines inside code fences (``` or ~~~) and HTML comments (`<!-- -->`) are not read, so a fenced or commented-out example never counts as the plan. A dollar value holds exactly one figure, which may end in k or M for thousands or millions when the letter touches the number, such as $1.2k; a value with two figures, a space before the k or M, or a spelled-out unit is refused.
 
