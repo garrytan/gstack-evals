@@ -13,6 +13,7 @@ import { main, paidGate, readWeek, tableGate, withWeek, type WeekFile } from "..
 import { codexAgent } from "../../lanes/weekly-stable/prepare-run.ts";
 import { CHANGE6, CODEX, CX_NONE_TAR_SHA256, labelOf, labelsOf, MODELS, modelOfItem, PART_CAPS, REPO, SOL_ENABLED, SOL_LINE, SOL_PILOT, specOf, WEEK_CAPS, weekStop, wingPaid } from "../../lanes/weekly-stable/pins.ts";
 import { capOf, concurrentOf, dirOf, guard, itemsOf, partItems, profileFor, projection, SOL_PREPARE, SOL_PROXY, taskLists, weekBase, weekPlan, weekSeed } from "../../lanes/weekly-stable/plan.ts";
+import { FeatureFindingStore } from "../../src/feature-finding/store.ts";
 import { buildWeeklyTable, combinedVerdict, codexWeeklyRow, look, ofModel, owed, pilotCheck, reading, resultsMarkdown, weekRecord, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
 
 const L = taskLists(), SEED = weekSeed("2026-12-04"), BASE = weekBase("2026-12-04"), SOL = itemsOf(BASE, "sol"), OPUS = itemsOf(BASE, "opus");
@@ -344,6 +345,7 @@ describe("two models through main()", () => {
     }));
     return { dir, out };
   };
+  const recordedFor = (path: string) => FeatureFindingStore.loadFromFile(process.env.GSTACK_EVALS_FEATURE_FINDING_STORE!).pendingReferences.findLast((r) => r.verdict_path === path)!;
   test("report: an Opus STOP for HOLD reads its frozen rows, Sol reads the live table, and --flag reaches both models", async () => {
     const frozen = jsonl(cells("opus", run.slice(0, 65), false)), sha = (await import("node:crypto")).createHash("sha256").update(frozen).digest("hex");
     const { dir, out } = weekDir({ look: { stop: "HOLD", at: "2026-12-05T01:00:00Z", rows: "look-rows.jsonl", rows_sha256: sha }, sol: { smoke: ok, arms: { pass: true, tars: TARS }, look: { stop: null, at: "2026-12-05T01:00:00Z" } } });
@@ -358,6 +360,8 @@ describe("two models through main()", () => {
     expect(await main(["report", table, dir, "--out", out, "--stopped", "HOLD", "--flag", "a bridge week"])).toBe(0);
     const rec = JSON.parse(readFileSync(join(out, "weekly.json"), "utf8"));
     expect([rec.verdict, rec.stopped_early]).toEqual(["HOLD", true]);
+    const { runner, decision } = recordedFor(join(out, "weekly.json"));
+    expect([runner, decision?.passed, decision?.verdict, decision?.reasons.includes("claude-opus-5-5 HOLD")]).toEqual(["weekly-stable", false, "HOLD", true]);
     expect(Object.fromEntries(Object.entries(rec.model_verdicts as Record<string, { verdict: string; stopped_early: boolean }>).map(([m, v]) => [m, [v.verdict, v.stopped_early]]))).toEqual({ "claude-opus-5-5": ["HOLD", true], "gpt-6.2-sol": ["NO_CHANGE", false] });
     expect([rec.models["claude-opus-5-5"].n, rec.models["gpt-6.2-sol"].n]).toEqual([195, 390]);
     expect(rec.flags).toContain("claude-opus-5-5: a bridge week");
@@ -381,6 +385,8 @@ describe("two models through main()", () => {
     const rec = JSON.parse(readFileSync(join(out, "weekly.json"), "utf8"));
     expect([rec.verdict, rec.model_verdicts["gpt-6.2-sol"].verdict, rec.model_verdicts["claude-opus-5-5"].verdict]).toEqual(["NO_CHANGE", "INCOMPLETE", "NO_CHANGE"]);
     expect(rec.flags).toContain("gpt-6.2-sol INCOMPLETE: the arms check never passed for gpt-6.2-sol, so none of its sessions count");
+    const { decision } = recordedFor(join(out, "weekly.json"));
+    expect([decision?.passed, decision?.verdict, decision?.reasons[0]]).toEqual([false, "NO_CHANGE", "gpt-6.2-sol INCOMPLETE: the arms check never passed for gpt-6.2-sol, so none of its sessions count"]);
   });
   test("report: an Opus STOP publishes when Sol's ./setup failed, with no live table at all", async () => {
     const frozen = jsonl(cells("opus", run.slice(0, 65), false)), sha = (await import("node:crypto")).createHash("sha256").update(frozen).digest("hex");

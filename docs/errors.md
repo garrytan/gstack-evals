@@ -655,6 +655,17 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_PATCH_EVAL_LEAKAGE](#e_patch_eval_leakage) | 2 | U13 |
 | [E_PATCH_EVAL_MISMATCH](#e_patch_eval_mismatch) | 2 | U13 |
 | [E_PATCH_EVAL_SEALED](#e_patch_eval_sealed) | 2 | U13 |
+| [E_FF_SKILL_PIN](#e_ff_skill_pin) | 2 | U20 |
+| [E_FF_AUTH_FAIL_CLOSED](#e_ff_auth_fail_closed) | 2 | U20 |
+| [E_FF_DIGEST_CONFLICT](#e_ff_digest_conflict) | 2 | U20 |
+| [E_FF_SEALED_REDACTION](#e_ff_sealed_redaction) | 2 | U20 |
+| [E_FF_RECURSIVE_TRIGGER](#e_ff_recursive_trigger) | 2 | U20 |
+| [E_FF_VERDICT_MUTATED](#e_ff_verdict_mutated) | 2 | U20 |
+| [E_FF_UNSAFE_POINTER](#e_ff_unsafe_pointer) | 2 | U20 |
+| [E_FF_RECORD_FAILED](#e_ff_record_failed) | warning | U20 |
+| [E_FF_OUTPUT_IS_INPUT](#e_ff_output_is_input) | 2 | U20 |
+| [E_FF_RECONCILE_OFF](#e_ff_reconcile_off) | 2 | U20 |
+| [E_FF_PENDING_LEFT](#e_ff_pending_left) | 2 | U20 |
 
 ## Exit 1: the edit lost something (FAIL)
 
@@ -5228,6 +5239,86 @@ Fix: Keep hidden behavioral checks and blind keys strictly under an out-of-repo 
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U13.
 
+### E_FF_SKILL_PIN
+
+The eval-feature-finding adapter refused to run because the canonical SKILL.md file was missing or its byte length or SHA-256 digest did not match the pinned canonical revision.
+
+Fix: Point --skill at the verified canonical eval-feature-finding SKILL.md matching the pinned SHA-256 digest without forking it.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_FF_AUTH_FAIL_CLOSED
+
+The eval-feature-finding coordinator failed closed because authorization policy was unavailable, the producer was unauthorized, or an audience scope was not permitted.
+
+Fix: Restore the authorization policy service or grant the producer and audience scopes explicitly before retrying.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_FF_DIGEST_CONFLICT
+
+The eval-feature-finding coordinator quarantined a trigger whose evidence digest conflicted with an existing immutable claim for the same suite, run, and authoritative revision.
+
+Fix: Inspect the quarantine record and submit a valid superseding correction revision if the source run changed legitimately.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_FF_SEALED_REDACTION
+
+The eval-feature-finding adapter blocked a contribution containing unredacted secrets, personal identifiers, unsafe source pointers, or sealed ground-truth markers.
+
+Fix: Strip sealed or secret material inside the custodian boundary and emit only cleared mechanism summaries and safe relative pointers.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_FF_RECURSIVE_TRIGGER
+
+The eval-feature-finding adapter rejected a trigger marked as discovery output to prevent recursive self-wakes.
+
+Fix: Emit triggers only from terminal eval runner completions, early stops, invalidations, corrections, or authorized retrospectives.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_FF_VERDICT_MUTATED
+
+The eval-feature-finding adapter detected a SHA-256 mismatch on the frozen research verdict before and after analysis and refused to commit.
+
+Fix: Ensure discovery adapters treat verdict artifacts strictly read-only and never alter grades or verdict files.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_FF_UNSAFE_POINTER
+
+The eval-feature-finding snapshot loader rejected a source pointer containing path traversal, home-directory, or absolute path segments.
+
+Fix: Pass only repo-relative or bundle-relative source pointers without parent traversal or absolute roots.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_FF_OUTPUT_IS_INPUT
+
+A feature-finding command was given an --out or --store that names a file it reads: the result file, the skill, the policy, the store, a Stage 1 file or a recorded run's result file. Links count as the file they point to. The line names only the path that was typed. It stopped before writing anything.
+
+Fix: Give --out and --store paths of their own.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_FF_RECONCILE_OFF
+
+gstack-evals feature-finding:reconcile is not ready and is switched off. It opened no store and changed nothing. A run that was not recorded when it finished cannot be added later yet.
+
+Fix: Print a skill-eval verdict with gstack-evals feature-finding:run --verdict &lt;verdict.json>. It saves nothing to the store, and no missed run can be added to it yet.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: no. Resumable: no. Owner: U20.
+
+### E_FF_PENDING_LEFT
+
+gstack-evals feature-finding:run --pending finished, but a recorded run still has no receipt. The line gives the reason: its result file is missing or changed, or processing is switched off. Runs the policy or the named audience may not see are only counted, on a line of their own. The run stays recorded.
+
+Fix: Fix the reason on the line and run the same command again. For a line that only counts, list the producer in the policy or name the audience the run was first read for; runs that already have a receipt are not read twice. A run whose result file stays missing past its retention date gets a receipt that says its evidence expired.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: yes. Owner: U20.
+
 ## Exit 3: calibration failed (INCOMPLETE)
 
 ### CALIBRATION_SKILL
@@ -5791,3 +5882,11 @@ A trial ended as skipped_math. A later trial of a cell was skipped on purpose af
 Fix: None needed: the cell's result was already decided. Run every trial when the per-trial rate matters.
 
 Warning. Owner: U9.
+
+### E_FF_RECORD_FAILED
+
+An eval runner finished and wrote its result, but could not record the run for feature finding. The line gives the reason, such as a store that is locked, unreadable or not writable, or a scope that is set but empty, malformed or "unknown". The eval's result, exit code and spend are unaffected.
+
+Fix: Fix the reason on the line: point GSTACK_EVALS_FEATURE_FINDING_STORE at a writable file, or give GSTACK_EVALS_FEATURE_FINDING_SCOPE a scope your policy lists. Then report the week again to record it. A skill-eval verdict can be printed with gstack-evals feature-finding:run --verdict &lt;verdict.json>, which saves nothing to the store.
+
+Warning. Owner: U20.

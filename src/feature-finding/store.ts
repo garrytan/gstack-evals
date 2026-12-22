@@ -1,0 +1,1241 @@
+// Copyright (c) 2026 Garry Tan. MIT License.
+// Durable, crash-safe coordinator and state store for eval-feature-finding.
+// Enforces atomic claims, fenced leases, bounded retries, canonical lock ordering,
+// generation replacement, ACL revocation, monotonic consumer outbox delivery, and rollback.
+
+import { Database } from "bun:sqlite";
+import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import {
+  CANONICAL_SKILL_SHA256,
+  buildClaimKey,
+  buildContributionKey,
+  canonicalJson,
+  canonicalLockOrder,
+  compareAnalysisGeneration,
+  getScopeAcl,
+  sanitizeUntrustedText,
+  sha256Hex,
+  validateFindingContribution,
+  validateTriggerEnvelope,
+  type AccessRevocationEvent,
+  type AuthPolicy,
+  type CanonicalFindingState,
+  type ClaimRecord,
+  type FailureRecord,
+  type FindingContribution,
+  type HistoryEntry,
+  type LeaseRecord,
+  type LocalGapRecord,
+  type OutboxDeliveryRecord,
+  type PendingReference,
+  type QuarantineRecord,
+  type RunReceipt,
+  type ScopeSource,
+  type SuiteId,
+  type TriggerEnvelope,
+} from "./contract.ts";
+
+export interface ClaimRunResult {
+  status: "claimed" | "existing" | "quarantined" | "rejected" | "stale_rejected";
+  claim_key?: string;
+  superseded_claim_key?: string | null;
+  reason?: string;
+}
+
+export interface CommitAnalysisParams {
+  claim_key: string;
+  analysis_generation: string;
+  skill_sha256: string;
+  verdict_digest_after: string;
+  trace_available: boolean;
+  /** False when nothing was found but the eval did not pass. Defaults to true. */
+  true_zero?: boolean;
+  contributions: FindingContribution[];
+  auth: AuthPolicy;
+  nowUtc: string;
+  fence_token?: number;
+  nowMs?: number;
+  generation_order?: number;
+  budget_or_permission_gap?: string | null;
+  gap_audiences?: string[];
+}
+
+export interface CommitAnalysisResult {
+  ok: boolean;
+  status: string;
+  reason?: string;
+}
+
+export interface SerializedStoreState {
+  schema_version: "1.0.0";
+  consumerEnabled: boolean;
+  outboxSeq: number;
+  historySeq: number;
+  fenceSeq: number;
+  refSeq: number;
+  maxRetries: number;
+  claims: Array<[string, ClaimRecord]>;
+  latestClaimByRun: Array<[string, { claim_key: string; authoritative_order: number }]>;
+  contributions: Array<[string, FindingContribution]>;
+  findings: Array<[string, CanonicalFindingState]>;
+  outbox: OutboxDeliveryRecord[];
+  quarantine: QuarantineRecord[];
+  leases: Array<[string, LeaseRecord]>;
+  failures: FailureRecord[];
+  pendingReferences: PendingReference[];
+  lockHistory: string[][];
+  accessControllerRevocations: AccessRevocationEvent[];
+  consumerAppliedVersion: Array<[string, number]>;
+  consumerState: Array<[string, { version: number; kind: string; finding_id: string }]>;
+  localGaps: LocalGapRecord[];
+  historyLog: HistoryEntry[];
+  receipts?: RunReceipt[];
+}
+
+function runIndexKey(scope: string, suite: SuiteId, runId: string): string {
+  return `${scope}::run::${suite}::${runId}`;
+}
+
+export class FeatureFindingStore {
+  public claims = new Map<string, ClaimRecord>();
+  public latestClaimByRun = new Map<string, { claim_key: string; authoritative_order: number }>();
+  public contributions = new Map<string, FindingContribution>();
+  public findings = new Map<string, CanonicalFindingState>();
+  public outbox: OutboxDeliveryRecord[] = [];
+  public quarantine: QuarantineRecord[] = [];
+  public leases = new Map<string, LeaseRecord>();
+  public failures: FailureRecord[] = [];
+  public pendingReferences: PendingReference[] = [];
+  public lockHistory: string[][] = [];
+  public accessControllerRevocations: AccessRevocationEvent[] = [];
+  public consumerEnabled = true;
+  public consumerAppliedVersion = new Map<string, number>();
+  public consumerState = new Map<string, { version: number; kind: string; finding_id: string }>();
+  public localGaps: LocalGapRecord[] = [];
+  public historyLog: HistoryEntry[] = [];
+  public receipts: RunReceipt[] = [];
+  public maxRetries: number;
+
+  private outboxSeq = 0;
+  private historySeq = 0;
+  private fenceSeq = 0;
+  private refSeq = 0;
+  private filePath: string | null;
+  private inTransaction = false;
+
+  constructor(opts: { filePath?: string; maxRetries?: number } = {}) {
+    this.filePath = opts.filePath ?? null;
+    this.maxRetries = opts.maxRetries ?? 3;
+  }
+
+  /**
+   * One writer at a time per store file. The lock is SQLite's own file lock on <store>.lockdb, so the kernel drops it
+   * when its holder dies: a killed process never blocks the next one, and no lock is ever broken by age.
+   * It covers processes on one machine only.
+   */
+  private static acquireFileLock(filePath: string, timeoutMs = 10_000): () => void {
+    mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
+    const lockPath = filePath + ".lockdb";
+    closeSync(openSync(lockPath, "a", 0o600));
+    const db = new Database(lockPath);
+    try {
+      db.run(`PRAGMA busy_timeout = ${Math.max(0, Math.floor(timeoutMs))}`);
+      db.run("BEGIN EXCLUSIVE");
+    } catch (err) {
+      db.close();
+      const code = (err as { code?: string }).code ?? "";
+      if (code.startsWith("SQLITE_BUSY")) throw new Error(`store_lock_timeout: another process held ${lockPath} for ${timeoutMs} ms`);
+      throw err;
+    }
+    return () => db.close();
+  }
+
+  /**
+   * Runs reload, mutate and save as one transaction. Nothing the mutator does reaches the disk until it returns, and then
+   * the whole new state lands in one rename, so a process killed at any point leaves the state from before or after it.
+   */
+  static mutateFile<T>(
+    filePath: string,
+    mutator: (store: FeatureFindingStore) => T,
+    opts: { maxRetries?: number; lockTimeoutMs?: number } = {},
+  ): T {
+    const release = FeatureFindingStore.acquireFileLock(filePath, opts.lockTimeoutMs);
+    try {
+      const store = FeatureFindingStore.loadFromFile(filePath, { maxRetries: opts.maxRetries ?? 3 });
+      store.inTransaction = true;
+      const result = mutator(store);
+      store.inTransaction = false;
+      store.writeState();
+      return result;
+    } finally {
+      release();
+    }
+  }
+
+  static loadFromFile(filePath: string, opts: { maxRetries?: number } = {}): FeatureFindingStore {
+    const store = new FeatureFindingStore({ filePath, maxRetries: opts.maxRetries });
+    if (!existsSync(filePath)) return store;
+    const text = readFileSync(filePath, "utf8");
+    let raw: SerializedStoreState;
+    try {
+      raw = JSON.parse(text) as SerializedStoreState;
+    } catch {
+      // The parser's own message repeats a word of the store
+      throw new Error("E_USAGE the store file is not valid JSON");
+    }
+    store.consumerEnabled = raw.consumerEnabled;
+    store.outboxSeq = raw.outboxSeq;
+    store.historySeq = raw.historySeq;
+    store.fenceSeq = raw.fenceSeq;
+    store.refSeq = raw.refSeq;
+    store.maxRetries = raw.maxRetries;
+    store.claims = new Map(raw.claims);
+    store.latestClaimByRun = new Map(raw.latestClaimByRun);
+    store.contributions = new Map(raw.contributions);
+    store.findings = new Map(raw.findings);
+    store.outbox = raw.outbox;
+    store.quarantine = raw.quarantine;
+    store.leases = new Map(raw.leases);
+    store.failures = raw.failures;
+    store.pendingReferences = raw.pendingReferences;
+    store.lockHistory = raw.lockHistory;
+    store.accessControllerRevocations = raw.accessControllerRevocations;
+    store.consumerAppliedVersion = new Map(raw.consumerAppliedVersion);
+    store.consumerState = new Map(raw.consumerState);
+    store.localGaps = raw.localGaps;
+    store.historyLog = raw.historyLog;
+    store.receipts = (raw.receipts ?? []).map((r) => ({ ...r, audience_scopes: r.audience_scopes ?? [] }));
+    return store;
+  }
+
+  serialize(): SerializedStoreState {
+    return {
+      schema_version: "1.0.0",
+      consumerEnabled: this.consumerEnabled,
+      outboxSeq: this.outboxSeq,
+      historySeq: this.historySeq,
+      fenceSeq: this.fenceSeq,
+      refSeq: this.refSeq,
+      maxRetries: this.maxRetries,
+      claims: [...this.claims.entries()],
+      latestClaimByRun: [...this.latestClaimByRun.entries()],
+      contributions: [...this.contributions.entries()],
+      findings: [...this.findings.entries()],
+      outbox: [...this.outbox],
+      quarantine: [...this.quarantine],
+      leases: [...this.leases.entries()],
+      failures: [...this.failures],
+      pendingReferences: [...this.pendingReferences],
+      lockHistory: [...this.lockHistory],
+      accessControllerRevocations: [...this.accessControllerRevocations],
+      consumerAppliedVersion: [...this.consumerAppliedVersion.entries()],
+      consumerState: [...this.consumerState.entries()],
+      localGaps: [...this.localGaps],
+      historyLog: [...this.historyLog],
+      receipts: [...this.receipts],
+    };
+  }
+
+  private writeState(): void {
+    if (!this.filePath) return;
+    const tmp = this.filePath + ".tmp";
+    const fd = openSync(tmp, "w", 0o600);
+    try {
+      writeFileSync(fd, JSON.stringify(this.serialize(), null, 2) + "\n", "utf8");
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmp, this.filePath);
+    this.syncHistoryFile();
+  }
+
+  /** Brings <store>.history.jsonl up to the saved state, including lines a killed writer left torn or never wrote. */
+  private syncHistoryFile(): void {
+    const path = this.filePath + ".history.jsonl";
+    const text = existsSync(path) ? readFileSync(path, "utf8") : "";
+    let whole = text.slice(0, text.lastIndexOf("\n") + 1);
+    let lastSeq = 0;
+    try {
+      const last = whole.trimEnd().split("\n").at(-1);
+      if (last) lastSeq = (JSON.parse(last) as HistoryEntry).seq;
+    } catch {
+      whole = "";
+    }
+    const missing = this.historyLog.filter((e) => e.seq > lastSeq).map((e) => JSON.stringify(e) + "\n").join("");
+    if (whole !== text) writeFileSync(path, whole + missing, { encoding: "utf8", mode: 0o600 });
+    else if (missing) appendFileSync(path, missing, { encoding: "utf8", mode: 0o600 });
+  }
+
+  save(): void {
+    if (!this.filePath || this.inTransaction) return;
+    const release = FeatureFindingStore.acquireFileLock(this.filePath);
+    try {
+      this.writeState();
+    } finally {
+      release();
+    }
+  }
+
+  private appendHistory(entry: Omit<HistoryEntry, "seq">): void {
+    this.historyLog.push({ seq: ++this.historySeq, ...entry });
+  }
+
+  setConsumerEnabled(enabled: boolean, nowUtc: string): void {
+    this.consumerEnabled = enabled;
+    this.appendHistory({
+      at_utc: nowUtc,
+      event: enabled ? "consumer_enabled" : "consumer_disabled_rollback",
+      scope: "global",
+      detail: { pending_references_preserved: this.pendingReferences.filter((r) => !r.processed).length, outbox_preserved: this.outbox.length },
+    });
+    this.save();
+  }
+
+  /** Applies GSTACK_EVALS_FEATURE_FINDING_CONSUMER_DISABLED: "1" switches processing off, "0" back on, anything else keeps it. */
+  applyConsumerSwitch(disabled: string | undefined, nowUtc: string): void {
+    if (disabled === "1" && this.consumerEnabled) this.setConsumerEnabled(false, nowUtc);
+    else if (disabled === "0" && !this.consumerEnabled) this.setConsumerEnabled(true, nowUtc);
+  }
+
+  enqueuePendingReference(
+    envelope: TriggerEnvelope,
+    authoritativeOrder = 1,
+    nowUtc: string = envelope.enqueued_at_utc,
+    source: Pick<PendingReference, "runner" | "verdict_path" | "decision" | "scope_source"> = {},
+  ): { ok: true; ref: PendingReference; duplicate: boolean } | { ok: false; reason: string } {
+    if (envelope.is_discovery_output !== false) {
+      return { ok: false, reason: "recursive_discovery_output_forbidden" };
+    }
+    const existing = this.pendingReferences.find(
+      (r) =>
+        !r.processed &&
+        r.envelope.scope === envelope.scope &&
+        r.envelope.suite === envelope.suite &&
+        r.envelope.run_id === envelope.run_id &&
+        r.envelope.authoritative_revision === envelope.authoritative_revision &&
+        r.envelope.evidence_digest === envelope.evidence_digest &&
+        r.envelope.trigger_kind === envelope.trigger_kind,
+    );
+    if (existing) return { ok: true, ref: existing, duplicate: true };
+    const ref: PendingReference = {
+      ref_id: `ref_${++this.refSeq}`,
+      envelope: { ...envelope },
+      authoritative_order: authoritativeOrder,
+      enqueued_at_utc: nowUtc,
+      processed: false,
+      processed_at_utc: null,
+      ...source,
+    };
+    this.pendingReferences.push(ref);
+    this.appendHistory({
+      at_utc: nowUtc,
+      event: "reference_enqueued",
+      scope: envelope.scope,
+      detail: {
+        ref_id: ref.ref_id,
+        suite: envelope.suite,
+        run_id: envelope.run_id,
+        authoritative_revision: envelope.authoritative_revision,
+        trigger_kind: envelope.trigger_kind,
+      },
+    });
+    this.save();
+    return { ok: true, ref, duplicate: false };
+  }
+
+  /**
+   * Records a finished run from its result file. The same bytes again are a duplicate. New bytes for a run already
+   * recorded are a correction that outranks the earlier result, which is closed as superseded if nothing has read it yet.
+   */
+  recordRun(
+    envelope: TriggerEnvelope,
+    nowUtc: string,
+    source: Pick<PendingReference, "runner" | "verdict_path" | "decision" | "scope_source">,
+  ): { ok: true; ref: PendingReference; duplicate: boolean } | { ok: false; reason: string } {
+    const latest = this.pendingReferences.findLast(
+      (r) => r.envelope.scope === envelope.scope && r.envelope.suite === envelope.suite && r.envelope.run_id === envelope.run_id,
+    );
+    if (!latest) return this.enqueuePendingReference(envelope, 1, nowUtc, source);
+    if (latest.envelope.evidence_digest === envelope.evidence_digest && latest.envelope.verdict_digest === envelope.verdict_digest) {
+      if (latest.outcome === "evidence_expired") {
+        const { authoritative_revision, trigger_kind } = latest.envelope;
+        return this.enqueuePendingReference({ ...envelope, authoritative_revision, trigger_kind }, latest.authoritative_order, nowUtc, source);
+      }
+      // The same bytes with two decisions: a recorded failure is never lifted by a later pass
+      const decision = latest.decision?.passed === false ? latest.decision : (source.decision ?? latest.decision);
+      const { authoritative_revision } = latest.envelope, claim = this.claims.get(buildClaimKey(envelope.scope, envelope.suite, envelope.run_id, authoritative_revision));
+      // Naming the scope later opens the same result. Leaving it out later closes nothing
+      const scope_source = source.scope_source === "set" ? "set" : latest.scope_source;
+      const changed = !latest.processed && (latest.verdict_path !== source.verdict_path || latest.decision !== decision);
+      if (changed || latest.scope_source !== scope_source) {
+        Object.assign(latest, changed ? { ...source, ...(decision ? { decision } : {}) } : {}, { scope_source });
+        if (claim) claim.scope_source = scope_source;
+        this.save();
+      }
+      return { ok: true, ref: latest, duplicate: true };
+    }
+    const order = latest.authoritative_order + 1;
+    const revision = `${envelope.authoritative_revision.slice(0, 40)}.r${order}.${envelope.verdict_digest.slice(0, 8)}`;
+    const res = this.enqueuePendingReference(
+      { ...envelope, authoritative_revision: revision, trigger_kind: "correction" },
+      order,
+      nowUtc,
+      source,
+    );
+    if (res.ok && !latest.processed) this.markReferenceProcessed(latest.ref_id, nowUtc, "superseded");
+    return res;
+  }
+
+  markReferenceProcessed(refId: string, nowUtc: string, outcome: PendingReference["outcome"] = "receipt"): void {
+    const ref = this.pendingReferences.find((r) => r.ref_id === refId);
+    if (!ref) return;
+    ref.processed = true;
+    ref.processed_at_utc = nowUtc;
+    ref.outcome = outcome;
+    this.save();
+  }
+
+  /** Stores the run's one receipt for this claim and analysis generation and closes the reference it came from. */
+  recordReceipt(receipt: RunReceipt): void {
+    const at = this.receipts.findIndex((r) => r.receipt_id === receipt.receipt_id);
+    if (at >= 0) this.receipts[at] = receipt;
+    else this.receipts.push(receipt);
+    this.appendHistory({
+      at_utc: receipt.processed_at_utc,
+      event: "receipt_recorded",
+      scope: receipt.scope,
+      claim_key: receipt.claim_key,
+      detail: { receipt_id: receipt.receipt_id, ref_id: receipt.ref_id, status: receipt.status },
+    });
+    this.markReferenceProcessed(receipt.ref_id, receipt.processed_at_utc, receipt.status === "evidence_expired" ? "evidence_expired" : "receipt");
+  }
+
+  isDeadLettered(claimKey: string): boolean {
+    return this.failures.some((f) => f.claim_key === claimKey && !f.cleared && f.dead_letter);
+  }
+
+  clearDeadLetter(claimKey: string, nowUtc: string): number {
+    let cleared = 0;
+    for (const f of this.failures) {
+      if (f.claim_key === claimKey && !f.cleared) {
+        f.cleared = true;
+        cleared += 1;
+      }
+    }
+    if (cleared > 0) {
+      this.appendHistory({
+        at_utc: nowUtc,
+        event: "dead_letter_cleared",
+        scope: this.claims.get(claimKey)?.scope ?? "unknown",
+        claim_key: claimKey,
+        detail: { cleared_failures: cleared },
+      });
+      this.save();
+    }
+    return cleared;
+  }
+
+  acquireLease(
+    claimKey: string,
+    workerId: string,
+    ttlMs: number,
+    nowMs: number,
+  ): { ok: true; lease: LeaseRecord } | { ok: false; reason: string } {
+    if (this.isDeadLettered(claimKey)) {
+      return { ok: false, reason: "claim_dead_lettered" };
+    }
+    const existing = this.leases.get(claimKey);
+    if (existing && existing.active && existing.expires_at_ms > nowMs && existing.worker_id !== workerId) {
+      return { ok: false, reason: "lease_held_by_other_worker" };
+    }
+    const fence_token = ++this.fenceSeq;
+    const lease: LeaseRecord = {
+      claim_key: claimKey,
+      worker_id: workerId,
+      fence_token,
+      acquired_at_ms: nowMs,
+      expires_at_ms: nowMs + ttlMs,
+      active: true,
+    };
+    this.leases.set(claimKey, lease);
+    this.save();
+    return { ok: true, lease };
+  }
+
+  verifyFence(claimKey: string, fenceToken: number, nowMs: number): { ok: true } | { ok: false; reason: string } {
+    const lease = this.leases.get(claimKey);
+    if (!lease || !lease.active) return { ok: false, reason: "lease_not_active" };
+    if (lease.fence_token !== fenceToken) return { ok: false, reason: "stale_fence_token" };
+    if (lease.expires_at_ms <= nowMs) return { ok: false, reason: "lease_expired" };
+    return { ok: true };
+  }
+
+  releaseLease(claimKey: string, fenceToken: number): boolean {
+    const lease = this.leases.get(claimKey);
+    if (!lease || lease.fence_token !== fenceToken) return false;
+    lease.active = false;
+    this.save();
+    return true;
+  }
+
+  recordFailure(
+    claimKey: string,
+    workerId: string,
+    errorCode: string,
+    message: string,
+    nowUtc: string,
+  ): FailureRecord {
+    const prior = this.failures.filter((f) => f.claim_key === claimKey && !f.cleared && f.error_code !== "LEASE_CONFLICT").length;
+    const countsTowardDeadLetter = errorCode !== "LEASE_CONFLICT";
+    const attempt = countsTowardDeadLetter ? prior + 1 : prior;
+    const rec: FailureRecord = {
+      claim_key: claimKey,
+      worker_id: workerId,
+      attempt,
+      max_retries: this.maxRetries,
+      dead_letter: countsTowardDeadLetter && attempt >= this.maxRetries,
+      error_code: errorCode,
+      message,
+      recorded_at_utc: nowUtc,
+    };
+    this.failures.push(rec);
+    this.appendHistory({
+      at_utc: nowUtc,
+      event: rec.dead_letter ? "attempt_dead_letter" : "attempt_failed",
+      scope: this.claims.get(claimKey)?.scope ?? "unknown",
+      claim_key: claimKey,
+      detail: { attempt, max_retries: this.maxRetries, error_code: errorCode },
+    });
+    this.save();
+    return rec;
+  }
+
+  claimRun(
+    env: TriggerEnvelope,
+    auth: AuthPolicy,
+    nowUtc: string,
+    authoritativeOrder = 1,
+    scopeSource?: ScopeSource,
+  ): ClaimRunResult {
+    const v = validateTriggerEnvelope(env, auth);
+    if (!v.ok) {
+      const rejectedKey = `${env.scope || "invalid"}::rejected`;
+      this.quarantine.push({
+        claim_key: rejectedKey,
+        scope: env.scope || "invalid",
+        reason: v.reason,
+        recorded_at_utc: nowUtc,
+      });
+      this.appendHistory({
+        at_utc: nowUtc,
+        event: "trigger_rejected",
+        scope: env.scope || "invalid",
+        detail: { reason: v.reason, trigger_kind: env.trigger_kind },
+      });
+      this.save();
+      return { status: "rejected", reason: v.reason };
+    }
+
+    const rKey = runIndexKey(env.scope, env.suite, env.run_id);
+    const latestForRun = this.latestClaimByRun.get(rKey);
+    const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
+    const existing = this.claims.get(claimKey);
+
+    // Explicit invalidation of an already-known claim must always proceed even if a newer uncommitted revision exists
+    if (env.trigger_kind === "invalidation" && existing) {
+      return { status: "existing", claim_key: claimKey, superseded_claim_key: null };
+    }
+
+    if (latestForRun && latestForRun.claim_key !== claimKey) {
+      if (authoritativeOrder < latestForRun.authoritative_order) {
+        this.appendHistory({
+          at_utc: nowUtc,
+          event: "stale_revision_rejected",
+          scope: env.scope,
+          claim_key: claimKey,
+          detail: {
+            incoming_order: authoritativeOrder,
+            latest_order: latestForRun.authoritative_order,
+            latest_claim_key: latestForRun.claim_key,
+          },
+        });
+        this.save();
+        return { status: "stale_rejected", claim_key: claimKey, reason: "stale_authoritative_revision" };
+      }
+      if (
+        authoritativeOrder === latestForRun.authoritative_order &&
+        env.trigger_kind !== "correction" &&
+        env.trigger_kind !== "invalidation"
+      ) {
+        this.quarantine.push({
+          claim_key: claimKey,
+          scope: env.scope,
+          reason: "ambiguous_equal_order_revision_conflict",
+          recorded_at_utc: nowUtc,
+        });
+        this.save();
+        return { status: "quarantined", claim_key: claimKey, reason: "ambiguous_equal_order_revision_conflict" };
+      }
+    }
+
+    if (!existing) {
+      const supersededKey = latestForRun && latestForRun.claim_key !== claimKey ? latestForRun.claim_key : null;
+      const effectiveOrder =
+        latestForRun &&
+        latestForRun.claim_key !== claimKey &&
+        authoritativeOrder === latestForRun.authoritative_order &&
+        (env.trigger_kind === "correction" || env.trigger_kind === "invalidation")
+          ? latestForRun.authoritative_order + 1
+          : authoritativeOrder;
+      this.claims.set(claimKey, {
+        claim_key: claimKey,
+        scope: env.scope,
+        suite: env.suite,
+        run_id: env.run_id,
+        producer_id: env.producer_id,
+        ...(scopeSource ? { scope_source: scopeSource } : {}),
+        authoritative_revision: env.authoritative_revision,
+        authoritative_order: effectiveOrder,
+        manifest_digest: env.manifest_digest,
+        evidence_digest: env.evidence_digest,
+        verdict_digest: env.verdict_digest,
+        trigger_kind: env.trigger_kind,
+        active_generation: null,
+        active_generation_order: 0,
+        active_contribution_keys: [],
+        invalidated: false,
+        invalidation_reason: null,
+        superseded_by: null,
+        unknown_generations: [],
+      });
+      if (!latestForRun || effectiveOrder >= latestForRun.authoritative_order) {
+        this.latestClaimByRun.set(rKey, { claim_key: claimKey, authoritative_order: effectiveOrder });
+      }
+      this.appendHistory({
+        at_utc: nowUtc,
+        event: "run_claimed",
+        scope: env.scope,
+        claim_key: claimKey,
+        detail: {
+          authoritative_order: authoritativeOrder,
+          evidence_digest: env.evidence_digest,
+          superseded_claim_key: supersededKey,
+        },
+      });
+      this.save();
+      return { status: "claimed", claim_key: claimKey, superseded_claim_key: supersededKey };
+    }
+
+    if (env.trigger_kind === "invalidation") {
+      return { status: "existing", claim_key: claimKey, superseded_claim_key: null };
+    }
+
+    if (
+      existing.evidence_digest !== env.evidence_digest ||
+      existing.verdict_digest !== env.verdict_digest ||
+      existing.manifest_digest !== env.manifest_digest
+    ) {
+      this.quarantine.push({
+        claim_key: claimKey,
+        scope: env.scope,
+        reason: "conflicting_evidence_digest",
+        existing_digest: existing.evidence_digest,
+        conflicting_digest: env.evidence_digest,
+        recorded_at_utc: nowUtc,
+      });
+      this.appendHistory({
+        at_utc: nowUtc,
+        event: "conflicting_digest_quarantined",
+        scope: env.scope,
+        claim_key: claimKey,
+        detail: { existing_digest: existing.evidence_digest, conflicting_digest: env.evidence_digest },
+      });
+      this.save();
+      return { status: "quarantined", claim_key: claimKey, reason: "conflicting_evidence_digest" };
+    }
+
+    if (scopeSource === "set") existing.scope_source = "set";
+    return { status: "existing", claim_key: claimKey, superseded_claim_key: null };
+  }
+
+  commitAnalysis(params: CommitAnalysisParams): CommitAnalysisResult {
+    const {
+      claim_key,
+      analysis_generation,
+      skill_sha256,
+      verdict_digest_after,
+      trace_available,
+      contributions,
+      true_zero = true,
+      auth,
+      nowUtc,
+      fence_token,
+      nowMs,
+      generation_order,
+      budget_or_permission_gap,
+      gap_audiences,
+    } = params;
+    const emptyStatus = true_zero ? "committed_true_zero" : "committed_without_findings";
+
+    if (!auth.available) return { ok: false, status: "failed_closed", reason: "auth_unavailable_fail_closed" };
+    if (skill_sha256 !== CANONICAL_SKILL_SHA256) return { ok: false, status: "rejected", reason: "skill_sha256_mismatch" };
+
+    const claim = this.claims.get(claim_key);
+    if (!claim) return { ok: false, status: "rejected", reason: "unknown_claim" };
+
+    if (fence_token !== undefined) {
+      const fenceCheck = this.verifyFence(claim_key, fence_token, nowMs ?? Date.parse(nowUtc));
+      if (!fenceCheck.ok) return { ok: false, status: "rejected", reason: fenceCheck.reason };
+    }
+
+    const rKey = runIndexKey(claim.scope, claim.suite, claim.run_id);
+    const latest = this.latestClaimByRun.get(rKey);
+    if (latest && latest.claim_key !== claim_key && latest.authoritative_order > claim.authoritative_order) {
+      return { ok: false, status: "rejected", reason: "superseded_by_newer_authoritative_revision" };
+    }
+
+    if (verdict_digest_after !== claim.verdict_digest) {
+      return { ok: false, status: "rejected", reason: "verdict_mutated_forbidden" };
+    }
+
+    if (claim.invalidated) {
+      return { ok: false, status: "rejected", reason: "source_explicitly_invalidated" };
+    }
+
+    const allowedAudiences = getScopeAcl(auth, claim.scope);
+    if (!allowedAudiences) return { ok: false, status: "failed_closed", reason: "scope_acl_unavailable" };
+
+    // Guard against older-generation-finishing-last clobber BEFORE any state/gap mutation
+    if (claim.active_generation !== null) {
+      const incomingGenOrder = generation_order ?? claim.active_generation_order;
+      const olderByExplicitOrder = generation_order !== undefined && incomingGenOrder < claim.active_generation_order;
+      const olderByName = incomingGenOrder === claim.active_generation_order && compareAnalysisGeneration(analysis_generation, claim.active_generation) < 0;
+      if (olderByExplicitOrder || olderByName) {
+        this.appendHistory({
+          at_utc: nowUtc,
+          event: "ignored_stale_generation",
+          scope: claim.scope,
+          claim_key,
+          detail: {
+            incoming_generation: analysis_generation,
+            active_generation: claim.active_generation,
+          },
+        });
+        this.save();
+        return { ok: true, status: "ignored_stale_generation", reason: "stale_analysis_generation_cannot_clobber_newer" };
+      }
+    }
+
+    if (!trace_available) {
+      claim.unknown_generations.push(analysis_generation);
+      this.appendHistory({
+        at_utc: nowUtc,
+        event: "unknown_trace_preserved_prior_support",
+        scope: claim.scope,
+        claim_key,
+        detail: { analysis_generation },
+      });
+      this.save();
+      return { ok: true, status: "unknown_trace_preserved_prior_support" };
+    }
+
+    // Validate ALL contributions and audience clearances BEFORE mutating localGaps or history
+    for (const c of contributions) {
+      if (c.scope !== claim.scope || !c.canonical_finding_id.startsWith(`${claim.scope}::`)) {
+        return { ok: false, status: "rejected", reason: "cross_scope_merge_forbidden" };
+      }
+      if (c.suite !== claim.suite || c.run_id !== claim.run_id || c.authoritative_revision !== claim.authoritative_revision) {
+        return { ok: false, status: "rejected", reason: "contribution_claim_mismatch" };
+      }
+      const cv = validateFindingContribution(c);
+      if (!cv.ok) return { ok: false, status: "rejected", reason: cv.reason };
+      if (c.audience_scopes.some((a) => !allowedAudiences.has(a))) {
+        return { ok: false, status: "rejected", reason: "unauthorized_audience_scope" };
+      }
+    }
+
+    if (budget_or_permission_gap) {
+      const cleanGap = sanitizeUntrustedText(budget_or_permission_gap, 240);
+      const rawGapAudiences = gap_audiences ?? contributions.flatMap((c) => c.audience_scopes);
+      const clearedGapAudiences = [...new Set(rawGapAudiences.filter((a) => allowedAudiences.has(a)))].sort();
+      const alreadyGap = this.localGaps.some((g) => g.claim_key === claim_key && g.reason === cleanGap);
+      if (!alreadyGap) {
+        this.localGaps.push({
+          claim_key,
+          scope: claim.scope,
+          reason: cleanGap,
+          at_utc: nowUtc,
+          audience_scopes: clearedGapAudiences,
+        });
+        this.appendHistory({
+          at_utc: nowUtc,
+          event: "local_gap_recorded",
+          scope: claim.scope,
+          claim_key,
+          detail: { reason: cleanGap },
+        });
+      }
+      if (contributions.length === 0) {
+        this.save();
+        return { ok: true, status: "gap_recorded_local" };
+      }
+    }
+
+    // Identify any superseded older revisions of the exact same (scope, suite, run_id)
+    const supersededClaims: ClaimRecord[] = [];
+    for (const other of this.claims.values()) {
+      if (
+        other.claim_key !== claim_key &&
+        other.scope === claim.scope &&
+        other.suite === claim.suite &&
+        other.run_id === claim.run_id &&
+        other.authoritative_order <= claim.authoritative_order &&
+        other.active_contribution_keys.length > 0
+      ) {
+        supersededClaims.push(other);
+      }
+    }
+
+    const affectedIds = new Set<string>();
+    for (const oldKey of claim.active_contribution_keys) {
+      const prev = this.contributions.get(oldKey);
+      if (prev) affectedIds.add(prev.canonical_finding_id);
+    }
+    for (const oldClaim of supersededClaims) {
+      for (const oldKey of oldClaim.active_contribution_keys) {
+        const prev = this.contributions.get(oldKey);
+        if (prev) affectedIds.add(prev.canonical_finding_id);
+      }
+    }
+    for (const c of contributions) affectedIds.add(c.canonical_finding_id);
+
+    const locks = canonicalLockOrder([...affectedIds]);
+    this.lockHistory.push(locks);
+
+    // Atomic transaction: remove ONLY prior contributions for this run (and superseded revisions of this run)
+    for (const oldKey of claim.active_contribution_keys) {
+      this.contributions.delete(oldKey);
+    }
+    for (const oldClaim of supersededClaims) {
+      for (const oldKey of oldClaim.active_contribution_keys) {
+        this.contributions.delete(oldKey);
+      }
+      oldClaim.active_contribution_keys = [];
+      oldClaim.superseded_by = claim_key;
+    }
+
+    const newKeys: string[] = [];
+    for (const c of contributions) {
+      const k = buildContributionKey(claim_key, analysis_generation, c.canonical_finding_id);
+      this.contributions.set(k, { ...c, analysis_generation });
+      newKeys.push(k);
+    }
+    claim.active_generation = analysis_generation;
+    if (generation_order !== undefined) claim.active_generation_order = generation_order;
+    claim.active_contribution_keys = newKeys;
+
+    for (const fid of locks) {
+      this.recomputeFinding(fid, claim.scope, allowedAudiences, nowUtc);
+    }
+
+    this.appendHistory({
+      at_utc: nowUtc,
+      event: contributions.length === 0 ? emptyStatus : "committed_analysis",
+      scope: claim.scope,
+      claim_key,
+      detail: {
+        analysis_generation,
+        contributions: contributions.length,
+        affected_findings: locks,
+        superseded_revisions: supersededClaims.map((s) => s.claim_key),
+      },
+    });
+    for (const f of this.failures) {
+      if (f.claim_key === claim_key && !f.cleared) f.cleared = true;
+    }
+    this.save();
+    return { ok: true, status: contributions.length === 0 ? emptyStatus : "committed" };
+  }
+
+  /**
+   * Keeps one eval_not_passed line per run, from its newest reading, so a summary over the store can name every eval that
+   * did not pass. null means the run now passes or was withdrawn.
+   */
+  noteEvalNotPassed(claimKey: string, line: string | null, audiences: string[], nowUtc: string): void {
+    const claim = this.claims.get(claimKey);
+    if (!claim) return;
+    const held = this.localGaps.filter((g) => {
+      const c = g.reason.startsWith("eval_not_passed: ") ? this.claims.get(g.claim_key) : undefined;
+      return c !== undefined && c.scope === claim.scope && c.suite === claim.suite && c.run_id === claim.run_id;
+    });
+    if (held.length === 0 && line === null) return;
+    const readers = held.filter((g) => g.claim_key === claimKey && g.reason === line).flatMap((g) => g.audience_scopes ?? []);
+    this.localGaps = this.localGaps.filter((g) => !held.includes(g));
+    if (line !== null) this.localGaps.push({ claim_key: claimKey, scope: claim.scope, reason: line, at_utc: nowUtc, audience_scopes: [...new Set([...readers, ...audiences])].sort() });
+    this.save();
+  }
+
+  invalidateSource(
+    claimKey: string,
+    reason: string,
+    auth: AuthPolicy,
+    nowUtc: string,
+  ): { ok: boolean; affected: string[]; reason?: string } {
+    if (!auth.available) return { ok: false, affected: [], reason: "auth_unavailable_fail_closed" };
+    const claim = this.claims.get(claimKey);
+    if (!claim) return { ok: false, affected: [], reason: "unknown_claim" };
+    const allowedAudiences = getScopeAcl(auth, claim.scope);
+    if (!allowedAudiences) return { ok: false, affected: [], reason: "scope_acl_unavailable" };
+
+    const targets: ClaimRecord[] = [claim];
+    for (const other of this.claims.values()) {
+      if (
+        other.claim_key !== claimKey &&
+        other.scope === claim.scope &&
+        other.suite === claim.suite &&
+        other.run_id === claim.run_id &&
+        other.authoritative_order <= claim.authoritative_order
+      ) {
+        targets.push(other);
+      }
+    }
+
+    const affected = new Set<string>();
+    for (const t of targets) {
+      for (const k of t.active_contribution_keys) {
+        const c = this.contributions.get(k);
+        if (c) affected.add(c.canonical_finding_id);
+        this.contributions.delete(k);
+      }
+      t.active_contribution_keys = [];
+      t.invalidated = true;
+      t.invalidation_reason = reason;
+    }
+
+    const locks = canonicalLockOrder([...affected]);
+    this.lockHistory.push(locks);
+    for (const fid of locks) {
+      this.recomputeFinding(fid, claim.scope, allowedAudiences, nowUtc);
+    }
+
+    this.appendHistory({
+      at_utc: nowUtc,
+      event: "source_invalidated",
+      scope: claim.scope,
+      claim_key: claimKey,
+      detail: { reason, affected_findings: locks },
+    });
+    this.noteEvalNotPassed(claimKey, null, [], nowUtc);
+    this.save();
+    return { ok: true, affected: locks };
+  }
+
+  revokeAudience(
+    scope: string,
+    removedAudience: string,
+    auth: AuthPolicy,
+    nowUtc: string,
+  ): { ok: boolean; revoked_findings: string[]; cancelled_deliveries: number; reason?: string } {
+    if (!auth.available) {
+      return { ok: false, revoked_findings: [], cancelled_deliveries: 0, reason: "auth_unavailable_fail_closed" };
+    }
+    const scopeAcl = getScopeAcl(auth, scope);
+    if (!scopeAcl) {
+      return { ok: false, revoked_findings: [], cancelled_deliveries: 0, reason: "scope_acl_unavailable" };
+    }
+    const effectiveAllowed = new Set([...scopeAcl].filter((a) => a !== removedAudience));
+
+    const affectedSet = new Set<string>();
+    for (const f of this.findings.values()) {
+      if (f.scope === scope && f.audiences.includes(removedAudience)) {
+        affectedSet.add(f.canonical_finding_id);
+      }
+    }
+    for (const c of this.contributions.values()) {
+      if (c.scope === scope && c.audience_scopes.includes(removedAudience)) {
+        c.audience_scopes = c.audience_scopes.filter((a) => a !== removedAudience);
+        affectedSet.add(c.canonical_finding_id);
+      }
+    }
+    const locks = canonicalLockOrder([...affectedSet]);
+    this.lockHistory.push(locks);
+
+    let cancelled = 0;
+    for (const ob of this.outbox) {
+      if (ob.scope === scope && ob.audience === removedAudience && ob.event_kind !== "content_free_revocation" && !ob.cancelled) {
+        ob.cancelled = true;
+        cancelled += 1;
+      }
+    }
+
+    // Evict all cached consumer views for removedAudience in this scope even if finding audiences previously narrowed
+    const scopePrefix = `${removedAudience}::${scope}::`;
+    for (const key of [...this.consumerState.keys()]) {
+      if (key.startsWith(scopePrefix)) {
+        this.consumerState.delete(key);
+      }
+    }
+    for (const fid of locks) {
+      this.consumerState.delete(`${removedAudience}::${fid}`);
+    }
+    for (const r of this.receipts) {
+      if (r.scope === scope) r.audience_scopes = r.audience_scopes.filter((a) => a !== removedAudience);
+    }
+    for (const g of this.localGaps) {
+      if (g.scope === scope && Array.isArray(g.audience_scopes)) {
+        g.audience_scopes = g.audience_scopes.filter((a) => a !== removedAudience);
+      }
+    }
+
+    for (const fid of locks) {
+      this.accessControllerRevocations.push({
+        scope,
+        finding_id: fid,
+        audience: removedAudience,
+        content_free: true,
+        at_utc: nowUtc,
+      });
+      this.recomputeFinding(fid, scope, effectiveAllowed, nowUtc);
+    }
+
+    this.appendHistory({
+      at_utc: nowUtc,
+      event: "audience_revoked",
+      scope,
+      detail: { removed_audience: removedAudience, revoked_findings: locks, cancelled_deliveries: cancelled },
+    });
+    this.save();
+    return { ok: true, revoked_findings: locks, cancelled_deliveries: cancelled };
+  }
+
+  private recomputeFinding(
+    findingId: string,
+    scope: string,
+    allowedAudiences: ReadonlySet<string>,
+    nowUtc: string,
+  ): void {
+    const surviving: Array<[string, FindingContribution]> = [];
+    for (const [k, c] of this.contributions.entries()) {
+      if (c.canonical_finding_id === findingId && c.scope === scope) {
+        surviving.push([k, c]);
+      }
+    }
+    const prev = this.findings.get(findingId);
+
+    if (surviving.length === 0) {
+      if (!prev || prev.state === "retracted") return;
+      const nextVersion = prev.version + 1;
+      const nextFieldVersions = {
+        ...prev.delivered_fields_version,
+        state: (prev.delivered_fields_version.state ?? 0) + 1,
+        support_count: (prev.delivered_fields_version.support_count ?? 0) + 1,
+      };
+      const survivingAudiences = prev.audiences.filter((a) => allowedAudiences.has(a));
+      const droppedAudiences = prev.audiences.filter((a) => !allowedAudiences.has(a));
+      const retracted: CanonicalFindingState = {
+        ...prev,
+        audiences: survivingAudiences,
+        version: nextVersion,
+        state: "retracted",
+        support_count: 0,
+        supporting_keys: [],
+        delivered_fields_version: nextFieldVersions,
+        material_digest: sha256Hex(`retracted:${findingId}:${nextVersion}`),
+        retracted_at_utc: nowUtc,
+      };
+      this.findings.set(findingId, retracted);
+      for (const dropped of droppedAudiences) {
+        for (const ob of this.outbox) {
+          if (
+            ob.scope === scope &&
+            ob.canonical_finding_id === findingId &&
+            ob.audience === dropped &&
+            ob.event_kind !== "content_free_revocation" &&
+            !ob.cancelled
+          ) {
+            ob.cancelled = true;
+          }
+        }
+        this.consumerState.delete(`${dropped}::${findingId}`);
+        const alreadyRevoked = this.accessControllerRevocations.some(
+          (r) => r.scope === scope && r.finding_id === findingId && r.audience === dropped && r.at_utc === nowUtc,
+        );
+        if (!alreadyRevoked) {
+          this.accessControllerRevocations.push({
+            scope,
+            finding_id: findingId,
+            audience: dropped,
+            content_free: true,
+            at_utc: nowUtc,
+          });
+        }
+      }
+      for (const aud of survivingAudiences) {
+        this.outbox.push({
+          outbox_id: `ob_${++this.outboxSeq}`,
+          canonical_finding_id: findingId,
+          scope,
+          finding_version: nextVersion,
+          audience: aud,
+          event_kind: "tombstone",
+          delivered_fields_version: { ...nextFieldVersions },
+          payload_hash: null,
+          created_at_utc: nowUtc,
+        });
+      }
+      return;
+    }
+
+    const kindRank = { urgent_harm: 0, defect: 1, opportunity: 2 } as const;
+    surviving.sort(([ka, ca], [kb, cb]) => {
+      const d = kindRank[ca.kind] - kindRank[cb.kind];
+      if (d !== 0) return d;
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+    const anyUncertain = surviving.some(([, c]) => c.uncertain_match === true);
+    let commonAudienceSet: Set<string> | null = null;
+    for (const [, c] of surviving) {
+      const cleared = new Set(c.audience_scopes.filter((a) => allowedAudiences.has(a)));
+      if (commonAudienceSet === null) {
+        commonAudienceSet = cleared;
+      } else {
+        const prevAudiences: string[] = [...commonAudienceSet];
+        commonAudienceSet = new Set(prevAudiences.filter((a) => cleared.has(a)));
+      }
+    }
+    const audiences = [...(commonAudienceSet ?? [])].sort();
+    const supportingKeys = surviving.map(([k]) => k).sort();
+    const first = surviving[0]![1];
+    const mergedAlternatives = [...new Set(surviving.flatMap(([, c]) => c.alternatives))].sort();
+    const mergedPins = [...new Set(surviving.flatMap(([, c]) => c.affected_pins))].sort();
+    const mergedPointers = [...new Set(surviving.flatMap(([, c]) => c.safe_source_pointers))].sort();
+    const summaryFields: Record<string, string> = {
+      kind: first.kind,
+      status: first.status,
+      expected: first.expected,
+      observed: first.observed,
+      proposed_change: first.proposed_change,
+      falsifying_control: first.falsifying_control,
+      synthetic_disproof: first.synthetic_disproof ?? "",
+      red_green_regression: first.red_green_regression ?? "",
+      alternatives: canonicalJson(mergedAlternatives),
+      affected_pins: canonicalJson(mergedPins),
+      safe_source_pointers: canonicalJson(mergedPointers),
+      owner: first.owner,
+      next_decision: first.next_decision,
+      support_count: String(surviving.length),
+      state: anyUncertain ? "triage" : "active",
+    };
+    const contributionDigests = surviving.map(([k, c]) => ({ k, h: sha256Hex(canonicalJson(c)) }));
+    const materialDigest = sha256Hex(JSON.stringify({ supportingKeys, audiences, summaryFields, contributionDigests }));
+
+    if (prev && prev.material_digest === materialDigest) {
+      return;
+    }
+
+    const nextVersion = (prev?.version ?? 0) + 1;
+    const fieldVersions: Record<string, number> = { ...(prev?.delivered_fields_version ?? {}) };
+    for (const [fk, fv] of Object.entries(summaryFields)) {
+      if (!prev || prev.summary_fields[fk] !== fv) {
+        fieldVersions[fk] = (fieldVersions[fk] ?? 0) + 1;
+      }
+    }
+
+    const nextState: CanonicalFindingState = {
+      canonical_finding_id: findingId,
+      scope,
+      version: nextVersion,
+      state: anyUncertain ? "triage" : "active",
+      support_count: surviving.length,
+      supporting_keys: supportingKeys,
+      audiences,
+      delivered_fields_version: fieldVersions,
+      material_digest: materialDigest,
+      retracted_at_utc: null,
+      summary_fields: summaryFields,
+    };
+    this.findings.set(findingId, nextState);
+
+    if (prev) {
+      const droppedAudiences = prev.audiences.filter((a) => !audiences.includes(a));
+      for (const dropped of droppedAudiences) {
+        for (const ob of this.outbox) {
+          if (
+            ob.scope === scope &&
+            ob.canonical_finding_id === findingId &&
+            ob.audience === dropped &&
+            ob.event_kind !== "content_free_revocation" &&
+            !ob.cancelled
+          ) {
+            ob.cancelled = true;
+          }
+        }
+        this.consumerState.delete(`${dropped}::${findingId}`);
+        const alreadyRevoked = this.accessControllerRevocations.some(
+          (r) => r.scope === scope && r.finding_id === findingId && r.audience === dropped && r.at_utc === nowUtc,
+        );
+        if (!alreadyRevoked) {
+          this.accessControllerRevocations.push({
+            scope,
+            finding_id: findingId,
+            audience: dropped,
+            content_free: true,
+            at_utc: nowUtc,
+          });
+        }
+      }
+    }
+
+    for (const aud of audiences) {
+      this.outbox.push({
+        outbox_id: `ob_${++this.outboxSeq}`,
+        canonical_finding_id: findingId,
+        scope,
+        finding_version: nextVersion,
+        audience: aud,
+        event_kind: "upsert",
+        delivered_fields_version: { ...fieldVersions },
+        payload_hash: materialDigest,
+        created_at_utc: nowUtc,
+      });
+    }
+  }
+
+  applyOutboxRecord(
+    rec: OutboxDeliveryRecord,
+  ): "applied" | "ignored_stale_or_duplicate" | "ignored_cancelled" | "consumer_disabled" {
+    if (!this.consumerEnabled) return "consumer_disabled";
+    if (rec.cancelled) return "ignored_cancelled";
+    const authoritative = this.outbox.find((o) => o.outbox_id === rec.outbox_id);
+    if (!authoritative || authoritative.cancelled) return "ignored_cancelled";
+    if (rec.event_kind === "upsert") {
+      const finding = this.findings.get(rec.canonical_finding_id);
+      if (!finding || !finding.audiences.includes(rec.audience)) return "ignored_cancelled";
+    }
+    const key = `${rec.audience}::${rec.canonical_finding_id}`;
+    const last = this.consumerAppliedVersion.get(key) ?? 0;
+    if (rec.finding_version <= last) return "ignored_stale_or_duplicate";
+    this.consumerAppliedVersion.set(key, rec.finding_version);
+    this.consumerState.set(key, {
+      version: rec.finding_version,
+      kind: rec.event_kind,
+      finding_id: rec.canonical_finding_id,
+    });
+    this.save();
+    return "applied";
+  }
+
+  drainOutboxForConsumer(): { applied: number; skipped: number; disabled: boolean } {
+    if (!this.consumerEnabled) return { applied: 0, skipped: this.outbox.length, disabled: true };
+    let applied = 0;
+    let skipped = 0;
+    for (const rec of this.outbox) {
+      const r = this.applyOutboxRecord(rec);
+      if (r === "applied") applied += 1;
+      else skipped += 1;
+    }
+    return { applied, skipped, disabled: false };
+  }
+}

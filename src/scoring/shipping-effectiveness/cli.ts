@@ -11,6 +11,8 @@ import {
   runAstraPreflightProbe,
   runLiveShippingAA,
   runLiveShippingStage0,
+  stage0Verdict,
+  type Stage0Suite,
   verifyAAEvidenceBundle,
   verifyStage0Bundle,
   writeSha256Sums,
@@ -97,15 +99,9 @@ export function mapCliError(err: unknown): { code: string; message: string; exit
 /** Computes the CLI exit code for stage0: enforces v3_verdict on real-history, v2_verdict on harder, and legacy automated_verdict on compact. */
 export function stage0ExitCode(
   gates: { automated_verdict: string; v2_verdict?: string; v3_verdict?: string },
-  suite: "harder" | "compact" | "real-history",
+  suite: Stage0Suite,
 ): number {
-  if (suite === "real-history") {
-    return gates.v3_verdict === "STAGE0_V3_AUTO_GATES_PASS_PENDING_HAND_CHECK" ? 0 : 1;
-  }
-  if (suite === "harder") {
-    return gates.v2_verdict === "STAGE0_V2_AUTO_GATES_PASS_PENDING_HAND_CHECK" ? 0 : 1;
-  }
-  return gates.automated_verdict === "STAGE0_AUTO_GATES_PASS_PENDING_HAND_CHECK" ? 0 : 1;
+  return stage0Verdict(gates, suite).auto_gates_passed ? 0 : 1;
 }
 
 function resolveSelectedTasks(
@@ -313,8 +309,10 @@ export async function main(argv: string[]): Promise<number> {
     }
 
     try {
+      const suite: Stage0Suite = suiteFlag.value === "real-history" || suiteFlag.value === "compact" ? suiteFlag.value : "harder";
       const report = await runLiveShippingStage0({
         outDir: resolve(outFlag.value),
+        suite,
         gstackSource: sourceFlag.value,
         tasks: picked.tasks,
         candidateArm,
@@ -328,13 +326,7 @@ export async function main(argv: string[]): Promise<number> {
       });
       process.stdout.write(JSON.stringify(report, null, 2) + "\n");
       writeSha256Sums(resolve(outFlag.value));
-      const resolvedSuite: "harder" | "compact" | "real-history" =
-        suiteFlag.value === "real-history"
-          ? "real-history"
-          : suiteFlag.value === "compact"
-            ? "compact"
-            : "harder";
-      return stage0ExitCode(report.gates, resolvedSuite);
+      return stage0ExitCode(report.gates, suite);
     } catch (err) {
       const mapped = mapCliError(err);
       process.stderr.write(mapped.message + "\n");

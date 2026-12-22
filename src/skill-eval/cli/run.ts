@@ -14,6 +14,7 @@ import type { CalibrationResult, TrialRecord } from "../../types.ts";
 import { decide, DEFAULT_OPTIONS, rerunPlan, type Stop, type VerdictInput, type VerdictOptions } from "../verdict/gates.ts";
 import type { VerdictTask } from "../verdict/grade.ts";
 import type { GateEvidence } from "../verdict/lock.ts";
+import { recordFinishedRun } from "../../feature-finding/adapter.ts";
 import { buildVerdict, writeVerdict, type VerdictContext, type VerdictFile } from "../verdict/verdict.ts";
 
 export interface RunPlan {
@@ -73,11 +74,21 @@ export function verdictLines(v: VerdictFile, path: string): string[] {
   ];
 }
 
-/** Decides with U6's engine under the call's options (--margin), writes <out>/verdict.json and prints the summary (or the verdict with --json); returns U6's exit code. When a trial ended in a stop sub-code, one STOP_SUBCODES line (sub-code names and counts only) comes before the summary. */
+/** Decides with U6's engine under the call's options (--margin), writes <out>/verdict.json, records a real host's run for feature finding (a fake host's results are scripted) and prints the summary (or the verdict with --json); returns U6's exit code. When a trial ended in a stop sub-code, one STOP_SUBCODES line (sub-code names and counts only) comes before the summary. */
 export function finishRun(run: FakeRun, context: VerdictContext, out: string, io: Io, json: boolean, options: VerdictOptions = DEFAULT_OPTIONS): number {
   const decision = decide(run.input, options);
   const verdict = buildVerdict(run.input, decision, context, options);
   const path = writeVerdict(out, verdict);
+  if (context.harness.host_version !== "fake") recordFinishedRun({
+    suite_id: "skill-eval",
+    scope: process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE,
+    run_id: context.verdict_id,
+    // Default authoritative_revision to verdict SHA-256 prefix (matches loadSkillEvalVerdictSnapshot)
+    trigger_kind: run.stopped ? "early_stop" : "durable_completion",
+    verdict_path: path,
+    decision: { passed: decision.exit_code === 0, verdict: decision.verdict, reasons: decision.reasons },
+    producer_id: "geva-runner",
+  }, (line) => io.err(line));
   if (run.stopped && context.spend && !json) io.out("STOP: reason=budget_exhausted spent=" + usd(run.spent) + " reserved=" + usd(context.spend.reserved) + " unknown=" + context.spend.unknown + " cap=" + usd(context.spend.cap));
   const stopped = stopSubcodesLine(verdict.stop_subcodes);
   if (stopped && !json) io.out(stopped);

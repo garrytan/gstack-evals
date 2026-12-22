@@ -5,6 +5,8 @@ import { randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { recordFinishedRun } from "../../feature-finding/adapter.ts";
+import { runIdPart } from "../../feature-finding/contract.ts";
 import type { TripwireRunnerKind } from "../../grade/runner-tripwire.ts";
 import { ProgramBudgetLedger, ProgramBudgetRemoteClient, type OpenProgramBudgetOptions, type ProgramBudgetStatus } from "../../runner/budget/program-budget.ts";
 import { LedgerError } from "../../runner/ledger/record.ts";
@@ -645,6 +647,20 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
       custody = { "stage0-report.json": writeAtomicJson(reportPath, { schema_version: SIMPLIFY_SCHEMA_VERSION, contract_sha256: SIMPLIFY_CONTRACT_SHA256, corpus_sha256: offline.corpus_sha256, cohort_sha256: offline.cohort_sha256, candidate_id: offline.candidate_id, candidate_revision_sha256: offline.pinned_revision_sha256, control_prompt_sha256: ctrlPrompt.sha256, control_prompt_source: ctrlPrompt.source, program_id: programId, approved_scope_hash: scopeHash, authority_id: budget.authority_id, reconciled_ledger_spend_usd: reconciledUsd, budget_status: finalBudget, evaluation, trials }) };
       if (cpPath && existsSync(cpPath)) { const cpF = readRegularFileFd(cpPath); if (cpF.ok) custody["stage0-checkpoint.json"] = cpF.sha256; }
       writeAtomicText(manifestPath, Object.entries(custody).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([f, h]) => `${h}  ${f}`).join("\n") + "\n");
+      const candidateRevision = (offline.pinned_revision_sha256 ?? SIMPLIFY_CONTRACT_SHA256).slice(0, 12);
+      recordFinishedRun({
+        suite_id: "simplify-eval",
+        scope: (opts.env ?? process.env).GSTACK_EVALS_FEATURE_FINDING_SCOPE,
+        // Runs share a program id by default, so the report's own digest tells them apart. A record's id holds 128 characters.
+        run_id: `${runIdPart(programId)}-${candidateRevision}-${custody["stage0-report.json"]!.slice(0, 12)}`,
+        authoritative_revision: candidateRevision,
+        trigger_kind: "durable_completion",
+        verdict_path: reportPath,
+        // A finished run exits 0 even when its verdict is a hold or invalid
+        decision: { passed: evaluation.verdict === "PROCEED_TO_CALIBRATION", verdict: evaluation.verdict, reasons: [...evaluation.integrity_failures, ...evaluation.stop_reasons] },
+        producer_id: "geva-runner",
+        env: { ...process.env, ...opts.env },
+      });
     }
     return await buildResult("completed", [], undefined, evaluation, reportPath, manifestPath, custody, finalBudget);
   } catch (err) {
