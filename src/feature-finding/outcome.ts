@@ -2,7 +2,7 @@
 // Whether an eval passed. The runner decides and hands its decision over with the record. Its result file is only a check
 // on that decision, so a status nobody planned for can never read as a pass.
 
-import { sanitizeUntrustedText, type EvalOutcome, type ReceiptOutcome, type RunDiscoveryRecord, type RunnerDecision } from "./contract.ts";
+import { sanitizeUntrustedText, type EvalOutcome, type EvalState, type ReceiptOutcome, type RunDiscoveryRecord, type RunnerDecision } from "./contract.ts";
 
 const PASSED: Readonly<Record<string, readonly string[]>> = {
   "skill-eval": ["PASS"],
@@ -12,8 +12,29 @@ const PASSED: Readonly<Record<string, readonly string[]>> = {
   "shipping-effectiveness": ["AA_GATE_PASSED"],
 };
 
+/** Every verdict word a runner can write. No word means two things, so the runner is not part of the key. */
+export const EVAL_STATES: Readonly<Record<string, EvalState>> = {
+  PASS: "passed",
+  GAIN: "passed",
+  NO_CHANGE: "passed",
+  PROCEED_TO_CALIBRATION: "passed",
+  AA_GATE_PASSED: "passed",
+  FAIL: "failed",
+  AA_GATE_FAILED: "failed",
+  HOLD: "held",
+  STAGE0_STOP_HOLD: "held",
+  STAGE0_V2_STOP_HOLD: "held",
+  STAGE0_V3_STOP_HOLD: "held",
+  INCOMPLETE: "undecided",
+  INVALID_STAGE0: "undecided",
+  STAGE0_AUTO_GATES_PASS_PENDING_HAND_CHECK: "undecided",
+  STAGE0_V2_AUTO_GATES_PASS_PENDING_HAND_CHECK: "undecided",
+  STAGE0_V3_AUTO_GATES_PASS_PENDING_HAND_CHECK: "undecided",
+};
+
 type Json = Record<string, unknown>;
 const object = (v: unknown): Json => (v && typeof v === "object" && !Array.isArray(v) ? (v as Json) : {});
+const NO_VERDICT = "without a verdict this reader knows", NO_DECISION = "without a recorded decision";
 const texts = (v: unknown): string[] => (Array.isArray(v) ? v : [v]).filter((x): x is string => typeof x === "string" && x.trim() !== "");
 
 /** What a result file says by itself. It passed only when the file says so in every part this runner reports. */
@@ -45,7 +66,7 @@ export function readEvalOutcome(runner: string, result: unknown, decision?: Runn
   const failedParts = parts.filter(([, v]) => typeof v !== "string" || !known.includes(v));
   return {
     passed: verdict !== undefined && known.includes(verdict) && failedParts.length === 0 && !stopped,
-    verdict: verdict ?? "without a verdict this reader knows",
+    verdict: verdict ?? NO_VERDICT,
     subject: texts(object(data.effective).skill)[0] ?? "unknown",
     reasons: [...new Set([...reasons, ...failedParts.map(([name, v]) => `${name} ${texts(v)[0] ?? "has no verdict"}`)])],
   };
@@ -59,7 +80,7 @@ export function settleEvalOutcome(runner: string, result: unknown, recorded: Run
   const decision = wellFormed(recorded);
   const file = readEvalOutcome(runner, result, decision);
   if (!decision) {
-    return file.passed ? { ...file, passed: false, verdict: "without a recorded decision", reasons: [`its result file says ${file.verdict}, but the runner recorded no decision`] } : file;
+    return file.passed ? { ...file, passed: false, verdict: NO_DECISION, reasons: [`its result file says ${file.verdict}, but the runner recorded no decision`] } : file;
   }
   const agrees = (decision.passed === true) === file.passed && decision.verdict === file.verdict;
   return {
@@ -85,8 +106,41 @@ export function evalNotPassedLine(o: { verdict: string; reasons: readonly string
   return sanitizeUntrustedText(`eval_not_passed: the eval ended ${o.verdict}: ${o.reasons.join("; ") || "no reason given"}`, 8_000);
 }
 
-/** For a run whose result file nobody can read or has read yet: null only when its runner recorded a pass. */
-export function recordedFailure(recorded: RunnerDecision | undefined): string | null {
+/** The verdict and reasons an evalNotPassedLine was made from. */
+export function readNotPassedLine(line: string): { verdict: string | null; reasons: string[] } {
+  const [, verdict, reasons] = /^eval_not_passed: the eval ended (.+?): (.*)$/s.exec(line) ?? [];
+  return { verdict: verdict ?? null, reasons: reasons?.split("; ") ?? [] };
+}
+
+/**
+ * The verdict fields every receipt and weekly entry carry. When the word is a pass and the eval did not pass, the state is
+ * the worst one among the parts its reasons name, each written as "<model> <VERDICT>", or unknown when no part explains it.
+ */
+export function verdictFields(verdict: string | null | undefined, eval_passed: boolean | null = null, reasons: readonly string[] = []): { eval_state: EvalState; eval_verdict: string | null } {
+  const eval_verdict = !verdict || verdict === NO_VERDICT || verdict === NO_DECISION ? null : sanitizeUntrustedText(verdict);
+  const stateOf = (word: string | null | undefined): EvalState => (word && Object.hasOwn(EVAL_STATES, word) ? EVAL_STATES[word]! : "unknown");
+  const eval_state = stateOf(eval_verdict);
+  if (eval_state !== "passed" || eval_passed !== false) return { eval_state, eval_verdict };
+  const parts = reasons.map((r) => stateOf(/^\S+ ([A-Z0-9_]+)(?=:|$)/.exec(r)?.[1]));
+  return { eval_state: (["failed", "held", "undecided"] as const).find((s) => parts.includes(s)) ?? "unknown", eval_verdict };
+}
+
+/** The same fields for a run whose result file nobody can read or has read yet. */
+export function recordedVerdictFields(runner: string, recorded: RunnerDecision | undefined): ReturnType<typeof verdictFields> {
+  return verdictFields(recordedVerdict(recorded), recordedFailure(runner, recorded) === null, wellFormed(recorded)?.reasons);
+}
+
+export const recordedVerdict = (recorded: RunnerDecision | undefined): string | null => wellFormed(recorded)?.verdict ?? null;
+
+/** For a run whose result file nobody can read or has read yet: null only when its runner recorded a pass, by a verdict known to be one. */
+export function recordedFailure(runner: string, recorded: RunnerDecision | undefined): string | null {
   const decision = wellFormed(recorded);
-  return decision?.passed === true ? null : evalNotPassedLine(decision ?? { verdict: "without a recorded decision", reasons: ["the runner recorded no decision"] });
+  if (!decision) return evalNotPassedLine({ verdict: NO_DECISION, reasons: ["the runner recorded no decision"] });
+  if (decision.passed !== true) return evalNotPassedLine(decision);
+  return PASSED[runner]?.includes(decision.verdict) ? null : evalNotPassedLine({ verdict: decision.verdict, reasons: [...decision.reasons, "the runner recorded a pass, but this verdict is not known to be one"] });
+}
+
+/** Why a receipt holds no evidence: what was not read. */
+export function missingEvidence(record: Pick<RunDiscoveryRecord, "evidence_gaps"> | null): string {
+  return record?.evidence_gaps.filter((g) => !g.startsWith("cost_not_checked: ")).join("; ") || "no trial was read";
 }

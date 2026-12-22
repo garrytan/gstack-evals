@@ -22,17 +22,17 @@ import {
   validateRunDiscoveryRecord,
   verifyCanonicalSkillPin,
   type AuthPolicy,
-  type ReceiptOutcome,
   type RunDiscoveryRecord,
   type RunEvidenceSnapshot,
   type RunnerDecision,
+  type RunReceipt,
   type SkillPinCheck,
   type TriggerEnvelope,
   type TriggerKind,
   type TrialObservation,
 } from "./contract.ts";
 import { stateRoot } from "../trial/image.ts";
-import { readEvalOutcome, receiptOutcome } from "./outcome.ts";
+import { readEvalOutcome, receiptOutcome, verdictFields } from "./outcome.ts";
 import { FeatureFindingStore } from "./store.ts";
 
 export interface SuiteLineageEntry {
@@ -436,9 +436,8 @@ export interface ProcessRunOptions {
   verifySkillPin?: (skillPath: string) => SkillPinCheck;
 }
 
-export interface ProcessRunResult {
-  /** On every finished analysis: the one answer for its reader. */
-  outcome?: ReceiptOutcome;
+/** On every finished analysis, the outcome and what it rests on come first. */
+export interface ProcessRunResult extends Partial<Pick<RunReceipt, "outcome" | "eval_state" | "eval_verdict" | "evidence">> {
   ok: boolean;
   status: string;
   reason?: string;
@@ -708,6 +707,8 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
 
     return {
       outcome: receiptOutcome(snapshot.eval_outcome?.passed ?? null, record),
+      ...verdictFields(snapshot.eval_outcome?.verdict, snapshot.eval_outcome?.passed, snapshot.eval_outcome?.reasons),
+      evidence: analystOut.all_trials_read ? "full" : "insufficient",
       ok: true,
       status: commitRes.status,
       claim_key: claimKey,

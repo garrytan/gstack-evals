@@ -14,12 +14,11 @@ import {
   type AuthPolicy,
   type PendingReference,
   type RunEvidenceSnapshot,
-  type ReceiptOutcome,
   type RunReceipt,
   type SkillPinCheck,
 } from "./contract.ts";
 import { loadSkillEvalVerdictSnapshot, processTriggerEnvelope } from "./adapter.ts";
-import { receiptOutcome, recordedFailure, settleEvalOutcome } from "./outcome.ts";
+import { missingEvidence, receiptOutcome, recordedFailure, recordedVerdictFields, settleEvalOutcome } from "./outcome.ts";
 import { FeatureFindingStore } from "./store.ts";
 
 export interface WaitingRun {
@@ -96,9 +95,13 @@ function processReference(
   const env = ref.envelope;
   const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
   const generation = formatAnalysisGeneration();
-  const receipt = (status: string, record: RunReceipt["record"], outcome: ReceiptOutcome, outcome_reason: string | null): RunReceipt => ({
-    outcome,
-    outcome_reason,
+  const recorded = recordedVerdictFields(ref.runner ?? "unknown-runner", ref.decision);
+  const receipt = (status: string, record: RunReceipt["record"], standing: Pick<RunReceipt, "outcome" | "evidence" | "outcome_reason"> & { eval_state?: RunReceipt["eval_state"] }): RunReceipt => ({
+    outcome: standing.outcome,
+    ...recorded,
+    ...(standing.eval_state && recorded.eval_verdict !== null ? { eval_state: standing.eval_state } : {}),
+    evidence: standing.evidence,
+    outcome_reason: standing.outcome_reason,
     receipt_id: "ffr_" + sha256Hex(`${claimKey}|${generation}`).slice(0, 16),
     ref_id: ref.ref_id,
     runner: ref.runner ?? "unknown-runner",
@@ -115,7 +118,7 @@ function processReference(
   });
 
   const needsEvidence = env.trigger_kind !== "invalidation";
-  const id = receipt("", null, "no_evidence", null).receipt_id;
+  const id = receipt("", null, { outcome: "no_evidence", evidence: "insufficient", outcome_reason: null }).receipt_id;
   if (
     needsEvidence &&
     store.claims.get(claimKey)?.verdict_digest === env.verdict_digest &&
@@ -135,8 +138,8 @@ function processReference(
           : null;
   if (missing) {
     if (Date.parse(opts.nowUtc) <= Date.parse(env.retention_expires_at_utc)) return missing;
-    const failure = recordedFailure(ref.decision);
-    store.recordReceipt(receipt("evidence_expired", null, receiptOutcome(failure === null, null), failure));
+    const failure = recordedFailure(ref.runner ?? "unknown-runner", ref.decision);
+    store.recordReceipt(receipt("evidence_expired", null, { outcome: receiptOutcome(failure === null, null), evidence: "expired", outcome_reason: failure ?? `nobody read the run in time: ${missing}` }));
     return null;
   }
 
@@ -155,7 +158,8 @@ function processReference(
   });
   if (!res.ok) return res.reason ?? res.status;
   const record = res.record ?? null;
-  store.recordReceipt(receipt(res.status, record, res.outcome ?? receiptOutcome(null, record), record?.evidence_gaps.find((g) => g.startsWith("eval_not_passed: ")) ?? null));
+  const outcome = res.outcome ?? receiptOutcome(null, record), failure = record?.evidence_gaps.find((g) => g.startsWith("eval_not_passed: "));
+  store.recordReceipt(receipt(res.status, record, { outcome, eval_state: res.eval_state, evidence: res.evidence ?? "insufficient", outcome_reason: failure ?? (outcome === "no_evidence" ? missingEvidence(record) : null) }));
   return null;
 }
 

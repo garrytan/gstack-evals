@@ -20,6 +20,7 @@ import {
   DEFAULT_STRONGEST_GSTACK_PROMPT, STAGE0_WAVE_ID, isSafeArgPath, loadVerifiedControlPrompt, offlineVerifyStage0, readRegularFileFd, runStage0DriverCli, runStage0DriverCliAsync, verifySha256SumsFile,
 } from "../../../src/scoring/simplify-eval/stage0-driver.ts";
 import {
+  DEFAULT_STAGE0_PROGRAM_ID,
   EDIT_STAGE0_TOOLS, EDIT_STAGE0_TOOLS_WITH_DELETE, GO_ISOLATION_ENV, MAX_TURNS_FOLLOWUP, MAX_TURNS_READONLY, MAX_TURNS_UPFRONT_EDIT, READONLY_STAGE0_TOOLS, STAGE0_MAX_CEILING_MICROS, STAGE0_TOOLSET_VERSION_DELETE, STAGE0_TOOLSET_VERSION_V1,
   auditTestWeakening, boundToolResult, buildGoIsolationEnv, buildHiddenTestArgv, buildProviderRequest, captureWorktreeDiff, compactToolHistory,
   computeStage0ScopeHash, createLiveModelTransport, defaultTestTimeoutMs, executeWorkspaceTool, isInstructionPath, normalizePinnedProvider,
@@ -4192,11 +4193,12 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
 
     const ok = await run({ GSTACK_EVALS_FEATURE_FINDING_STORE: "", XDG_STATE_HOME: state }, false);
     const store = JSON.parse(readFileSync(join(state, "gstack-evals", "feature-finding", "store.json"), "utf8")) as { pendingReferences: { runner: string; verdict_path: string; envelope: { run_id: string } }[] };
-    expect(store.pendingReferences.map((r) => [r.runner, r.envelope.run_id, r.verdict_path])).toEqual([["simplify-eval", "ff-default", ok.path]]);
-    expect(ok.lines.filter((l) => l.startsWith("feature-finding: simplify-eval run ff-default recorded as ref_1"))).toHaveLength(1);
+    const runId = `ff-default-${fx.revision_sha256.slice(0, 12)}-${createHash("sha256").update(ok.report).digest("hex").slice(0, 12)}`;
+    expect(store.pendingReferences.map((r) => [r.runner, r.envelope.run_id, r.verdict_path])).toEqual([["simplify-eval", runId, ok.path]]);
+    expect(ok.lines.filter((l) => l.startsWith(`feature-finding: simplify-eval run ${runId} recorded as ref_1`))).toHaveLength(1);
 
     const failed = await run({ GSTACK_EVALS_FEATURE_FINDING_STORE: join(blocked, "store.json") }, true);
-    expect(failed.lines.filter((l) => l.startsWith("E_FF_RECORD_FAILED simplify-eval run ff-default"))).toHaveLength(1);
+    expect(failed.lines.filter((l) => l.startsWith("E_FF_RECORD_FAILED simplify-eval run " + runId))).toHaveLength(1);
     expect(failed.report).toBe(ok.report);
   }, 120_000);
 
@@ -4218,4 +4220,31 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
       console.error = original;
     }
   }, 120_000);
+
+  test("two Stage-0 runs with no program id are two records, so a later pass cannot replace a hold nobody has read", async () => {
+    const fx = makeMiniStage0Suite(), state = join(fx.root, "state"), stub = makeStubTransport().transport, original = console.error;
+    const hold: ModelTransport = { send: (req) => stub.send(req.phase === "followup" && req.taskId === "syn-go-false-dup" ? { ...req, conditionId: "direct-prompt" } : req) };
+    const run = async (name: string, transport: ModelTransport, resume = false) => {
+      const res = await runStage0Executor({
+        corpusPath: fx.corpusPath, candidateDir: fx.candDir, expectedRevisionSha256: fx.revision_sha256,
+        maxUsd: 20.91, budgetDbPath: join(fx.root, name + ".sqlite"), outputDir: join(fx.root, name), resume,
+        goCacheDir: SHARED_GOCACHE, env: { ...validEnv(), GSTACK_EVALS_FEATURE_FINDING_STORE: "", XDG_STATE_HOME: state }, transport,
+      });
+      expect([res.ok, res.status, res.program_id]).toEqual([true, "completed", DEFAULT_STAGE0_PROGRAM_ID]);
+    };
+    const refs = () => (JSON.parse(readFileSync(join(state, "gstack-evals", "feature-finding", "store.json"), "utf8")) as { pendingReferences: { processed: boolean; decision: { verdict: string }; envelope: { run_id: string } }[] }).pendingReferences;
+    console.error = () => {};
+    try {
+      await run("first", hold);
+      await run("second", stub);
+      const two = refs();
+      expect(two.map((r) => [r.decision.verdict, r.processed])).toEqual([["STAGE0_STOP_HOLD", false], ["PROCEED_TO_CALIBRATION", false]]);
+      expect(new Set(two.map((r) => r.envelope.run_id)).size).toBe(2);
+      // Writing the same report again is still one run
+      await run("second", stub, true);
+      expect(refs()).toEqual(two);
+    } finally {
+      console.error = original;
+    }
+  }, 240_000);
 });

@@ -243,11 +243,29 @@ export interface PendingReference {
 /** What a receipt tells its reader, in the order the answers win. Set only by receiptOutcome in outcome.ts. */
 export type ReceiptOutcome = "evaluation_failed" | "findings" | "no_evidence" | "no_findings";
 
-/** What one recorded run became. The store holds at most one per claim and analysis generation. */
-export interface RunReceipt {
-  outcome: ReceiptOutcome;
-  /** For evaluation_failed, the verdict and why. */
+/** What the runner's verdict means. It explains an outcome, never decides one, and never says passed when the outcome is evaluation_failed. */
+export type EvalState = "passed" | "failed" | "held" | "undecided" | "unknown";
+
+/** How much of a run was read. Only the weekly summary can say unread. */
+export type EvidenceState = "full" | "insufficient" | "expired" | "unread";
+
+/** The five fields a receipt and the weekly summary share. */
+export interface RunStanding {
+  /** Null in the weekly summary while nobody has read a run whose runner recorded a pass. */
+  outcome: ReceiptOutcome | null;
+  eval_state: EvalState;
+  /** The runner's verdict as it wrote it, or null when it recorded none. */
+  eval_verdict: string | null;
+  /** Null in the weekly summary for a failed verdict file read with --verdict, because the store keeps no count for it. */
+  evidence: EvidenceState | null;
+  /** Why the outcome is evaluation_failed or no_evidence, else null. Always null for an unread run, which has no audience yet. */
   outcome_reason: string | null;
+}
+
+/** What one recorded run became. The store holds at most one per claim and analysis generation. */
+export interface RunReceipt extends RunStanding {
+  outcome: ReceiptOutcome;
+  evidence: Exclude<EvidenceState, "unread">;
   receipt_id: string;
   ref_id: string;
   runner: string;

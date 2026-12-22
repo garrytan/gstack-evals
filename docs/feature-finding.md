@@ -20,9 +20,11 @@ A run is recorded only when its runner writes a final result, so these leave no 
 - **weekly-stable:** a killed process, and a report the lane refuses to write.
 - **simplify-eval Stage 0 and shipping-effectiveness:** a killed process, and a run that stops before it writes its report. A Stage 0 run given no output directory writes no report.
 
-No receipt is not a pass. Either nothing was recorded, or nobody has read the record yet. `gstack-evals feature-finding:weekly` lists the unread ones under `unread_runs`.
+No receipt is not a pass. Either nothing was recorded, or nobody has read the record yet. `gstack-evals feature-finding:weekly` lists the unread ones with `evidence: "unread"`.
 
 The same result recorded twice counts once. A changed result for the same run is recorded as a correction and replaces the first.
+
+simplify-eval's Stage 0 runs share one program id by default, so each is recorded under the program id, the candidate revision and the start of its report's sha256. A resumed run that writes a different report is a new run, not a correction.
 
 ## 2. From a record to a receipt
 
@@ -46,24 +48,53 @@ The command exits 0 when every recorded run has a receipt, and 2 when one is sti
 
 ### What a receipt says
 
-Every receipt starts with its `outcome`. The first row that applies wins:
+Every receipt starts with the same five fields: `outcome`, `eval_state`, `eval_verdict`, `evidence` and `outcome_reason`.
+
+`outcome` is the answer. The first row that applies wins:
 
 | `outcome` | Meaning |
 |---|---|
-| `evaluation_failed` | The eval did not pass. It failed, was held, was stopped or never reached a decision, or its result file disagrees with its runner. `outcome_reason` gives the eval's own verdict and reasons. Any findings are still listed. |
+| `evaluation_failed` | The eval did not pass. It failed, was held, was stopped or never reached a decision, or its result file disagrees with its runner. Any findings are still listed. |
 | `findings` | The receipt has at least one finding. |
 | `no_evidence` | Not every trial was listed and read, or the result file of an eval that passed is gone. Nothing is known about the run. This is not a clean result. |
 | `no_findings` | The eval passed, every trial was read and nothing was found. |
 
-Only skill-eval's trials are read today. A run from one of the other three runners that passed gets `no_evidence`.
+The other four fields say what the outcome rests on:
 
-A run whose result file expired keeps the outcome its runner recorded, so a held run still says `evaluation_failed`. A Stage 1 directory does not say whether its eval passed. Its result has an `eval_verdict_unknown` line and says `findings` or `no_evidence`, never `no_findings`.
+- **`eval_verdict`:** the runner's own verdict word, as it wrote it, or null when it recorded none.
+- **`eval_state`:** how the eval ended.
+  - `passed`, `failed` or `held`.
+  - `undecided`: the eval was incomplete or invalid, or its hand check is still pending.
+  - `unknown`: there is no word, it is not in the table, or it says the eval passed when it did not and nothing recorded explains why. It never counts as a pass.
+- **`evidence`:** `full` when every trial was read, `insufficient` when some were not, `expired` when the result file was gone or had changed before anyone read it.
+- **`outcome_reason`:** why the outcome is `evaluation_failed` or `no_evidence`, else null.
+
+| What happened | `outcome` | `eval_state` | `evidence` |
+|---|---|---|---|
+| Failed | `evaluation_failed` | `failed` | any |
+| Held | `evaluation_failed` | `held` | any |
+| Held, and its file expired | `evaluation_failed` | `held` | `expired` |
+| Passed, and its file expired | `no_evidence` | `passed` | `expired` |
+| Passed, not enough was read | `no_evidence`, or `findings` if the part that was read shows one | `passed` | `insufficient` |
+| Passed and fully evaluated | `findings` or `no_findings` | `passed` | `full` |
+
+`eval_state` explains the outcome and never decides it. It never says `passed` when the outcome is `evaluation_failed`. If one model gained and another was held, `eval_verdict` can say `GAIN`, `eval_state` says `held`, the worst among the models, and `outcome_reason` names the model.
+
+Only skill-eval's trials are read today. A run from one of the other three runners always has `insufficient` evidence, or `expired`.
+
+A Stage 1 directory does not say whether its eval passed. Its result has an `eval_verdict_unknown` line and says `findings` or `no_evidence`, never `no_findings`.
 
 The runner decides whether its eval passed and records that decision with the run. Anything but an explicit pass counts as not passed: a verdict nobody knows, a model without one, a record with no decision, or a result file that says something else than the runner did, in which case the line shows both. A shipping-effectiveness Stage 0 run never counts as passed, because a person still has to check its sessions.
 
 ### The weekly summary
 
-`gstack-evals feature-finding:weekly` starts with two lists. `failed_runs` has every recorded run that did not pass, with its reason, whether or not anyone has read it. `unread_runs` has every recorded run without a receipt. A failed run cleared only for another audience is counted in `evidence_gaps` and not named. The command exits 0 even when a list has entries, so read both.
+`gstack-evals feature-finding:weekly` lists `runs`: every recorded run this audience may see, whether or not anyone has read it, with the five fields its receipt has. Runs that did not pass come first.
+
+- A run without a receipt has `evidence: "unread"`. If its runner recorded a pass, its `outcome` is null until someone reads it. If it failed, the list says so and gives no reason, because a reason can name tasks, repositories or paths and nobody has said yet who may read them.
+- Runs cleared only for another audience are counted in `evidence_gaps` and not named.
+- A verdict file read directly with `--verdict` is not a recorded run. It is listed only when its eval did not pass, and its `evidence` is null.
+
+The command exits 0 even when a run did not pass, so read the list.
 
 ### Limits
 
@@ -82,7 +113,7 @@ The runner decides whether its eval passed and records that decision with the ru
 | `GSTACK_EVALS_FEATURE_FINDING_SCOPE` | The scope runs are recorded under. The default is `org-internal`. |
 | `GSTACK_EVALS_FEATURE_FINDING_AUTH_POLICY` | The policy file, in place of `--auth-policy`. |
 
-A store written while this feature was still in review has receipts without an `outcome`. Delete that store and its `.history.jsonl` file, and do not reuse them.
+A store written while this feature was still in review has receipts without these fields. Delete that store and its `.history.jsonl` file, and do not reuse them.
 
 The store and its history are readable by their owner only. The lock covers processes on one machine, so do not let two machines write one shared store at the same time.
 
