@@ -655,6 +655,12 @@ Each entry gives the meaning, the fix, and these facts:
 | [E_PATCH_EVAL_LEAKAGE](#e_patch_eval_leakage) | 2 | U13 |
 | [E_PATCH_EVAL_MISMATCH](#e_patch_eval_mismatch) | 2 | U13 |
 | [E_PATCH_EVAL_SEALED](#e_patch_eval_sealed) | 2 | U13 |
+| [E_FF_SKILL_PIN](#e_ff_skill_pin) | 2 | U20 |
+| [E_FF_AUTH_FAIL_CLOSED](#e_ff_auth_fail_closed) | 2 | U20 |
+| [E_FF_DIGEST_CONFLICT](#e_ff_digest_conflict) | 2 | U20 |
+| [E_FF_SEALED_REDACTION](#e_ff_sealed_redaction) | 2 | U20 |
+| [E_FF_RECURSIVE_TRIGGER](#e_ff_recursive_trigger) | 2 | U20 |
+| [E_FF_VERDICT_MUTATED](#e_ff_verdict_mutated) | 2 | U20 |
 
 ## Exit 1: the edit lost something (FAIL)
 
@@ -5227,6 +5233,54 @@ patch-eval refused a private repository export, an in-repo sealedRoot path, a pa
 Fix: Keep hidden behavioral checks and blind keys strictly under an out-of-repo sealed root matching the pinned SHA-256 digest, and mine public repositories only.
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U13.
+
+### E_FF_SKILL_PIN
+
+The eval-feature-finding adapter refused to run because the canonical SKILL.md file was missing or its byte length or SHA-256 digest did not match the pinned canonical revision.
+
+Fix: Point --skill at the verified canonical eval-feature-finding SKILL.md matching the pinned SHA-256 digest without forking it.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_FF_AUTH_FAIL_CLOSED
+
+The eval-feature-finding coordinator failed closed because authorization policy was unavailable, the producer was unauthorized, or an audience scope was not permitted.
+
+Fix: Restore the authorization policy service or grant the producer and audience scopes explicitly before retrying.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_FF_DIGEST_CONFLICT
+
+The eval-feature-finding coordinator quarantined a trigger whose evidence digest conflicted with an existing immutable claim for the same suite, run, and authoritative revision.
+
+Fix: Inspect the quarantine record and submit a valid superseding correction revision if the source run changed legitimately.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_FF_SEALED_REDACTION
+
+The eval-feature-finding adapter blocked a contribution containing unredacted secrets, personal identifiers, unsafe source pointers, or sealed ground-truth markers.
+
+Fix: Strip sealed or secret material inside the custodian boundary and emit only cleared mechanism summaries and safe relative pointers.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_FF_RECURSIVE_TRIGGER
+
+The eval-feature-finding adapter rejected a trigger marked as discovery output to prevent recursive self-wakes.
+
+Fix: Emit triggers only from terminal eval runner completions, early stops, invalidations, corrections, or authorized retrospectives.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
+
+### E_FF_VERDICT_MUTATED
+
+The eval-feature-finding adapter detected a SHA-256 mismatch on the frozen research verdict before and after analysis and refused to commit.
+
+Fix: Ensure discovery adapters treat verdict artifacts strictly read-only and never alter grades or verdict files.
+
+Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
 
 ## Exit 3: calibration failed (INCOMPLETE)
 

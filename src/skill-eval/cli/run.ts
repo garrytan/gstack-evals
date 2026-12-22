@@ -14,6 +14,7 @@ import type { CalibrationResult, TrialRecord } from "../../types.ts";
 import { decide, DEFAULT_OPTIONS, rerunPlan, type Stop, type VerdictInput, type VerdictOptions } from "../verdict/gates.ts";
 import type { VerdictTask } from "../verdict/grade.ts";
 import type { GateEvidence } from "../verdict/lock.ts";
+import { enqueuePostResultHook } from "../../feature-finding/adapter.ts";
 import { buildVerdict, writeVerdict, type VerdictContext, type VerdictFile } from "../verdict/verdict.ts";
 
 export interface RunPlan {
@@ -78,6 +79,15 @@ export function finishRun(run: FakeRun, context: VerdictContext, out: string, io
   const decision = decide(run.input, options);
   const verdict = buildVerdict(run.input, decision, context, options);
   const path = writeVerdict(out, verdict);
+  enqueuePostResultHook({
+    suite_key: "skill-eval",
+    scope: process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE ?? "org-internal",
+    run_id: context.verdict_id,
+    authoritative_revision: context.harness_version.length >= 7 ? context.harness_version : "skill-eval-v1",
+    trigger_kind: run.stopped ? "early_stop" : "durable_completion",
+    verdict_path: path,
+    producer_id: "geva-runner",
+  });
   if (run.stopped && context.spend && !json) io.out("STOP: reason=budget_exhausted spent=" + usd(run.spent) + " reserved=" + usd(context.spend.reserved) + " unknown=" + context.spend.unknown + " cap=" + usd(context.spend.cap));
   const stopped = stopSubcodesLine(verdict.stop_subcodes);
   if (stopped && !json) io.out(stopped);

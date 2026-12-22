@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { enqueuePostResultHook } from "../../feature-finding/adapter.ts";
 import type { TripwireRunnerKind } from "../../grade/runner-tripwire.ts";
 import { ProgramBudgetLedger, ProgramBudgetRemoteClient, type OpenProgramBudgetOptions, type ProgramBudgetStatus } from "../../runner/budget/program-budget.ts";
 import { LedgerError } from "../../runner/ledger/record.ts";
@@ -645,6 +646,16 @@ export async function runStage0Executor(opts: Stage0ExecutorOptions): Promise<St
       custody = { "stage0-report.json": writeAtomicJson(reportPath, { schema_version: SIMPLIFY_SCHEMA_VERSION, contract_sha256: SIMPLIFY_CONTRACT_SHA256, corpus_sha256: offline.corpus_sha256, cohort_sha256: offline.cohort_sha256, candidate_id: offline.candidate_id, candidate_revision_sha256: offline.pinned_revision_sha256, control_prompt_sha256: ctrlPrompt.sha256, control_prompt_source: ctrlPrompt.source, program_id: programId, approved_scope_hash: scopeHash, authority_id: budget.authority_id, reconciled_ledger_spend_usd: reconciledUsd, budget_status: finalBudget, evaluation, trials }) };
       if (cpPath && existsSync(cpPath)) { const cpF = readRegularFileFd(cpPath); if (cpF.ok) custody["stage0-checkpoint.json"] = cpF.sha256; }
       writeAtomicText(manifestPath, Object.entries(custody).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([f, h]) => `${h}  ${f}`).join("\n") + "\n");
+      enqueuePostResultHook({
+        suite_key: "simplify-eval",
+        scope: opts.env?.GSTACK_EVALS_FEATURE_FINDING_SCOPE ?? "org-internal",
+        run_id: programId,
+        authoritative_revision: (offline.pinned_revision_sha256 ?? SIMPLIFY_CONTRACT_SHA256).slice(0, 12),
+        trigger_kind: "durable_completion",
+        verdict_path: reportPath,
+        producer_id: "geva-runner",
+        env: opts.env,
+      });
     }
     return await buildResult("completed", [], undefined, evaluation, reportPath, manifestPath, custody, finalBudget);
   } catch (err) {

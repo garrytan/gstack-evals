@@ -1,0 +1,194 @@
+// Copyright (c) 2026 Garry Tan. MIT License.
+// Nightly missing-result reconciliation and weekly common-audience cross-suite synthesis.
+
+import {
+  buildClaimKey,
+  type AuthPolicy,
+  type SuiteId,
+  type TriggerEnvelope,
+} from "./contract.ts";
+import { FeatureFindingStore } from "./store.ts";
+
+export interface TerminalManifestEntry {
+  envelope: TriggerEnvelope;
+  authoritative_order: number;
+  eligible: boolean;
+  gap_reason?: string | null;
+}
+
+export interface ReconcileReport {
+  reconciled_at_utc: string;
+  scanned_manifests: number;
+  already_committed: number;
+  enqueued_missing: number;
+  skipped_discovery_outputs: number;
+  skipped_stale_or_invalid: number;
+  local_gaps_recorded: number;
+  consumer_enabled: boolean;
+  missing_claim_keys: string[];
+}
+
+/**
+ * Nightly missing-result reconciliation against terminal manifests.
+ * Idempotent: skips already-committed runs, refuses discovery outputs (zero recursive wakes),
+ * records local permission/budget gaps without blocking eligible runs, and honors rollback state.
+ */
+export function reconcileMissingResults(opts: {
+  store: FeatureFindingStore;
+  manifests: readonly TerminalManifestEntry[];
+  auth: AuthPolicy;
+  nowUtc: string;
+}): ReconcileReport {
+  const { store, manifests, auth, nowUtc } = opts;
+  let alreadyCommitted = 0;
+  let enqueuedMissing = 0;
+  let skippedDiscovery = 0;
+  let skippedInvalid = 0;
+  let localGaps = 0;
+  const missingClaimKeys: string[] = [];
+
+  for (const entry of manifests) {
+    const env = entry.envelope;
+    if (env.is_discovery_output !== false) {
+      skippedDiscovery += 1;
+      continue;
+    }
+    if (!entry.eligible) {
+      const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
+      store.localGaps.push({
+        claim_key: claimKey,
+        scope: env.scope,
+        reason: entry.gap_reason ?? "ineligible_or_missing_permission",
+        at_utc: nowUtc,
+      });
+      localGaps += 1;
+      continue;
+    }
+
+    const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
+    const existing = store.claims.get(claimKey);
+    if (existing && (existing.active_generation !== null || existing.invalidated)) {
+      alreadyCommitted += 1;
+      continue;
+    }
+
+    if (!auth.available || !auth.allowedProducers.has(env.producer_id)) {
+      skippedInvalid += 1;
+      continue;
+    }
+
+    const nightlyEnv: TriggerEnvelope = { ...env, trigger_kind: "nightly_reconcile" };
+    const enq = store.enqueuePendingReference(nightlyEnv, entry.authoritative_order, nowUtc);
+    if (!enq.ok) {
+      skippedInvalid += 1;
+      continue;
+    }
+    if (!enq.duplicate) {
+      enqueuedMissing += 1;
+      missingClaimKeys.push(claimKey);
+    }
+  }
+
+  store.save();
+  return {
+    reconciled_at_utc: nowUtc,
+    scanned_manifests: manifests.length,
+    already_committed: alreadyCommitted,
+    enqueued_missing: enqueuedMissing,
+    skipped_discovery_outputs: skippedDiscovery,
+    skipped_stale_or_invalid: skippedInvalid,
+    local_gaps_recorded: localGaps,
+    consumer_enabled: store.consumerEnabled,
+    missing_claim_keys: missingClaimKeys,
+  };
+}
+
+export interface WeeklyCrossSuiteCluster {
+  canonical_finding_id: string;
+  scope: string;
+  common_audience: string;
+  suites: SuiteId[];
+  support_count: number;
+  finding_version: number;
+  status: string;
+  proposed_change: string;
+  owner: string;
+}
+
+export interface WeeklySynthesisReport {
+  generated_at_utc: string;
+  scope: string;
+  required_common_audience: string;
+  active_findings_inspected: number;
+  cross_suite_clusters: WeeklyCrossSuiteCluster[];
+  excluded_single_suite: number;
+  excluded_missing_audience_clearance: number;
+  evidence_gaps: string[];
+}
+
+/**
+ * Weekly cross-suite synthesis consumer: joins recurring mechanisms across >=2 suites
+ * using ONLY active findings cleared for the required common audience within one scope.
+ */
+export function runWeeklyCrossSuiteSynthesis(opts: {
+  store: FeatureFindingStore;
+  scope: string;
+  requiredCommonAudience: string;
+  nowUtc: string;
+}): WeeklySynthesisReport {
+  const { store, scope, requiredCommonAudience, nowUtc } = opts;
+  const clusters: WeeklyCrossSuiteCluster[] = [];
+  let activeInspected = 0;
+  let excludedSingleSuite = 0;
+  let excludedAudience = 0;
+
+  for (const f of store.findings.values()) {
+    if (f.scope !== scope || f.state !== "active") continue;
+    activeInspected += 1;
+    if (!f.audiences.includes(requiredCommonAudience)) {
+      excludedAudience += 1;
+      continue;
+    }
+    const suites = new Set<SuiteId>();
+    for (const k of f.supporting_keys) {
+      const c = store.contributions.get(k);
+      if (c && c.scope === scope) suites.add(c.suite);
+    }
+    if (suites.size < 2) {
+      excludedSingleSuite += 1;
+      continue;
+    }
+    clusters.push({
+      canonical_finding_id: f.canonical_finding_id,
+      scope,
+      common_audience: requiredCommonAudience,
+      suites: [...suites].sort() as SuiteId[],
+      support_count: f.support_count,
+      finding_version: f.version,
+      status: f.summary_fields.status ?? "unknown",
+      proposed_change: f.summary_fields.proposed_change ?? "",
+      owner: f.summary_fields.owner ?? "unassigned",
+    });
+  }
+
+  clusters.sort((a, b) => {
+    if (b.suites.length !== a.suites.length) return b.suites.length - a.suites.length;
+    if (b.support_count !== a.support_count) return b.support_count - a.support_count;
+    return a.canonical_finding_id < b.canonical_finding_id ? -1 : 1;
+  });
+
+  const gaps = store.localGaps
+    .filter((g) => g.scope === scope)
+    .map((g) => `${g.claim_key}: ${g.reason}`);
+
+  return {
+    generated_at_utc: nowUtc,
+    scope,
+    required_common_audience: requiredCommonAudience,
+    active_findings_inspected: activeInspected,
+    cross_suite_clusters: clusters,
+    excluded_single_suite: excludedSingleSuite,
+    excluded_missing_audience_clearance: excludedAudience,
+    evidence_gaps: gaps,
+  };
+}

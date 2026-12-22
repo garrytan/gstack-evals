@@ -21,6 +21,7 @@ import {
   type FetchLike,
   type ProviderFailureKind,
 } from "../../rig/preflight-gate.ts";
+import { enqueuePostResultHook } from "../../feature-finding/adapter.ts";
 import { auditSandboxRepo } from "../../rig/sandbox-hygiene.ts";
 import { openLease, recordApproval, settleLease } from "../../runner/ledger/ledger.ts";
 import { openLocalLedger } from "../../runner/ledger/local.ts";
@@ -4905,6 +4906,15 @@ export async function runLiveShippingStage0(opts: {
 
   writeFileSync(summaryPath, JSON.stringify(summary, null, 2) + "\n", "utf8");
   writeSha256Sums(outDir);
+  enqueuePostResultHook({
+    suite_key: "shipping-effectiveness",
+    scope: process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE ?? "org-internal",
+    run_id: "shipping-eff-stage0-" + summary.run_id,
+    authoritative_revision: summary.gstack_pin.commit_sha.slice(0, 12),
+    trigger_kind: caughtLoopError !== null ? "early_stop" : "durable_completion",
+    verdict_path: summaryPath,
+    producer_id: "geva-runner",
+  });
   if (caughtLoopError !== null) {
     throw caughtLoopError;
   }
@@ -5257,6 +5267,15 @@ export async function runLiveShippingAA(opts: {
   }
   writeFileSync(summaryPath, JSON.stringify(report, null, 2) + "\n", "utf8");
   writeSha256Sums(outDir);
+  enqueuePostResultHook({
+    suite_key: "shipping-effectiveness",
+    scope: process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE ?? "org-internal",
+    run_id: "shipping-eff-aa-" + report.run_id,
+    authoritative_revision: prepared.gstack_commit_sha.slice(0, 12),
+    trigger_kind: caughtErr !== null ? "early_stop" : "durable_completion",
+    verdict_path: summaryPath,
+    producer_id: "geva-runner",
+  });
   if (caughtErr !== null) throw caughtErr;
   return report;
 }

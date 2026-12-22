@@ -22,6 +22,7 @@ import {
 import { ARMS_DIR, armsCheck, contaminationSearch, gstackArmsOf, skillRoutingOf, tarShasOf, treesOf, writeManifests, type SkillSwitch } from "./arms.ts";
 import { approve, baseOf, capOf, dirOf, guard, isoWeek, itemsOf, loadTaskSetFile, markDone, modelsOf, partItems, partNameOf, pilotTaskSetOf, pinnedV2AstraTaskSet, pinnedV2NeonTaskSet, profileFor, projection, resolveModelMultiLangPins, resolveMultiLangPins, solEffortOf, taskSetForModel, taskSetOf, teardownProfileFor, WEEK_DIR_SYM, weekBase, weekPlan, weekSeed, type ModelTaskSetRef, type TaskSetRef, type TaskSetSpec, type WeekState } from "./plan.ts";
 import { armNamesOf, armOfLabel, ASTRA_PILOT, baselineArmOf, CHANGE2, CHANGE6, CHANGE9, CHANGE11, GSTACK_ARMS, isCodexModel, isItem, isModelKey, isPilot, isTaskSetId, labelOf, MODEL_KEYS, MODELS, modelOfItem, partsOf, PILOTS, RECORD, REPO, S390, tarNameOf, V2_TASKS, WEEK_ITEM, weekModels, WEEKLY, WEEKLY_ARM_NAMES, type GstackArm, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
+import { enqueuePostResultHook } from "../../src/feature-finding/adapter.ts";
 import { astraContaminated, astraUnsettled, buildWeeklyTable, formatWeeklyReliabilityLines, look, ofModel, pilotCheck, reading, resultsMarkdown, smokeCheck, uniqueTrials, weekRecord, wingOf, type ModelReading, type Verdict, type WeeklyRow } from "./read.ts";
 import { byWeekDesc, decide, resolveWeek, standingHold, type Decision, type Held } from "./resolve.ts";
 
@@ -1163,6 +1164,15 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
       lines.push(...rec.flags.map((f) => "  FLAG " + f), "  results check: " + check);
     }
     writeJson(join(out, RECORD.asset), rec);
+    enqueuePostResultHook({
+      suite_key: "weekly-stable",
+      scope: process.env.GSTACK_EVALS_FEATURE_FINDING_SCOPE ?? "org-internal",
+      run_id: "weekly-" + rec.week,
+      authoritative_revision: w.candidate.slice(0, 12),
+      trigger_kind: rec.stopped_early ? "early_stop" : "durable_completion",
+      verdict_path: join(out, RECORD.asset),
+      producer_id: "geva-runner",
+    });
     writeFileSync(join(out, "report.txt"), lines.join("\n") + "\n");
     writeFileSync(join(out, "page-row.md"), pageRow(w, rec) + "\n");
     writeJson(join(out, "publish.json"), { tag: recordInput(w, rec.results_check, ts).tag, week: rec.week, verdict: rec.verdict as Verdict });
