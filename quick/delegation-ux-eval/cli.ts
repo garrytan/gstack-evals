@@ -126,6 +126,14 @@ function checkTimestamps(
   checkAll([scenario, messages, truth]);
 }
 
+/** Ground truth follows from the scenario alone, so any other bundle would grade against the wrong facts. */
+function checkGroundTruth(label: string, scenario: ScenarioSpec, truth?: GroundTruthBundle): void {
+  if (!truth) return;
+  const { groundTruth } = freezeGroundTruth(scenario, truth.frozen_at);
+  if (canonicalJson(truth) === canonicalJson(groundTruth)) return;
+  throw new Error(`E_INPUT: ${label} has ground truth that does not match its scenario; leave it out to derive it`);
+}
+
 export function loadCases(paths: string[]): CaseC4[] {
   const cases = paths.flatMap((path) => {
     const raw = JSON.parse(readFileSync(path, "utf8")) as CaseBundleC4 | CaseC4[];
@@ -149,6 +157,7 @@ export function loadCases(paths: string[]): CaseC4[] {
       throw new Error(`E_INPUT: ${c.case_id} has unknown pair_kind ${c.pair_kind}`);
     }
     checkTimestamps(c.case_id, c.scenario, readStream(c.stream).messages, c.ground_truth);
+    checkGroundTruth(c.case_id, c.scenario, c.ground_truth);
   }
   return cases;
 }
@@ -511,6 +520,7 @@ function readScenario(flags: Flags, messages: ChronologicalMessage[]): [Scenario
   const path = text(flags, "ground-truth");
   const truth = path ? readJson<GroundTruthBundle>(path) : undefined;
   checkTimestamps("the input", scenario, messages, truth);
+  checkGroundTruth("the input", scenario, truth);
   return [scenario, truth ?? freezeGroundTruth(scenario).groundTruth];
 }
 

@@ -377,6 +377,43 @@ describe("CLI", () => {
     });
   });
 
+  test("ground truth that does not match its scenario is refused in every command", () => {
+    withTempDir((dir) => {
+      const save = (name: string, value: unknown) => {
+        const path = join(dir, name);
+        writeFileSync(path, JSON.stringify(value));
+        return path;
+      };
+      const byId = (id: string) => tuning.find((c) => c.case_id === id)!;
+      const c = byId("c4-head-06-decision-empty");
+      const own = freezeGroundTruth(c.scenario).groundTruth;
+      const other = freezeGroundTruth(byId("c4-head-03-status-premature").scenario).groundTruth;
+      const scenario = save("scenario.json", c.scenario);
+      const messages = Array.isArray(c.stream) ? c.stream : c.stream.owner_messages;
+      const stream = save("stream.json", { arm: "probe", owner_messages: messages, internal_audit: [] });
+      for (const [truth, status] of [
+        [own, 0],
+        [{ ...own, frozen_at: "2026-12-22T10:00:00Z" }, 0],
+        [other, 2],
+        [{ ...own, scenario_id: other.scenario_id }, 2],
+        [{ ...own, events_sha256: other.events_sha256 }, 2],
+        [{ ...own, checkpoints: other.checkpoints }, 2],
+        [{ ...own, checkpoints: [] }, 2],
+      ] as const) {
+        const input = ["--scenario", scenario, "--ground-truth", save("truth.json", truth)];
+        for (const args of [
+          ["suite", "--cases", save("cases.json", [{ ...c, ground_truth: truth }])],
+          ["score", ...input, "--stream", stream],
+          ["compare", ...input, "--existing", stream, "--outcome-first", stream],
+        ]) {
+          const result = cli([...args, "--out", join(dir, "out.json")]);
+          expect(result.status).toBe(status);
+          if (status === 2) expect(result.stderr).toContain("does not match its scenario");
+        }
+      }
+    });
+  });
+
   test("a missing or null time in ground truth or events is an input error in every command", () => {
     withTempDir((dir) => {
       const save = (name: string, value: unknown) => {
