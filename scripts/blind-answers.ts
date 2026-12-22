@@ -115,19 +115,23 @@ function lineFinder(text: string, first: number): (id: string) => number {
 
 type Row = { line: number; cells: string[] };
 
-/** CSV records, each at the line it starts on. A quoted cell may hold commas and line breaks. */
+/** CSV records, each at the line it starts on. A quoted cell may hold commas and line breaks; a file whose quotes never close is read line by line. */
 function csvRows(text: string, first: number): Row[] {
   const rows: Row[] = [];
   let line = first;
-  let row: Row = { line, cells: [] };
-  for (const m of text.matchAll(/(?:"((?:[^"]|"")*)"|([^,\r\n"][^,\r\n]*|))(,|\r?\n|$|(?=[^]))/g)) {
-    row.cells.push((m[1] ?? m[2] ?? "").replaceAll('""', '"'));
-    line += m[0].split("\n").length - 1;
-    if (m[3] === ",") continue;
-    rows.push(row);
-    row = { line, cells: [] };
+  let row: Row = { line, cells: [""] };
+  let quoted = false;
+  for (const ch of text) {
+    if (ch === "\n") line++;
+    if (ch === '"') quoted = !quoted;
+    else if (quoted || (ch !== "," && ch !== "\n")) row.cells[row.cells.length - 1] += ch;
+    else if (ch === ",") row.cells.push("");
+    else {
+      rows.push(row);
+      row = { line, cells: [""] };
+    }
   }
-  return rows;
+  return quoted ? text.split("\n").map((l, i) => ({ line: first + i, cells: l.replaceAll('"', "").split(",") })) : [...rows, row];
 }
 
 function scanRows(header: string[], rows: Row[], ctx: Context): Hit[] {
