@@ -240,8 +240,14 @@ export interface PendingReference {
   outcome?: "receipt" | "superseded" | "evidence_expired";
 }
 
+/** What a receipt tells its reader, in the order the answers win. Set only by receiptOutcome in outcome.ts. */
+export type ReceiptOutcome = "evaluation_failed" | "findings" | "no_evidence" | "no_findings";
+
 /** What one recorded run became. The store holds at most one per claim and analysis generation. */
 export interface RunReceipt {
+  outcome: ReceiptOutcome;
+  /** For evaluation_failed, the verdict and why. */
+  outcome_reason: string | null;
   receipt_id: string;
   ref_id: string;
   runner: string;
@@ -406,6 +412,10 @@ const SECRET_OR_SEALED_PATTERNS: readonly RegExp[] = [
   /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/,
   /ghp_[A-Za-z0-9]{20,}/,
   /AKIA[0-9A-Z]{16}/,
+  /github_pat_[A-Za-z0-9_]{20,}/,
+  /xox[a-z]-[A-Za-z0-9-]{10,}/,
+  /AIza[A-Za-z0-9_-]{30,}/,
+  /ya29\.[A-Za-z0-9_-]{20,}/,
 ];
 
 const PROMPT_INJECTION_PATTERNS: readonly RegExp[] = [

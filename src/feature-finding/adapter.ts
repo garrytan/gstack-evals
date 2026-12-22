@@ -22,6 +22,7 @@ import {
   validateRunDiscoveryRecord,
   verifyCanonicalSkillPin,
   type AuthPolicy,
+  type ReceiptOutcome,
   type RunDiscoveryRecord,
   type RunEvidenceSnapshot,
   type RunnerDecision,
@@ -31,7 +32,7 @@ import {
   type TrialObservation,
 } from "./contract.ts";
 import { stateRoot } from "../trial/image.ts";
-import { readEvalOutcome } from "./outcome.ts";
+import { readEvalOutcome, receiptOutcome } from "./outcome.ts";
 import { FeatureFindingStore } from "./store.ts";
 
 export interface SuiteLineageEntry {
@@ -436,6 +437,8 @@ export interface ProcessRunOptions {
 }
 
 export interface ProcessRunResult {
+  /** On every finished analysis: the one answer for its reader. */
+  outcome?: ReceiptOutcome;
   ok: boolean;
   status: string;
   reason?: string;
@@ -704,6 +707,7 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
     }
 
     return {
+      outcome: receiptOutcome(snapshot.eval_outcome?.passed ?? null, record),
       ok: true,
       status: commitRes.status,
       claim_key: claimKey,

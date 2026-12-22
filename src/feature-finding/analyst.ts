@@ -17,6 +17,7 @@ import {
   type TriageItem,
   type UrgentFlag,
 } from "./contract.ts";
+import { evalNotPassedLine } from "./outcome.ts";
 
 export interface ArmDenominator {
   arm: string;
@@ -171,7 +172,9 @@ export function analyzeRunSnapshot(
   // Every receipt for an eval that did not pass says so, whatever else it holds
   const outcome = snapshot.eval_outcome;
   if (outcome && !outcome.passed) {
-    evidenceGaps.push(sanitizeUntrustedText(`eval_not_passed: the eval ended ${outcome.verdict}: ${outcome.reasons.join("; ") || "no reason given"}`, 8_000));
+    evidenceGaps.push(evalNotPassedLine(outcome));
+  } else if (!outcome) {
+    evidenceGaps.push("eval_verdict_unknown: the data read does not say whether the eval passed");
   }
 
   if (snapshot.work_is_arm_average) {

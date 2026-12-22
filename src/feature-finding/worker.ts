@@ -14,11 +14,12 @@ import {
   type AuthPolicy,
   type PendingReference,
   type RunEvidenceSnapshot,
+  type ReceiptOutcome,
   type RunReceipt,
   type SkillPinCheck,
 } from "./contract.ts";
 import { loadSkillEvalVerdictSnapshot, processTriggerEnvelope } from "./adapter.ts";
-import { settleEvalOutcome } from "./outcome.ts";
+import { receiptOutcome, recordedFailure, settleEvalOutcome } from "./outcome.ts";
 import { FeatureFindingStore } from "./store.ts";
 
 export interface WaitingRun {
@@ -47,7 +48,7 @@ function readResult(path: string): unknown {
   }
 }
 
-/** Only skill-eval's verdict file lists its trials. The other runners' result files hold aggregates. */
+/** Only skill-eval's trials are read today. The other runners' trials are not. */
 function loadSnapshot(ref: PendingReference, audiences: string[]): RunEvidenceSnapshot {
   const env = ref.envelope;
   const runner = ref.runner ?? "unknown-runner";
@@ -81,7 +82,7 @@ function loadSnapshot(ref: PendingReference, audiences: string[]): RunEvidenceSn
     trace_available: false,
     integration_available: false,
     eval_outcome: settleEvalOutcome(runner, readResult(ref.verdict_path!), ref.decision),
-    integration_gap_reason: `no_trial_loader: a ${runner} result file holds aggregates only, so no trial was read and nothing is known about this run`,
+    integration_gap_reason: `no_trial_loader: feature finding does not read ${runner}'s trials yet, so no trial was read and nothing is known about this run`,
     trials: [],
   };
 }
@@ -95,7 +96,9 @@ function processReference(
   const env = ref.envelope;
   const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
   const generation = formatAnalysisGeneration();
-  const receipt = (status: string, record: RunReceipt["record"]): RunReceipt => ({
+  const receipt = (status: string, record: RunReceipt["record"], outcome: ReceiptOutcome, outcome_reason: string | null): RunReceipt => ({
+    outcome,
+    outcome_reason,
     receipt_id: "ffr_" + sha256Hex(`${claimKey}|${generation}`).slice(0, 16),
     ref_id: ref.ref_id,
     runner: ref.runner ?? "unknown-runner",
@@ -112,7 +115,7 @@ function processReference(
   });
 
   const needsEvidence = env.trigger_kind !== "invalidation";
-  const id = receipt("", null).receipt_id;
+  const id = receipt("", null, "no_evidence", null).receipt_id;
   if (
     needsEvidence &&
     store.claims.get(claimKey)?.verdict_digest === env.verdict_digest &&
@@ -132,7 +135,8 @@ function processReference(
           : null;
   if (missing) {
     if (Date.parse(opts.nowUtc) <= Date.parse(env.retention_expires_at_utc)) return missing;
-    store.recordReceipt(receipt("evidence_expired", null));
+    const failure = recordedFailure(ref.decision);
+    store.recordReceipt(receipt("evidence_expired", null, receiptOutcome(failure === null, null), failure));
     return null;
   }
 
@@ -150,7 +154,8 @@ function processReference(
     ...(opts.verifySkillPin ? { verifySkillPin: opts.verifySkillPin } : {}),
   });
   if (!res.ok) return res.reason ?? res.status;
-  store.recordReceipt(receipt(res.status, res.record ?? null));
+  const record = res.record ?? null;
+  store.recordReceipt(receipt(res.status, record, res.outcome ?? receiptOutcome(null, record), record?.evidence_gaps.find((g) => g.startsWith("eval_not_passed: ")) ?? null));
   return null;
 }
 

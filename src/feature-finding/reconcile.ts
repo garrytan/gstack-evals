@@ -11,6 +11,7 @@ import {
   type SuiteId,
   type TriggerEnvelope,
 } from "./contract.ts";
+import { receiptOutcome, recordedFailure } from "./outcome.ts";
 import { FeatureFindingStore } from "./store.ts";
 
 export interface TerminalManifestEntry {
@@ -166,16 +167,66 @@ export interface WeeklyCrossSuiteCluster {
   owner: string;
 }
 
+export interface FailedRun {
+  outcome: "evaluation_failed";
+  run_id: string;
+  runner: string;
+  /** Whether a receipt exists, nobody has read the record yet, or its result file was gone when someone did. */
+  state: "read" | "unread" | "expired";
+  reason: string;
+}
+
+export interface UnreadRun {
+  run_id: string;
+  runner: string;
+  recorded_at_utc: string;
+}
+
 export interface WeeklySynthesisReport {
   authorized: boolean;
   generated_at_utc: string;
   scope: string;
   required_common_audience: string;
+  /** Every run whose eval did not pass, whether or not anyone has read it. */
+  failed_runs: FailedRun[];
+  /** Every run that was recorded and has no receipt yet. */
+  unread_runs: UnreadRun[];
   active_findings_inspected: number;
   cross_suite_clusters: WeeklyCrossSuiteCluster[];
   excluded_single_suite: number;
   excluded_missing_audience_clearance: number;
   evidence_gaps: string[];
+}
+
+/** The runs in one scope that did not pass and the ones nobody has read, each run by its newest record. */
+function listRuns(store: FeatureFindingStore, scope: string, audience: string): Pick<WeeklySynthesisReport, "failed_runs" | "unread_runs"> & { withheld: number } {
+  let withheld = 0;
+  const failed_runs: FailedRun[] = [], unread_runs: UnreadRun[] = [];
+  const latest = new Map(store.pendingReferences.filter((r) => r.envelope.scope === scope && r.envelope.trigger_kind !== "invalidation").map((r) => [r.envelope.run_id, r]));
+  for (const [run_id, ref] of latest) {
+    const runner = ref.runner ?? "unknown-runner", env = ref.envelope;
+    const failure = recordedFailure(ref.decision);
+    if (!ref.processed) {
+      unread_runs.push({ run_id, runner, recorded_at_utc: ref.enqueued_at_utc });
+      if (receiptOutcome(failure === null, null) === "evaluation_failed") failed_runs.push({ outcome: "evaluation_failed", run_id, runner, state: "unread", reason: failure! });
+      continue;
+    }
+    const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
+    const receipt = store.receipts.findLast((r) => r.claim_key === claimKey);
+    if (receipt?.outcome !== "evaluation_failed") continue;
+    if (!receipt.audience_scopes.includes(audience)) withheld += 1;
+    else {
+      failed_runs.push({ outcome: "evaluation_failed", run_id, runner, state: receipt.status === "evidence_expired" ? "expired" : "read", reason: receipt.outcome_reason ?? failure ?? "no reason given" });
+    }
+  }
+  // A verdict file read directly with --verdict leaves a claim and no record
+  for (const g of store.localGaps) {
+    const run_id = store.claims.get(g.claim_key)?.run_id;
+    if (g.scope !== scope || run_id === undefined || latest.has(run_id) || !g.reason.startsWith("eval_not_passed: ")) continue;
+    if (!g.audience_scopes?.includes(audience)) withheld += 1;
+    else failed_runs.push({ outcome: "evaluation_failed", run_id, runner: "skill-eval", state: "read", reason: g.reason });
+  }
+  return { failed_runs, unread_runs, withheld };
 }
 
 /**
@@ -197,6 +248,8 @@ export function runWeeklyCrossSuiteSynthesis(opts: {
       generated_at_utc: nowUtc,
       scope,
       required_common_audience: requiredCommonAudience,
+      failed_runs: [],
+      unread_runs: [],
       active_findings_inspected: 0,
       cross_suite_clusters: [],
       excluded_single_suite: 0,
@@ -256,11 +309,16 @@ export function runWeeklyCrossSuiteSynthesis(opts: {
     .filter((g) => g.scope === scope && Array.isArray(g.audience_scopes) && g.audience_scopes.includes(requiredCommonAudience))
     .map((g) => `${g.claim_key}: ${g.reason}`);
 
+  const { failed_runs, unread_runs, withheld } = listRuns(store, scope, requiredCommonAudience);
+  if (withheld > 0) gaps.push(`failed_runs_withheld: ${withheld} run(s) did not pass and are cleared only for another audience`);
+
   return {
     authorized: true,
     generated_at_utc: nowUtc,
     scope,
     required_common_audience: requiredCommonAudience,
+    failed_runs,
+    unread_runs,
     active_findings_inspected: activeInspected,
     cross_suite_clusters: clusters,
     excluded_single_suite: excludedSingleSuite,

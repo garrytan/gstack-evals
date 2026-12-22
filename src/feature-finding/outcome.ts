@@ -2,7 +2,7 @@
 // Whether an eval passed. The runner decides and hands its decision over with the record. Its result file is only a check
 // on that decision, so a status nobody planned for can never read as a pass.
 
-import type { EvalOutcome, RunnerDecision } from "./contract.ts";
+import { sanitizeUntrustedText, type EvalOutcome, type ReceiptOutcome, type RunDiscoveryRecord, type RunnerDecision } from "./contract.ts";
 
 const PASSED: Readonly<Record<string, readonly string[]>> = {
   "skill-eval": ["PASS"],
@@ -51,11 +51,12 @@ export function readEvalOutcome(runner: string, result: unknown, decision?: Runn
   };
 }
 
+const wellFormed = (d: RunnerDecision | undefined) => (typeof d?.verdict === "string" && Array.isArray(d.reasons) ? d : undefined);
 const stated = (o: { passed: boolean; verdict: string }): string => `${o.verdict} (${o.passed === true ? "passed" : "not passed"})`;
 
 /** The outcome a receipt reports: a pass needs the runner's own recorded decision and a result file that agrees with it. */
 export function settleEvalOutcome(runner: string, result: unknown, recorded: RunnerDecision | undefined): EvalOutcome {
-  const decision = typeof recorded?.verdict === "string" && Array.isArray(recorded.reasons) ? recorded : undefined;
+  const decision = wellFormed(recorded);
   const file = readEvalOutcome(runner, result, decision);
   if (!decision) {
     return file.passed ? { ...file, passed: false, verdict: "without a recorded decision", reasons: [`its result file says ${file.verdict}, but the runner recorded no decision`] } : file;
@@ -67,4 +68,25 @@ export function settleEvalOutcome(runner: string, result: unknown, recorded: Run
     subject: file.subject,
     reasons: agrees ? decision.reasons : [...decision.reasons, `the runner and its result file disagree: the runner said ${stated(decision)}, the file says ${[stated(file), ...file.reasons].join("; ")}`],
   };
+}
+
+/**
+ * The one answer a receipt or the weekly summary gives for a run. eval_passed is null when nobody recorded the eval's
+ * verdict, as in a Stage 1 directory, so such a run can never claim that nothing was found.
+ */
+export function receiptOutcome(eval_passed: boolean | null, record: Pick<RunDiscoveryRecord, "findings" | "urgent_flags" | "coverage"> | null): ReceiptOutcome {
+  if (eval_passed === false) return "evaluation_failed";
+  if (record && record.findings.length + record.urgent_flags.length > 0) return "findings";
+  return eval_passed === true && record?.coverage.status === "true_zero" ? "no_findings" : "no_evidence";
+}
+
+/** The line that says an eval did not pass, and why. */
+export function evalNotPassedLine(o: { verdict: string; reasons: readonly string[] }): string {
+  return sanitizeUntrustedText(`eval_not_passed: the eval ended ${o.verdict}: ${o.reasons.join("; ") || "no reason given"}`, 8_000);
+}
+
+/** For a run whose result file nobody can read or has read yet: null only when its runner recorded a pass. */
+export function recordedFailure(recorded: RunnerDecision | undefined): string | null {
+  const decision = wellFormed(recorded);
+  return decision?.passed === true ? null : evalNotPassedLine(decision ?? { verdict: "without a recorded decision", reasons: ["the runner recorded no decision"] });
 }
