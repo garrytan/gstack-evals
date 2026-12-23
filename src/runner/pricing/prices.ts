@@ -182,6 +182,10 @@ export const CHAT_PRICES: Record<string, ChatPrice> = {
   "anthropic:claude-haiku-5-5": { input: 0.1, output: 0.5, cache_read: 0.01, cache_write: 0.125, long: { above_input_tokens: 100_000, input: 0.5, output: 2.5, cache_read: 0.05, cache_write: 0.625 }, batch: { input: 0.05, output: 0.25, cache_read: 0.005, cache_write: 0.0625, long: { above_input_tokens: 100_000, input: 0.25, output: 1.25, cache_read: 0.025, cache_write: 0.3125 } } },
   "anthropic:claude-sonnet-5-5": { input: 2, output: 10, cache_read: 0.2, cache_write: 2.5, batch: { input: 1, output: 5, cache_read: 0.1, cache_write: 1.25 } },
   "anthropic:claude-opus-5-5": { input: 4, output: 20, cache_read: 0.2, cache_write: 5, batch: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 } },
+  // Claude Opus 5.6: Anthropic's pricing page (https://platform.claude.com/docs/en/about-claude/pricing), read
+  // 2026-12-23T04:23Z, lists Opus 5.5's rates: $4 input, $20 output, $5 a five-minute cache write, $0.20 a cache hit, and
+  // $2 and $10 in batch. It lists no long-prompt rate.
+  "anthropic:claude-opus-5-6": { input: 4, output: 20, cache_read: 0.2, cache_write: 5, batch: { input: 2, output: 10, cache_read: 0.1, cache_write: 2.5 } },
   "anthropic:claude-fable-5-1": { input: 10, output: 50, cache_read: 0.25, cache_write: 12.5, batch: { input: 5, output: 25, cache_read: 0.125, cache_write: 6.25 } },
   // Claude Fable 5.2 (the review-models eval's main reviewer, prereg 2026-11-24-geva-590). Anthropic's pricing page
   // (https://platform.claude.com/docs/en/about-claude/pricing), read 2026-11-24: $8 input, $40 output, $10 a five-minute

@@ -140,6 +140,7 @@ describe("rows from trial folders, on sessions Claude Code really ran (B1f's cap
       writeFileSync(join(dir, "config.json"), JSON.stringify({ agent: { name: "laneb-claude-code", kwargs: { arm, upstream_model: MODEL.id } }, task: { path: "tasks/" + t } }));
       writeFileSync(join(dir, "result.json"), JSON.stringify({ trial_name: name, verifier_result: { rewards: { reward: 1 } } }));
       writeFileSync(join(dir, "evaluator", "sdk-messages.jsonl"), readFileSync(join(CAPTURED, capture, "sdk-messages.jsonl"), "utf8"));
+      mkdirSync(join(dir, "evaluator/claude-projects/w"), { recursive: true }); writeFileSync(join(dir, "evaluator/claude-projects/w/s.jsonl"), JSON.stringify({ type: "attachment", attachment: { type: "skill_listing", content: "- gstack: Routes to the right skill" } }) + "\n");
       writeFileSync(join(dir, "evaluator", "usersim-events.jsonl"), JSON.stringify({ event: "arm", tar_sha256: "tar-" + arm }) + "\n");
       if (o.hook !== undefined) writeFileSync(join(dir, "evaluator", "gstack-hooks", "hooks", "skill-route.log"), o.hook);
       sessions.push({ id: "s" + n, trial: name, opened_at: String(n).padStart(4, "0"), ok_responses: 3, refused_budget: 0, spent_micros: arm === "none" ? 310_000 : 480_000 });
@@ -204,6 +205,7 @@ describe("pilot settlement verification across models", () => {
         sessions.push(JSON.stringify(session));
         writeFileSync(join(d, "evaluator/usersim-events.jsonl"), JSON.stringify({ event: "arm", tar_sha256: TARS[arm] }) + "\n");
         writeFileSync(join(d, "evaluator/sdk-messages.jsonl"), JSON.stringify({ type: "SystemMessage", init: { skills: g ? ["gstack"] : [] } }) + "\n");
+        mkdirSync(join(d, "evaluator/claude-projects/w"), { recursive: true }); writeFileSync(join(d, "evaluator/claude-projects/w/s.jsonl"), JSON.stringify({ type: "attachment", attachment: { type: "skill_listing", content: "- gstack: Routes to the right skill" } }) + "\n");
         if (g) writeFileSync(join(d, "evaluator/gstack-hooks/hooks/skill-route.log"), "event=route\n");
       }
     }

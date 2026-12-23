@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // The weekly stable number's frozen values (lanes/weekly-stable/README.md): the preregistration and its pre-run changes, the
 // task lists (v1 frozen SWE-rebench Python plus pluggable v2 task-set support), the arms, the size Garry picked (S390), the
-// models (Claude Opus 5.5 in Claude Code, GPT-6.2 Sol in Codex CLI at effort high, and the feature-flagged Gemini 4 Neon wing
+// models (Claude Opus 5.6 in Claude Code, GPT-6.2 Sol in Codex CLI at effort high, and the feature-flagged Gemini 4 Neon wing
 // through OpenRouter google-vertex/global), the items and caps, the stop bounds and the record's fixed fields.
 import { join } from "node:path";
 import { GPT63_ASTRA_CATALOG_SHA256, GPT63_ASTRA_LANEB_CATALOG_PATH, GPT63_ASTRA_TRIAL_CATALOG_PATH } from "../../src/adapters/codex/driver.ts";
@@ -19,6 +19,7 @@ export const CHANGE8 = "wiki/plans/2026-12-05-weekly-stable-pre-run-change-8";
 export const CHANGE9 = "wiki/plans/2026-12-05-weekly-stable-pre-run-change-9";
 export const CHANGE10 = "wiki/plans/2026-12-06-weekly-stable-pre-run-change-10";
 export const CHANGE11 = "wiki/plans/2026-12-06-weekly-stable-pre-run-change-11";
+export const CHANGE12 = "wiki/plans/2026-12-23-weekly-stable-pre-run-change-12";
 export const ASTRA_PREREG = "wiki/plans/2026-12-12-astra63-coding-and-review-prereg";
 
 // tasks.txt: 80 "run" lines in run order, then the three "pilot" lines. s390-tasks.txt: all 130 in run order, its first 80
@@ -78,13 +79,53 @@ export const CX_NONE_TAR_SHA256 = "f62c63eb30ec31a2b49dab82c7f65e7e59d8bc2b7f8b7
 // $5 allowance, pre-run change 11). Arm labels: Opus takes bare arm names, Sol takes cx-, Neon takes neon-; part work dirs
 // are p1-p3, s1-s3, and n1.
 export const MODELS = {
-  opus: { id: "claude-opus-5-5", host: "claude-code", route: "anthropic", providerPin: null, name: "Claude Opus 5.5 in Claude Code", cells: "cells.weekly.json", allowanceUsd: 3, effort: null, concurrent: 8, dir: "p", vmHoursPerSession: 0.05, rates: { candidate: 0.48, stable: 0.48, none: 0.31 } },
+  opus: { id: "claude-opus-5-6", host: "claude-code", route: "anthropic", providerPin: null, name: "Claude Opus 5.6 in Claude Code", cells: "cells.weekly.json", allowanceUsd: 3, effort: null, concurrent: 8, dir: "p", vmHoursPerSession: 0.05, rates: { candidate: 0.48, stable: 0.48, none: 0.31 } },
   sol: { id: "gpt-6.2-sol", host: "codex-cli", route: "openai", providerPin: null, name: "GPT-6.2 Sol in Codex CLI " + CODEX.version, cells: "cells.weekly-sol.json", allowanceUsd: 3, effort: "high", concurrent: 6, dir: "s", vmHoursPerSession: 0.035, rates: { candidate: 0.27, stable: 0.27, none: 0.24 } },
   neon: { id: "google/gemini-4-neon-20261118", host: "claude-code", route: "openrouter", providerPin: "google-vertex/global", name: "Gemini 4 Neon in Claude Code (OpenRouter google-vertex/global)", cells: "cells.weekly-neon.json", allowanceUsd: 5, effort: null, concurrent: 4, dir: "n", vmHoursPerSession: 0.05, rates: { candidate: 2.09, stable: 1.91, none: 2.07 } },
   astra: { id: "gpt-6.3-astra", host: "codex-cli", route: "openai", providerPin: null, name: "GPT-6.3 Astra in Codex CLI " + CODEX.version, cells: "cells.weekly-astra.json", allowanceUsd: 7, effort: "high", concurrent: 6, dir: "a", vmHoursPerSession: 0.035, rates: { candidate: 1.12, stable: 1.12, none: 1.09 } },
 } as const;
 export type ModelKey = keyof typeof MODELS;
 export const MODEL_KEYS = Object.keys(MODELS) as ModelKey[];
+/** The series a new week belongs to (pre-run change 12). A change to any model above starts a new one: raise SERIES, set the
+ *  first ISO week it covers and move the old ids into PAST_SERIES. Numbers from two series are never compared or put in one table. */
+export const SERIES = 2;
+export const SERIES_FIRST_WEEK = "2026-W52";
+/** Why a model's paid parts don't start yet: the preregistration asks for its pilot again after a rig change, and this series' hasn't
+ *  been recorded. Each model waits only for its own pilot. The dated change that records a pilot deletes its line here; the one that
+ *  records the last also deletes this and the line in cli.ts that reads it. */
+export const PILOT_DUE: Partial<Record<ModelKey, string>> = {
+  opus: "the nine-session pilot on Claude Opus 5.6 and Claude Code 2.1.354 has no recorded result yet; run weekly-pilot, and record it in a dated pre-run change",
+  neon: "the nine-session pilot on Gemini 4 Neon with its 1,048,576-token window has no recorded result yet; run weekly-pilot-neon, and record it in a dated pre-run change",
+};
+/** The two checks gstack asks of a plan this size that pre-run change 12 skipped. The record and the release notes name them. gstack
+ *  only warns when they are missing, so on their own they never make a week INCOMPLETE. */
+export const NOT_DONE: readonly string[] = ["a smoke run with a no-gstack baseline before the plan was frozen", "a comparison of stable with itself to measure noise"];
+/** What each earlier series ran, so its weeks still open under their own models. Series 1 is 2026-W48 to 2026-W51. */
+const PAST_SERIES: Record<number, Record<ModelKey, { id: string; name: string }>> = {
+  1: {
+    opus: { id: "claude-opus-5-5", name: "Claude Opus 5.5 in Claude Code" },
+    sol: { id: "gpt-6.2-sol", name: "GPT-6.2 Sol in Codex CLI 0.170.0" },
+    neon: { id: "google/gemini-4-neon-20261118", name: "Gemini 4 Neon in Claude Code (OpenRouter google-vertex/global)" },
+    astra: { id: "gpt-6.3-astra", name: "GPT-6.3 Astra in Codex CLI 0.170.0" },
+  },
+};
+/** A week's series: the one resolve recorded, or 1 for a week.json from before the field. No week means the current one. */
+export function seriesOf(w: { series?: number } | null | undefined): number {
+  const n = w ? (w.series ?? 1) : SERIES;
+  if (typeof n !== "number" || (n !== SERIES && !Object.hasOwn(PAST_SERIES, n))) throw new Error("E_WEEKLY_PIN week.json's series " + JSON.stringify(n) + " is not one this lane has run (1 to " + SERIES + ")");
+  return n;
+}
+/** The series an ISO week label (YYYY-Www) falls in. */
+export const seriesOfLabel = (label: string) => (label < SERIES_FIRST_WEEK ? 1 : SERIES);
+/** A wing's model id and name in a series. */
+export const modelOf = (m: ModelKey, series: number = SERIES): { id: string; name: string } => PAST_SERIES[series]?.[m] ?? { id: MODELS[m].id, name: MODELS[m].name };
+/** A model id's name in any series, or the id itself. */
+export const nameOfId = (id: string) => [...Object.values(MODELS), ...Object.values(PAST_SERIES).flatMap((s) => Object.values(s))].find((m) => m.id === id)?.name ?? id;
+/** The Claude Code each Claude wing's container installs. Opus 5.6 needs 2.1.354 or later: 2.1.312 doesn't know the model and
+ *  runs it at effort high with a 200K window, not medium with 1M. Neon keeps Lane B's own runtime stages, and laneb_weekly.py gives it its real 1,048,576-token window. */
+export const CLAUDE_CODE = { opus: "2.1.354", neon: "2.1.312" } as const;
+export const OPUS_RUNTIME_STAGES_REL = "lanes/weekly-stable/opus-runtime-stages.Dockerfile" as const;
+export const OPUS_RUNTIME_STAGES = { file: join(REPO, OPUS_RUNTIME_STAGES_REL), sha256: "895c6c2b40e67aa9f02e71ccc0750a0778ac161678d5190004b9734c06026fe2" } as const;
 export const isModelKey = (x: string): x is ModelKey => Object.hasOwn(MODELS, x);
 export const isCodexModel = (m: ModelKey): m is "sol" | "astra" => MODELS[m].host === "codex-cli";
 /** Sol wing toggle: turned off by default in pre-run change 11 in favor of OpenRouter Gemini 4 Neon; set SOL_ENABLED=true in

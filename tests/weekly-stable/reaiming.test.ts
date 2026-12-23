@@ -13,7 +13,7 @@ import { priceAt } from "../../src/runner/pricing/prices.ts";
 import { toMicros, type Row } from "../../quick/laneb/runner/ledger.ts";
 import { armSkillRoutingOf, codexTreeProblems, MARKERS, skillRoutingOf, treeProblems, treesOf, WEEKLY_SEED } from "../../lanes/weekly-stable/arms.ts";
 import { contaminationGate, main, paidGate, readWeek, stateOf, tableGate, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
-import { armOfLabel, labelOf, labelsOf, MODELS, modelOfItem, NEON_ENABLED, neonEnabled, NEON_PILOT, PART_CAPS, REPO, specOf, tarNameOf, WEEK_CAPS, WEEKLY_CLAUDE_AGENT, WEEKLY_CODEX_AGENT, weekModels, weekStop, wingPaid } from "../../lanes/weekly-stable/pins.ts";
+import { armOfLabel, labelOf, labelsOf, MODELS, modelOfItem, NEON_ENABLED, neonEnabled, NEON_PILOT, PART_CAPS, REPO, specOf, tarNameOf, WEEK_CAPS, WEEKLY_CLAUDE_AGENT, WEEKLY_CODEX_AGENT, weekModels, weekStop, wingPaid, SERIES } from "../../lanes/weekly-stable/pins.ts";
 import { approve, baseOf, capOf, concurrentOf, dirOf, guard, itemsOf, loadTaskSetFile, partItems, partNameOf, plannedMddPoints, profileFor, projection, solEffortOf, taskSetOf, teardownProfileFor, WEEKLY_PREPARE, WEEKLY_PROXY_ROUTES, weekBase, weekPlan, weekSeed } from "../../lanes/weekly-stable/plan.ts";
 import { claudeAgent, codexAgent, modelKeyOfId, weeklyCodexSession, weeklyRun } from "../../lanes/weekly-stable/prepare-run.ts";
 import { weeklyProxyConfig } from "../../lanes/weekly-stable/proxy.ts";
@@ -393,7 +393,7 @@ describe("Sol effort high and Gemini 4 Neon wing on OpenRouter", () => {
     const ok = { rig: [], flag: null, detail: [] };
     const w: WeekFile = {
       date: "2026-12-11", base: "ws-2026-12-11", seed: 1, candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1",
-      start: "2026-12-11T22:00:00Z", decision: { kind: "run" } as WeekFile["decision"], held: null,
+      start: "2026-12-11T22:00:00Z", series: SERIES, decision: { kind: "run" } as WeekFile["decision"], held: null,
       dropped: [], setup_failed: [], contamination: {}, contamination_searched: ["candidate", "stable", "cx-candidate", "cx-stable"],
       smoke: ok, arms: { pass: true, tars: TARS }, look: null, models: ["opus", "sol", "neon"],
       sol: { smoke: ok, arms: { pass: true, tars: TARS }, look: null },
@@ -644,7 +644,7 @@ describe("pluggable task_set v2 support", () => {
     const spec = loadTaskSetFile(manifestPath);
     const wOnDisk: WeekFile = {
       date: "2026-12-11", base: "ws-2026-12-11", seed: weekSeed("2026-12-11"), candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1.108.0.0",
-      start: "2026-12-11T22:00:00Z", decision: { kind: "run", stable: { tag: "v1.108.0.0", sha: "s".repeat(40) } } as WeekFile["decision"], held: null,
+      start: "2026-12-11T22:00:00Z", series: SERIES, decision: { kind: "run", stable: { tag: "v1.108.0.0", sha: "s".repeat(40) } } as WeekFile["decision"], held: null,
       dropped: [], setup_failed: [], contamination: {}, contamination_searched: ["candidate", "stable"],
       smoke: { rig: [], flag: null, detail: [] }, arms: { pass: true, tars: TARS, skill_routing: { candidate: "off", stable: "off" } },
       look: { stop: null, at: "2026-12-12T00:00:00Z" }, models: ["opus"],

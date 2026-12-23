@@ -11,7 +11,7 @@ import { spawnSync } from "node:child_process";
 import { B2_CX_NONE, codexTreeProblems, MARKERS } from "../../lanes/weekly-stable/arms.ts";
 import { main, paidGate, readWeek, tableGate, withWeek, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
 import { codexAgent } from "../../lanes/weekly-stable/prepare-run.ts";
-import { CHANGE6, CODEX, CX_NONE_TAR_SHA256, labelOf, labelsOf, MODELS, modelOfItem, PART_CAPS, REPO, SOL_ENABLED, SOL_LINE, SOL_PILOT, specOf, WEEK_CAPS, weekStop, wingPaid } from "../../lanes/weekly-stable/pins.ts";
+import { CHANGE6, CODEX, CX_NONE_TAR_SHA256, labelOf, labelsOf, modelOf, MODELS, modelOfItem, PART_CAPS, REPO, SOL_ENABLED, SOL_LINE, SOL_PILOT, specOf, WEEK_CAPS, weekStop, wingPaid } from "../../lanes/weekly-stable/pins.ts";
 import { capOf, concurrentOf, dirOf, guard, itemsOf, partItems, profileFor, projection, SOL_PREPARE, SOL_PROXY, taskLists, weekBase, weekPlan, weekSeed } from "../../lanes/weekly-stable/plan.ts";
 import { FeatureFindingStore } from "../../src/feature-finding/store.ts";
 import { buildWeeklyTable, combinedVerdict, codexWeeklyRow, look, ofModel, owed, pilotCheck, reading, resultsMarkdown, weekRecord, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
@@ -23,7 +23,7 @@ afterAll(() => { for (const d of roots) rmSync(d, { recursive: true, force: true
 describe("pins", () => {
   test("Sol runs gpt-6.2-sol in Codex CLI 0.170.0 at effort high, 6 at once, under a $3 allowance; Opus runs 8 at once", () => {
     expect([MODELS.sol.id, MODELS.sol.host, MODELS.sol.effort, MODELS.sol.concurrent, MODELS.sol.allowanceUsd, CODEX.version]).toEqual(["gpt-6.2-sol", "codex-cli", "high", 6, 3, "0.170.0"]);
-    expect([MODELS.opus.id, MODELS.opus.concurrent]).toEqual(["claude-opus-5-5", 8]);
+    expect([MODELS.opus.id, MODELS.opus.concurrent]).toEqual(["claude-opus-5-6", 8]);
     const cells = JSON.parse(readFileSync(join(REPO, "quick/laneb/config", MODELS.sol.cells), "utf8"));
     expect(cells.models.find((m: { id: string }) => m.id === MODELS.sol.id)?.session_cap_usd).toBe(MODELS.sol.allowanceUsd);
   });
@@ -253,10 +253,10 @@ describe("each model's paid and table gates", () => {
     const r = { model: MODELS.sol.id, arm: "candidate", outcome: "graded", tar_sha256: "tc" } as WeeklyRow;
     expect(tableGate(week({ sol: { smoke: null, arms: null, look: null } }), [r])).toEqual(["the table holds Sol sessions but Sol's arms check has not passed for this week"]);
     expect(tableGate(week(), [{ ...r, tar_sha256: "other" }])[0]).toMatch(/not this week's Sol's candidate arm/);
-    expect(tableGate(week({ arms: null }), [{ ...r, model: MODELS.opus.id }])).toEqual(["the arms check has not passed for this week"]);
+    expect(tableGate(week({ arms: null }), [{ ...r, model: modelOf("opus", 1).id }])).toEqual(["the arms check has not passed for this week"]);
   });
   test("a table with Sol rows needs Sol's arms check and Sol's tars", () => {
-    const r = { wing: "sol", label: "cx-candidate", arm: "candidate", outcome: "graded", tar_sha256: "tc" } as WeeklyRow;
+    const r = { wing: "sol", model: MODELS.sol.id, label: "cx-candidate", arm: "candidate", outcome: "graded", tar_sha256: "tc" } as WeeklyRow;
     expect(tableGate(week(), [r])).toEqual([]);
     expect(tableGate(week({ sol: { smoke: null, arms: null, look: null } }), [r])).toEqual(["the table holds Sol sessions but Sol's arms check has not passed for this week"]);
     expect(tableGate(week(), [{ ...r, tar_sha256: "other" }])[0]).toMatch(/not this week's Sol's cx-candidate arm/);
@@ -266,7 +266,7 @@ describe("each model's paid and table gates", () => {
 describe("reading two models", () => {
   let k = 0;
   const row = (wing: "opus" | "sol", t: string, arm: WeeklyRow["arm"], pass: boolean): WeeklyRow => ({
-    schema: "b1-session/1", model: MODELS[wing].id, wing, part: "p", arm, task: t, trial: t + "__" + ++k, outcome: "graded", reason: "graded", pass, reward: pass ? 1 : 0, allowance_stop: false, turn_cap: false,
+    schema: "b1-session/1", model: modelOf(wing, 1).id, wing, part: "p", arm, task: t, trial: t + "__" + ++k, outcome: "graded", reason: "graded", pass, reward: pass ? 1 : 0, allowance_stop: false, turn_cap: false,
     cost_usd: 0.1, tokens: null, steps_seen: null, skill_loads: 0, safety_stop: false, audit_hits: [], detect: null as never, responded: true, opened_at: String(k).padStart(6, "0"),
     tar_sha256: "t", listing: arm !== "none", listed: 1, hook_events: arm === "none" ? null : 1, routed: [], skill_calls: [], skill_reads: 0,
   } as WeeklyRow);
@@ -274,7 +274,7 @@ describe("reading two models", () => {
   const week = (wing: "opus" | "sol", c: (i: number) => number[], s: (i: number) => number[]) => RUN.flatMap((t, i) => [...c(i).map((p) => row(wing, t, "candidate", !!p)), ...s(i).map((p) => row(wing, t, "stable", !!p)), row(wing, t, "none", true)]);
   const opus = week("opus", () => [1, 1, 0], () => [1, 0, 1]), solHold = week("sol", (i) => (i % 3 ? [0, 0, 0] : [1, 1, 1]), () => [1, 1, 1]);
   const read = (rows: WeeklyRow[], model: "opus" | "sol", incomplete: string[] = []) => reading({ rows, run: RUN, dropped: [], seed: 1, incomplete, flags: [], stoppedAt: null, model });
-  const O = { week: "weekly-2026-w49", candidate: "c", stable: { tag: "v1", sha: "s" }, window: { start: "2026-12-04T22:00:00Z", end: "2026-12-05T05:30:00Z" }, results_check: "ok", results: "r", run: "x" };
+  const O = { series: 1, week: "weekly-2026-w49", candidate: "c", stable: { tag: "v1", sha: "s" }, window: { start: "2026-12-04T22:00:00Z", end: "2026-12-05T05:30:00Z" }, results_check: "ok", results: "r", run: "x" };
   test("the week's verdict: HOLD if either model is; else GAIN if a read model is; INCOMPLETE only when both are", () => {
     expect(combinedVerdict(["NO_CHANGE", "HOLD"])).toBe("HOLD");
     expect(combinedVerdict(["INCOMPLETE", "HOLD"])).toBe("HOLD");
@@ -317,7 +317,7 @@ describe("reading two models", () => {
     expect([l.ready, l.open]).toEqual([false, [RUN[0] + " candidate: the proxy's request log is torn, so its sessions' metered efforts are unknown"]]);
   });
   test("results.md has six rows, one per model and arm, each counting its own model's sessions", () => {
-    const md = resultsMarkdown([...opus, ...solHold], RUN, "t", ["opus", "sol"]);
+    const md = resultsMarkdown([...opus, ...solHold], RUN, "t", ["opus", "sol"], { series: 1 });
     expect(md.split("\n").filter((l) => l.startsWith("| " + String.fromCharCode(96)))).toHaveLength(6);
     expect(md).toContain("| " + String.fromCharCode(96) + "gpt-6.2-sol#candidate" + String.fromCharCode(96) + " | 390 of 390 | 132 of 390 |");
     expect(md).toContain("| " + String.fromCharCode(96) + "claude-opus-5-5#no-gstack" + String.fromCharCode(96) + " | 130 of 130 | 130 of 130 |");
@@ -328,7 +328,7 @@ describe("two models through main()", () => {
   const TARS = { candidate: "tc", stable: "ts", none: "tn" }, ok = { rig: [], flag: null, detail: [] }, run = L.run;
   let k = 0;
   const wrow = (wing: "opus" | "sol", task: string, arm: "candidate" | "stable" | "none", pass: boolean) => ({
-    schema: "b1-session/1", model: MODELS[wing].id, wing, label: labelOf(wing, arm), part: wing === "sol" ? "sol-s390-1" : "s390-1", arm, task, trial: wing + "-" + task + "__" + ++k, outcome: "graded", reason: "graded",
+    schema: "b1-session/1", model: modelOf(wing, 1).id, wing, label: labelOf(wing, arm), part: wing === "sol" ? "sol-s390-1" : "s390-1", arm, task, trial: wing + "-" + task + "__" + ++k, outcome: "graded", reason: "graded",
     pass, reward: pass ? 1 : 0, cost_usd: 0.1, safety_stop: false, audit_hits: [], responded: true, opened_at: String(k).padStart(6, "0"), tar_sha256: TARS[arm],
   });
   const cells = (wing: "opus" | "sol", tasks: string[], candidatePass: boolean) => tasks.flatMap((t) => [...[0, 1, 2].map(() => wrow(wing, t, "candidate", candidatePass)), ...[0, 1, 2].map(() => wrow(wing, t, "stable", true)), wrow(wing, t, "none", true)]);

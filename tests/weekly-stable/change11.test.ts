@@ -15,6 +15,7 @@ import {
   CHANGE2, CHANGE6, CHANGE9, CHANGE11, isItem, labelOf, MODELS, modelOfItem, NEON_ENABLED, neonEnabled, NEON_PILOT,
   PART_CAPS, partsOf, REPO, SOL_ENABLED, solEnabled, SOL_LINE, V2_NEON_TASKS, V2_TASKS, WEEK_CAPS, weekModels, weekStop, wingPaid,
   type ModelKey, type WeeklyArm,
+  SERIES,
 } from "../../lanes/weekly-stable/pins.ts";
 import {
   approve, capOf, concurrentOf, dirOf, guard, itemsOf, loadTaskSetFile, partItems, partOf, pilotTaskSetOf, pinnedV2NeonTaskSet,
@@ -272,7 +273,7 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
       date: "2026-12-11", base: "ws-2026-12-11", seed: weekSeed("2026-12-11"),
       candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1.109.0.0",
       start: "2026-12-11T22:00:00Z",
-      decision: { kind: "run", candidate: { sha: "c".repeat(40), version: "1.110.0.0", date: "2026-12-11", via: "ci" }, stable: { sha: "s".repeat(40), tag: "v1.109.0.0" }, commits: 5, hold: null },
+      series: SERIES, decision: { kind: "run", candidate: { sha: "c".repeat(40), version: "1.110.0.0", date: "2026-12-11", via: "ci" }, stable: { sha: "s".repeat(40), tag: "v1.109.0.0" }, commits: 5, hold: null },
       held: null, dropped: [], setup_failed: [], contamination: {}, contamination_searched: ["candidate", "stable"],
       smoke: { rig: [], flag: null, detail: [] },
       arms: { pass: true, tars: TARS, skill_routing: { candidate: "off", stable: "off" } },
@@ -339,7 +340,7 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
 
     const baseWeek: WeekFile = {
       date: "2026-12-11", base: "ws-2026-12-11", seed: 1, candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1.109.0.0",
-      start: "2026-12-11T22:00:00Z", decision: { kind: "run" } as WeekFile["decision"], held: null,
+      start: "2026-12-11T22:00:00Z", series: SERIES, decision: { kind: "run" } as WeekFile["decision"], held: null,
       dropped: [], setup_failed: [], contamination: {}, contamination_searched: ["candidate", "stable"],
       smoke: { rig: [], flag: null, detail: [] }, arms: { pass: true, tars: TARS }, look: null,
       models: ["opus", "neon"],
@@ -409,13 +410,13 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
       "import { writeFileSync } from 'node:fs'; writeFileSync(" + JSON.stringify(argsLog) + ", process.argv[4] ?? '');\n",
     );
     writeFileSync(join(out, "results.md"), resultsMarkdown([], [], "2026-W50", ["opus", "neon"]));
-    expect(resultsCheck(work, out, ["opus"])).toBe("pass");
+    expect(resultsCheck(work, out, ["opus"], "results.md", 1)).toBe("pass");
     expect(readFileSync(argsLog, "utf8")).toBe(join(REPO, CHANGE2, "eval-plan.md"));
-    expect(resultsCheck(work, out, ["opus", "sol"])).toBe("pass");
+    expect(resultsCheck(work, out, ["opus", "sol"], "results.md", 1)).toBe("pass");
     expect(readFileSync(argsLog, "utf8")).toBe(join(REPO, CHANGE6, "eval-plan.md"));
-    expect(resultsCheck(work, out, ["opus", "sol", "neon"])).toBe("pass");
+    expect(resultsCheck(work, out, ["opus", "sol", "neon"], "results.md", 1)).toBe("pass");
     expect(readFileSync(argsLog, "utf8")).toBe(join(REPO, CHANGE9, "eval-plan.md"));
-    expect(resultsCheck(work, out, ["opus", "neon"])).toBe("pass");
+    expect(resultsCheck(work, out, ["opus", "neon"], "results.md", 1)).toBe("pass");
     expect(readFileSync(argsLog, "utf8")).toBe(join(REPO, CHANGE11, "eval-plan.md"));
 
     // Build a complete Opus 120 + Neon 20 table, run look for both wings, then report
@@ -423,7 +424,7 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
       date: "2026-12-11", base: "ws-2026-12-11", seed: weekSeed("2026-12-11"),
       candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1.109.0.0",
       start: "2026-12-11T22:00:00Z",
-      decision: { kind: "run", candidate: { sha: "c".repeat(40), version: "1.110.0.0", date: "2026-12-11", via: "ci" }, stable: { sha: "s".repeat(40), tag: "v1.109.0.0" }, commits: 3, hold: null },
+      series: SERIES, decision: { kind: "run", candidate: { sha: "c".repeat(40), version: "1.110.0.0", date: "2026-12-11", via: "ci" }, stable: { sha: "s".repeat(40), tag: "v1.109.0.0" }, commits: 3, hold: null },
       held: null, dropped: [], setup_failed: [], contamination: {}, contamination_searched: ["candidate", "stable"],
       smoke: { rig: [], flag: null, detail: [] },
       arms: { pass: true, tars: TARS, skill_routing: { candidate: "off", stable: "off" } },
@@ -447,7 +448,7 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
       ["n1", "ws-2026-12-11-neon-1", ["neon-smoke", "neon-s390-1"]],
     ] as const) {
       mkdirSync(join(work, dirName), { recursive: true });
-      writeFileSync(join(work, dirName, "plan.json"), JSON.stringify({ item, parts: parts.map((name) => ({ name })) }));
+      writeFileSync(join(work, dirName, "plan.json"), JSON.stringify({ item, ...(dirName === "n1" ? { run_id: "run-n1" } : {}), parts: parts.map((name) => ({ name })) }));
       for (const p of parts) writeFileSync(join(work, dirName, p + ".result.json"), JSON.stringify({ cap_stop: [], pulled: true }));
     }
 
@@ -458,9 +459,9 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     ]);
     // Neon candidate beats stable on 10 of 20 tasks (clear GAIN), stable passes half
     const neonRows = neonTs.run.flatMap((t, idx) => [
-      ...Array.from({ length: 3 }, (_, k) => mkRow(t, "candidate", "neon", { trial: t + "_nc" + k, pass: true, reward: 1, payload_pins_sha256: pins.sha256 })),
-      ...Array.from({ length: 3 }, (_, k) => mkRow(t, "stable", "neon", { trial: t + "_ns" + k, pass: idx % 2 === 0, reward: idx % 2 === 0 ? 1 : 0, payload_pins_sha256: pins.sha256 })),
-      mkRow(t, "none", "neon", { trial: t + "_nn", pass: idx % 2 === 0, reward: idx % 2 === 0 ? 1 : 0, payload_pins_sha256: pins.sha256 }),
+      ...Array.from({ length: 3 }, (_, k) => mkRow(t, "candidate", "neon", { trial: t + "_nc" + k, run_id: "run-n1", pass: true, reward: 1, payload_pins_sha256: pins.sha256 })),
+      ...Array.from({ length: 3 }, (_, k) => mkRow(t, "stable", "neon", { trial: t + "_ns" + k, run_id: "run-n1", pass: idx % 2 === 0, reward: idx % 2 === 0 ? 1 : 0, payload_pins_sha256: pins.sha256 })),
+      mkRow(t, "none", "neon", { trial: t + "_nn", run_id: "run-n1", pass: idx % 2 === 0, reward: idx % 2 === 0 ? 1 : 0, payload_pins_sha256: pins.sha256 }),
     ]);
     const tablePath = join(work, "table.jsonl");
     writeFileSync(tablePath, [...opusRows, ...neonRows].map((r) => JSON.stringify(r)).join("\n") + "\n");
@@ -547,7 +548,7 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     const base = "ws-2026-12-11", seed = weekSeed("2026-12-11");
     writeFileSync(join(dir, "week.json"), JSON.stringify({
       date: "2026-12-11", base, seed, candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1.109.0.0",
-      start: "2026-12-11T22:00:00Z", decision: { kind: "run" }, held: null,
+      start: "2026-12-11T22:00:00Z", series: SERIES, decision: { kind: "run" }, held: null,
       dropped: [], setup_failed: [], contamination: {}, contamination_searched: ["candidate", "stable"],
       smoke: { rig: [], flag: null, detail: [] }, arms: { pass: true, tars: TARS }, look: null,
       models: ["opus", "neon"],
@@ -605,7 +606,7 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     const work = join(dir, "week-w50");
     const r = spawnSync(
       process.execPath,
-      [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", work, "--now", "2026-12-11T22:00:00Z", "--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--multilang-payload-pins", pins.file],
+      [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", work, "--now", "2026-12-25T22:00:00Z", "--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--multilang-payload-pins", pins.file],
       { encoding: "utf8", env: { PATH: fakeBin + ":" + process.env.PATH, GSTACK_CLONE_URL: fakeRepo } },
     );
     expect(r.status).toBe(0);
@@ -622,7 +623,7 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     expect(taskSetForModel(w, "opus").run).toHaveLength(120);
     expect(taskSetForModel(w, "neon").run).toHaveLength(20);
 
-    // NEON_ENABLED=false rejects --neon-task-set-file and allows v1 resolve with Opus alone
+    // NEON_ENABLED=false rejects --neon-task-set-file, and v1 with Opus alone has no series 2 eval plan
     const rBadFlag = spawnSync(
       process.execPath,
       [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", join(dir, "bad-neon-off-flag"), "--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--neon-task-set-file", join(REPO, V2_NEON_TASKS.file), "--multilang-payload-pins", pins.file],
@@ -633,11 +634,10 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     const workV1 = join(dir, "week-v1-opus");
     const rV1 = spawnSync(
       process.execPath,
-      [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", workV1, "--now", "2026-12-11T22:00:00Z"],
+      [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", workV1, "--now", "2026-12-25T22:00:00Z"],
       { encoding: "utf8", env: { PATH: fakeBin + ":" + process.env.PATH, GSTACK_CLONE_URL: fakeRepo, NEON_ENABLED: "false" } }, // pregate-literal: NEON_ENABLED=false env override test
     );
-    expect(rV1.status).toBe(0);
-    expect(readWeek(workV1).models).toEqual(["opus"]);
+    expect([rV1.status, rV1.stderr]).toEqual([2, expect.stringContaining("not the 120 the eval plan describes")]);
 
     // Explicit --neon-task-set-file with embedded payload_digests matching shared pins resolves and prepares cleanly
     const embeddedDigests = Object.fromEntries([...neonRaw.run, ...neonRaw.pilot].map((id: string) => [id, "sha256:" + createHash("sha256").update(id).digest("hex")]));
@@ -646,12 +646,12 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     const workEmb = join(dir, "week-embedded-slice");
     const rEmb = spawnSync(
       process.execPath,
-      [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", workEmb, "--now", "2026-12-11T22:00:00Z", "--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--neon-task-set-file", neonEmbeddedPath, "--multilang-payload-pins", pins.file],
+      [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", workEmb, "--now", "2026-12-25T22:00:00Z", "--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--neon-task-set-file", neonEmbeddedPath, "--multilang-payload-pins", pins.file],
       { encoding: "utf8", env: { PATH: fakeBin + ":" + process.env.PATH, GSTACK_CLONE_URL: fakeRepo } },
     );
     expect(rEmb.status).toBe(0);
     const wEmb = readWeek(workEmb);
-    const profEmb = profileFor("ws-2026-12-11-neon-1", wEmb);
+    const profEmb = profileFor("ws-2026-12-25-neon-1", wEmb);
     expect(profEmb.payloadPins?.sha256).toBe(pins.sha256);
 
     // Conflicting embedded payload_digests in --neon-task-set-file fails closed at both resolve and profileFor
@@ -660,14 +660,14 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     writeFileSync(neonBadEmbPath, JSON.stringify({ ...neonRaw, payload_digests: badDigests }));
     const rBadEmb = spawnSync(
       process.execPath,
-      [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", join(dir, "week-bad-embedded"), "--now", "2026-12-11T22:00:00Z", "--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--neon-task-set-file", neonBadEmbPath, "--multilang-payload-pins", pins.file],
+      [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", join(dir, "week-bad-embedded"), "--now", "2026-12-25T22:00:00Z", "--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--neon-task-set-file", neonBadEmbPath, "--multilang-payload-pins", pins.file],
       { encoding: "utf8", env: { PATH: fakeBin + ":" + process.env.PATH, GSTACK_CLONE_URL: fakeRepo } },
     );
     expect(rBadEmb.status).toBe(2);
     expect(rBadEmb.stderr).toContain("E_WEEKLY_PIN");
     // Also verify profileFor fails closed if a week.json points at a conflicting embedded slice
     const badEmbSha = sha256File(neonBadEmbPath);
-    expect(() => profileFor("ws-2026-12-11-neon-1", { ...wEmb, [WEEK_DIR_SYM]: workEmb, model_task_sets: { neon: { task_set_file: neonBadEmbPath, task_set_sha256: badEmbSha } } })).toThrow(/E_WEEKLY_PIN/);
+    expect(() => profileFor("ws-2026-12-25-neon-1", { ...wEmb, [WEEK_DIR_SYM]: workEmb, model_task_sets: { neon: { task_set_file: neonBadEmbPath, task_set_sha256: badEmbSha } } })).toThrow(/E_WEEKLY_PIN/);
 
     // Fix 2: paidGate blocks neon-s390-2 until weekly look --model neon records CONTINUE, allows after CONTINUE, blocks after STOP
     const wGate = {
@@ -691,7 +691,7 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     writeFileSync(collideSlice, JSON.stringify(neonRaw));
     const rCollide = spawnSync(
       process.execPath,
-      [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", collideWork, "--now", "2026-12-11T22:00:00Z", "--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--neon-task-set-file", collideSlice, "--multilang-payload-pins", pins.file],
+      [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", collideWork, "--now", "2026-12-25T22:00:00Z", "--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--neon-task-set-file", collideSlice, "--multilang-payload-pins", pins.file],
       { encoding: "utf8", env: { PATH: fakeBin + ":" + process.env.PATH, GSTACK_CLONE_URL: fakeRepo } },
     );
     expect(rCollide.status).toBe(2);
@@ -709,7 +709,7 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     writeFileSync(meterContam, JSON.stringify({ as_of: new Date().toISOString(), usd: 40 }));
     writeFileSync(join(contamWork, "week.json"), JSON.stringify({
       date: "2026-12-11", base: "ws-2026-12-11", seed: weekSeed("2026-12-11"), candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1.109.0.0",
-      start: "2026-12-11T22:00:00Z", decision: { kind: "run" }, held: null,
+      start: "2026-12-11T22:00:00Z", series: SERIES, decision: { kind: "run" }, held: null,
       dropped: v2.run.slice(0, 4), setup_failed: [], contamination: {}, contamination_searched: ["candidate", "stable"],
       smoke: { rig: [], flag: null, detail: [] }, arms: { pass: true, tars: TARS }, look: null,
       models: ["opus", "neon"], neon: { smoke: { rig: [], flag: null, detail: [] }, arms: { pass: true, tars: TARS }, look: null },

@@ -11,7 +11,7 @@ import { appendRow, fromMicros, Ledger, readRows, toMicros, type Row } from "../
 import { loadMultiLangPool, MULTILANG_POOL_FILE, MULTILANG_POOL_SHA256, parseMultiLangPayloadPins } from "../../quick/laneb/runner/materialize-multilang.ts";
 import { blockUsd } from "../delivery-route/money.ts";
 import { frontMatterDigests, sha256, TASK_SETUP } from "../delivery-route/pins.ts";
-import { armNamesOf, armOfLabel, ASTRA_PILOT, ASTRA_PREREG, ASTRA_VM_SIZE, ASTRA_TASK_SETUP, CHANGE1, CHANGE6, CHANGE9, CHANGE11, isPilot, isTaskSetId, isWeeklyArm, labelOf, labelsOf, MODELS, modelOfItem, PART_CAPS, partsOf, PILOTS, PREREG, REPO, S390, S390_TASKS, sessionsPerTaskOf, specOf, tarNameOf, TASK_SET, TASK_SETS, TASKS, V2_ASTRA_TASKS, V2_NEON_TASKS, V2_TASKS, WEEK_CAPS, WEEK_ITEM, weekStop, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, wingPaid, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
+import { armNamesOf, armOfLabel, ASTRA_PILOT, ASTRA_PREREG, ASTRA_VM_SIZE, ASTRA_TASK_SETUP, CHANGE1, CHANGE6, CHANGE9, CHANGE11, CHANGE12, isPilot, isTaskSetId, isWeeklyArm, labelOf, labelsOf, MODELS, modelOf, modelOfItem, PART_CAPS, partsOf, PILOTS, PREREG, REPO, S390, S390_TASKS, seriesOf, sessionsPerTaskOf, specOf, tarNameOf, TASK_SET, TASK_SETS, TASKS, V2_ASTRA_TASKS, V2_NEON_TASKS, V2_TASKS, WEEK_CAPS, WEEK_ITEM, weekStop, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, wingPaid, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
 
 /** Task-set names Lane B's prepare-run.ts and L1 ItemDef materialize natively. */
 export const HARNESS_TASK_SETS = ["swerebench-r3a4", "swerebench-multilang", "tb2"] as const satisfies readonly ItemDef["taskSet"][];
@@ -484,7 +484,7 @@ export function projection(item: string, parts: PartPlan[]) {
   return { sessions: proj.reduce((x, p) => x + p.sessions, 0), expected, parallel: parallelUsd(item, parts), vm, cap: capOf(item) };
 }
 
-export type WeekState = { date: string; base: string; seed: number; candidate: string; stable: string; stable_tag: string; dropped: string[]; models?: ModelKey[]; sol_effort?: string | null; task_set?: TaskSetId; task_set_file?: string | null; task_set_sha256?: string | null; model_task_sets?: Partial<Record<ModelKey, ModelTaskSetRef>> | null; multilang_payload_pins_file?: string | null; multilang_payload_pins_sha256?: string | null; [WEEK_DIR_SYM]?: string };
+export type WeekState = { series?: number; date: string; base: string; seed: number; candidate: string; stable: string; stable_tag: string; dropped: string[]; models?: ModelKey[]; sol_effort?: string | null; task_set?: TaskSetId; task_set_file?: string | null; task_set_sha256?: string | null; model_task_sets?: Partial<Record<ModelKey, ModelTaskSetRef>> | null; multilang_payload_pins_file?: string | null; multilang_payload_pins_sha256?: string | null; [WEEK_DIR_SYM]?: string };
 /** The models a week runs: those resolve recorded, Opus alone for a week resolved before pre-run change 6. */
 export const modelsOf = (w: { models?: ModelKey[] } | null) => w?.models ?? (["opus"] as ModelKey[]);
 /** Sol's pinned effort for a week: sol_effort recorded at resolve, "low" for historical weeks resolved before sol_effort existed, or MODELS.sol.effort when no week is given. */
@@ -500,7 +500,8 @@ export function profileFor(item: string, week: WeekState | null, repo = REPO, ba
   const baseTs = isPilot(item) ? pilotTaskSetOf(ref, m, repo, baseDir) : taskSetOf(ref, repo, baseDir);
   const ts = isPilot(item) ? baseTs : taskSetForModel(ref, m, repo, baseDir);
   const seed = week?.seed ?? weekSeed(new Date().toISOString().slice(0, 10));
-  const def: ItemDef = { capUsd: capOf(item), taskSet: ts.harnessTaskSet, cells: M.cells, allowanceUsd: M.allowanceUsd, model: M.id };
+  const series = seriesOf(week);
+  const def: ItemDef = { capUsd: capOf(item), taskSet: ts.harnessTaskSet, cells: M.cells, allowanceUsd: M.allowanceUsd, model: modelOf(m, series).id };
   const payloadPins = resolveModelMultiLangPins(baseTs, ts, ref, baseDir);
   return {
     items: { [item]: def },
@@ -518,7 +519,7 @@ export function profileFor(item: string, week: WeekState | null, repo = REPO, ba
     ...(payloadPins ? { payloadPins } : {}),
     attempt2: { skip: () => null, owed: (runs) => owedReruns(runs, m === "sol" ? solEffortOf(week) : m === "astra" ? MODELS.astra.effort : undefined) },
     parts: (name, _frozen, inputs) => {
-      for (const dir of [PREREG, CHANGE1, ...(m === "sol" || m === "astra" ? [CHANGE6] : []), ...(m === "neon" || m === "astra" || ts.id === "v2" ? [CHANGE9] : []), ...(m === "neon" ? [CHANGE11] : []), ...(m === "astra" ? [ASTRA_PREREG] : [])]) for (const [f, d] of frontMatterDigests(readFileSync(join(repo, dir, "README.md"), "utf8"))) inputs[dir.split("/").pop() + "/" + f] = d;
+      for (const dir of [PREREG, CHANGE1, ...(m === "sol" || m === "astra" ? [CHANGE6] : []), ...(m === "neon" || m === "astra" || ts.id === "v2" ? [CHANGE9] : []), ...(m === "neon" ? [CHANGE11] : []), ...(m === "astra" ? [ASTRA_PREREG] : []), ...(series >= 2 ? [CHANGE12] : [])]) for (const [f, d] of frontMatterDigests(readFileSync(join(repo, dir, "README.md"), "utf8"))) inputs[dir.split("/").pop() + "/" + f] = d;
       if (week) {
         inputs["week:candidate"] = week.candidate; inputs["week:stable"] = week.stable; inputs["week:dropped"] = week.dropped.join(",") || "-";
       }
@@ -529,10 +530,10 @@ export function profileFor(item: string, week: WeekState | null, repo = REPO, ba
   };
 }
 /** Lightweight profile for attach, recover, and host-down that never reads external task-set manifests so teardown and salvage stay resilient if a source file moves. */
-export function teardownProfileFor(item: string, planTaskSet?: string): Profile {
+export function teardownProfileFor(item: string, planTaskSet?: string, week: WeekState | null = null): Profile {
   const m = modelOfItem(item), M = MODELS[m];
   const taskSet: HarnessTaskSet = isHarnessTaskSet(planTaskSet ?? "") ? (planTaskSet as HarnessTaskSet) : TASK_SET.name;
-  const def: ItemDef = { capUsd: capOf(item), taskSet, cells: M.cells, allowanceUsd: M.allowanceUsd, model: M.id };
+  const def: ItemDef = { capUsd: capOf(item), taskSet, cells: M.cells, allowanceUsd: M.allowanceUsd, model: modelOf(m, seriesOf(week)).id };
   return {
     items: { [item]: def },
     armSpecs: Object.fromEntries(armNamesOf(m).map((a) => [labelOf(m, a), specOf(m, a)])),
