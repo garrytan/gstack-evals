@@ -1465,14 +1465,21 @@ describe("a recorded run becomes one receipt", () => {
       // The older failure is replaced now, so another unread pass counts as one
       FeatureFindingStore.mutateFile(store, (s) => void s.recordRun({ ...s.pendingReferences[0]!.envelope, verdict_digest: "e".repeat(64) }, now, { runner: "skill-eval", scope_source: "set", decision: pass }));
       expect(counts()).toEqual([[], { runs: 1, not_passed: 0 }]);
-      // A failure that was withdrawn counts for nothing
+      // A failure that was withdrawn counts for nothing, whichever revision the withdrawal names
+      for (const over of [{}, { authoritative_revision: "d".repeat(40) }]) {
+        rmSync(store);
+        skillEval("run-one", "0");
+        read("aud-a");
+        FeatureFindingStore.mutateFile(store, (s) => void s.enqueuePendingReference({ ...s.pendingReferences[0]!.envelope, trigger_kind: "invalidation", ...over }, 2, now, { runner: "skill-eval", scope_source: "set" }));
+        read("aud-a");
+        record(path, { run_id: "run-one", scope: SCOPE, decision: pass });
+        expect([over, counts()]).toEqual([over, [[], { runs: 1, not_passed: 0 }]]);
+      }
+      // The bytes that failed are back, called a pass
       rmSync(store);
-      skillEval("run-one", "0");
-      read("aud-a");
-      FeatureFindingStore.mutateFile(store, (s) => void s.enqueuePendingReference({ ...s.pendingReferences[0]!.envelope, trigger_kind: "invalidation" }, 1, now, { runner: "skill-eval", scope_source: "set" }));
-      read("aud-a");
-      record(path, { run_id: "run-one", scope: SCOPE, decision: pass });
-      expect(counts()).toEqual([[], { runs: 1, not_passed: 0 }]);
+      const { path: failed } = skillEval("run-one", "0");
+      for (const p of [path, failed]) record(p, { run_id: "run-one", scope: SCOPE, decision: pass });
+      expect(counts()).toEqual([[], { runs: 1, not_passed: 1 }]);
     });
 
     test("that failed stays failed when the same bytes are recorded again as a pass, also by another listed producer", () => {
@@ -1586,16 +1593,16 @@ describe("a recorded run becomes one receipt", () => {
       }
     });
 
-    test("gets its runner from a manifest, or is queued by it, though another result waits under its revision and can never be read", () => {
-      for (const queued of [true, false]) {
+    test("gets its runner from a manifest, or is queued by it, though another result waits under its revision", () => {
+      for (const [queued, claimed] of [[true, true], [false, true], [true, false]]) {
         const { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!;
         FeatureFindingStore.mutateFile(store, (s) => {
           s.pendingReferences.pop();
-          expect(s.claimRun(envelope, two, now).status).toBe("claimed");
+          if (claimed) s.claimRun(envelope, two, now);
           s.enqueuePendingReference({ ...envelope, verdict_digest: "e".repeat(64) }, 1, now);
           if (queued) s.enqueuePendingReference(envelope, 1, now);
           const r = reconcileMissingResults({ store: s, manifests: [{ envelope, authoritative_order: 1, eligible: true, runner: "skill-eval", verdict_path: path, scope_source: "set" }], auth: two, nowUtc: now });
-          expect([queued, r.skipped_stale_or_invalid]).toEqual([queued, 0]);
+          expect([queued, claimed, r.skipped_stale_or_invalid]).toEqual([queued, claimed, 0]);
           expect([queued, s.pendingReferences.map((x) => [x.runner ?? null, x.verdict_path ?? null])]).toEqual([queued, [[null, null], ["skill-eval", path]]]);
         });
         rmSync(store);
