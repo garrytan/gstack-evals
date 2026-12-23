@@ -1100,9 +1100,9 @@ describe("a recorded run becomes one receipt", () => {
     });
 
     test("leaves a run to those who may see every receipt it has, not only the first", () => {
-      const { path } = skillEval("run-one", "1");
+      const { path } = skillEval("run-one", "0");
       read("aud-a", "aud-b");
-      const { path: second } = skillEval("run-two", "0");
+      const { path: second } = skillEval("run-two", "1");
       read("aud-a", "aud-b");
       writeFileSync(path, readFileSync(second));
       same(path, "run-one");
@@ -1114,7 +1114,7 @@ describe("a recorded run becomes one receipt", () => {
     });
 
     test("says who may see a gap line of its own run, and of no run whose key holds its name elsewhere", () => {
-      for (const [run, shown] of [["run-one", false], ["claim", true], ["skill-eval", true]] as const) {
+      for (const [run, shown] of [["run-one", false], ["claim", true], ["gstack-evals", true]] as const) {
         skillEval(run, "0");
         read("aud-a");
         const { envelope } = load().pendingReferences[0]!;
