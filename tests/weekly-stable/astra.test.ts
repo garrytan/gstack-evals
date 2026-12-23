@@ -31,6 +31,7 @@ import {
   weekModels,
   weekStop,
   wingPaid,
+  SERIES,
 } from "../../lanes/weekly-stable/pins.ts";
 import {
   approve,
@@ -261,7 +262,7 @@ describe("opt-in GPT-6.3 Astra weekly-stable wing (ASTRA_ENABLED=false default)"
     const wk: WeekFile = {
       date: "2026-12-12", week_of: null, base, seed: 1, start: "2026-12-12T06:00:00Z",
       candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1.110.3.0",
-      decision: { kind: "run" } as WeekFile["decision"], held: null, dropped: [], setup_failed: [],
+      series: SERIES, decision: { kind: "run" } as WeekFile["decision"], held: null, dropped: [], setup_failed: [],
       contamination: {}, contamination_searched: ["candidate", "stable", "cx-candidate"],
       smoke: { rig: [], flag: null, detail: [] }, arms: { pass: true, tars }, look: null,
       models: ["opus", "astra"], task_set: "v2", task_set_file: join(REPO, "wiki/plans/2026-12-05-weekly-stable-pre-run-change-9/task-set-v2.json"),
@@ -477,7 +478,7 @@ print("PY_ASTRA_OK")
     const wk: WeekFile = {
       date: "2026-12-12", week_of: null, base: "ws-2026-12-12", seed: 1, start: "2026-12-12T06:00:00Z",
       candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1.110.3.0",
-      decision: { kind: "run" } as WeekFile["decision"], held: null, dropped: [], setup_failed: [],
+      series: SERIES, decision: { kind: "run" } as WeekFile["decision"], held: null, dropped: [], setup_failed: [],
       contamination: {}, contamination_searched: ["candidate", "stable", "cx-candidate"],
       smoke: { rig: [], flag: null, detail: [] }, arms: { pass: true, tars }, look: null,
       models: ["opus", "astra"],
@@ -645,7 +646,7 @@ describe("an Astra fault never stops the release models' look or report", () => 
     writeFileSync(join(dir, "gstack-clone", "bin", "gstack-eval-plan"), "process.exit(0);\n");
     writeFileSync(join(dir, "week.json"), JSON.stringify({
       date: "2026-12-12", week_of: null, base: weekBase("2026-12-12"), seed: weekSeed("2026-12-12"), start: "2026-12-12T06:00:00.000Z", candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1",
-      decision: { kind: "run", stable: { tag: "v1", sha: "s".repeat(40) } }, held: null, dropped: [], setup_failed: [], contamination: {}, contamination_searched: ["candidate", "stable", "cx-candidate"],
+      series: SERIES, decision: { kind: "run", stable: { tag: "v1", sha: "s".repeat(40) } }, held: null, dropped: [], setup_failed: [], contamination: {}, contamination_searched: ["candidate", "stable", "cx-candidate"],
       smoke: ok, arms: { pass: true, tars: TARS }, look: null, models: ["opus", "astra"], astra: { smoke: ok, arms: { pass: true, tars: TARS }, look: null }, ...o,
     }));
     return { dir, out };

@@ -1,0 +1,7 @@
+diff --git a/add.sh b/add.sh
+--- a/add.sh
++++ b/add.sh
+@@ -1,2 +1,2 @@
+ #!/bin/sh
+-echo $(( $1 - $2 ))
++echo $(( $1 + $2 ))

@@ -2,7 +2,7 @@
 
 quick/laneb/runner/agent/laneb_agent.py is SHA256-pinned by tests/real-outcome/arms.test.ts and remains untouched.
 lanes/weekly-stable/prepare-run.ts rewrites weekly job.json entries to:
-  - laneb_weekly:LanebWeeklyClaudeAgent (Opus 5.5 on Anthropic and Gemini 4 Neon on OpenRouter)
+  - laneb_weekly:LanebWeeklyClaudeAgent (Opus 5.6 on Anthropic and Gemini 4 Neon on OpenRouter)
   - laneb_weekly:LanebWeeklyCodexAgent (GPT-6.2 Sol in Codex CLI)
 
 Every gstack arm enforces auto_escalate: off in /root/.gstack/config.yaml right after arm extraction, and every arm

@@ -21,14 +21,14 @@ import {
 } from "./preflight-metering.ts";
 import { ARMS_DIR, armsCheck, contaminationSearch, gstackArmsOf, skillRoutingOf, tarShasOf, treesOf, writeManifests, type SkillSwitch } from "./arms.ts";
 import { approve, baseOf, capOf, dirOf, guard, isoWeek, itemsOf, loadTaskSetFile, markDone, modelsOf, partItems, partNameOf, pilotTaskSetOf, pinnedV2AstraTaskSet, pinnedV2NeonTaskSet, profileFor, projection, resolveModelMultiLangPins, resolveMultiLangPins, solEffortOf, taskSetForModel, taskSetOf, teardownProfileFor, WEEK_DIR_SYM, weekBase, weekPlan, weekSeed, type ModelTaskSetRef, type TaskSetRef, type TaskSetSpec, type WeekState } from "./plan.ts";
-import { armNamesOf, armOfLabel, ASTRA_PILOT, baselineArmOf, CHANGE2, CHANGE6, CHANGE9, CHANGE11, GSTACK_ARMS, isCodexModel, isItem, isModelKey, isPilot, isTaskSetId, labelOf, MODEL_KEYS, MODELS, modelOfItem, partsOf, PILOTS, RECORD, REPO, S390, tarNameOf, V2_TASKS, WEEK_ITEM, weekModels, WEEKLY, WEEKLY_ARM_NAMES, type GstackArm, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
+import { armNamesOf, armOfLabel, ASTRA_PILOT, baselineArmOf, CHANGE2, CHANGE6, CHANGE9, CHANGE11, CHANGE12, GSTACK_ARMS, isCodexModel, isItem, isModelKey, isPilot, isTaskSetId, labelOf, MODEL_KEYS, modelOf, MODELS, modelOfItem, nameOfId, NOT_DONE, partsOf, PILOTS, RECORD, REPO, S390, SERIES, SERIES_FIRST_WEEK, seriesOf, seriesOfLabel, tarNameOf, V2_TASKS, WEEK_ITEM, weekModels, WEEKLY, WEEKLY_ARM_NAMES, type GstackArm, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
 import { recordFinishedRun } from "../../src/feature-finding/adapter.ts";
 import type { RunnerDecision } from "../../src/feature-finding/contract.ts";
 import { astraContaminated, astraUnsettled, buildWeeklyTable, formatWeeklyReliabilityLines, look, ofModel, pilotCheck, reading, resultsMarkdown, smokeCheck, uniqueTrials, weekRecord, wingOf, type ModelReading, type Verdict, type WeeklyRow } from "./read.ts";
 import { byWeekDesc, decide, resolveWeek, standingHold, type Decision, type Held } from "./resolve.ts";
 
 const usage = (m: string): never => { throw new Error("E_USAGE " + m); };
-const USAGE = "usage: weekly resolve <work> [--now <iso>] [--remeasure <n> --week <YYYY-MM-DD>] [--task-set v1|v2 --task-set-file <manifest.json> [--neon-task-set-file <manifest.json>] [--astra-task-set-file <manifest.json>] [--multilang-payload-pins <pins.json>]] | build <work> [--model opus|sol|neon|astra] | arms manifest|check <work> [--model opus|sol|neon|astra] | contamination <work> [--model opus|sol|neon|astra] | plan <work> | approve --ledger <jsonl> --item <item> --usd <cap> --approved-by <who> | done --ledger <jsonl> --item <item> | guard <part-work> | prepare <part-work> --item <item> [--task-set v1|v2 --task-set-file <manifest.json> [--multilang-payload-pins <pins.json>]] | host-up|attach|recover|host-down <part-work> | launch|relaunch|rerun <part-work> --part <part> | table <config.json> <out.jsonl> [--week <work>] | smoke <table.jsonl> <work> [--model opus|sol|neon|astra] | look <table.jsonl> <work> [--model opus|sol|neon|astra] | pilot-report <table.jsonl> [--model opus|sol|neon|astra] [--work <pilot-work>] [--week <work>] [--task-set v1|v2 --task-set-file <manifest.json>] [--multilang-payload-pins <pins.json>] [--out <dir>] | report <table.jsonl> <work> --out <dir> [--stopped [sol=|neon=|astra=]HOLD|GAIN]... [--incomplete <why>]... [--flag <line>]... | record <work> --out <dir> | publish <out> [--dry-run]";
+const USAGE = "usage: weekly resolve <work> [--now <iso>] [--remeasure <n> --week <YYYY-MM-DD>] [--task-set v1|v2 --task-set-file <manifest.json> [--neon-task-set-file <manifest.json>] [--astra-task-set-file <manifest.json>] [--multilang-payload-pins <pins.json>]] | build <work> [--model opus|sol|neon|astra] | arms manifest|check <work> [--model opus|sol|neon|astra] | contamination <work> [--model opus|sol|neon|astra] | plan <work> | approve --ledger <jsonl> --item <item> --usd <cap> --approved-by <who> | done --ledger <jsonl> --item <item> | guard <part-work> | prepare <part-work> --item <item> [--task-set v1|v2 --task-set-file <manifest.json> [--multilang-payload-pins <pins.json>]] | host-up|attach|recover|host-down <part-work> | launch|relaunch|rerun <part-work> --part <part> | table <config.json> <out.jsonl> [--week <work>] | smoke <table.jsonl> <work> [--model opus|sol|neon|astra] | look <table.jsonl> <work> [--model opus|sol|neon|astra] | pilot-report <table.jsonl> [--model opus|sol|neon|astra] [--work <pilot-work>] [--week <work>] [--task-set v1|v2 --task-set-file <manifest.json>] [--multilang-payload-pins <pins.json>] [--out <dir>] | report <table.jsonl> <work> --out <dir> [--stopped [sol=|neon=|astra=]HOLD|GAIN]... [--incomplete <why>]... [--flag <line>]... | record <work> --out <dir> | publish <out> [--dry-run] | page <out> <page.md>";
 const LAUNCHER = ["prepare", "host-up", "launch", "attach", "relaunch", "rerun", "recover", "host-down"], GUARDED = ["host-up", "launch", "relaunch"], VM_BOOT_COMMANDS = ["host-up", "launch", "relaunch"], TEARDOWN = ["attach", "recover", "host-down"];
 /** The week's published verdict as a pass or not. report and record exit 0 whatever they publish, so the exit code says nothing. */
 export function weekDecision(rec: ReturnType<typeof weekRecord>): RunnerDecision {
@@ -239,6 +239,8 @@ export function tableGate(w: WeekFile, rows: WeeklyRow[]): string[] {
   why.push(...(w.contamination === null ? ["the contamination search has not run for this week"] : contaminationGate(w, [...new Set([...modelsOf(w), ...models])])));
   for (const m of models) {
     const st = stateOf(w, m), mine = ofModel(rows, m), name = m === "opus" ? "" : modelTitle(m) + "'s ";
+    const want = modelOf(m, seriesOf(w)).id, other = mine.filter((r) => r.model !== want);
+    if (other.length) why.push(other.length + " session" + (other.length === 1 ? "" : "s") + " ran " + [...new Set(other.map((r) => r.model ?? "an unnamed model"))].join("/") + ", not this week's " + want + "; two models never share a table");
     if (!st.arms?.pass) { why.push(m === "opus" ? "the arms check has not passed for this week" : "the table holds " + modelTitle(m) + " sessions but " + modelTitle(m) + "'s arms check has not passed for this week"); continue; }
     const off = mine.filter((r) => r.outcome === "graded" && r.tar_sha256 !== st.arms!.tars[r.arm]);
     if (off.length) why.push(off.length + " graded session" + (off.length === 1 ? "" : "s") + " ran a tar that is not this week's " + name + (off[0]!.label ?? off[0]!.arm) + " arm; the table is not this week's");
@@ -351,20 +353,20 @@ export function capStopReason(caps: string[]): string[] {
 }
 /** The release create command, with GitHub's latest pointer only on the newest week; a release list that fails or isn't JSON
  *  is an error, never an empty list. */
-export function publishArgs(p: { tag: string; week: string; verdict: string }, rec: { candidate: { sha: string }; stable: { tag: string }; model_verdicts?: Record<string, { verdict: string }> }, out: string, run: GhRun = gh): { args: string[] } | { error: string } {
+export function publishArgs(p: { tag: string; week: string; verdict: string }, rec: { candidate: { sha: string }; stable: { tag: string }; model_verdicts?: Record<string, { verdict: string }>; series?: number; not_done?: readonly string[] }, out: string, run: GhRun = gh): { args: string[] } | { error: string } {
   const list = run(["release", "list", "--repo", RECORD.repo, "--limit", "200", "--json", "tagName"]);
   if (list.status !== 0) return { error: "gh release list failed: " + (list.stderr ?? "").trim().slice(0, 200) };
   let tags: string[];
   try { tags = (JSON.parse(list.stdout) as { tagName: string }[]).map((x) => x.tagName).filter((t) => /^weekly-\d{4}-w\d{2}/.test(t)); } catch { return { error: "gh release list did not return JSON" }; }
   if (tags.includes(p.tag)) return { error: "release " + p.tag + " exists; a published record is never edited, so a correction takes the next -r<k> tag" };
   const latest = !tags.some((t) => t.slice(0, 15) > p.tag.slice(0, 15));
-  return { args: ["release", "create", p.tag, join(out, RECORD.asset), "--repo", RECORD.repo, "--title", "gstack weekly benchmark " + p.week + ": " + p.verdict, "--notes", "gstack's release candidate " + rec.candidate.sha.slice(0, 12) + " against stable " + rec.stable.tag + ", " + notesModels(rec.model_verdicts) + ": " + p.verdict + ". The record is weekly.json, schema 1.", "--latest=" + latest] };
+  return { args: ["release", "create", p.tag, join(out, RECORD.asset), "--repo", RECORD.repo, "--title", "gstack weekly benchmark " + p.week + ": " + p.verdict, "--notes", "gstack's release candidate " + rec.candidate.sha.slice(0, 12) + " against stable " + rec.stable.tag + ", " + notesModels(rec.model_verdicts) + ": " + p.verdict + ". The record is weekly.json, schema 1." + (rec.series && rec.series > 1 ? " Series " + rec.series + " starts at " + SERIES_FIRST_WEEK + " with new models, so its numbers can't be compared with earlier weeks." : "") + (rec.not_done?.length ? " Checks not done before this plan was frozen: " + rec.not_done.join("; ") + "." : ""), "--latest=" + latest] };
 }
 
 /** The models a record names in its release notes: each model's name and, with multiple, its own verdict. */
 const notesModels = (mv: Record<string, { verdict: string }> | undefined) => {
-  const ks = Object.keys(mv ?? {}), byId = (id: string) => Object.values(MODELS).find((m) => m.id === id)?.name ?? id;
-  return ks.length > 1 ? ks.map((k) => byId(k) + " " + mv![k]!.verdict).join(", ") + ", together" : byId(ks[0] ?? MODELS.opus.id);
+  const ks = Object.keys(mv ?? {});
+  return ks.length > 1 ? ks.map((k) => nameOfId(k) + " " + mv![k]!.verdict).join(", ") + ", together" : nameOfId(ks[0] ?? MODELS.opus.id);
 };
 /** The HOLD that stands, read from every published weekly record ordered by run start (window.start), newest first. */
 export function latestHold(run: GhRun = gh): { held: Held | null } | { error: string } {
@@ -465,20 +467,54 @@ function guardWork(work: string, relaunching?: string, strictAstra = false) {
   if (!g.ok) throw new Error("E_WEEKLY_LAUNCH " + me.item + ": " + g.why.join("; ") + "; take it to the Captain before launching");
 }
 
-/** gstack's results check on results.md: change 11 for Opus+Neon, change 9 for Opus+Sol+Neon, change 6 for Opus+Sol, and change 2 for Opus alone. */
-export function resultsCheck(work: string, out: string, models: readonly ModelKey[], resultsFile = "results.md"): string {
+/** The frozen eval plan a week's results are checked against, or null when its series has none for that roster. Series 1:
+ *  change 11 for Opus+Neon, 9 for Opus+Sol+Neon, 6 for Opus+Sol and 2 for Opus alone. Series 2: change 12, with or without Neon. */
+export function evalPlanOf(models: readonly ModelKey[], series: number): string | null {
+  const neon = models.includes("neon"), sol = models.includes("sol");
+  if (series === 1) return join(neon ? (sol ? CHANGE9 : CHANGE11) : sol ? CHANGE6 : CHANGE2, "eval-plan.md");
+  return sol ? null : join(CHANGE12, neon ? "eval-plan.md" : "eval-plan-opus.md");
+}
+/** gstack's results check on results.md against the week's own eval plan. From series 2 a refusal that is only about the
+ *  two checks NOT_DONE names still passes, and says so; anything else that fails it still fails. */
+export function resultsCheck(work: string, out: string, models: readonly ModelKey[], resultsFile = "results.md", series: number = SERIES): string {
   const weeklyModels = models.filter((m) => m !== "astra");
   if (!weeklyModels.length) return "not run: astra prereg uses separate reporting checklist";
-  const clone = join(work, "gstack-clone"), planDir = weeklyModels.includes("neon") ? (weeklyModels.includes("sol") ? CHANGE9 : CHANGE11) : weeklyModels.includes("sol") ? CHANGE6 : CHANGE2, plan = join(REPO, planDir, "eval-plan.md");
-  if (!existsSync(join(clone, "bin/gstack-eval-plan"))) return "not run: no gstack clone at " + clone;
-  const r = spawnSync(process.execPath, [join(clone, "bin/gstack-eval-plan"), "results", "--check", plan, join(out, resultsFile)], { cwd: clone, encoding: "utf8" });
-  writeFileSync(join(out, "results-check.txt"), (r.stdout ?? "") + (r.stderr ?? ""));
+  const planFile = evalPlanOf(weeklyModels, series);
+  if (!planFile) return "not run: series " + series + " has no eval plan for " + weeklyModels.join(" and ");
+  const clone = join(work, "gstack-clone"), plan = join(REPO, planFile), tool = join(clone, "bin/gstack-eval-plan");
+  if (!existsSync(tool)) return "not run: no gstack clone at " + clone;
+  const ask = (...args: string[]) => spawnSync(process.execPath, [tool, ...args], { cwd: clone, encoding: "utf8" });
+  const results = ["results", "--check", plan, join(out, resultsFile)], r = ask(...results);
+  const onlyNotDone = r.status !== 0 && series > 1 && refusedOnlyForNotDone(ask(...results, "--json").stdout, ask("prereg", "--check", plan, "--json").stdout);
+  writeFileSync(join(out, "results-check.txt"), (r.stdout ?? "") + (r.stderr ?? "") + (onlyNotDone ? "The only refusals are for the two checks pre-run change 12 says weren't done, so they warn: " + NOT_DONE.join("; ") + "\n" : ""));
+  if (onlyNotDone) return "pass, with a warning: not done: " + NOT_DONE.join("; ");
   return r.status === 0 ? "pass" : "fail: " + ((r.stdout ?? "").trim().split("\n")[0] ?? "") + " " + ((r.stderr ?? "").trim().split("\n")[0] ?? "");
+}
+const passed = (check: string) => check === "pass" || check.startsWith("pass, ");
+type CheckIssue = { code: string; message: string };
+/** Whether gstack's own JSON shows a missing smoke run or a missing noise comparison and nothing else. A receipt that is there but
+ *  fails isn't missing, and a part of the plan check this doesn't know that reports a problem counts as another failure. */
+export function refusedOnlyForNotDone(resultsJson: string, preregJson: string): boolean {
+  let issues: CheckIssue[], prereg: Record<string, unknown>;
+  try { issues = JSON.parse(resultsJson).issues; prereg = JSON.parse(preregJson); } catch { return false; }
+  if (!Array.isArray(issues) || !prereg || typeof prereg !== "object") return false;
+  const notDone = (i: CheckIssue) => (i.code === "EVAL_STAGE0_UNPROVEN" && i.message.startsWith("## Stage 0: missing: ")) || (i.code === "EVAL_AA_FAILED" && i.message.startsWith("## Stage 0: aa-noise: missing "));
+  const echo = (i: CheckIssue) => i.code === "EVAL_REPORT_NO_GSTACK_ROW" && i.message === "the preregistration does not pass prereg --check";
+  const other = Object.entries(prereg).filter(([k, v]) => !["loop", "gate_integrity"].includes(k) && (Array.isArray(v) ? k !== "present" && v.length > 0 : v !== null && typeof v === "object" && ((v as { ok?: boolean }).ok === false || ((v as { errors?: unknown[] }).errors ?? []).length > 0)));
+  return issues.some(notDone) && issues.every((i) => notDone(i) || echo(i)) && other.length === 0;
+}
+/** gstack's results check on made-up sessions, so a week that could never publish is refused before it spends anything. */
+function madeUpCheck(work: string, models: readonly ModelKey[]): string {
+  const out = join(work, "made-up-check"), tasks = ["made-up-1", "made-up-2"];
+  const rows = models.flatMap((m) => tasks.flatMap((task) => armNamesOf(m).map((arm, i) => ({ schema: "b1-session/1", model: MODELS[m].id, wing: m, label: labelOf(m, arm), part: "made-up", arm, task, trial: m + "-" + task + "-" + arm, outcome: "graded", reason: "graded", pass: i === 0, reward: i === 0 ? 1 : 0, cost_usd: 0.1 }))) ) as unknown as WeeklyRow[];
+  mkdirSync(out, { recursive: true });
+  writeFileSync(join(out, "results.md"), resultsMarkdown(rows, tasks, "made-up sessions, not a result", models));
+  return resultsCheck(work, out, models);
 }
 export function recordInput(w: WeekFile, check: string, ts?: Pick<TaskSetSpec, "record" | "area" | "mddPoints">) {
   const head = spawnSync("git", ["-C", REPO, "rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim(), wk = isoWeek(w.week_of ?? w.date), suffix = w.base.slice(("ws-" + w.date).length);
   const tag = wk.tag + suffix, stable = w.decision.stable ?? { tag: "none", sha: w.stable || "0".repeat(40) };
-  return { tag, input: { week: wk.label, candidate: w.candidate || stable.sha, stable, window: { start: w.start, end: new Date().toISOString() }, results_check: check, results: "https://github.com/" + RECORD.repo + "/releases/tag/" + tag, run: "https://github.com/" + RECORD.repo + "/tree/" + head + "/lanes/weekly-stable", supersedes: suffix ? (suffix === "-r1" ? wk.tag : wk.tag + "-r" + (Number(suffix.slice(2)) - 1)) : null, ...(ts ? { task_set: ts.record, area: ts.area, mdd_points: ts.mddPoints } : { mdd_points: S390.mddPoints }), ...(modelsOf(w).includes("sol") ? { sol_effort: solEffortOf(w) } : {}), ...(modelsOf(w).includes("astra") ? { astra_effort: MODELS.astra.effort } : {}) } };
+  return { tag, input: { series: seriesOf(w), week: wk.label, candidate: w.candidate || stable.sha, stable, window: { start: w.start, end: new Date().toISOString() }, results_check: check, results: "https://github.com/" + RECORD.repo + "/releases/tag/" + tag, run: "https://github.com/" + RECORD.repo + "/tree/" + head + "/lanes/weekly-stable", supersedes: suffix ? (suffix === "-r1" ? wk.tag : wk.tag + "-r" + (Number(suffix.slice(2)) - 1)) : null, ...(ts ? { task_set: ts.record, area: ts.area, mdd_points: ts.mddPoints } : { mdd_points: S390.mddPoints }), ...(modelsOf(w).includes("sol") ? { sol_effort: solEffortOf(w) } : {}), ...(modelsOf(w).includes("astra") ? { astra_effort: MODELS.astra.effort } : {}) } };
 }
 const pageRow = (w: WeekFile, rec: ReturnType<typeof weekRecord>) => {
   const relIds = Object.keys(rec.model_verdicts), advIds = Object.keys(rec.advisory_models ?? {});
@@ -491,6 +527,31 @@ const pageRow = (w: WeekFile, rec: ReturnType<typeof weekRecord>) => {
   };
   return "| " + rec.week + " | " + (w.stable_tag || "-") + " " + (w.stable ? w.stable.slice(0, 12) : "-") + " | " + (w.candidate ? w.candidate.slice(0, 12) : "-") + " | " + rec.verdict + (rec.stopped_early ? " (stopped at the look)" : "") + " | " + ids.map(cell).join("; ") + " | " + rec.flags.length + " flags |";
 };
+
+const pageMarker = (series: number) => "<!-- weekly series " + series + " -->";
+/** Adds a week's row to its own series' table on the running page, so two series' numbers never share one. A page with no
+ *  marker is a series 1 page: its rows are marked as history. A week already on the page is refused, except a re-measure. */
+export function addPageRow(page: string, row: string, rec: { week: string; series?: number; supersedes?: string }): string {
+  const series = rec.series ?? 1, m = /^\| (\d{4}-W\d{2}) \|/.exec(row);
+  if (m?.[1] !== rec.week) return usage("page-row.md is " + (m?.[1] ?? "not a week's row") + ", not " + rec.week);
+  if (series !== seriesOfLabel(rec.week)) return usage(rec.week + " is a series " + seriesOfLabel(rec.week) + " week, but its record says series " + series);
+  if (!rec.supersedes && page.split("\n").some((l) => l.startsWith("| " + rec.week + " |"))) return usage(rec.week + " is on the page already");
+  const start = page.indexOf(pageMarker(series));
+  if (start < 0) {
+    const first = page.indexOf("\n## "), at = first < 0 ? page.length : first + 1;
+    const models = weekModels().map((k) => modelOf(k, series).name).join(" and ");
+    const section = "## Series " + series + ", from " + SERIES_FIRST_WEEK + "\n\n" + pageMarker(series) + "\n\n" + models + ". Never compare these numbers with an earlier series: the models changed.\n\n| Week | Stable | Candidate | Verdict | Passes, candidate minus stable | Flags |\n|---|---|---|---|---|---|\n" + row + "\n\n";
+    if (series !== SERIES) return usage("the page has no " + pageMarker(series) + " marker, so a series " + series + " row has no table");
+    return page.slice(0, at) + (at && !page.slice(0, at).endsWith("\n\n") ? "\n" : "") + section + page.slice(at);
+  }
+  const next = page.indexOf("<!-- weekly series ", start + 1), end = next < 0 ? page.length : next, lines = page.slice(start, end).split("\n");
+  const last = lines.findLastIndex((l) => l.startsWith("|"));
+  if (last < 0) return usage("the page has no table under " + pageMarker(series));
+  const stray = lines.map((l) => /^\| (\d{4}-W\d{2}) \|/.exec(l)?.[1]).find((w) => w && seriesOfLabel(w) !== series);
+  if (stray) return usage("the series " + series + " table on the page holds " + stray + ", a series " + seriesOfLabel(stray) + " week; two series never share a table");
+  lines.splice(last + 1, 0, row);
+  return page.slice(0, start) + lines.join("\n") + page.slice(end);
+}
 
 export { WEEKLY_PREFLIGHT_PROBE_ALLOWANCE_MICROS, WeeklyPreflightLedger, weeklyPreflightSpec, type WeeklyPreflightOptions, type WeeklyPreflightReceipt };
 
@@ -571,6 +632,7 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
     const weekAt = weekOf && /^\d{4}-\d{2}-\d{2}$/.test(weekOf) ? Date.parse(weekOf + "T00:00:00Z") : NaN;
     if (weekOf && (!Number.isFinite(weekAt) || new Date(weekAt).toISOString().slice(0, 10) !== weekOf)) return usage("--week " + weekOf + " is not a real date (YYYY-MM-DD)");
     if (weekOf && weekOf > date) return usage("--week " + weekOf + " is after the run date " + date);
+    if (weekOf && seriesOfLabel(isoWeek(weekOf).label) !== SERIES) return usage("--week " + weekOf + " is " + isoWeek(weekOf).label + ", from series " + seriesOfLabel(isoWeek(weekOf).label) + ", which ran older models; a re-measure on today's models would replace its record with a number that can't be compared with it");
     const rawTs = opt("task-set") ?? "v1";
     if (!isTaskSetId(rawTs)) return usage("--task-set is v1 or v2, not " + rawTs);
     const tsFile = opt("task-set-file") ? resolve(opt("task-set-file")!) : null;
@@ -581,6 +643,8 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
     if (rawTs === "v1" && astraTsFile) return usage("--astra-task-set-file goes only with --task-set v2");
     const pinsFile = opt("multilang-payload-pins") ? resolve(opt("multilang-payload-pins")!) : null;
     const ms = weekModels();
+    const measured = ms.filter((m) => m !== "astra");
+    if (!evalPlanOf(measured, SERIES)) return usage("series " + SERIES + " has no eval plan for " + measured.join(" and ") + ", so its results could never pass gstack's check; add one in a dated pre-run change first");
     if (neonTsFile && !ms.includes("neon")) return usage("--neon-task-set-file requires NEON_ENABLED=true");
     if (astraTsFile && !ms.includes("astra")) return usage("--astra-task-set-file requires ASTRA_ENABLED=true");
     if (ms.includes("neon") && rawTs === "v1") {
@@ -650,6 +714,10 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
     const prior = latestHold(), held = "held" in prior ? prior.held : null, shim = resolveWeek(join(work, "gstack-clone"), now);
     const d = "error" in prior ? { kind: "incomplete" as const, reason: "the latest published record could not be read (" + prior.error + "), so a HOLD cannot be ruled out", candidate: shim.candidate ? { sha: shim.candidate.sha } : null, stable: null, hold: shim.hold ?? null } : decide(shim, held);
     writeJson(join(work, "resolve.json"), shim);
+    if (d.kind === "run" && measured.length) {
+      const check = madeUpCheck(work, measured);
+      if (!passed(check)) return usage("gstack's results check refuses this week's eval plan on made-up sessions, so the week could never publish; nothing was spent: " + check);
+    }
     if (tsBytes) writeFileSync(tsDst, tsBytes);
     const modelTaskSets: Partial<Record<ModelKey, ModelTaskSetRef>> = {};
     if (neonBytes && neonTs) {
@@ -662,7 +730,7 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
     }
     if (pinsBytes) writeFileSync(pinsDst, pinsBytes);
     const w: WeekFile = {
-      date, week_of: weekOf, base: weekBase(date, remeasure), seed: weekSeed(date), start: new Date(now).toISOString(), decision: d, held,
+      series: SERIES, date, week_of: weekOf, base: weekBase(date, remeasure), seed: weekSeed(date), start: new Date(now).toISOString(), decision: d, held,
       candidate: d.candidate?.sha ?? "", stable: d.stable?.sha ?? "", stable_tag: d.stable?.tag ?? "", dropped: [], setup_failed: [],
       contamination: null, smoke: null, arms: null, look: null, models: ms,
       ...(ms.includes("sol") ? { sol_effort: MODELS.sol.effort } : {}),
@@ -787,6 +855,7 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
     const week = WEEK_ITEM.test(item) ? readWeek(dirname(work)) : null;
     if (week && week.decision.kind !== "run") return usage("the week runs nothing: " + (week.decision as { reason: string }).reason);
     if (week && !partItems(week.base, modelsOf(week)).includes(item)) return usage(item + " is not a part of this week, " + week.base + " (" + modelsOf(week).join(" and ") + ")");
+    if (week && PAID.includes(cmd) && seriesOf(week) !== SERIES) return usage("refused: this week is series " + seriesOf(week) + ", on " + modelOf(modelOfItem(item), seriesOf(week)).name + "; this lane now runs series " + SERIES + ", so an old week can be read and torn down but never run");
     if (week && basename(work) !== dirOf(item)) return usage(item + "'s work dir is " + join(dirname(work), dirOf(item)) + ", beside week.json");
     if (week && PAID.includes(cmd)) { const gate = paidGate(week, cmd, basename(work), ["launch", "relaunch", "rerun"].includes(cmd) ? (opt("part") ?? usage(USAGE)) : undefined, modelOfItem(item)); if (gate.length) return usage("refused: " + gate.join("; ")); }
     if (week && ["host-up", "launch", "relaunch", "rerun"].includes(cmd)) { const p = readJson(join(work, "plan.json")); const gate = [...planDroppedGate(p, week, work), ...planPinsGate(p, week, dirname(work))]; if (gate.length) return usage("refused: " + gate.join("; ")); }
@@ -794,7 +863,7 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
     (L1.vm as { ttlHours: number }).ttlHours = WEEKLY.vmTtlHours;
     if (TEARDOWN.includes(cmd)) {
       const plan = readJson(join(work, "plan.json"));
-      l1Main(argv, { ...teardownProfileFor(item, plan.task_set), salvageOnAttach: !!(week && stateOf(week, modelOfItem(item)).look?.stop) });
+      l1Main(argv, { ...teardownProfileFor(item, plan.task_set, week), salvageOnAttach: !!(week && stateOf(week, modelOfItem(item)).look?.stop) });
       return 0;
     }
     let pilotRef: TaskSetRef | null = null;
@@ -1107,7 +1176,7 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
     return r.failed.length ? 1 : 0;
   }
   if (cmd === "report" || cmd === "record") {
-    const work = resolve((cmd === "report" ? rest[1] : rest[0]) ?? usage(USAGE)), out = resolve(opt("out") ?? usage(USAGE)), w = readWeek(work), models = modelsOf(w), ts = taskSetOf(w);
+    const work = resolve((cmd === "report" ? rest[1] : rest[0]) ?? usage(USAGE)), out = resolve(opt("out") ?? usage(USAGE)), w = readWeek(work), models = modelsOf(w), ts = taskSetOf(w), series = seriesOf(w);
     mkdirSync(out, { recursive: true });
     let rec: ReturnType<typeof weekRecord>, lines: string[];
     const failedOf = (m: ModelKey) => [...w.setup_failed, ...(w.build_failed ?? [])].filter((x) => tarMatchesModel(x, m));
@@ -1134,7 +1203,7 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
       });
       const modelSpecs = Object.fromEntries(models.map((m) => [m, taskSetForModel(w, m)])) as Record<ModelKey, TaskSetSpec>;
       const mergedStrata = Object.assign({}, ...models.map((m) => modelSpecs[m]?.strata), ts.strata);
-      const relOpts = { includeReliability: true, area: ts.area, strata: Object.keys(mergedStrata).length ? mergedStrata : undefined, seed: w.seed };
+      const relOpts = { includeReliability: true, area: ts.area, strata: Object.keys(mergedStrata).length ? mergedStrata : undefined, seed: w.seed, series };
       const keptByModel = Object.fromEntries(per.map((x) => [x.m, x.counted.kept]));
       const allCounted = per.flatMap((x) => x.counted.rows);
       const mdTitle = "gstack weekly benchmark " + isoWeek(w.week_of ?? w.date).label;
@@ -1145,12 +1214,12 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
         checkFile = "results-weekly.md";
         writeFileSync(join(out, checkFile), resultsMarkdown(allCounted, keptByModel, mdTitle, nonAstra, relOpts));
       }
-      const check = resultsCheck(work, out, models, checkFile), shared = [...opts("incomplete"), ...(nonAstra.length && check !== "pass" ? ["gstack's results check: " + check] : [])];
+      const check = resultsCheck(work, out, models, checkFile, series), shared = [...opts("incomplete"), ...(nonAstra.length && !passed(check) ? ["gstack's results check: " + check] : [])];
       const readings: ModelReading[] = per.map((x) => {
         const st = stateOf(w, x.m), mts = modelSpecs[x.m]!;
         const wingEffort = x.m === "sol" ? solEffortOf(w) : x.m === "astra" ? MODELS.astra.effort : undefined;
         if (failedOf(x.m).length) return { model: x.m, r: null, verdict: "INCOMPLETE", reason: setupWhy(x.m), effort: wingEffort };
-        if (x.noArms) return { model: x.m, r: null, verdict: "INCOMPLETE", reason: "the arms check never passed for " + MODELS[x.m].id + ", so none of its sessions count", effort: wingEffort };
+        if (x.noArms) return { model: x.m, r: null, verdict: "INCOMPLETE", reason: "the arms check never passed for " + modelOf(x.m, series).id + ", so none of its sessions count", effort: wingEffort };
         if (x.gate.length) return { model: x.m, r: null, verdict: "INCOMPLETE", reason: "Astra's table gate refused its sessions, so none count: " + x.gate.join("; "), effort: wingEffort };
         const incomplete = [...(st.look ? [] : ["the interim look was never recorded, so the week has no verdict"]), ...shared, ...capStopReason(x.parts.caps), ...missingReason(x.parts.missing), ...unsettledReason(x.parts.unsettled), ...(st.smoke?.rig.length ? ["the weekly smoke failed for a rig reason in " + st.smoke.rig.length + " of its checks"] : [])];
         return { model: x.m, r: reading({ rows: x.rows, run: mts.run, dropped: w.dropped, seed: w.seed, model: x.m, taskSet: mts, expectedEffort: wingEffort, incomplete, flags: [...(st.smoke?.flag ? [st.smoke.flag] : []), ...opts("flag")], stoppedAt: x.stopped ?? null }) };
@@ -1160,8 +1229,8 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
       lines = ["== weekly " + rec.week + " (" + w.base + "): candidate " + w.candidate.slice(0, 12) + " against stable " + w.stable_tag, "  verdict " + rec.verdict + (rec.stopped_early ? " (a model stopped at its look)" : "") + (rec.incomplete_reason ? ": " + rec.incomplete_reason : "")];
       for (const [i, x] of per.entries()) {
         const r = readings[i]!.r, st = stateOf(w, x.m);
-        const mv = rec.model_verdicts[MODELS[x.m].id] ?? rec.advisory_models?.[MODELS[x.m].id];
-        lines.push("  -- " + MODELS[x.m].name + ": " + (mv?.verdict ?? "INCOMPLETE") + (r?.incomplete_reason ? ": " + r.incomplete_reason : ""));
+        const mv = rec.model_verdicts[modelOf(x.m, series).id] ?? rec.advisory_models?.[modelOf(x.m, series).id];
+        lines.push("  -- " + modelOf(x.m, series).name + ": " + (mv?.verdict ?? "INCOMPLETE") + (r?.incomplete_reason ? ": " + r.incomplete_reason : ""));
         if (r) {
           const s = r.stat, baseArm = baselineArmOf(x.m), activeArms = armNamesOf(x.m);
           lines.push("  candidate minus " + baseArm + ": " + p(s.d) + " points [" + p(s.lo) + ", " + p(s.hi) + "] at " + s.bound + " SE on " + s.n + " pairs over " + s.tasks + " tasks; z " + s.z.toFixed(3) + "; disagreement " + p(s.disagree) + "%, rho " + (s.rho === null ? "n/a" : s.rho.toFixed(3)) + ", realized MDD " + p(s.mdd) + " points (planned " + r.mdd_points + ")" + (r.stopped_early ? " (stopped at the look)" : ""),
@@ -1189,6 +1258,12 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
     writeFileSync(join(out, "page-row.md"), pageRow(w, rec) + "\n");
     writeJson(join(out, "publish.json"), { tag: recordInput(w, rec.results_check, ts).tag, week: rec.week, verdict: rec.verdict as Verdict });
     for (const l of lines) console.log(l);
+    return 0;
+  }
+  if (cmd === "page") {
+    const out = resolve(rest[0] ?? usage(USAGE)), page = resolve(rest[1] ?? usage(USAGE)), rec = readJson(join(out, RECORD.asset));
+    writeFileSync(page, addPageRow(readFileSync(page, "utf8"), readFileSync(join(out, "page-row.md"), "utf8").trim(), rec));
+    console.log("added " + rec.week + " to series " + (rec.series ?? 1) + "'s table in " + page);
     return 0;
   }
   if (cmd === "publish") {

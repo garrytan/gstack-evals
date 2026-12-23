@@ -12,7 +12,7 @@ import { normalizePromptInput, skillsListed } from "../codex-hooks/r/arms.ts";
 import { TAR_ARGS } from "../delivery-route/arms.ts";
 import { settingsHooks } from "../delivery-route/b1d.ts";
 import { sha256 } from "../delivery-route/pins.ts";
-import { armNamesOf, CODEX, CX_NONE_TAR_SHA256, GSTACK, GSTACK_ARMS, isCodexModel, labelOf, NONE_TAR_SHA256, REPO, specOf, tarNameOf, WEEKLY, WEEKLY_ARM_NAMES, type GstackArm, type ModelKey, type WeeklyArm } from "./pins.ts";
+import { armNamesOf, CLAUDE_CODE, CODEX, CX_NONE_TAR_SHA256, GSTACK, GSTACK_ARMS, isCodexModel, labelOf, NONE_TAR_SHA256, REPO, specOf, tarNameOf, WEEKLY, WEEKLY_ARM_NAMES, type GstackArm, type ModelKey, type WeeklyArm } from "./pins.ts";
 
 const pinErr = (m: string): never => { throw new Error("E_WEEKLY_PIN " + m); };
 export const ARMS_DIR = () => process.env[WEEKLY.armsDirEnv] ?? join(process.env.HOME ?? "", ".capy/work/weekly/arms");
@@ -54,7 +54,7 @@ export function armManifestOf(out: string, a: GstackArm, sha: string) {
   if (fetch.sha !== sha || fetch.head !== sha) pinErr(a + ".fetch-pin.json is not " + sha);
   const config = readTsv(join(out, a + ".gstack-config.tsv"));
   const meta = {
-    claude_code: "2.1.312", typed: false, spec: specOf("opus", a), tar_gz_sha256: sha256(readFileSync(join(out, a + ".tar.gz"))),
+    claude_code: "opus " + CLAUDE_CODE.opus + ", neon " + CLAUDE_CODE.neon, typed: false, spec: specOf("opus", a), tar_gz_sha256: sha256(readFileSync(join(out, a + ".tar.gz"))),
     gstack: { repo: GSTACK.repo, sha, version: fetch.version, setup: GSTACK.setup, git_archive_sha256: fetch.git_archive_sha256, fetch: fetch.method, rev_list_all: fetch.rev_list_all, remotes: fetch.remotes },
     update_check: "false", routing_declined: "true", auto_escalate: "off", onboarding_markers: MARKERS.map((m) => ".gstack/" + m).join(" "), gstack_config: config,
     loadout_lock_sha256: sha256(readFileSync(join(out, a + ".loadout.lock.json"))), hooks: settingsHooks(tree),

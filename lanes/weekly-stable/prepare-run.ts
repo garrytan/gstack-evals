@@ -14,7 +14,7 @@ import { codexArgs, codexEnv } from "../../src/adapters/codex/driver.ts";
 import { CODEX_BIN, CODEX_HOME, HOSTS, QUESTION_REPLY, sha256 } from "../test-first/pins.ts";
 import { PROXY_SLOT } from "../test-first/prepare-run.ts";
 import { runPreflightSelftest, type PreflightProvider, type SelftestReport, type SelftestRunner } from "../../src/rig/preflight-gate.ts";
-import { armOfLabel, ASTRA_CATALOG, ASTRA_TASK_SETUP, ASTRA_TASK_SETUP_REL, CODEX, isCodexModel, MODEL_KEYS, MODELS, REPO, tarNameOf, WEEKLY, WEEKLY_CLAUDE_AGENT, WEEKLY_CODEX_AGENT, type ModelKey } from "./pins.ts";
+import { armOfLabel, ASTRA_CATALOG, ASTRA_TASK_SETUP, ASTRA_TASK_SETUP_REL, CLAUDE_CODE, CODEX, isCodexModel, MODEL_KEYS, MODELS, OPUS_RUNTIME_STAGES, OPUS_RUNTIME_STAGES_REL, REPO, tarNameOf, WEEKLY, WEEKLY_CLAUDE_AGENT, WEEKLY_CODEX_AGENT, type ModelKey } from "./pins.ts";
 import { weeklyProxyConfig } from "./proxy.ts";
 
 const DROP = ["max_output_tokens", "sdk_max_turns", "system_prompt", "gstack_hooks", "told_skill"];
@@ -111,6 +111,8 @@ export function weeklyRun(run: string, model: ModelKey, manifests = join(REPO, "
     effort,
     allowance_usd: M.allowanceUsd,
     agent: agentImport,
+    ...(model === "opus" || model === "neon" ? { claude_code: CLAUDE_CODE[model] } : {}),
+    ...(model === "opus" ? { runtime_stages: OPUS_RUNTIME_STAGES_REL, runtime_stages_sha256: OPUS_RUNTIME_STAGES.sha256 } : {}),
     eval_subject_immunity: true,
     auto_escalate: "off",
     proxy_config: "lanes/weekly-stable/proxy.ts",
@@ -200,8 +202,10 @@ if (import.meta.main) {
   if (args.length !== 7) prepErr("usage: prepare-run.ts <run dir> <job name> <models csv> <arms csv> <arm tar dir> <attempts> <concurrent>");
   const model = modelKeyOfId(args[2]!);
   await verifyWeeklyPreparePreflight(model);
+  const { RUNTIME_STAGES: _stages, RUNTIME_STAGES_SHA256: _stagesSha, ...inherited } = process.env;
   const env = {
-    ...process.env,
+    ...inherited,
+    ...(model === "opus" ? { RUNTIME_STAGES: OPUS_RUNTIME_STAGES.file, RUNTIME_STAGES_SHA256: OPUS_RUNTIME_STAGES.sha256 } : {}),
     ...(model === "sol"
       ? { TASK_SETUP: HOSTS.codex.taskSetup.file, TASK_SETUP_SHA256: HOSTS.codex.taskSetup.sha256 }
       : model === "astra"

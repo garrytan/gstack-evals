@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { capStopReason, main, paidGate, meterReading, partCapStops, planDroppedGate, publishArgs, recordLook, reportGate, reportRows, tableGate, withWeek, type GhRun, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
 import type { WeeklyRow } from "../../lanes/weekly-stable/read.ts";
+import { MODELS, SERIES } from "../../lanes/weekly-stable/pins.ts";
 import { approve, profileFor, taskLists } from "../../lanes/weekly-stable/plan.ts";
 
 const roots: string[] = [];
@@ -14,9 +15,9 @@ afterAll(() => { for (const r of roots) rmSync(r, { recursive: true, force: true
 const TARS = { candidate: "tar-c", stable: "tar-s", none: "tar-n" };
 const week = (o: Partial<WeekFile> = {}): WeekFile => ({
   date: "2026-11-28", week_of: null, base: "ws-2026-11-28", seed: 1, start: "2026-11-28T06:00:00.000Z", candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1.0.0.0",
-  decision: { kind: "run" } as WeekFile["decision"], held: null, dropped: [], setup_failed: [], contamination: {}, smoke: { rig: [], flag: null, detail: [] }, arms: { pass: true, tars: TARS }, look: null, ...o,
+  series: SERIES, decision: { kind: "run" } as WeekFile["decision"], held: null, dropped: [], setup_failed: [], contamination: {}, smoke: { rig: [], flag: null, detail: [] }, arms: { pass: true, tars: TARS }, look: null, ...o,
 });
-const row = (task: string, arm: "candidate" | "stable" | "none", tar: string | null = TARS[arm], cost = 0.48): WeeklyRow => ({ task, arm, trial: task + arm + Math.random(), outcome: "graded", pass: true, cost_usd: cost, tar_sha256: tar, opened_at: "1" } as unknown as WeeklyRow);
+const row = (task: string, arm: "candidate" | "stable" | "none", tar: string | null = TARS[arm], cost = 0.48): WeeklyRow => ({ model: MODELS.opus.id, task, arm, trial: task + arm + Math.random(), outcome: "graded", pass: true, cost_usd: cost, tar_sha256: tar, opened_at: "1" } as unknown as WeeklyRow);
 
 describe("a counted launch needs the week's checks first", () => {
   test("the smoke needs the arms check and the contamination search; a counted part also needs a smoke with no rig failure", () => {
@@ -315,7 +316,7 @@ describe("the contamination gates read the search's outcome", () => {
     expect(paidGate(solWeek(["candidate", "stable"]), "launch", "p2", "s390-2", "opus")).toEqual(["the contamination search never read cx-candidate and cx-stable; run weekly contamination --model sol"]);
     expect(paidGate({ ...solWeek(["candidate", "stable"]), setup_failed: ["cx-stable"] }, "launch", "s2", "sol-s390-2", "sol")).toEqual(["the contamination search never read cx-candidate; run weekly contamination --model sol"]);
     expect(paidGate({ ...solWeek(["candidate", "stable"]), setup_failed: ["cx-candidate", "cx-stable"] }, "launch", "p2", "s390-2", "opus")).toEqual([]);
-    const sol = { wing: "sol", label: "cx-candidate", arm: "candidate", outcome: "graded", tar_sha256: TARS.candidate } as WeeklyRow;
+    const sol = { wing: "sol", model: MODELS.sol.id, label: "cx-candidate", arm: "candidate", outcome: "graded", tar_sha256: TARS.candidate } as WeeklyRow;
     expect(tableGate(solWeek(["candidate", "stable"]), [sol])).toEqual(["the contamination search never read cx-candidate and cx-stable; run weekly contamination --model sol"]);
   });
   test("a Sol build that failed before ./setup is final: Sol's paid commands refuse, no gate waits for Sol's trees, and Opus's search, paid commands and table go on", async () => {

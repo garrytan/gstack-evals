@@ -15,6 +15,7 @@ import {
   CHANGE2, CHANGE6, CHANGE9, CHANGE11, isItem, labelOf, MODELS, modelOfItem, NEON_ENABLED, neonEnabled, NEON_PILOT,
   PART_CAPS, partsOf, REPO, SOL_ENABLED, solEnabled, SOL_LINE, V2_NEON_TASKS, V2_TASKS, WEEK_CAPS, weekModels, weekStop, wingPaid,
   type ModelKey, type WeeklyArm,
+  SERIES,
 } from "../../lanes/weekly-stable/pins.ts";
 import {
   approve, capOf, concurrentOf, dirOf, guard, itemsOf, loadTaskSetFile, partItems, partOf, pilotTaskSetOf, pinnedV2NeonTaskSet,
@@ -272,7 +273,7 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
       date: "2026-12-11", base: "ws-2026-12-11", seed: weekSeed("2026-12-11"),
       candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1.109.0.0",
       start: "2026-12-11T22:00:00Z",
-      decision: { kind: "run", candidate: { sha: "c".repeat(40), version: "1.110.0.0", date: "2026-12-11", via: "ci" }, stable: { sha: "s".repeat(40), tag: "v1.109.0.0" }, commits: 5, hold: null },
+      series: SERIES, decision: { kind: "run", candidate: { sha: "c".repeat(40), version: "1.110.0.0", date: "2026-12-11", via: "ci" }, stable: { sha: "s".repeat(40), tag: "v1.109.0.0" }, commits: 5, hold: null },
       held: null, dropped: [], setup_failed: [], contamination: {}, contamination_searched: ["candidate", "stable"],
       smoke: { rig: [], flag: null, detail: [] },
       arms: { pass: true, tars: TARS, skill_routing: { candidate: "off", stable: "off" } },
@@ -339,7 +340,7 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
 
     const baseWeek: WeekFile = {
       date: "2026-12-11", base: "ws-2026-12-11", seed: 1, candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1.109.0.0",
-      start: "2026-12-11T22:00:00Z", decision: { kind: "run" } as WeekFile["decision"], held: null,
+      start: "2026-12-11T22:00:00Z", series: SERIES, decision: { kind: "run" } as WeekFile["decision"], held: null,
       dropped: [], setup_failed: [], contamination: {}, contamination_searched: ["candidate", "stable"],
       smoke: { rig: [], flag: null, detail: [] }, arms: { pass: true, tars: TARS }, look: null,
       models: ["opus", "neon"],
@@ -409,13 +410,13 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
       "import { writeFileSync } from 'node:fs'; writeFileSync(" + JSON.stringify(argsLog) + ", process.argv[4] ?? '');\n",
     );
     writeFileSync(join(out, "results.md"), resultsMarkdown([], [], "2026-W50", ["opus", "neon"]));
-    expect(resultsCheck(work, out, ["opus"])).toBe("pass");
+    expect(resultsCheck(work, out, ["opus"], "results.md", 1)).toBe("pass");
     expect(readFileSync(argsLog, "utf8")).toBe(join(REPO, CHANGE2, "eval-plan.md"));
-    expect(resultsCheck(work, out, ["opus", "sol"])).toBe("pass");
+    expect(resultsCheck(work, out, ["opus", "sol"], "results.md", 1)).toBe("pass");
     expect(readFileSync(argsLog, "utf8")).toBe(join(REPO, CHANGE6, "eval-plan.md"));
-    expect(resultsCheck(work, out, ["opus", "sol", "neon"])).toBe("pass");
+    expect(resultsCheck(work, out, ["opus", "sol", "neon"], "results.md", 1)).toBe("pass");
     expect(readFileSync(argsLog, "utf8")).toBe(join(REPO, CHANGE9, "eval-plan.md"));
-    expect(resultsCheck(work, out, ["opus", "neon"])).toBe("pass");
+    expect(resultsCheck(work, out, ["opus", "neon"], "results.md", 1)).toBe("pass");
     expect(readFileSync(argsLog, "utf8")).toBe(join(REPO, CHANGE11, "eval-plan.md"));
 
     // Build a complete Opus 120 + Neon 20 table, run look for both wings, then report
@@ -423,7 +424,7 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
       date: "2026-12-11", base: "ws-2026-12-11", seed: weekSeed("2026-12-11"),
       candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1.109.0.0",
       start: "2026-12-11T22:00:00Z",
-      decision: { kind: "run", candidate: { sha: "c".repeat(40), version: "1.110.0.0", date: "2026-12-11", via: "ci" }, stable: { sha: "s".repeat(40), tag: "v1.109.0.0" }, commits: 3, hold: null },
+      series: SERIES, decision: { kind: "run", candidate: { sha: "c".repeat(40), version: "1.110.0.0", date: "2026-12-11", via: "ci" }, stable: { sha: "s".repeat(40), tag: "v1.109.0.0" }, commits: 3, hold: null },
       held: null, dropped: [], setup_failed: [], contamination: {}, contamination_searched: ["candidate", "stable"],
       smoke: { rig: [], flag: null, detail: [] },
       arms: { pass: true, tars: TARS, skill_routing: { candidate: "off", stable: "off" } },
@@ -547,7 +548,7 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     const base = "ws-2026-12-11", seed = weekSeed("2026-12-11");
     writeFileSync(join(dir, "week.json"), JSON.stringify({
       date: "2026-12-11", base, seed, candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1.109.0.0",
-      start: "2026-12-11T22:00:00Z", decision: { kind: "run" }, held: null,
+      start: "2026-12-11T22:00:00Z", series: SERIES, decision: { kind: "run" }, held: null,
       dropped: [], setup_failed: [], contamination: {}, contamination_searched: ["candidate", "stable"],
       smoke: { rig: [], flag: null, detail: [] }, arms: { pass: true, tars: TARS }, look: null,
       models: ["opus", "neon"],
@@ -709,7 +710,7 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     writeFileSync(meterContam, JSON.stringify({ as_of: new Date().toISOString(), usd: 40 }));
     writeFileSync(join(contamWork, "week.json"), JSON.stringify({
       date: "2026-12-11", base: "ws-2026-12-11", seed: weekSeed("2026-12-11"), candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1.109.0.0",
-      start: "2026-12-11T22:00:00Z", decision: { kind: "run" }, held: null,
+      start: "2026-12-11T22:00:00Z", series: SERIES, decision: { kind: "run" }, held: null,
       dropped: v2.run.slice(0, 4), setup_failed: [], contamination: {}, contamination_searched: ["candidate", "stable"],
       smoke: { rig: [], flag: null, detail: [] }, arms: { pass: true, tars: TARS }, look: null,
       models: ["opus", "neon"], neon: { smoke: { rig: [], flag: null, detail: [] }, arms: { pass: true, tars: TARS }, look: null },

@@ -17,7 +17,7 @@ import {
   type WeekFile,
   type WeeklyPreflightReceipt,
 } from "../../lanes/weekly-stable/cli.ts";
-import { MODELS, partsOf, type ModelKey, type WeeklyArm } from "../../lanes/weekly-stable/pins.ts";
+import { modelOf, MODELS, partsOf, SERIES, type ModelKey, type WeeklyArm } from "../../lanes/weekly-stable/pins.ts";
 import { approve, markDone, partItems, taskLists, weekSeed } from "../../lanes/weekly-stable/plan.ts";
 import { preflightLedgerPathForWork, preflightLedgerRows } from "../../lanes/weekly-stable/preflight-metering.ts";
 import { astraContaminated, codexAuditRoots, codexReadAudit, codexWeeklyRow, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
@@ -126,7 +126,7 @@ describe("A5: missing expected weekly part directories fail closed on full repor
       candidate: "c".repeat(40),
       stable: "s".repeat(40),
       stable_tag: "v1.0.0.0",
-      decision: { kind: "run", candidate: { sha: "c".repeat(40), version: "1.1.0.0", date: "2026-11-28", via: "test" }, stable: { tag: "v1.0.0.0", sha: "s".repeat(40) }, commits: 1, hold: null },
+      series: SERIES, decision: { kind: "run", candidate: { sha: "c".repeat(40), version: "1.1.0.0", date: "2026-11-28", via: "test" }, stable: { tag: "v1.0.0.0", sha: "s".repeat(40) }, commits: 1, hold: null },
       held: null,
       dropped: [],
       setup_failed: [],
@@ -233,8 +233,9 @@ describe("A5: missing expected weekly part directories fail closed on full repor
       ...[1, 2, 3].map(() => makeRow(t, "candidate", true)),
       ...[1, 2, 3].map(() => makeRow(t, "stable", false)),
       makeRow(t, "none", false),
-    ]);
+    ].map((r) => ({ ...r, model: modelOf("opus", 1).id })));
     const fx = makeWeekFixture(gainRows, {
+      series: 1,
       models: ["opus", "sol"],
       build_failed: ["cx-candidate"],
       contamination_searched: ["candidate", "stable"],
@@ -244,9 +245,9 @@ describe("A5: missing expected weekly part directories fail closed on full repor
     expect(await main(["report", fx.table, fx.dir, "--out", fx.out])).toBe(0);
     const rec = JSON.parse(readFileSync(join(fx.out, "weekly.json"), "utf8"));
     expect(rec.verdict).toBe("GAIN");
-    expect(rec.model_verdicts[MODELS.opus.id].verdict).toBe("GAIN");
-    expect(rec.model_verdicts[MODELS.sol.id].verdict).toBe("INCOMPLETE");
-    expect(rec.model_verdicts[MODELS.sol.id].incomplete_reason).toContain("BUILD_FAILED");
+    expect(rec.model_verdicts[modelOf("opus", 1).id].verdict).toBe("GAIN");
+    expect(rec.model_verdicts[modelOf("sol", 1).id].verdict).toBe("INCOMPLETE");
+    expect(rec.model_verdicts[modelOf("sol", 1).id].incomplete_reason).toContain("BUILD_FAILED");
     expect(readFileSync(join(fx.out, "report.txt"), "utf8")).not.toContain("no result: s1");
   });
 });

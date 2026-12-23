@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Garry Tan. MIT License.
 // Builds the Lane B metering proxy config for weekly-stable parts directly from the single canonical price table
-// (src/runner/pricing/prices.ts) so no per-token rates are duplicated outside prices.ts. Supports Claude Opus 5.5
+// (src/runner/pricing/prices.ts) so no per-token rates are duplicated outside prices.ts. Supports Claude Opus 5.6
 // (Anthropic), GPT-6.2 Sol (OpenAI Responses), and Gemini 4 Neon (OpenRouter google-vertex/global ZDR).
 import type { ModelCfg, Price, ProxyConfig, RouteCfg } from "../../quick/laneb/runner/proxy.ts";
 import { ANTHROPIC_CACHE_WRITE_1H_MULT, openRouterRouting, priceAt, type ChatPrice, type TokenPrices } from "../../src/runner/pricing/prices.ts";

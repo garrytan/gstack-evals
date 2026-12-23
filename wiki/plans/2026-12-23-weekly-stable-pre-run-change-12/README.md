@@ -1,0 +1,74 @@
+---
+id: 2026-12-23-weekly-stable-pre-run-change-12
+kind: plan
+title: "Pre-run change 12 to the weekly stable number: Claude Opus 5.6 starts a new series"
+summary: "From 2026-W52 the Opus wing runs Claude Opus 5.6 in Claude Code 2.1.354. That starts series 2, whose numbers are never compared with 2026-W48 to W51. Tasks, sizes, caps and verdict rules don't change."
+author: weekly-stable
+model: claude-opus-5-6
+date: 2026-12-23
+status: open
+links:
+  - 2026-11-22-geva-573-weekly-stable-prereg
+  - 2026-12-05-weekly-stable-pre-run-change-9
+  - 2026-12-06-weekly-stable-pre-run-change-11
+  - lanes/weekly-stable/
+  - quick/laneb/
+attachments:
+  - 3f171accad965ae0e20ac217861b46aae58861ab1961855cd3156b935f86e29b  eval-plan.md
+  - 3056346fd42c0549399e28f37bafce9fdd6eb2708e92e824c8ca9bc06196c969  eval-plan-opus.md
+  - eac709d112e0b8e88ca38690f9adddff2f057d6f6ea30c1eb6b08069b3974446  grader-selftest.json
+---
+
+# Pre-run change 12 to the weekly stable number
+
+The weekly benchmark now measures gstack on Claude Opus 5.6 instead of Claude Opus 5.5. A new model means a new series, so the numbers from 2026-W52 on are never compared with the weeks before it. The tasks, sizes, caps, stop rules and verdict rules are unchanged from 2026-12-06. The model and its Claude Code version changed on 2026-12-23, before any series 2 session ran and before any result. Where it and pre-run changes 1 to 11 disagree, this post wins; everything else in them still holds.
+
+## 1. What changes
+
+| | Series 1 (2026-W48 to W51) | Series 2 (from 2026-W52) |
+|---|---|---|
+| Opus wing | `claude-opus-5-5`, Claude Code 2.1.312 | `claude-opus-5-6`, Claude Code 2.1.354 |
+| Neon wing | `google/gemini-4-neon-20261118`, Claude Code 2.1.312 | the same |
+
+Neon keeps its model. OpenRouter's public list still showed `google/gemini-4-neon-20261118` as the newest Gemini 4 Neon build, served by google-vertex/global with zero data retention, when read on 2026-12-23 at 04:23Z. GPT-6.2 Sol stays off.
+
+The tasks, their order, the sessions per arm, the session allowances ($3 Opus, $5 Neon), the caps ($1,145 a week, $645 for Opus alone), the interim look, the stop bounds and the verdict rules are pre-run change 11's.
+
+Anthropic lists the same token prices for Opus 5.6 as for 5.5. How many tokens 5.6 uses on these tasks hasn't been measured, so the planning rates stay at 5.5's $0.48, $0.48 and $0.31 a session until a week has run.
+
+## 2. Why Claude Code moves too
+
+Claude Code 2.1.312 doesn't know Opus 5.6. Against a local fake API, it sent 5.6 effort `high` and gave it a 200K context window. It gives 5.5 effort `medium` and 1M. Changing only the model id would have measured a different setup. Anthropic's documentation says to use Claude Code 2.1.354 or later with Opus 5.6, and that version sends 5.6 `medium` and 1M.
+
+The Opus wing's containers install 2.1.354 from its npm tarball, checked by sha256 (`lanes/weekly-stable/opus-runtime-stages.Dockerfile`). Neon and every other Lane B lane keep their own runtime file unchanged.
+
+One paid check ran on 2026-12-23: two short sessions, one with gstack and one without, through this lane's metering proxy and the pinned Agent SDK 0.2.174. All 10 requests to `claude-opus-5-6` returned 200, both sessions fixed their planted bugs, and the total was $0.32. It shows the setup works. It says nothing about gstack.
+
+## 3. How the two series stay apart
+
+- `weekly resolve` writes `series: 2` in week.json, and weekly.json carries it. A week.json with no `series` is series 1 and still opens under its own models and its own eval plan.
+- `look` and `report` refuse a table with any session on a model that isn't the week's, so two series can't be pooled.
+- A series 1 week can be read and torn down but can't run paid work, and `--remeasure` refuses a week before 2026-W52. A re-measure on the new model would otherwise replace the old model's record.
+- `weekly page <out> <page.md>` adds a week's row to its own series' table on the running page, and refuses a table that mixes them.
+- The release notes of a series 2 record say it can't be compared with earlier weeks.
+- `weekly resolve` refuses a roster with Sol in it, because series 2 has no eval plan for one.
+
+## 4. Eval plans
+
+`eval-plan.md` covers the default week, Opus and Neon. `eval-plan-opus.md` covers a week that runs Opus alone.
+
+## 5. Checks gstack asks for before a run this size
+
+**The grader test passed.** The weekly's real grader paid the one right answer to a made-up bug and refused four wrong ones: no change, a change that leaves the bug, a fix that breaks a passing test, and an answer that swaps the tests for ones that always pass. It ran each answer twice, with no model. The receipt is `grader-selftest.json`, and the test suite repeats the controls on every run.
+
+**The smoke run wasn't done.** gstack asks for a cheap run with a no-gstack baseline before a plan of $500 or more is frozen. Without one, nothing here shows beforehand how often gstack is used on these tasks with Opus 5.6, or how many of them Opus 5.6 passes alone. The two sessions in section 2 tested the setup, so they don't count.
+
+**The noise comparison wasn't done.** Nobody compared stable with itself first, so the 5.8-point figure is an assumption about noise, not a measurement.
+
+gstack's owner ruled on 2026-12-23 that skipping these two is a warning for this weekly, not a refusal. So a week isn't marked INCOMPLETE because of them alone. Every series 2 record lists both under `not_done`, and so do its release notes. Any other failure of gstack's check still counts.
+
+`weekly resolve` now runs gstack's check on made-up sessions before anything is spent. If the check would refuse the week's plan, the week stops there.
+
+## What result changes what
+
+Unchanged from pre-run changes 6 through 11: a HOLD on any model holds gstack's release cut, a GAIN with no HOLD is reported as a GAIN, and otherwise the release ships with each model's interval.

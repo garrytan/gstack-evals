@@ -45,6 +45,18 @@ export function taskSetupLines(env: Record<string, string | undefined> = process
   return "\n" + readFileSync(file, "utf8");
 }
 
+// RUNTIME_STAGES names a Dockerfile used in place of runtime-stages.Dockerfile, and RUNTIME_STAGES_SHA256 the bytes it must
+// have. With neither set, every Dockerfile is byte-identical to before.
+export function runtimeStagesText(env: Record<string, string | undefined> = process.env): string {
+  const file = env.RUNTIME_STAGES, want = env.RUNTIME_STAGES_SHA256;
+  if (!file && !want) return readFileSync(join(import.meta.dir, "runtime-stages.Dockerfile"), "utf8");
+  if (!file || !want) throw new Error("E_USAGE set RUNTIME_STAGES and RUNTIME_STAGES_SHA256 together");
+  if (!existsSync(file)) throw new Error(`E_USAGE RUNTIME_STAGES ${file} does not exist`);
+  const got = sha256(file);
+  if (got !== want) throw new Error(`E_USAGE RUNTIME_STAGES ${file} has sha256 ${got}, not RUNTIME_STAGES_SHA256 ${want}`);
+  return readFileSync(file, "utf8");
+}
+
 // Copies every arm's tar into <run>/arms. Each must be the preregistered bytes: its tar sha256 must equal the committed
 // manifest's. Arms that share a tar (tar=<name>) share one copy of it in the run dir and one manifest.
 export function stageArms(armsCsv: string, o: { armDir: string; run: string; root: string; armManifests: string; vm: string }) {
@@ -118,7 +130,7 @@ if (import.meta.main) {
   const armManifests = process.env.ARM_MANIFESTS ?? "arms/manifests";
   if (!/^[\w/-]+$/.test(armManifests) || !existsSync(join(root, armManifests))) throw new Error(`E_USAGE ARM_MANIFESTS ${armManifests} is not a directory under ${root}`);
   const cells = JSON.parse(readFileSync(join(root, "config", cellsFile), "utf8"));
-  const runtimeStages = readFileSync(join(here, "runtime-stages.Dockerfile"), "utf8");
+  const runtimeStages = runtimeStagesText();
   const runtimeCopy = readFileSync(join(here, "runtime-copy.Dockerfile"), "utf8") + taskSetupLines();
   const band = taskSet === "swebv-r3" ? loadSwebvTasks(join(root, "tasks/swebv-r3.txt"), join(root, "tasks/swebv-r3.json"), R3_BAND_SHA256) : [];
   const drops = taskSet === "swebv-r3" ? loadR3Drops(join(root, R3_DROP_FILE), R3_DROP_SHA256, band.map((t) => t.task_id)) : [];

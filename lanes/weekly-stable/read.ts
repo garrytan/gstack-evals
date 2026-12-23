@@ -35,7 +35,7 @@ import { codexTranscript, detectB2 } from "../test-first/scorer.ts";
 import { codexGstackLoads, codexListed, meteredEfforts, SKILL_LINES } from "../test-first/table.ts";
 import type { SkillSwitch } from "./arms.ts";
 import { setOwedReruns, type TaskSetSpec } from "./plan.ts";
-import { armNamesOf, armOfLabel, baselineArmOf, CODEX, GSTACK_ARMS, isCodexModel, labelOf, MODELS, PILOTS, RECORD, S390, sessionsPerTaskOf, SOL_LINE, TASK_SET, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, WEEKLY_CLAUDE_AGENT, WEEKLY_CODEX_AGENT, type GstackArm, type ModelKey, type WeeklyArm } from "./pins.ts";
+import { armNamesOf, armOfLabel, baselineArmOf, CODEX, GSTACK_ARMS, isCodexModel, labelOf, modelOf, MODELS, NOT_DONE, PILOTS, RECORD, S390, SERIES, sessionsPerTaskOf, SOL_LINE, TASK_SET, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, WEEKLY_CLAUDE_AGENT, WEEKLY_CODEX_AGENT, type GstackArm, type ModelKey, type WeeklyArm } from "./pins.ts";
 
 // ---- Session rows: B1's row shape, plus when the session opened, the arm tar it ran, and exposure.
 export type WeeklyRow = Omit<B1Row, "arm"> & {
@@ -1194,7 +1194,7 @@ export function formatWeeklyReliabilityLines(r: Reading): string[] {
   return lines;
 }
 
-export type RecordInput = { week: string; candidate: string; stable: { tag: string; sha: string }; window: { start: string; end: string }; results_check: string; results: string; run: string; supersedes?: string | null; task_set?: string; area?: string; mdd_points?: number; sol_effort?: string | null };
+export type RecordInput = { week: string; candidate: string; stable: { tag: string; sha: string }; window: { start: string; end: string }; results_check: string; results: string; run: string; supersedes?: string | null; task_set?: string; area?: string; mdd_points?: number; sol_effort?: string | null; series?: number };
 /** One model's part of a week's record: its reading, or null when nothing was read (its verdict and reason given). */
 export type ModelReading = { model: ModelKey; r: Reading | null; verdict?: Verdict; reason?: string | null; effort?: string | null };
 /** The week's verdict from its models' (GStack Minder's Q4 and section 3): HOLD when any model is HOLD; otherwise read only
@@ -1221,7 +1221,7 @@ export function weekRecord(input: Reading | null | ModelReading[], o: RecordInpu
   const releaseEach = each.filter((x) => baselineArmOf(x.model) === "stable");
   const advisoryEach = each.filter((x) => baselineArmOf(x.model) !== "stable");
   const verdictScope = releaseEach.length ? releaseEach : advisoryEach;
-  const top = combinedVerdict(verdictScope.map((x) => x.v)), multi = each.length > 1, id = (m: ModelKey) => MODELS[m].id;
+  const top = combinedVerdict(verdictScope.map((x) => x.v)), multi = each.length > 1, series = o.series ?? SERIES, id = (m: ModelKey) => modelOf(m, series).id;
   const stale = new Date(start + WEEKLY.staleDays * 86_400_000).toISOString(), ranRelease = releaseEach.filter((x) => x.ran);
   const realized = (r: Reading) => ({ disagreement: r.stat.disagree, rho: r.stat.rho, mdd_points: pts(r.stat.mdd) });
   const lead = ranRelease.find((x) => x.model === "opus") ?? (releaseEach.length > 1 ? null : ranRelease[0] ?? null);
@@ -1259,7 +1259,7 @@ export function weekRecord(input: Reading | null | ModelReading[], o: RecordInpu
     }]))
     : undefined;
   return {
-    schema: RECORD.schema, week: o.week, task_set: o.task_set ?? TASK_SET.record, candidate: { sha: o.candidate }, stable: o.stable, window: o.window, verdict: top,
+    schema: RECORD.schema, week: o.week, series, task_set: o.task_set ?? TASK_SET.record, candidate: { sha: o.candidate }, stable: o.stable, window: o.window, verdict: top,
     mdd_points: mddPoints, interval: RECORD.interval,
     models: Object.fromEntries(ranRelease.map((x) => [id(x.model), { ...modelMeta(x), n: x.r!.stat.n, d: pts(x.r!.stat.d), lo: pts(x.r!.stat.lo), hi: pts(x.r!.stat.hi), ...(x.r!.none.pairs >= 1 && Number.isFinite(x.r!.none.diff) && Number.isFinite(x.r!.none.lo) && Number.isFinite(x.r!.none.hi) ? { vs_none: { d: pts(x.r!.none.diff), lo: pts(x.r!.none.lo), hi: pts(x.r!.none.hi) } } : {}), ...(x.r!.reliability ? { reliability: publicReliability(x.r!.reliability) } : {}) }])),
     model_verdicts: Object.fromEntries(releaseEach.map((x) => [id(x.model), { ...modelMeta(x), verdict: x.v, incomplete_reason: x.v === "INCOMPLETE" ? x.why : null, stopped_early: x.r?.stopped_early ?? false, ...(x.r ? { planned_mdd_points: x.r.mdd_points } : {}), realized: x.ran ? realized(x.r!) : null }])),
@@ -1272,7 +1272,7 @@ export function weekRecord(input: Reading | null | ModelReading[], o: RecordInpu
     stopped_early: verdictScope.some((x) => x.r?.stopped_early ?? false),
     stale_after: { verdict: top === "HOLD" ? null : stale, flags: stale },
     realized: lead ? realized(lead.r!) : null,
-    results_check: o.results_check, prereg: RECORD.prereg, results: o.results, run: o.run,
+    results_check: o.results_check, ...(series > 1 ? { not_done: NOT_DONE } : {}), prereg: RECORD.prereg, results: o.results, run: o.run,
     ...(o.supersedes ? { supersedes: o.supersedes } : {}),
   };
 }
@@ -1280,7 +1280,10 @@ export function weekRecord(input: Reading | null | ModelReading[], o: RecordInpu
 export const recomputedHold = (rec: ReturnType<typeof weekRecord>) => Object.values(rec.models).some((m) => m.hi < 0);
 
 /** The table gstack-eval-plan results --check reads: one row per Arms identity in eval-plan.md. */
-export const armIds = (m: ModelKey): Record<WeeklyArm, string> => ({ candidate: MODELS[m].id + "#candidate", stable: MODELS[m].id + "#stable", none: MODELS[m].id + "#no-gstack" });
+export const armIds = (m: ModelKey, series: number = SERIES): Record<WeeklyArm, string> => {
+  const { id } = modelOf(m, series);
+  return { candidate: id + "#candidate", stable: id + "#stable", none: id + "#no-gstack" };
+};
 export const ARM_IDS = armIds("opus");
 /** One row per model and arm, each model's rows read on their own. kept is a list per model when the models' kept tasks differ
  *  (a model that stopped at its look counts only the look's tasks). */
@@ -1293,6 +1296,8 @@ export interface ResultsMarkdownOptions {
   strata?: Record<string, string>;
   /** Seed for paired reliability bootstrap intervals; defaults to 1. */
   seed?: number;
+  /** The week's series, whose model ids the rows carry; defaults to the current one. */
+  series?: number;
 }
 
 export function resultsMarkdown(
@@ -1307,7 +1312,7 @@ export function resultsMarkdown(
     const armRows = rows.filter((r) => r.arm === a);
     const missingCost = armRows.some(unsettledCost);
     const costCell = missingCost ? "n/a (unsettled)" : m === "astra" && !armRows.length ? "n/a (no counted sessions)" : "$" + armRows.reduce((x, r) => x + (verifiedCost(r.cost_usd) ? r.cost_usd : 0), 0).toFixed(2);
-    return "| `" + armIds(m)[a] + "` | " + g.length + " of " + planned + " | " + g.filter((r) => r.pass).length + " of " + g.length + " | " + costCell + " |";
+    return "| `" + armIds(m, options?.series)[a] + "` | " + g.length + " of " + planned + " | " + g.filter((r) => r.pass).length + " of " + g.length + " | " + costCell + " |";
   };
   let out = "# " + title + "\n\n| Arm | Sessions graded | Passes | Metered cost |\n|---|---|---|---|\n" + models.flatMap((m) => armNamesOf(m).map((a) => line(m, a))).join("\n") + "\n";
   if (!options?.includeReliability) return out;
@@ -1322,7 +1327,7 @@ export function resultsMarkdown(
     if (!rel.slice_matrix.rows.some((r) => r.trials > 0)) continue;
     const ctrl = rel.lanes.control_arm, ctrlArm = rel.arms[ctrl], c = rel.lanes.counts;
     const extraNone = ctrl === "stable" ? " (none " + fmtRelPct(rel.arms.none.pass_at_1) + ", n=" + rel.arms.none.tasks + ")" : "";
-    out += "\n## Reliability and Slice Matrix (" + MODELS[m].id + ")\n\n";
+    out += "\n## Reliability and Slice Matrix (" + modelOf(m, options?.series).id + ")\n\n";
     out += "- pass@1: candidate " + fmtRelPct(rel.arms.candidate.pass_at_1) + " (n=" + rel.arms.candidate.tasks + ") vs " + ctrl + " " + fmtRelPct(ctrlArm.pass_at_1) + " (n=" + ctrlArm.tasks + ")" + extraNone + "; paired delta " + fmtRelDelta(rel.paired.pass_at_1) + "\n";
     out += "- pass^3: candidate " + fmtRelPct(rel.arms.candidate.pass_pow_3) + " (n=" + rel.arms.candidate.eligible_k_tasks + ") vs " + ctrl + " " + fmtRelPct(ctrlArm.pass_pow_3) + " (n=" + ctrlArm.eligible_k_tasks + "); paired delta " + fmtRelDelta(rel.paired.pass_pow_3) + "\n";
     out += "- Lanes (" + ctrl + "): regression>=95% " + c.regression + ", capability 40-70% " + c.capability + ", above_target " + c.above_target + ", below_target " + c.below_target + ", floor " + c.floor + " (total " + rel.lanes.total + ")\n\n";

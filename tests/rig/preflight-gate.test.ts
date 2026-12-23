@@ -1041,7 +1041,7 @@ describe("Non-bypassable enforcement wiring across fleet and >=$100 entrypoints"
     expect(neonSpec.models.openrouter).toBe("google/gemini-4-neon-20261118");
     expect(neonSpec.providerPins.openrouter).toBe("google-vertex/global");
     expect(weeklyPreflightSpec("weekly-pilot-sol").models.openai).toBe("gpt-6.2-sol");
-    expect(weeklyPreflightSpec("weekly-pilot-opus").models.anthropic).toBe("claude-opus-5-5");
+    expect(weeklyPreflightSpec("weekly-pilot-opus").models.anthropic).toBe("claude-opus-5-6");
 
     // enforceWeeklyPreflightGate probes OpenRouter /api/v1/messages for Neon wing's exact pinned model + google-vertex/global ZDR without GEMINI_API_KEY
     const capturedCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
