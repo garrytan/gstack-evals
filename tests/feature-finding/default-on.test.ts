@@ -1076,22 +1076,26 @@ describe("a recorded run becomes one receipt", () => {
     });
 
     test("hides a gap line about it from everyone it was not first read for, listed before or after that reading", () => {
-      for (const order of ["read first", "listed first"]) for (const eligible of [false, true]) {
+      for (const order of ["read first", "listed first", "its run read by both"]) for (const eligible of [false, true]) {
+        if (order === "its run read by both") {
+          skillEval("run-two", "1");
+          read("aud-a", "aud-b");
+        }
         skillEval("run-one", "0");
-        const { envelope } = load().pendingReferences[0]!;
+        const { envelope } = load().pendingReferences.at(-1)!;
         const list = (over: object = {}) => FeatureFindingStore.mutateFile(store, (s) => reconcileMissingResults({ store: s, manifests: [{ envelope: { ...envelope, run_id: "run-two", ...over }, authoritative_order: 1, eligible, gap_reason: "no_budget", scope_source: "set", audience_scopes: ["aud-a", "aud-b"] }], auth: two, nowUtc: now }));
         const lines = (audience: string) => runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: audience, nowUtc: now, auth: two }).evidence_gaps.filter((g) => g.includes("::run-two::")).length;
-        if (order === "read first") read("aud-a");
-        list();
+        if (order !== "listed first") read("aud-a");
+        list({ authoritative_revision: "b".repeat(40) });
         if (order === "listed first") {
           expect([order, eligible, lines("aud-a"), lines("aud-b")]).toEqual([order, eligible, 1, 1]);
           read("aud-a");
         }
-        expect(list().local_gaps_recorded).toBe(0);
+        expect(list({ authoritative_revision: "b".repeat(40) }).local_gaps_recorded).toBe(0);
         expect([order, eligible, lines("aud-a"), lines("aud-b")]).toEqual([order, eligible, 1, 0]);
-        // Another result under the same key gets its own line, for those who may read what the run already holds
-        list({ verdict_digest: "e".repeat(64) });
-        expect([order, eligible, lines("aud-a"), lines("aud-b")]).toEqual([order, eligible, 2, 0]);
+        // Another result under the same key gets its own line. If nobody has read the run, it is for those who may read what the run holds
+        list({ authoritative_revision: "b".repeat(40), verdict_digest: "e".repeat(64) });
+        expect([order, eligible, lines("aud-a"), lines("aud-b")]).toEqual([order, eligible, 2, order === "its run read by both" ? 1 : 0]);
         rmSync(store);
       }
     });
