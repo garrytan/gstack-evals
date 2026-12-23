@@ -11,7 +11,7 @@ import { addPageRow, costLines, evalPlanOf, main, publishArgs, publishMismatch, 
 import { gradeAnswer } from "../../lanes/weekly-stable/grader-selftest.ts";
 import { armNamesOf, CHANGE11, CHANGE12, CLAUDE_CODE, labelOf, modelOf, MODELS, NOT_DONE, OPUS_RUNTIME_STAGES, PILOT_DUE, REPO, SERIES, SERIES_FIRST_WEEK, seriesOf, seriesOfLabel, sessionsPerTaskOf, SOL_LINE, V2_TASKS, type ModelKey, type WeeklyArm } from "../../lanes/weekly-stable/pins.ts";
 import { profileFor, taskLists } from "../../lanes/weekly-stable/plan.ts";
-import { claudeWeeklyRow, resultsMarkdown, weekRecord, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
+import { bareSkills, claudeWeeklyRow, resultsMarkdown, smokeCheck, weekRecord, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
 import { frontMatterDigests, sha256 } from "../../lanes/delivery-route/pins.ts";
 import { CHAT_PRICES } from "../../src/runner/pricing/prices.ts";
 
@@ -166,6 +166,17 @@ describe("two series never share a table", () => {
     writeFileSync(join(d, "config.json"), JSON.stringify({ agent: { name: "laneb-claude-code", kwargs: { arm: "candidate", upstream_model: NEW } }, task: { path: "x/a__b-1" } }));
     writeFileSync(join(d, "evaluator/sdk-messages.jsonl"), JSON.stringify({ type: "SystemMessage", init: { skills: [], model: OLD, claude_code_version: "2.1.312" } }) + "\n");
     expect(claudeWeeklyRow(d, { part: "p", sessions: new Map(), home: "/root" } as unknown as Parameters<typeof claudeWeeklyRow>[1])).toMatchObject({ model: NEW, ran_model: OLD, claude_code: "2.1.312" });
+  });
+  test("skills listed by name only are flagged, though their names all arrived", () => {
+    const pilot = taskLists().pilot, listed = (content: string | null) => bareSkills(JSON.stringify({ type: "user" }) + "\n" + (content === null ? "" : JSON.stringify({ type: "attachment", attachment: { type: "skill_listing", content, skillCount: 3 } }) + "\n"));
+    expect([listed("- gstack: Picks the right gstack skill: planning. (gstack)\n- a:qa: Test it"), listed("- gstack: Picks the right gstack skill\n- qa\n- a:review"), listed(null)]).toEqual([0, 2, null]);
+    const flag = (bare_skills: number | null) => smokeCheck(pilot.map((t) => ({ ...row(NEW, t, "candidate"), bare_skills })), TARS, pilot, "opus", { candidate: "off" }).flag;
+    expect([flag(0), flag(2), flag(null)]).toEqual([null, "exposure changed: skills were listed without their descriptions in 3 of 3 smoke sessions", "exposure changed: the skill listing's descriptions could not be checked in 3 of 3 smoke sessions"]);
+  });
+  test("Gemini 4 Neon gets its own 1,048,576-token window on every arm, and a model Claude Code knows gets no setting", () => {
+    const agent = join(REPO, "quick/laneb/runner/agent"), py = spawnSync("python3", ["-c", "import json, sys; sys.path.insert(0, sys.argv[1]); import laneb_weekly_immunity as m; print(json.dumps([m.context_window_env(sys.argv[2]), m.context_window_env(sys.argv[3]), m.weekly_claude_forwarded_env(('HOME',))]))", agent, MODELS.neon.id, NEW], { encoding: "utf8" });
+    expect(JSON.parse(py.stdout)).toEqual([{ CLAUDE_CODE_MAX_CONTEXT_TOKENS: "1048576" }, {}, ["HOME", "GSTACK_EVAL_SUBJECT", "CLAUDE_CODE_MAX_CONTEXT_TOKENS"]]);
+    expect(readFileSync(join(agent, "laneb_weekly.py"), "utf8")).toContain("**context_window_env(model),");
   });
   test("a smoke or pilot on the old model fails, and a cost over the plan warns", async () => {
     const dir = scratch(), table = join(dir, "t.jsonl"), pilot = taskLists().pilot;

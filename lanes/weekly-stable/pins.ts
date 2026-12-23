@@ -118,7 +118,7 @@ export const modelOf = (m: ModelKey, series: number = SERIES): { id: string; nam
 /** A model id's name in any series, or the id itself. */
 export const nameOfId = (id: string) => [...Object.values(MODELS), ...Object.values(PAST_SERIES).flatMap((s) => Object.values(s))].find((m) => m.id === id)?.name ?? id;
 /** The Claude Code each Claude wing's container installs. Opus 5.6 needs 2.1.354 or later: 2.1.312 doesn't know the model and
- *  runs it at effort high with a 200K window, not medium with 1M. Neon keeps Lane B's own runtime stages. */
+ *  runs it at effort high with a 200K window, not medium with 1M. Neon keeps Lane B's own runtime stages, and laneb_weekly.py gives it its real 1,048,576-token window. */
 export const CLAUDE_CODE = { opus: "2.1.354", neon: "2.1.312" } as const;
 export const OPUS_RUNTIME_STAGES_REL = "lanes/weekly-stable/opus-runtime-stages.Dockerfile" as const;
 export const OPUS_RUNTIME_STAGES = { file: join(REPO, OPUS_RUNTIME_STAGES_REL), sha256: "895c6c2b40e67aa9f02e71ccc0750a0778ac161678d5190004b9734c06026fe2" } as const;

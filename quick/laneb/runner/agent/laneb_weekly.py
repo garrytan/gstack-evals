@@ -40,6 +40,7 @@ from laneb_weekly_immunity import (
     astra_catalog_problem,
     codex_catalog_path_from_argv,
     codex_catalog_verify_script,
+    context_window_env,
     enforce_eval_subject_env,
     is_gstack_arm,
     patch_export_failure,
@@ -222,6 +223,7 @@ class LanebWeeklyClaudeAgent(LanebHooksAgent):
                 "DISABLE_TELEMETRY": "1",
                 "DISABLE_ERROR_REPORTING": "1",
                 "IS_SANDBOX": "1",
+                **context_window_env(model),
             }
             if self.options.session_kind:
                 raw_env["GSTACK_SESSION_KIND"] = self.options.session_kind

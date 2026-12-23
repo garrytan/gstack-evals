@@ -44,6 +44,8 @@ export type WeeklyRow = Omit<B1Row, "arm"> & {
   wing?: ModelKey; label?: string;
   /** Claude Code's init record lists gstack's skills (the "gstack" skill among them); null with no init record. */
   listing: boolean | null; listed: number | null;
+  /** Skills the model saw by name only, with no description, from the session transcript; null when the transcript shows no skill list. */
+  bare_skills?: number | null;
   /** Events gstack's routing hook logged, and the skills it routed to; null with no hook log. */
   hook_events: number | null; routed: string[] | null;
   /** Skill tool calls by name, and reads of a SKILL.md under ~/.claude/skills. On Codex: the gstack skills the session's calls
@@ -622,6 +624,12 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
   };
 }
 
+/** How many skills Claude Code's first skill list gave the model by name only. It drops descriptions, never names, when the list
+ *  outgrows a share of the context window, so the init record's names can't show it. */
+export function bareSkills(transcript: string): number | null {
+  const at = (parseLog(transcript) as any[]).find((r) => r?.attachment?.type === "skill_listing")?.attachment;
+  return typeof at?.content === "string" ? at.content.split("\n").filter((l: string) => /^- \S+\s*$/.test(l)).length : null;
+}
 /** A Claude Code session's row (Opus on Anthropic or Neon on OpenRouter) from either laneb-weekly-claude or legacy
  *  laneb-claude-code, reusing B1's outcome, safety-stop, read-audit and detector logic without mutating frozen delivery-route. */
 export function claudeWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null {
@@ -669,6 +677,7 @@ export function claudeWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | nul
     responded: outcome !== "cap_stop" && ((last ? (last.ok_responses ?? 0) > 0 : b.length > 0 || (summary?.session?.ok_responses ?? 0) > 0) || exc === "WeeklyPatchExportError"), opened_at: sessions[0]?.opened_at ?? null, tar_sha256: armEvent(dir),
     ...(typeof init?.model === "string" ? { ran_model: init.model } : {}), ...(typeof init?.claude_code_version === "string" ? { claude_code: init.claude_code_version } : {}),
     listing: init ? init.skills.includes("gstack") : null, listed: init ? init.skills.length : null,
+    ...(transcript === null ? {} : { bare_skills: bareSkills(transcript) }),
     hook_events: log === null ? null : log.split("\n").filter((l) => /\bevent=/.test(l)).length, routed: namedOf(log),
     skill_calls: b.filter((x) => x?.name === "Skill" && x.input).map((x) => String(x.input?.skill ?? "").replace(/^\//, "")),
     skill_reads: b.filter((x) => x?.name === "Read" && x.input && /\/\.claude\/skills\/.+\/SKILL\.md$/.test(String(x.input?.file_path ?? ""))).length,
@@ -1373,6 +1382,8 @@ function partRan(rows: WeeklyRow[], arm: WeeklyArm, tars: ArmTars, tasks: string
       if (r.hook_events !== null) why.push(t + ": a gstack hook log exists in a none session");
     } else {
       if (r.listing !== true) exposure.push(t + ": gstack's skill listing " + (r.listing === null ? "has no init record" : "did not reach the model"));
+      else if (r.bare_skills === null) exposure.push(t + ": the transcript shows no skill listing, so its descriptions can't be checked");
+      else if (r.bare_skills) exposure.push(t + ": the skill listing gave " + r.bare_skills + " skill" + (r.bare_skills === 1 ? "" : "s") + " by name only");
       if (expectedRouting === "on" && !r.hook_events) exposure.push(t + ": gstack's routing hook logged " + (r.hook_events === null ? "nothing (no log)" : "no event"));
       if (expectedRouting === "off" && r.hook_events !== null && r.hook_events > 0) exposure.push(t + ": gstack's routing hook unexpectedly logged " + r.hook_events + " event(s) while skill_routing is off");
       if (r.audit_hits.length) why.push(t + ": the read audit has " + r.audit_hits.length + " hits outside gstack's own folders");
@@ -1422,7 +1433,9 @@ export function smokeCheck(all: WeeklyRow[], tars: ArmTars, tasks: string[], mod
   }
   const n = (re: RegExp) => p.exposure.filter((x) => re.test(x)).length;
   const parts = [
-    [n(/skill listing/), "gstack's skill listing did not reach the model"],
+    [n(/gstack's skill listing/), "gstack's skill listing did not reach the model"],
+    [n(/no skill listing/), "the skill listing's descriptions could not be checked"],
+    [n(/by name only/), "skills were listed without their descriptions"],
     [n(/routing hook logged/), "gstack's routing hook logged no event"],
     [n(/routing hook unexpectedly logged/), "gstack's routing hook logged events while skill_routing is off"],
   ].filter(([k]) => k).map(([k, what]) => what + " in " + k + " of " + tasks.length + " smoke sessions");

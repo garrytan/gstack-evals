@@ -28,7 +28,7 @@ The weekly benchmark now measures gstack on Claude Opus 5.6 instead of Claude Op
 | | Series 1 (2026-W48 to W51) | Series 2 (from 2026-W52) |
 |---|---|---|
 | Opus wing | `claude-opus-5-5`, Claude Code 2.1.312 | `claude-opus-5-6`, Claude Code 2.1.354 |
-| Neon wing | `google/gemini-4-neon-20261118`, Claude Code 2.1.312 | the same |
+| Neon wing | `google/gemini-4-neon-20261118`, Claude Code 2.1.312, 200K context window | the same model and version, with its real 1,048,576-token window |
 
 Neon keeps its model. OpenRouter's public list still showed `google/gemini-4-neon-20261118` as the newest Gemini 4 Neon build, served by google-vertex/global with zero data retention, when read on 2026-12-23 at 04:23Z. GPT-6.2 Sol stays off.
 
@@ -43,6 +43,23 @@ Claude Code 2.1.312 doesn't know Opus 5.6. Against a local fake API, it sent 5.6
 The Opus wing's containers install 2.1.354 from its npm tarball, checked by sha256 (`lanes/weekly-stable/opus-runtime-stages.Dockerfile`). Neon and every other Lane B lane keep their own runtime file unchanged.
 
 One paid check ran on 2026-12-23: two short sessions, one with gstack and one without, through this lane's metering proxy and the pinned Agent SDK 0.2.174. All 10 requests to `claude-opus-5-6` returned 200, both sessions fixed their planted bugs, and the total was $0.32. It shows the setup works. It says nothing about gstack.
+
+### What each model gets from Claude Code
+
+Read on 2026-12-23 from the first request a session sends to a local fake API, with gstack's full install at `0525de50`, and from Claude Code's own model table:
+
+| Model and version | Context window | Reply limit | Effort | gstack's skills listed with a description |
+|---|---|---|---|---|
+| Opus 5.6 on 2.1.354 | 1,000,000 | 32,000 | medium | all 13 |
+| Opus 5.5 on 2.1.312 (series 1) | 1,000,000 | 32,000 | medium | all 13 |
+| Neon on 2.1.312 (series 1) | 200,000 | 32,000 | high | all 13 |
+| Neon on 2.1.312 with the setting below | 1,048,576 | 32,000 | high | all 13 |
+
+This lane sets the 32,000 reply limit for every model.
+
+Claude Code doesn't know Neon either, so it gave Neon 200K and would compact its sessions there. OpenRouter lists 1,048,576 for Neon on google-vertex/global. From this change every Neon arm, no gstack included, runs with `CLAUDE_CODE_MAX_CONTEXT_TOKENS=1048576`. Its effort stays `high`, which Neon supports and which its planning rates were measured at. Telling Claude Code to treat Neon as an Opus model would also have changed its effort to `medium`, so that isn't used. A session that passes 200K can now cost more. The $5 session allowance and the part cap still bound it.
+
+Claude Code lists skills by name only once their descriptions outgrow about 1% of the window. gstack's 13 take about 2,100 characters, so they fit even at 200K, on 2026-W50's two gstack versions too. The smoke and the pilot now read each session's own skill list and flag any skill the model saw without a description.
 
 ## 3. How the two series stay apart
 
