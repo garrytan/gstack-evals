@@ -1839,6 +1839,24 @@ describe("a recorded run becomes one receipt", () => {
       }
     });
 
+    test("is recorded though a withdrawal that is malformed names it, or it waited under the revision of another result that was withdrawn", () => {
+      for (const how of ["malformed", "another's revision"]) {
+        const { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!, y = digests(how === "malformed" ? "e" : "f");
+        const enqueue = (over: Partial<contract.TriggerEnvelope>) => FeatureFindingStore.mutateFile(store, (s) => void s.enqueuePendingReference({ ...envelope, ...over }, 1, now, { runner: "skill-eval" }));
+        if (how === "malformed") enqueue({ ...y, trigger_kind: "invalidation", contract_version: "0" as "1.0.0" });
+        else {
+          read("aud-a");
+          enqueue({ trigger_kind: "invalidation" });
+          read("aud-a");
+          enqueue(y);
+        }
+        const next = FeatureFindingStore.mutateFile(store, (s) => s.recordRun({ ...envelope, ...y }, now, { runner: "skill-eval", scope_source: "set", verdict_path: path, decision: { passed: false, verdict: "FAIL", reasons: [] } }));
+        expect([how, next]).toMatchObject([how, { ok: true, duplicate: false }]);
+        expect([how, runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: "aud-a", nowUtc: now, auth: two }).unread_runs]).toEqual([how, { runs: 1, not_passed: 1 }]);
+        rmSync(store);
+      }
+    });
+
     test("that failed and was withdrawn before anybody read it does not count while its own record still waits", () => {
       skillEval("run-one", "0");
       const { envelope } = load().pendingReferences[0]!, unread = () => runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: "aud-a", nowUtc: now, auth: two }).unread_runs;

@@ -504,7 +504,7 @@ export class FeatureFindingStore {
 
   /**
    * Whether somebody took this result back, and nobody has recorded it by name since. A result nobody had read has two known
-   * limits: it comes back when another result was recorded after its withdrawal, and any withdrawal recorded last counts, even one that is never read.
+   * limits: it comes back when another result was recorded after its withdrawal, and any well-formed withdrawal recorded last counts, even one that is never read.
    */
   private isWithdrawn(result: TriggerEnvelope, records: readonly PendingReference[], latest: PendingReference | undefined): boolean {
     const held = [...this.claims.values()].filter((c) => c.trigger_kind !== "invalidation" && sameRun(c, result) && sameResult(c, result));
@@ -512,11 +512,11 @@ export class FeatureFindingStore {
     // Nobody had read it. While it still waits for its own producer it is a duplicate, and is read or taken back with that record
     if (latest && !latest.processed && latest.envelope.producer_id === result.producer_id && sameResult(latest.envelope, result)) return false;
     // Else what was recorded last answers: a withdrawal of it since the run's last new result, or this result under a revision taken back
-    const results = records.filter((r) => r.envelope.trigger_kind !== "invalidation"), last = results.at(-1)?.envelope;
+    const results = records.filter((r) => r.envelope.trigger_kind !== "invalidation"), last = results.at(-1);
     const copies = ({ envelope: e }: PendingReference, i: number) => results.slice(0, i).some((r) => r.envelope.producer_id !== e.producer_id && sameResult(r.envelope, e));
     const newest = results.findLast((r, i) => !copies(r, i)), since = records.slice(newest ? records.indexOf(newest) + 1 : 0).filter((r) => r.envelope.trigger_kind === "invalidation");
-    if (since.length > 0) return since.some((r) => sameResult(r.envelope, result));
-    return !!last && sameResult(last, result) && this.claims.get(buildClaimKey(last.scope, last.suite, last.run_id, last.authoritative_revision))?.invalidated === true;
+    if (since.length > 0) return since.some((r) => sameResult(r.envelope, result) && malformedEnvelope(r.envelope) === null);
+    return !!last && sameResult(last.envelope, result) && this.tookBack(last);
   }
 
   /** Whether somebody took back the result this record holds under its revision. */
