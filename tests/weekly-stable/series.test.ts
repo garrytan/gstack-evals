@@ -9,10 +9,11 @@ import { join } from "node:path";
 import { runtimeStagesText } from "../../quick/laneb/runner/prepare-run.ts";
 import { addPageRow, costLines, evalPlanOf, main, publishArgs, publishMismatch, readWeek, refusedOnlyForNotDone, resultsCheck, tableGate, weekSmoke, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
 import { gradeAnswer } from "../../lanes/weekly-stable/grader-selftest.ts";
-import { armNamesOf, CHANGE11, CHANGE12, CLAUDE_CODE, labelOf, modelOf, MODELS, NOT_DONE, OPUS_RUNTIME_STAGES, PILOT_DUE, REPO, SERIES, SERIES_FIRST_WEEK, seriesOf, seriesOfLabel, sessionsPerTaskOf, SOL_LINE, V2_TASKS, type ModelKey, type WeeklyArm } from "../../lanes/weekly-stable/pins.ts";
-import { profileFor, taskLists } from "../../lanes/weekly-stable/plan.ts";
+import { armNamesOf, CHANGE11, CHANGE12, CLAUDE_CODE, labelOf, modelOf, MODELS, NOT_DONE, OPUS_RUNTIME_STAGES, PILOT_SPENT, REPO, SERIES, SERIES_FIRST_WEEK, seriesOf, seriesOfLabel, sessionsPerTaskOf, SOL_LINE, V2_TASKS, type ModelKey, type WeeklyArm } from "../../lanes/weekly-stable/pins.ts";
+import { approve, capOf, guard, partItems, profileFor, taskLists } from "../../lanes/weekly-stable/plan.ts";
 import { bareSkills, claudeWeeklyRow, reading, resultsMarkdown, smokeCheck, weekRecord, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
 import { frontMatterDigests, sha256 } from "../../lanes/delivery-route/pins.ts";
+import { toMicros } from "../../quick/laneb/runner/ledger.ts";
 import { CHAT_PRICES } from "../../src/runner/pricing/prices.ts";
 
 const OLD = "claude-opus-5-5", NEW = "claude-opus-5-6", dirs: string[] = [];
@@ -82,19 +83,33 @@ export const gateVerdict = () => ({ green: true, via: "test" });
     expect([late.r.status, late.r.stderr, existsSync(join(late.work, "week.json"))]).toEqual([2, expect.stringContaining("the run date 2026-12-18 is 2026-W51, from series 1"), false]);
     expect([v1.r.status, v1.r.stderr, existsSync(join(v1.work, "week.json"))]).toEqual([2, expect.stringContaining("Opus's 130 tasks are not the 120 the eval plan describes"), false]);
   });
-  test("no model's paid part starts until its own pilot is recorded, and one model's pilot never holds up the other", async () => {
-    const dir = scratch(), prepare = (m: "opus" | "neon") => quietly(["prepare", join(dir, m === "opus" ? "p1" : "n1"), "--item", m === "opus" ? "ws-2026-12-25-1" : "ws-2026-12-25-neon-1"]);
-    writeFileSync(join(dir, "week.json"), JSON.stringify(week("2026-12-25", { series: 2, models: ["opus", "neon"], arms: null })));
-    const due = { ...PILOT_DUE };
-    for (const m of ["opus", "neon"] as const) expect(await prepare(m)).toEqual({ code: 2, err: expect.stringContaining(due[m]!) });
-    try {
-      for (const [done, waiting] of [["opus", "neon"], ["neon", "opus"]] as const) {
-        delete PILOT_DUE[done];
-        expect(await prepare(waiting)).toEqual({ code: 2, err: expect.stringContaining(due[waiting]!) });
-        expect(await prepare(done)).toEqual({ code: 2, err: expect.stringContaining("the arms check has not passed") });
-        PILOT_DUE[done] = due[done];
-      }
-    } finally { Object.assign(PILOT_DUE, due); }
+  test("both models' paid parts start now that their pilots are recorded, and only 2026-W52 pays for them", async () => {
+    const dir = scratch(), w = (date: string) => writeFileSync(join(dir, "week.json"), JSON.stringify(week(date, { series: 2, models: ["opus", "neon"], arms: null })));
+    w("2026-12-25");
+    for (const [d, item] of [["p1", "ws-2026-12-25-1"], ["n1", "ws-2026-12-25-neon-1"]] as const) expect(await quietly(["prepare", join(dir, d), "--item", item])).toEqual({ code: 2, err: expect.stringContaining("the arms check has not passed") });
+    expect(PILOT_SPENT).toEqual({ "2026-W52": { opus: 4, neon: 25 } });
+    const items = (date: string) => partItems("ws-" + date, ["opus", "neon"]);
+    expect(items("2026-12-25").map(capOf)).toEqual([200, 203, 203, 455]);
+    expect(items("2027-01-01").map(capOf)).toEqual([204, 203, 203, 480]);
+    for (const [date, stop] of [["2026-12-25", 1116], ["2027-01-01", 1145]] as const) {
+      const all = items(date), plans = Object.fromEntries(all.map((i) => [i, { parts: [], finished: [] }]));
+      const ledgers = Object.fromEntries(all.map((i) => [i, [{ ts: date + "T22:00:00Z", item: i, kind: "approval", id: "approval", usd_micros: toMicros(capOf(i)) }]])) as unknown as Parameters<typeof guard>[1];
+      const at = (meter: number) => guard(all[0]!, ledgers, plans, meter, undefined, ["opus", "neon"]);
+      expect([at(stop).ok, at(stop + 0.01).ok, at(stop + 0.01).why.join()]).toEqual([true, false, expect.stringContaining("passes the $" + stop + " week stop")]);
+    }
+  });
+  test("a re-measure of 2026-W52 run in a later week still pays for the pilots, and the guard names an unknown item", () => {
+    const both: ModelKey[] = ["opus", "neon"], plansOf = (all: string[]) => Object.fromEntries(all.map((i) => [i, { parts: [], finished: [] }]));
+    expect(partItems("ws-2026-12-20-r1", both).map(capOf)).toEqual([204, 203, 203, 480]);
+    for (const base of ["ws-2026-12-27-r1", "ws-2026-12-28-r1", "ws-2027-01-05-r2"]) {
+      const all = partItems(base, both), at = (meter: number, models: ModelKey[]) => guard(all[0]!, {}, plansOf(all), meter, undefined, models);
+      expect(all.map(capOf)).toEqual([200, 203, 203, 455]);
+      expect([at(1116, both).ok, at(1116.01, both).ok, at(641, ["opus"]).ok, at(641.01, ["opus"]).ok]).toEqual([true, false, true, false]);
+      const ledger = join(scratch(), "l.jsonl");
+      approve(ledger, all[3]!, 455, "test");
+      expect(readFileSync(ledger, "utf8")).toContain("$455 Neon paid cap");
+    }
+    expect(() => guard("nonsense", {}, {}, 0)).toThrow(/unknown item nonsense/);
   });
   test("only the Opus wing installs the newer Claude Code, from a tarball checked by its digest", () => {
     const stages = runtimeStagesText({ RUNTIME_STAGES: OPUS_RUNTIME_STAGES.file, RUNTIME_STAGES_SHA256: OPUS_RUNTIME_STAGES.sha256 }), lane = runtimeStagesText({});

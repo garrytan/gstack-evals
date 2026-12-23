@@ -91,13 +91,6 @@ export const MODEL_KEYS = Object.keys(MODELS) as ModelKey[];
  *  first ISO week it covers and move the old ids into PAST_SERIES. Numbers from two series are never compared or put in one table. */
 export const SERIES = 2;
 export const SERIES_FIRST_WEEK = "2026-W52";
-/** Why a model's paid parts don't start yet: the preregistration asks for its pilot again after a rig change, and this series' hasn't
- *  been recorded. Each model waits only for its own pilot. The dated change that records a pilot deletes its line here; the one that
- *  records the last also deletes this and the line in cli.ts that reads it. */
-export const PILOT_DUE: Partial<Record<ModelKey, string>> = {
-  opus: "the nine-session pilot on Claude Opus 5.6 and Claude Code 2.1.354 has no recorded result yet; run weekly-pilot, and record it in a dated pre-run change",
-  neon: "the nine-session pilot on Gemini 4 Neon with its 1,048,576-token window has no recorded result yet; run weekly-pilot-neon, and record it in a dated pre-run change",
-};
 /** The two checks gstack asks of a plan this size that pre-run change 12 skipped. The record and the release notes name them. gstack
  *  only warns when they are missing, so on their own they never make a week INCOMPLETE. */
 export const NOT_DONE: readonly string[] = ["a smoke run with a no-gstack baseline before the plan was frozen", "a comparison of stable with itself to measure noise"];
@@ -123,7 +116,7 @@ export const modelOf = (m: ModelKey, series: number = SERIES): { id: string; nam
 /** A model id's name in any series, or the id itself. */
 export const nameOfId = (id: string) => [...Object.values(MODELS), ...Object.values(PAST_SERIES).flatMap((s) => Object.values(s))].find((m) => m.id === id)?.name ?? id;
 /** The Claude Code each Claude wing's container installs. Opus 5.6 needs 2.1.354 or later: 2.1.312 doesn't know the model and
- *  runs it at effort high with a 200K window, not medium with 1M. Neon keeps Lane B's own runtime stages, and laneb_weekly.py gives it its real 1,048,576-token window. */
+ *  runs it at effort high with a 200K window, not medium with 400K. Neon keeps Lane B's own runtime stages, and laneb_weekly.py gives it its real 1,048,576-token window. */
 export const CLAUDE_CODE = { opus: "2.1.354", neon: "2.1.312" } as const;
 export const OPUS_RUNTIME_STAGES_REL = "lanes/weekly-stable/opus-runtime-stages.Dockerfile" as const;
 export const OPUS_RUNTIME_STAGES = { file: join(REPO, OPUS_RUNTIME_STAGES_REL), sha256: "895c6c2b40e67aa9f02e71ccc0750a0778ac161678d5190004b9734c06026fe2" } as const;
@@ -233,6 +226,9 @@ export const wingPaid = (m: ModelKey) => WEEK_CAPS[m].model + WEEK_CAPS[m].ubicl
 export const weekStop = (models: readonly ModelKey[]) => models.reduce((x, m) => x + wingPaid(m) + WEEK_CAPS[m].meter, 0);
 export const PART_CAPS = { opus: [204, 203, 203], sol: [119, 118, 118], neon: [480], astra: [366] } as const;
 export const partsOf = (m: ModelKey) => PART_CAPS[m].length;
+/** What a one-time pilot already spent of its model's limit in an ISO week, in dollars rounded up (pre-run change 14). It comes off
+ *  that model's part 1 and off the week stop, so the week and its pilots together stay inside the week stop. */
+export const PILOT_SPENT: Readonly<Record<string, Partial<Record<ModelKey, number>>>> = { "2026-W52": { opus: 4, neon: 25 } };
 export const PILOT = { item: "weekly-pilot", capUsd: 20, concurrent: 2, settleCaps: { candidate: 5, stable: 5, none: 3.5 } } as const;
 export const SOL_PILOT = { item: "weekly-pilot-sol", capUsd: 20, concurrent: 2, settleCaps: { candidate: 3, stable: 3, none: 2 } } as const;
 export const NEON_PILOT = { item: "weekly-pilot-neon", capUsd: 35, concurrent: 2, settleCaps: { candidate: 9, stable: 9, none: 9 } } as const;
