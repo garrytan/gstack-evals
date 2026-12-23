@@ -21,6 +21,11 @@ AUTO_ESCALATE_VALUE = "off"
 WEEKLY_CLAUDE_AGENT_NAME = "laneb-weekly-claude"
 WEEKLY_CODEX_AGENT_NAME = "laneb-weekly-codex"
 
+# Claude Code gives a model it doesn't know a 200K window, compacts sessions there and lists skills by name only once their
+# descriptions pass 1% of it. OpenRouter lists 1,048,576 tokens for Gemini 4 Neon on google-vertex/global (2026-12-23).
+CONTEXT_WINDOW_ENV = "CLAUDE_CODE_MAX_CONTEXT_TOKENS"
+CONTEXT_WINDOWS = {"google/gemini-4-neon-20261118": 1048576}
+
 NONE_ARMS = frozenset({"none", "cx-none", "neon-none", "astra-none"})
 ASTRA_CATALOG_PATH = "/opt/laneb/codex/model_catalog_gpt63.json"
 ASTRA_CATALOG_SHA256 = "a64e3645672373de2b318cabd492e605465144df07086d5a1a305e5c1d187c79"
@@ -85,13 +90,17 @@ def enforce_eval_subject_env(env: dict[str, str]) -> dict[str, str]:
     return out
 
 
+def context_window_env(model: str | None) -> dict[str, str]:
+    """The context window setting for a model Claude Code doesn't know, on every arm alike; empty for one it knows."""
+    return {CONTEXT_WINDOW_ENV: str(CONTEXT_WINDOWS[model])} if model in CONTEXT_WINDOWS else {}
+
+
 def weekly_claude_forwarded_env(base_forwarded: tuple[str, ...], session_kind: str = "") -> tuple[str, ...]:
     """Container docker exec -e forward list for weekly Claude Code arms (Opus and Neon)."""
     items = list(base_forwarded)
     if session_kind and "GSTACK_SESSION_KIND" not in items:
         items.append("GSTACK_SESSION_KIND")
-    if EVAL_SUBJECT_ENV not in items:
-        items.append(EVAL_SUBJECT_ENV)
+    items += [EVAL_SUBJECT_ENV, CONTEXT_WINDOW_ENV]
     return tuple(dict.fromkeys(items))
 
 
