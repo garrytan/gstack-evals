@@ -14,6 +14,9 @@ import {
   canonicalLockOrder,
   compareAnalysisGeneration,
   getScopeAcl,
+  malformedEnvelope,
+  readerAccepts,
+  sameResult,
   sanitizeUntrustedText,
   sha256Hex,
   validateFindingContribution,
@@ -35,6 +38,7 @@ import {
   type SuiteId,
   type TriggerEnvelope,
 } from "./contract.ts";
+import { addedDecision, missingEvidence, withEarlierFailure } from "./outcome.ts";
 
 export interface ClaimRunResult {
   status: "claimed" | "existing" | "quarantined" | "rejected" | "stale_rejected";
@@ -59,6 +63,8 @@ export interface CommitAnalysisParams {
   generation_order?: number;
   budget_or_permission_gap?: string | null;
   gap_audiences?: string[];
+  /** Set by processPendingRuns, which has checked who this result is for and writes its receipt. */
+  pending?: boolean;
 }
 
 export interface CommitAnalysisResult {
@@ -87,6 +93,8 @@ export interface SerializedStoreState {
   lockHistory: string[][];
   accessControllerRevocations: AccessRevocationEvent[];
   consumerAppliedVersion: Array<[string, number]>;
+  /** Holds consumerAppliedVersion once NEEDS_UPDATE stands there. */
+  consumerVersions?: Array<[string, number]>;
   consumerState: Array<[string, { version: number; kind: string; finding_id: string }]>;
   localGaps: LocalGapRecord[];
   historyLog: HistoryEntry[];
@@ -97,6 +105,25 @@ function runIndexKey(scope: string, suite: SuiteId, runId: string): string {
   return `${scope}::run::${suite}::${runId}`;
 }
 
+type RunResult = Pick<TriggerEnvelope, "scope" | "suite" | "run_id" | "verdict_digest" | "evidence_digest" | "manifest_digest">;
+const sameRun = (a: RunResult, b: RunResult) => a.scope === b.scope && a.suite === b.suite && a.run_id === b.run_id;
+
+/** Records are numbered as they arrive. */
+const recorded = (r: PendingReference) => Number(r.ref_id.slice("ref_".length));
+
+export const PENDING_ONLY = "store_is_read_with_pending_only";
+
+/**
+ * Stands where a version from before readerGroups looks for a list, once anything in the store was read. That version would
+ * show and record what comes next for the wrong people. It fails on this instead, before it changes anything.
+ */
+const NEEDS_UPDATE = "update gstack-evals to open this store";
+
+/**
+ * A store with a file is shared by many readers. processPendingRuns and the weekly summary decide what each of them gets, and
+ * once anybody has read from the file they are the only way in. A store without a file belongs to the code that made it: that
+ * code holds everything in it, so nothing in it is kept from anyone.
+ */
 export class FeatureFindingStore {
   public claims = new Map<string, ClaimRecord>();
   public latestClaimByRun = new Map<string, { claim_key: string; authoritative_order: number }>();
@@ -123,6 +150,8 @@ export class FeatureFindingStore {
   private refSeq = 0;
   private filePath: string | null;
   private inTransaction = false;
+  /** Digest of the file this copy was read from or last wrote, or null when there was no file. */
+  private savedDigest: string | null = null;
 
   constructor(opts: { filePath?: string; maxRetries?: number } = {}) {
     this.filePath = opts.filePath ?? null;
@@ -177,6 +206,7 @@ export class FeatureFindingStore {
     const store = new FeatureFindingStore({ filePath, maxRetries: opts.maxRetries });
     if (!existsSync(filePath)) return store;
     const text = readFileSync(filePath, "utf8");
+    store.savedDigest = sha256Hex(text);
     let raw: SerializedStoreState;
     try {
       raw = JSON.parse(text) as SerializedStoreState;
@@ -184,6 +214,10 @@ export class FeatureFindingStore {
       // The parser's own message repeats a word of the store
       throw new Error("E_USAGE the store file is not valid JSON");
     }
+    if (!raw.consumerVersions && raw.claims.length + (raw.receipts ?? []).length > 0) throw new Error("E_USAGE an older gstack-evals read runs from this store file and did not keep who each result is for; move it and its .history.jsonl file away and a new one is started");
+    // Who may read a result hangs on the claims alone
+    const claimed = new Set(raw.claims.map(([key]) => key));
+    if (raw.claims.some(([, c]) => !/^[0-9a-f]{64}$/.test(c.verdict_digest)) || (raw.receipts ?? []).some((r) => !claimed.has(r.claim_key))) throw new Error("E_USAGE the store file is damaged: a run that was read names no result");
     store.consumerEnabled = raw.consumerEnabled;
     store.outboxSeq = raw.outboxSeq;
     store.historySeq = raw.historySeq;
@@ -201,7 +235,7 @@ export class FeatureFindingStore {
     store.pendingReferences = raw.pendingReferences;
     store.lockHistory = raw.lockHistory;
     store.accessControllerRevocations = raw.accessControllerRevocations;
-    store.consumerAppliedVersion = new Map(raw.consumerAppliedVersion);
+    store.consumerAppliedVersion = new Map(raw.consumerVersions ?? raw.consumerAppliedVersion);
     store.consumerState = new Map(raw.consumerState);
     store.localGaps = raw.localGaps;
     store.historyLog = raw.historyLog;
@@ -239,15 +273,17 @@ export class FeatureFindingStore {
 
   private writeState(): void {
     if (!this.filePath) return;
-    const tmp = this.filePath + ".tmp";
+    const tmp = this.filePath + ".tmp", state = this.serialize();
+    const text = JSON.stringify(this.claims.size + this.receipts.length > 0 ? { ...state, consumerAppliedVersion: NEEDS_UPDATE, consumerVersions: state.consumerAppliedVersion } : state, null, 2) + "\n";
     const fd = openSync(tmp, "w", 0o600);
     try {
-      writeFileSync(fd, JSON.stringify(this.serialize(), null, 2) + "\n", "utf8");
+      writeFileSync(fd, text, "utf8");
       fsyncSync(fd);
     } finally {
       closeSync(fd);
     }
     renameSync(tmp, this.filePath);
+    this.savedDigest = sha256Hex(text);
     this.syncHistoryFile();
   }
 
@@ -268,10 +304,16 @@ export class FeatureFindingStore {
     else if (missing) appendFileSync(path, missing, { encoding: "utf8", mode: 0o600 });
   }
 
+  /**
+   * Writes this copy, unless the file changed since the copy was read: writing it then would erase the newer records.
+   * mutateFile reads and writes under one lock, so it never meets this.
+   */
   save(): void {
     if (!this.filePath || this.inTransaction) return;
     const release = FeatureFindingStore.acquireFileLock(this.filePath);
     try {
+      const onDisk = existsSync(this.filePath) ? sha256Hex(readFileSync(this.filePath, "utf8")) : null;
+      if (onDisk !== this.savedDigest) throw new Error("stale_store: the store file changed after this copy was read, so nothing was saved; read it again and repeat the change");
       this.writeState();
     } finally {
       release();
@@ -280,6 +322,15 @@ export class FeatureFindingStore {
 
   private appendHistory(entry: Omit<HistoryEntry, "seq">): void {
     this.historyLog.push({ seq: ++this.historySeq, ...entry });
+  }
+
+  get isSaved(): boolean {
+    return this.filePath !== null;
+  }
+
+  /** Whether somebody has read from this file. From then on only processPendingRuns may, because it asks who a result is for. */
+  get pendingOnly(): boolean {
+    return this.isSaved && [...this.claims.values()].some((c) => c.read);
   }
 
   setConsumerEnabled(enabled: boolean, nowUtc: string): void {
@@ -308,17 +359,34 @@ export class FeatureFindingStore {
     if (envelope.is_discovery_output !== false) {
       return { ok: false, reason: "recursive_discovery_output_forbidden" };
     }
+    if (!Number.isSafeInteger(authoritativeOrder)) return { ok: false, reason: "invalid_authoritative_order" };
+    // A withdrawal made again after another result of its run was recorded is a new one
+    const { trigger_kind } = envelope, from = trigger_kind === "invalidation" ? this.pendingReferences.findLastIndex((r) => sameRun(r.envelope, envelope) && r.envelope.trigger_kind !== "invalidation") : -1;
     const existing = this.pendingReferences.find(
-      (r) =>
+      (r, i) =>
         !r.processed &&
+        i > from &&
+        r.envelope.producer_id === envelope.producer_id &&
         r.envelope.scope === envelope.scope &&
         r.envelope.suite === envelope.suite &&
         r.envelope.run_id === envelope.run_id &&
         r.envelope.authoritative_revision === envelope.authoritative_revision &&
-        r.envelope.evidence_digest === envelope.evidence_digest &&
-        r.envelope.trigger_kind === envelope.trigger_kind,
+        sameResult(r.envelope, envelope) &&
+        r.envelope.trigger_kind === envelope.trigger_kind &&
+        this.isReadable(r) === this.isReadable({ envelope, authoritative_order: authoritativeOrder, runner: source.runner }),
     );
-    if (existing) return { ok: true, ref: existing, duplicate: true };
+    if (existing) {
+      const decision = addedDecision(existing, source);
+      if (existing.decision?.passed === true && decision?.passed === false) {
+        existing.decision = decision;
+        this.save();
+      }
+      if (!existing.runner && source.runner) {
+        Object.assign(existing, { ...source, ...(decision ? { decision } : {}), ...existing, runner: source.runner });
+        this.save();
+      }
+      return { ok: true, ref: existing, duplicate: true };
+    }
     const ref: PendingReference = {
       ref_id: `ref_${++this.refSeq}`,
       envelope: { ...envelope },
@@ -345,6 +413,40 @@ export class FeatureFindingStore {
     return { ok: true, ref, duplicate: false };
   }
 
+  /** Whether neither its own form or order, its runner's reader nor a claim keeps a waiting record from ever being read. */
+  isReadable({ envelope, authoritative_order, runner }: Pick<PendingReference, "envelope" | "authoritative_order" | "runner">): boolean {
+    return Number.isSafeInteger(authoritative_order) && malformedEnvelope(envelope) === null && readerAccepts(runner, envelope) && this.claimRefusal(envelope, authoritative_order) === null;
+  }
+
+  /** Whether a record still says something about its run: it was read, or it waits and can be. One that was replaced doesn't. */
+  stands(r: PendingReference): boolean {
+    return r.processed ? r.outcome !== "superseded" : this.isReadable(r);
+  }
+
+  /** What was decided about a record's result. The same verdict file with two decisions: a failure is never lifted by a pass, whichever listed producer recorded it. */
+  decisionOf(ref: PendingReference, auth: AuthPolicy): PendingReference["decision"] {
+    const { scope, suite, run_id } = ref.envelope, own = ref.decision;
+    if (own?.passed !== true) return own;
+    for (const r of this.pendingReferences) {
+      if (r.envelope.scope !== scope || r.envelope.suite !== suite || r.envelope.run_id !== run_id || r.envelope.trigger_kind === "invalidation") continue;
+      if (r.envelope.verdict_digest !== ref.envelope.verdict_digest || !validateTriggerEnvelope(r.envelope, auth).ok || !this.stands(r)) continue;
+      if (this.tookBack(r)) continue;
+      // One recorded later that this record would leave behind once it is read says nothing about it
+      if (!r.processed && recorded(r) > recorded(ref) && this.claimRefusal(r.envelope, r.authoritative_order, ref) !== null) continue;
+      // Its receipt says so too when the failure came from a record that stood before it
+      const read = this.receipts.find((x) => x.ref_id === r.ref_id && x.outcome === "evaluation_failed");
+      if (r.decision?.passed === false || read) return withEarlierFailure(own, r.decision?.passed === false ? r.decision.verdict : read?.eval_verdict);
+    }
+    return own;
+  }
+
+  /** The newest of one run's records that still stands. */
+  currentRecord(records: readonly PendingReference[]): PendingReference | undefined {
+    return records
+      .filter((r) => this.stands(r))
+      .reduce<PendingReference | undefined>((a, b) => (a && a.authoritative_order > b.authoritative_order ? a : b), undefined);
+  }
+
   /**
    * Records a finished run from its result file. The same bytes again are a duplicate. New bytes for a run already
    * recorded are a correction that outranks the earlier result, which is closed as superseded if nothing has read it yet.
@@ -354,38 +456,73 @@ export class FeatureFindingStore {
     nowUtc: string,
     source: Pick<PendingReference, "runner" | "verdict_path" | "decision" | "scope_source">,
   ): { ok: true; ref: PendingReference; duplicate: boolean } | { ok: false; reason: string } {
-    const latest = this.pendingReferences.findLast(
-      (r) => r.envelope.scope === envelope.scope && r.envelope.suite === envelope.suite && r.envelope.run_id === envelope.run_id,
-    );
-    if (!latest) return this.enqueuePendingReference(envelope, 1, nowUtc, source);
-    if (latest.envelope.evidence_digest === envelope.evidence_digest && latest.envelope.verdict_digest === envelope.verdict_digest) {
+    const records = this.pendingReferences.filter((r) => r.envelope.scope === envelope.scope && r.envelope.suite === envelope.suite && r.envelope.run_id === envelope.run_id);
+    // Another producer's waiting record may never be read, so it neither answers for this one nor is closed by it
+    const theirs = (r: PendingReference) => !r.processed && r.envelope.producer_id !== envelope.producer_id;
+    const latest = this.currentRecord(records.filter((r) => !theirs(r) && r.envelope.trigger_kind !== "invalidation")), claimed = this.latestClaimByRun.get(runIndexKey(envelope.scope, envelope.suite, envelope.run_id));
+    // Its runner recording it once more doesn't bring back what somebody took back
+    if (this.isWithdrawn(envelope, records, latest)) return { ok: false, reason: "result_was_withdrawn" };
+    if (!claimed && records.length === 0) return this.enqueuePendingReference(envelope, 1, nowUtc, source);
+    if (latest && malformedEnvelope(envelope) === null && readerAccepts(source.runner, envelope) && latest.envelope.producer_id === envelope.producer_id && sameResult(latest.envelope, envelope)) {
+      const claim = this.claims.get(buildClaimKey(envelope.scope, envelope.suite, envelope.run_id, latest.envelope.authoritative_revision));
       if (latest.outcome === "evidence_expired") {
         const { authoritative_revision, trigger_kind } = latest.envelope;
         return this.enqueuePendingReference({ ...envelope, authoritative_revision, trigger_kind }, latest.authoritative_order, nowUtc, source);
       }
       // The same bytes with two decisions: a recorded failure is never lifted by a later pass
-      const decision = latest.decision?.passed === false ? latest.decision : (source.decision ?? latest.decision);
-      const { authoritative_revision } = latest.envelope, claim = this.claims.get(buildClaimKey(envelope.scope, envelope.suite, envelope.run_id, authoritative_revision));
+      const decision = latest.decision?.passed === false ? latest.decision : (addedDecision(latest, source) ?? latest.decision);
       // Naming the scope later opens the same result. Leaving it out later closes nothing
       const scope_source = source.scope_source === "set" ? "set" : latest.scope_source;
-      const changed = !latest.processed && (latest.verdict_path !== source.verdict_path || latest.decision !== decision);
+      const runner = latest.runner ?? source.runner, verdict_path = source.verdict_path ?? latest.verdict_path;
+      const changed = !latest.processed && (latest.verdict_path !== verdict_path || latest.decision !== decision || latest.runner !== runner);
       if (changed || latest.scope_source !== scope_source) {
-        Object.assign(latest, changed ? { ...source, ...(decision ? { decision } : {}) } : {}, { scope_source });
-        if (claim) claim.scope_source = scope_source;
+        Object.assign(latest, changed ? { runner, verdict_path, ...(decision ? { decision } : {}) } : {}, { scope_source });
+        if (claim?.producer_id === envelope.producer_id) claim.scope_source = scope_source;
         this.save();
       }
       return { ok: true, ref: latest, duplicate: true };
     }
-    const order = latest.authoritative_order + 1;
-    const revision = `${envelope.authoritative_revision.slice(0, 40)}.r${order}.${envelope.verdict_digest.slice(0, 8)}`;
+    let order = Math.max(claimed?.authoritative_order ?? 0, ...records.map((r) => r.authoritative_order)), revision: string;
+    // A dot at the cut would make two in a row, which no revision may hold. A revision its run already has would make this another result's
+    do {
+      if (!Number.isSafeInteger(order + 1)) return { ok: false, reason: "invalid_authoritative_order" };
+      revision = `${envelope.authoritative_revision.slice(0, 40).replace(/\.+$/, "")}.r${++order}.${envelope.verdict_digest.slice(0, 8)}`;
+    } while (this.claims.has(buildClaimKey(envelope.scope, envelope.suite, envelope.run_id, revision)) || records.some((r) => r.envelope.authoritative_revision === revision));
     const res = this.enqueuePendingReference(
       { ...envelope, authoritative_revision: revision, trigger_kind: "correction" },
       order,
       nowUtc,
       source,
     );
-    if (res.ok && !latest.processed) this.markReferenceProcessed(latest.ref_id, nowUtc, "superseded");
+    // A withdrawal is not a result a newer one replaces: it still has to take the older result back. Nor does a record
+    // nobody can read replace anything, or one about the same verdict file, whose failure still counts
+    const sameFile = (r: PendingReference) => r.envelope.verdict_digest === envelope.verdict_digest;
+    const replaces = (r: PendingReference, by: PendingReference) => !r.processed && !theirs(r) && r.envelope.trigger_kind !== "invalidation" && (!this.isReadable(r) || (this.isReadable(by) && !sameFile(r)));
+    if (res.ok) for (const r of records) if (replaces(r, res.ref)) this.markReferenceProcessed(r.ref_id, nowUtc, "superseded");
     return res;
+  }
+
+  /**
+   * Whether somebody took this result back, and nobody has recorded it by name since. A result nobody had read has two known
+   * limits: it comes back when another result was recorded after its withdrawal, and any well-formed withdrawal recorded last counts, even one that is never read.
+   */
+  private isWithdrawn(result: TriggerEnvelope, records: readonly PendingReference[], latest: PendingReference | undefined): boolean {
+    const held = [...this.claims.values()].filter((c) => c.trigger_kind !== "invalidation" && sameRun(c, result) && sameResult(c, result));
+    if (held.length > 0) return held.every((c) => c.invalidated);
+    // Nobody had read it. While it still waits for its own producer it is a duplicate, and is read or taken back with that record
+    if (latest && !latest.processed && latest.envelope.producer_id === result.producer_id && sameResult(latest.envelope, result)) return false;
+    // Else what was recorded last answers: a withdrawal of it since the run's last new result, or this result under a revision taken back
+    const results = records.filter((r) => r.envelope.trigger_kind !== "invalidation"), last = results.at(-1);
+    const copies = ({ envelope: e }: PendingReference, i: number) => results.slice(0, i).some((r) => r.envelope.producer_id !== e.producer_id && sameResult(r.envelope, e));
+    const newest = results.findLast((r, i) => !copies(r, i)), since = records.slice(newest ? records.indexOf(newest) + 1 : 0).filter((r) => r.envelope.trigger_kind === "invalidation");
+    if (since.length > 0) return since.some((r) => sameResult(r.envelope, result) && malformedEnvelope(r.envelope) === null);
+    return !!last && sameResult(last.envelope, result) && this.tookBack(last);
+  }
+
+  /** Whether somebody took back the result this record holds under its revision. */
+  tookBack({ envelope: e }: PendingReference): boolean {
+    const claim = this.claims.get(buildClaimKey(e.scope, e.suite, e.run_id, e.authoritative_revision));
+    return claim?.invalidated === true && sameResult(claim, e);
   }
 
   markReferenceProcessed(refId: string, nowUtc: string, outcome: PendingReference["outcome"] = "receipt"): void {
@@ -394,6 +531,8 @@ export class FeatureFindingStore {
     ref.processed = true;
     ref.processed_at_utc = nowUtc;
     ref.outcome = outcome;
+    // Its claim may rank it above the order it was queued with
+    if (outcome !== "superseded") ref.authoritative_order = this.claims.get(buildClaimKey(ref.envelope.scope, ref.envelope.suite, ref.envelope.run_id, ref.envelope.authoritative_revision))?.authoritative_order ?? ref.authoritative_order;
     this.save();
   }
 
@@ -518,7 +657,9 @@ export class FeatureFindingStore {
     nowUtc: string,
     authoritativeOrder = 1,
     scopeSource?: ScopeSource,
+    pending = false,
   ): ClaimRunResult {
+    if (!pending && this.pendingOnly) return { status: "rejected", reason: PENDING_ONLY };
     const v = validateTriggerEnvelope(env, auth);
     if (!v.ok) {
       const rejectedKey = `${env.scope || "invalid"}::rejected`;
@@ -548,47 +689,56 @@ export class FeatureFindingStore {
       return { status: "existing", claim_key: claimKey, superseded_claim_key: null };
     }
 
-    if (latestForRun && latestForRun.claim_key !== claimKey) {
-      if (authoritativeOrder < latestForRun.authoritative_order) {
-        this.appendHistory({
-          at_utc: nowUtc,
-          event: "stale_revision_rejected",
-          scope: env.scope,
-          claim_key: claimKey,
-          detail: {
-            incoming_order: authoritativeOrder,
-            latest_order: latestForRun.authoritative_order,
-            latest_claim_key: latestForRun.claim_key,
-          },
-        });
-        this.save();
-        return { status: "stale_rejected", claim_key: claimKey, reason: "stale_authoritative_revision" };
-      }
-      if (
-        authoritativeOrder === latestForRun.authoritative_order &&
-        env.trigger_kind !== "correction" &&
-        env.trigger_kind !== "invalidation"
-      ) {
-        this.quarantine.push({
-          claim_key: claimKey,
-          scope: env.scope,
-          reason: "ambiguous_equal_order_revision_conflict",
-          recorded_at_utc: nowUtc,
-        });
-        this.save();
-        return { status: "quarantined", claim_key: claimKey, reason: "ambiguous_equal_order_revision_conflict" };
-      }
+    const refusal = this.claimRefusal(env, authoritativeOrder);
+    if (latestForRun && refusal === "stale_authoritative_revision") {
+      this.appendHistory({
+        at_utc: nowUtc,
+        event: "stale_revision_rejected",
+        scope: env.scope,
+        claim_key: claimKey,
+        detail: {
+          incoming_order: authoritativeOrder,
+          latest_order: latestForRun.authoritative_order,
+          latest_claim_key: latestForRun.claim_key,
+        },
+      });
+      this.save();
+      return { status: "stale_rejected", claim_key: claimKey, reason: refusal };
+    }
+    if (refusal === "ambiguous_equal_order_revision_conflict") {
+      this.quarantine.push({
+        claim_key: claimKey,
+        scope: env.scope,
+        reason: refusal,
+        recorded_at_utc: nowUtc,
+      });
+      this.save();
+      return { status: "quarantined", claim_key: claimKey, reason: refusal };
+    }
+
+    if (refusal === "conflicting_evidence_digest") {
+      this.quarantine.push({
+        claim_key: claimKey,
+        scope: env.scope,
+        reason: "conflicting_evidence_digest",
+        existing_digest: existing?.evidence_digest,
+        conflicting_digest: env.evidence_digest,
+        recorded_at_utc: nowUtc,
+      });
+      this.appendHistory({
+        at_utc: nowUtc,
+        event: "conflicting_digest_quarantined",
+        scope: env.scope,
+        claim_key: claimKey,
+        detail: { existing_digest: existing?.evidence_digest, conflicting_digest: env.evidence_digest },
+      });
+      this.save();
+      return { status: "quarantined", claim_key: claimKey, reason: "conflicting_evidence_digest" };
     }
 
     if (!existing) {
       const supersededKey = latestForRun && latestForRun.claim_key !== claimKey ? latestForRun.claim_key : null;
-      const effectiveOrder =
-        latestForRun &&
-        latestForRun.claim_key !== claimKey &&
-        authoritativeOrder === latestForRun.authoritative_order &&
-        (env.trigger_kind === "correction" || env.trigger_kind === "invalidation")
-          ? latestForRun.authoritative_order + 1
-          : authoritativeOrder;
+      const effectiveOrder = this.effectiveOrder(env, authoritativeOrder);
       this.claims.set(claimKey, {
         claim_key: claimKey,
         scope: env.scope,
@@ -632,32 +782,43 @@ export class FeatureFindingStore {
       return { status: "existing", claim_key: claimKey, superseded_claim_key: null };
     }
 
-    if (
-      existing.evidence_digest !== env.evidence_digest ||
-      existing.verdict_digest !== env.verdict_digest ||
-      existing.manifest_digest !== env.manifest_digest
-    ) {
-      this.quarantine.push({
-        claim_key: claimKey,
-        scope: env.scope,
-        reason: "conflicting_evidence_digest",
-        existing_digest: existing.evidence_digest,
-        conflicting_digest: env.evidence_digest,
-        recorded_at_utc: nowUtc,
-      });
-      this.appendHistory({
-        at_utc: nowUtc,
-        event: "conflicting_digest_quarantined",
-        scope: env.scope,
-        claim_key: claimKey,
-        detail: { existing_digest: existing.evidence_digest, conflicting_digest: env.evidence_digest },
-      });
-      this.save();
-      return { status: "quarantined", claim_key: claimKey, reason: "conflicting_evidence_digest" };
-    }
-
-    if (scopeSource === "set") existing.scope_source = "set";
+    // Nobody has read this result yet, so its gaps and findings will be those of whoever recorded what is read now
+    if (existing.read !== true) Object.assign(existing, { producer_id: env.producer_id, scope_source: scopeSource ?? "defaulted" });
+    if (scopeSource === "set" && existing.producer_id === env.producer_id) existing.scope_source = "set";
     return { status: "existing", claim_key: claimKey, superseded_claim_key: null };
+  }
+
+  /** The order a new claim gets: a correction or withdrawal at the order of its run's latest claim goes above it. */
+  private effectiveOrder(env: TriggerEnvelope, order: number): number {
+    const latest = this.latestClaimByRun.get(runIndexKey(env.scope, env.suite, env.run_id));
+    return latest && order === latest.authoritative_order && (env.trigger_kind === "correction" || env.trigger_kind === "invalidation") ? order + 1 : order;
+  }
+
+  /**
+   * The run's newest claim. A withdrawal looks past results that expired unread, because it takes back what was read, and
+   * past copies of the result it names, because two producers may have recorded the same one.
+   */
+  private newestClaim(env: TriggerEnvelope): { claim_key: string; authoritative_order: number } | undefined {
+    if (env.trigger_kind !== "invalidation") return this.latestClaimByRun.get(runIndexKey(env.scope, env.suite, env.run_id));
+    const read = [...this.claims.values()].filter((c) => sameRun(c, env) && c.read !== "expired").reverse().sort((a, b) => b.authoritative_order - a.authoritative_order);
+    const named = (c: ClaimRecord | undefined) => !!c && !c.invalidated && sameResult(c, env);
+    let at = 0;
+    while (named(read[at]) && named(read[at + 1])) at += 1;
+    return read[at];
+  }
+
+  /** Why a claim turns this record away, or null when it can be read. With a second record: why that one's claim would. */
+  claimRefusal(env: TriggerEnvelope, order: number, after?: PendingReference): "stale_authoritative_revision" | "ambiguous_equal_order_revision_conflict" | "conflicting_evidence_digest" | null {
+    const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
+    const afterKey = after && buildClaimKey(env.scope, env.suite, env.run_id, after.envelope.authoritative_revision);
+    const existing = afterKey === claimKey ? after?.envelope : this.claims.get(claimKey);
+    const latest = after && afterKey ? { claim_key: afterKey, authoritative_order: this.claims.get(afterKey)?.authoritative_order ?? this.effectiveOrder(after.envelope, after.authoritative_order) } : this.newestClaim(env);
+    if (env.trigger_kind === "invalidation" && existing) return null;
+    if (latest && latest.claim_key !== claimKey) {
+      if (order < latest.authoritative_order) return "stale_authoritative_revision";
+      if (order === latest.authoritative_order && env.trigger_kind !== "correction" && env.trigger_kind !== "invalidation") return "ambiguous_equal_order_revision_conflict";
+    }
+    return !existing || sameResult(existing, env) ? null : "conflicting_evidence_digest";
   }
 
   commitAnalysis(params: CommitAnalysisParams): CommitAnalysisResult {
@@ -676,6 +837,7 @@ export class FeatureFindingStore {
       generation_order,
       budget_or_permission_gap,
       gap_audiences,
+      pending,
     } = params;
     const emptyStatus = true_zero ? "committed_true_zero" : "committed_without_findings";
 
@@ -689,6 +851,8 @@ export class FeatureFindingStore {
       const fenceCheck = this.verifyFence(claim_key, fence_token, nowMs ?? Date.parse(nowUtc));
       if (!fenceCheck.ok) return { ok: false, status: "rejected", reason: fenceCheck.reason };
     }
+
+    if (!pending && this.pendingOnly) return { ok: false, status: "rejected", reason: PENDING_ONLY };
 
     const rKey = runIndexKey(claim.scope, claim.suite, claim.run_id);
     const latest = this.latestClaimByRun.get(rKey);
@@ -729,6 +893,7 @@ export class FeatureFindingStore {
     }
 
     if (!trace_available) {
+      claim.read = true;
       claim.unknown_generations.push(analysis_generation);
       this.appendHistory({
         at_utc: nowUtc,
@@ -755,12 +920,13 @@ export class FeatureFindingStore {
         return { ok: false, status: "rejected", reason: "unauthorized_audience_scope" };
       }
     }
+    claim.read = true;
 
     if (budget_or_permission_gap) {
       const cleanGap = sanitizeUntrustedText(budget_or_permission_gap, 240);
       const rawGapAudiences = gap_audiences ?? contributions.flatMap((c) => c.audience_scopes);
       const clearedGapAudiences = [...new Set(rawGapAudiences.filter((a) => allowedAudiences.has(a)))].sort();
-      const alreadyGap = this.localGaps.some((g) => g.claim_key === claim_key && g.reason === cleanGap);
+      const alreadyGap = this.localGaps.some((g) => g.producer_id === undefined && g.claim_key === claim_key && g.reason === cleanGap);
       if (!alreadyGap) {
         this.localGaps.push({
           claim_key,
@@ -861,19 +1027,21 @@ export class FeatureFindingStore {
 
   /**
    * Keeps one eval_not_passed line per run, from its newest reading, so a summary over the store can name every eval that
-   * did not pass. null means the run now passes or was withdrawn.
+   * did not pass. null means the run now passes.
    */
-  noteEvalNotPassed(claimKey: string, line: string | null, audiences: string[], nowUtc: string): void {
+  noteEvalNotPassed(claimKey: string, line: string | null, audiences: string[], nowUtc: string, pending = false): void {
     const claim = this.claims.get(claimKey);
-    if (!claim) return;
+    if (!claim || (!pending && this.pendingOnly)) return;
     const held = this.localGaps.filter((g) => {
-      const c = g.reason.startsWith("eval_not_passed: ") ? this.claims.get(g.claim_key) : undefined;
+      // A line with its own producer is a manifest's, whatever it says
+      const c = g.producer_id === undefined && g.reason.startsWith("eval_not_passed: ") ? this.claims.get(g.claim_key) : undefined;
       return c !== undefined && c.scope === claim.scope && c.suite === claim.suite && c.run_id === claim.run_id;
     });
     if (held.length === 0 && line === null) return;
     const readers = held.filter((g) => g.claim_key === claimKey && g.reason === line).flatMap((g) => g.audience_scopes ?? []);
     this.localGaps = this.localGaps.filter((g) => !held.includes(g));
     if (line !== null) this.localGaps.push({ claim_key: claimKey, scope: claim.scope, reason: line, at_utc: nowUtc, audience_scopes: [...new Set([...readers, ...audiences])].sort() });
+    if (line !== null) claim.read = true;
     this.save();
   }
 
@@ -882,7 +1050,9 @@ export class FeatureFindingStore {
     reason: string,
     auth: AuthPolicy,
     nowUtc: string,
+    pending = false,
   ): { ok: boolean; affected: string[]; reason?: string } {
+    if (!pending && this.pendingOnly) return { ok: false, affected: [], reason: PENDING_ONLY };
     if (!auth.available) return { ok: false, affected: [], reason: "auth_unavailable_fail_closed" };
     const claim = this.claims.get(claimKey);
     if (!claim) return { ok: false, affected: [], reason: "unknown_claim" };
@@ -902,6 +1072,12 @@ export class FeatureFindingStore {
       }
     }
 
+    // The same results under a later revision go with them, read or not: their runner may have recorded them again meanwhile.
+    // One taken back before may have been approved again since, and a withdrawal of what nobody had read holds no result
+    const gone = targets.filter((t) => !t.invalidated && t.trigger_kind !== "invalidation"), isGone = (e: RunResult) => sameRun(e, claim) && gone.some((t) => sameResult(t, e));
+    targets.push(...[...this.claims.values()].filter((c) => !targets.includes(c) && isGone(c)));
+    for (const r of this.pendingReferences) if (!r.processed && r.envelope.trigger_kind !== "invalidation" && isGone(r.envelope)) this.markReferenceProcessed(r.ref_id, nowUtc, "superseded");
+
     const affected = new Set<string>();
     for (const t of targets) {
       for (const k of t.active_contribution_keys) {
@@ -913,6 +1089,8 @@ export class FeatureFindingStore {
       t.invalidated = true;
       t.invalidation_reason = reason;
     }
+
+    claim.read ??= true;
 
     const locks = canonicalLockOrder([...affected]);
     this.lockHistory.push(locks);
@@ -927,9 +1105,18 @@ export class FeatureFindingStore {
       claim_key: claimKey,
       detail: { reason, affected_findings: locks },
     });
-    this.noteEvalNotPassed(claimKey, null, [], nowUtc);
+    const back = new Set(targets.map((t) => t.claim_key));
+    this.localGaps = this.localGaps.filter((g) => g.producer_id !== undefined || !g.reason.startsWith("eval_not_passed: ") || !back.has(g.claim_key));
+    // Each receipt stays, for the same readers, and says no more about what was taken back
+    for (const r of this.receipts) if (back.has(r.claim_key)) Object.assign(r, { status: "source_invalidated", outcome: "no_evidence", eval_state: "unknown", eval_verdict: null, evidence: "insufficient", outcome_reason: missingEvidence(null), record: null } satisfies Partial<RunReceipt>);
     this.save();
     return { ok: true, affected: locks };
+  }
+
+  /** The waiting records that say which run holds which result. What was read or expired has a claim, and one that is refused says nothing. */
+  waitingRecords(scope: string, auth: AuthPolicy): PendingReference[] {
+    return this.pendingReferences.filter((r) =>
+      !r.processed && r.envelope.scope === scope && r.envelope.trigger_kind !== "invalidation" && validateTriggerEnvelope(r.envelope, auth).ok && this.isReadable(r));
   }
 
   revokeAudience(
@@ -981,7 +1168,7 @@ export class FeatureFindingStore {
       this.consumerState.delete(`${removedAudience}::${fid}`);
     }
     for (const r of this.receipts) {
-      if (r.scope === scope) r.audience_scopes = r.audience_scopes.filter((a) => a !== removedAudience);
+      if (r.scope === scope) for (const item of [r, ...(r.record?.findings ?? [])]) item.audience_scopes = item.audience_scopes.filter((a) => a !== removedAudience);
     }
     for (const g of this.localGaps) {
       if (g.scope === scope && Array.isArray(g.audience_scopes)) {
@@ -1108,6 +1295,8 @@ export class FeatureFindingStore {
     const audiences = [...(commonAudienceSet ?? [])].sort();
     const supportingKeys = surviving.map(([k]) => k).sort();
     const first = surviving[0]![1];
+    // One suite's result recorded under two run names is one piece of evidence
+    const results = new Set(surviving.map(([k, c]) => `${c.suite}|${this.claims.get(k.slice(0, k.indexOf("::gen=")))?.verdict_digest ?? k}`)).size;
     const mergedAlternatives = [...new Set(surviving.flatMap(([, c]) => c.alternatives))].sort();
     const mergedPins = [...new Set(surviving.flatMap(([, c]) => c.affected_pins))].sort();
     const mergedPointers = [...new Set(surviving.flatMap(([, c]) => c.safe_source_pointers))].sort();
@@ -1125,7 +1314,7 @@ export class FeatureFindingStore {
       safe_source_pointers: canonicalJson(mergedPointers),
       owner: first.owner,
       next_decision: first.next_decision,
-      support_count: String(surviving.length),
+      support_count: String(results),
       state: anyUncertain ? "triage" : "active",
     };
     const contributionDigests = surviving.map(([k, c]) => ({ k, h: sha256Hex(canonicalJson(c)) }));
@@ -1148,7 +1337,7 @@ export class FeatureFindingStore {
       scope,
       version: nextVersion,
       state: anyUncertain ? "triage" : "active",
-      support_count: surviving.length,
+      support_count: results,
       supporting_keys: supportingKeys,
       audiences,
       delivered_fields_version: fieldVersions,

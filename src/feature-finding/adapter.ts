@@ -36,7 +36,7 @@ import {
 } from "./contract.ts";
 import { stateRoot } from "../trial/image.ts";
 import { readEvalOutcome, receiptOutcome, verdictFields } from "./outcome.ts";
-import { FeatureFindingStore } from "./store.ts";
+import { FeatureFindingStore, PENDING_ONLY } from "./store.ts";
 
 export interface SuiteLineageEntry {
   suite_id: string;
@@ -443,6 +443,8 @@ export interface ProcessRunOptions {
   workerId?: string;
   authoritativeOrder?: number;
   scopeSource?: ScopeSource;
+  /** Set by processPendingRuns. See CommitAnalysisParams. */
+  pending?: boolean;
   leaseTtlMs?: number;
   nowUtc: string;
   nowMs?: number;
@@ -486,7 +488,9 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
     };
   }
 
-  const claimRes = opts.store.claimRun(opts.envelope, opts.auth, opts.nowUtc, opts.authoritativeOrder ?? 1, opts.scopeSource);
+  if (!opts.pending && opts.store.pendingOnly) return { ok: false, status: "rejected", reason: PENDING_ONLY, skill_pin: pin };
+
+  const claimRes = opts.store.claimRun(opts.envelope, opts.auth, opts.nowUtc, opts.authoritativeOrder ?? 1, opts.scopeSource, true);
   if (claimRes.status === "rejected" || claimRes.status === "quarantined" || claimRes.status === "stale_rejected") {
     return {
       ok: false,
@@ -506,6 +510,7 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
       opts.envelope.explicit_invalidation_reason ?? "explicit_source_invalidation",
       opts.auth,
       opts.nowUtc,
+      true,
     );
     return {
       ok: inv.ok,
@@ -545,6 +550,7 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
         nowUtc: opts.nowUtc,
         fence_token: fenceToken,
         nowMs,
+        pending: true,
       });
       return {
         ok: commitMissing.ok,
@@ -702,6 +708,7 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
       nowMs,
       budget_or_permission_gap: !snapshot.integration_available && snapshot.integration_gap_reason ? snapshot.integration_gap_reason : null,
       gap_audiences: snapshot.audience_scopes,
+      pending: true,
     });
 
     if (!commitRes.ok) {
@@ -716,7 +723,7 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
       };
     }
     if (commitRes.status !== "ignored_stale_generation") {
-      opts.store.noteEvalNotPassed(claimKey, analystOut.evidence_gaps.find((g) => g.startsWith("eval_not_passed: ")) ?? null, snapshot.audience_scopes, opts.nowUtc);
+      opts.store.noteEvalNotPassed(claimKey, analystOut.evidence_gaps.find((g) => g.startsWith("eval_not_passed: ")) ?? null, snapshot.audience_scopes, opts.nowUtc, true);
     }
 
     return {

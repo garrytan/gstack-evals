@@ -2,7 +2,7 @@
 // Whether an eval passed. The runner decides and hands its decision over with the record. Its result file is only a check
 // on that decision, so a status nobody planned for can never read as a pass.
 
-import { sanitizeUntrustedText, type EvalOutcome, type EvalState, type ReceiptOutcome, type RunDiscoveryRecord, type RunnerDecision } from "./contract.ts";
+import { sanitizeUntrustedText, type EvalOutcome, type EvalState, type PendingReference, type ReceiptOutcome, type RunDiscoveryRecord, type RunnerDecision } from "./contract.ts";
 
 const PASSED: Readonly<Record<string, readonly string[]>> = {
   "skill-eval": ["PASS"],
@@ -78,6 +78,27 @@ export function readEvalOutcome(runner: string, result: unknown, decision?: Runn
 
 const wellFormed = (d: RunnerDecision | undefined) => (typeof d?.verdict === "string" && Array.isArray(d.reasons) ? d : undefined);
 const stated = (o: { passed: boolean; verdict: string }): string => `${o.verdict} (${o.passed === true ? "passed" : "not passed"})`;
+
+/**
+ * A pass whose result another record says did not pass. It takes that record's verdict if it is a known word, and none
+ * of its text, which may be for other readers.
+ */
+export function withEarlierFailure(decision: RunnerDecision, earlier: string | null | undefined): RunnerDecision {
+  // A damaged decision is no pass already
+  if (!wellFormed(decision)) return decision;
+  const word = earlier && Object.hasOwn(EVAL_STATES, earlier) ? ` ${earlier}` : "";
+  return { ...decision, passed: false, reasons: [...decision.reasons, `earlier-record${word}: the same result was recorded as one that did not pass`] };
+}
+
+/**
+ * What recording the same result again adds to its waiting record. A record whose scope somebody named shows its text, so
+ * it takes only the known verdict word of a decision recorded without one.
+ */
+export function addedDecision(kept: Pick<PendingReference, "scope_source">, again: Pick<PendingReference, "scope_source" | "decision">): RunnerDecision | undefined {
+  const d = again.decision;
+  if (!d || kept.scope_source !== "set" || again.scope_source === "set") return d;
+  return { passed: d.passed, verdict: Object.hasOwn(EVAL_STATES, d.verdict) ? d.verdict : NO_VERDICT, reasons: [] };
+}
 
 /** The outcome a receipt reports: a pass needs the runner's own recorded decision and a result file that agrees with it. */
 export function settleEvalOutcome(runner: string, result: unknown, recorded: RunnerDecision | undefined): EvalOutcome {

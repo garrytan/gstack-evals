@@ -2,7 +2,7 @@
 // What one reader may see in a store, and how much of it. feature-finding:run and feature-finding:weekly print and save
 // nothing else.
 
-import { getScopeAcl, isNamedScope, type AuthPolicy, type CanonicalFindingState, type LocalGapRecord, type PendingReference, type RunReceipt, type RunStanding, type ScopeSource } from "./contract.ts";
+import { getScopeAcl, isNamedScope, type AuthPolicy, type CanonicalFindingState, type LocalGapRecord, type PendingReference, type RunReceipt, type RunStanding, type ScopeSource, type SuiteId, type TriggerEnvelope } from "./contract.ts";
 import type { ProcessRunResult } from "./adapter.ts";
 import { EVAL_STATES, RUNNERS } from "./outcome.ts";
 import type { FeatureFindingStore } from "./store.ts";
@@ -32,30 +32,60 @@ export const DETAILS_WITHHELD =
 
 export interface ReaderView {
   receipt(r: RunReceipt): Access;
-  /** A result nobody has read yet, so only an earlier receipt of the same run says who it is for. */
+  /** A result nobody has read yet, so only what was written about its run or its result says who it is for. */
   unread(ref: Pick<PendingReference, "envelope" | "scope_source">): Access;
   gap(g: LocalGapRecord): Access;
   /** What a finding rests on: hidden if any part is, and details only from the parts whose scope was set. */
   finding(f: CanonicalFindingState): { access: Access; status: string; proposed_change: string; owner: string };
-  /** Who a run's next receipt is for: whoever the policy still clears among its first receipt's readers, else this reader. */
-  receiptAudiences(run_id: string): string[];
+  /** Who this result's receipt is for: whoever the policy still clears in its group, else this reader. */
+  receiptAudiences(envelope: TriggerEnvelope): string[];
+}
+
+/**
+ * Who a run and its results are for: everyone each receipt about them so far was written for, or undefined while there is
+ * none. Runs that hold the same result share one group, so it doesn't matter under which name or revision, or in which
+ * order, anything is read, corrected or withdrawn. A reading without a receipt doesn't say who it was for, so it is for nobody.
+ */
+function readerGroups(store: FeatureFindingStore, scope: string, auth: AuthPolicy) {
+  const above = new Map<string, string>(), groups = new Map<string, readonly string[]>();
+  const top = (key: string): string => {
+    while (above.has(key)) key = above.get(key)!;
+    return key;
+  };
+  // Two suites may use one run ID, so a run is named by both
+  const runKey = (r: { suite: string; run_id: string }) => top(`run ${r.suite}::${r.run_id}`);
+  for (const r of [...store.waitingRecords(scope, auth).map((r) => r.envelope), ...[...store.claims.values()].filter((c) => c.scope === scope)]) {
+    const [a, b] = [runKey(r), top(`result ${r.verdict_digest}`)];
+    if (a !== b) above.set(a, b);
+  }
+  const written = (key: string, to: readonly string[]) => groups.set(key, groups.get(key)?.filter((a) => to.includes(a)) ?? to);
+  const receipts = store.receipts.filter((r) => r.scope === scope), receipted = new Set(receipts.map((r) => r.claim_key));
+  for (const r of receipts) {
+    const run = store.claims.get(r.claim_key);
+    if (run) written(runKey(run), r.audience_scopes);
+  }
+  for (const c of store.claims.values()) if (c.scope === scope && c.read && !receipted.has(c.claim_key)) written(runKey(c), []);
+
+  return (e: Pick<TriggerEnvelope, "suite" | "run_id" | "verdict_digest">): readonly string[] | undefined => {
+    const [run, result] = [groups.get(runKey(e)), groups.get(top(`result ${e.verdict_digest}`))];
+    return run && result ? run.filter((a) => result.includes(a)) : (run ?? result);
+  };
 }
 
 export function readerView(store: FeatureFindingStore, reader: Reader): ReaderView {
   const { scope, audiences, auth } = reader;
   const refused = readerRefusal(reader) !== null;
   const covers = (written: readonly string[]) => audiences.every((a) => written.includes(a));
-  const firstReaders = new Map<string, readonly string[]>();
-  for (const r of store.receipts) if (r.scope === scope && !firstReaders.has(r.run_id)) firstReaders.set(r.run_id, r.audience_scopes);
+  const groupOf = readerGroups(store, scope, auth);
   const refs = new Map(store.pendingReferences.map((r) => [r.ref_id, r]));
   const claimOf = new Map([...store.claims.values()].flatMap((c) => c.active_contribution_keys.map((k) => [k, c] as const)));
 
-  // The one rule: the policy lists the producer today, and the run's first receipt and the item itself were written for
-  // this reader. Whoever recorded the run then decides, by naming a scope or not, whether its details are shown.
-  const access = (item: { scope: string; run_id?: string }, producer: string | undefined, source: ScopeSource | undefined, writtenFor: readonly string[]): Access => {
+  // The one rule: the policy lists the producer today, and the item was written for this reader. What nobody has read is
+  // for its group. Whoever recorded the run then decides, by naming a scope or not, whether its details are shown.
+  const access = (item: { scope: string }, producer: string | undefined, source: ScopeSource | undefined, writtenFor: readonly string[]): Access => {
     if (refused || item.scope !== scope) return "audience";
     if (producer === undefined || !auth.allowedProducers.has(producer)) return "producer";
-    if (!covers(firstReaders.get(item.run_id ?? "") ?? audiences) || !covers(writtenFor)) return "audience";
+    if (!covers(writtenFor)) return "audience";
     return source === "set" ? "details" : "outline";
   };
   return {
@@ -63,10 +93,15 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
       const ref = refs.get(r.ref_id);
       return access(r, ref?.envelope.producer_id, ref?.scope_source, r.audience_scopes);
     },
-    unread: ({ envelope, scope_source }) => access(envelope, envelope.producer_id, scope_source, audiences),
+    unread: ({ envelope: e, scope_source }) => access(e, e.producer_id, scope_source, groupOf(e) ?? audiences),
     gap(g) {
       const claim = store.claims.get(g.claim_key);
-      return access({ scope: g.scope, run_id: claim?.run_id }, g.producer_id ?? claim?.producer_id, g.scope_source ?? claim?.scope_source, g.audience_scopes ?? []);
+      // A saved store takes no manifest that names readers, so if one of its lines does, nobody knows if that still holds
+      if (store.isSaved && g.producer_id !== undefined) return "audience";
+      const [, , suite, run_id] = g.claim_key.split("::") as [string, string, SuiteId, string];
+      // A manifest names readers without knowing who the run was read for
+      const readers = g.producer_id === undefined ? undefined : groupOf({ suite, run_id, verdict_digest: g.verdict_digest ?? "" });
+      return access(g, g.producer_id ?? claim?.producer_id, g.scope_source ?? claim?.scope_source, (g.audience_scopes ?? []).filter((a) => readers?.includes(a) ?? true));
     },
     finding(f) {
       const parts = f.supporting_keys.map((k) => {
@@ -78,9 +113,9 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
       const from = hidden || !open ? {} : all.includes("outline") ? open : f.summary_fields;
       return { access: hidden ?? (open ? "details" : "outline"), status: from.status ?? f.summary_fields.status ?? "unknown", proposed_change: from.proposed_change ?? "", owner: from.owner ?? WITHHELD };
     },
-    receiptAudiences(run_id) {
-      const acl = getScopeAcl(auth, scope), first = firstReaders.get(run_id);
-      return first ? first.filter((a) => acl?.has(a)) : [...audiences];
+    receiptAudiences(e) {
+      const acl = getScopeAcl(auth, scope);
+      return (groupOf(e) ?? audiences).filter((a) => acl?.has(a));
     },
   };
 }

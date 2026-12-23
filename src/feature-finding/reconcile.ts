@@ -5,9 +5,11 @@ import { resolve } from "node:path";
 import {
   buildClaimKey,
   getScopeAcl,
+  sameResult,
   sanitizeUntrustedText,
   validateTriggerEnvelope,
   type AuthPolicy,
+  type PendingReference,
   type RunStanding,
   type ScopeSource,
   type SuiteId,
@@ -15,13 +17,14 @@ import {
 } from "./contract.ts";
 import { recordedFailure } from "./outcome.ts";
 import { FeatureFindingStore } from "./store.ts";
-import { DETAILS_WITHHELD, isHidden, readerRefusal, readerView, shownRun, shownStanding, WITHHELD, type Access, type HiddenBy, type ReaderView } from "./visibility.ts";
+import { DETAILS_WITHHELD, isHidden, readerRefusal, readerView, shownRun, shownStanding, WITHHELD, type Access, type HiddenBy, type Reader, type ReaderView } from "./visibility.ts";
 
 export interface TerminalManifestEntry {
   envelope: TriggerEnvelope;
   authoritative_order: number;
   eligible: boolean;
   gap_reason?: string | null;
+  /** Who may see an ineligible run's gap line in a store without a file. No record can keep them yet, so anything else that names any is refused. */
   audience_scopes?: string[];
   /** The runner and its result file on this machine. Without them the run is recorded but cannot be read. */
   runner?: string;
@@ -60,6 +63,7 @@ export function reconcileMissingResults(opts: {
   let skippedInvalid = 0;
   let localGaps = 0;
   const missingClaimKeys: string[] = [];
+  if (manifests.some((m) => m.audience_scopes && (m.eligible || store.isSaved))) throw new Error("audience_scopes_not_supported: a manifest names who may see a run, and no record can keep that yet, so nothing was reconciled");
 
   for (const entry of manifests) {
     const env = entry.envelope;
@@ -80,7 +84,7 @@ export function reconcileMissingResults(opts: {
       const clearedGapAudiences = entry.audience_scopes && scopeAcl
         ? [...new Set(entry.audience_scopes.filter((a) => scopeAcl.has(a)))].sort()
         : [];
-      const alreadyGap = store.localGaps.some((g) => g.claim_key === claimKey && g.reason === reason);
+      const alreadyGap = store.localGaps.some((g) => g.producer_id !== undefined && g.claim_key === claimKey && g.reason === reason);
       if (!alreadyGap) {
         store.localGaps.push({
           claim_key: claimKey,
@@ -90,6 +94,7 @@ export function reconcileMissingResults(opts: {
           audience_scopes: clearedGapAudiences,
           producer_id: env.producer_id,
           scope_source: entry.scope_source,
+          verdict_digest: env.verdict_digest,
         });
         localGaps += 1;
       }
@@ -103,10 +108,7 @@ export function reconcileMissingResults(opts: {
       (isInvalidation
         ? existing.invalidated
         : existing.invalidated ||
-          (existing.active_generation !== null &&
-            existing.evidence_digest === env.evidence_digest &&
-            existing.verdict_digest === env.verdict_digest &&
-            existing.manifest_digest === env.manifest_digest))
+          (existing.active_generation !== null && sameResult(existing, env)))
     ) {
       alreadyCommitted += 1;
       continue;
@@ -117,20 +119,31 @@ export function reconcileMissingResults(opts: {
     }
 
     const preservedKind = env.trigger_kind === "correction" || env.trigger_kind === "invalidation" ? env.trigger_kind : "nightly_reconcile";
-    const alreadyPending = store.pendingReferences.find(
+    const waiting = store.pendingReferences.filter(
       (r) =>
         !r.processed &&
+        store.isReadable(r) &&
+        r.envelope.producer_id === env.producer_id &&
         r.envelope.scope === env.scope &&
         r.envelope.suite === env.suite &&
         r.envelope.run_id === env.run_id &&
         r.envelope.authoritative_revision === env.authoritative_revision &&
         (preservedKind === "nightly_reconcile" || r.envelope.trigger_kind === preservedKind),
     );
+    const alreadyPending = waiting.find((r) => sameResult(r.envelope, env));
+    // Another result's file or runner would have this one read as something it is not
+    if (!alreadyPending && waiting.length > 0) {
+      skippedInvalid += 1;
+      continue;
+    }
     if (alreadyPending) {
-      if (!alreadyPending.verdict_path && entry.verdict_path) {
-        alreadyPending.verdict_path = resolve(entry.verdict_path);
-        if (entry.runner) alreadyPending.runner = entry.runner;
+      const { runner } = alreadyPending;
+      if ((runner && entry.runner && runner !== entry.runner) || !store.isReadable({ envelope: env, authoritative_order: entry.authoritative_order, runner: entry.runner })) {
+        skippedInvalid += 1;
+        continue;
       }
+      if (entry.verdict_path) alreadyPending.verdict_path ??= resolve(entry.verdict_path);
+      if (entry.runner) alreadyPending.runner ??= entry.runner;
       continue;
     }
     const nightlyEnv: TriggerEnvelope = { ...env, trigger_kind: preservedKind };
@@ -211,7 +224,7 @@ export interface WeeklySynthesisReport {
 }
 
 /** Every run in one scope by its newest record: the ones this reader may see by name, the rest as counts. */
-function listRuns(store: FeatureFindingStore, scope: string, view: ReaderView): { runs: ListedRun[]; unread: RunCount; withheld: Record<HiddenBy, RunCount> } {
+function listRuns(store: FeatureFindingStore, { scope, auth }: Reader, view: ReaderView): { runs: ListedRun[]; unread: RunCount; withheld: Record<HiddenBy, RunCount> } {
   const runs: ListedRun[] = [], none = (): RunCount => ({ runs: 0, not_passed: 0 });
   const unread = none(), withheld = { producer: none(), audience: none() };
   const list = (standing: Parameters<typeof shownStanding>[0], run: { run_id: string; runner: string }, ref_id: string, access: Access): void => {
@@ -222,13 +235,25 @@ function listRuns(store: FeatureFindingStore, scope: string, view: ReaderView): 
     into.runs += 1;
     if (!passed) into.not_passed += 1;
   };
-  const latest = new Map(store.pendingReferences.filter((r) => r.envelope.scope === scope && r.envelope.trigger_kind !== "invalidation").map((r) => [r.envelope.run_id, r]));
-  for (const [run_id, ref] of latest) {
-    const runner = ref.runner ?? "unknown-runner", env = ref.envelope;
-    const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
-    const receipt = ref.processed ? store.receipts.findLast((r) => r.claim_key === claimKey) : undefined;
-    if (receipt) list(receipt, { run_id, runner }, receipt.ref_id, view.receipt(receipt));
-    else count(unread, recordedFailure(runner, ref.decision) === null);
+  const byRun = new Map<string, PendingReference[]>();
+  for (const r of store.pendingReferences) {
+    if (r.envelope.scope !== scope || r.envelope.trigger_kind === "invalidation") continue;
+    const run = `${r.envelope.suite}::${r.envelope.run_id}`;
+    byRun.set(run, [...(byRun.get(run) ?? []), r]);
+  }
+  const keyOf = ({ envelope: e }: PendingReference) => buildClaimKey(e.scope, e.suite, e.run_id, e.authoritative_revision);
+  for (const all of byRun.values()) {
+    // What waits from a producer the policy does not list is never read, so it stands only for that producer's own result
+    const read = store.currentRecord(all.filter((r) => r.processed));
+    const counts = (r: PendingReference) => r.processed || auth.allowedProducers.has(r.envelope.producer_id) || r.envelope.producer_id === read?.envelope.producer_id;
+    const ref = store.currentRecord(all.filter(counts)) ?? store.currentRecord(all) ?? all.findLast((r) => !r.processed);
+    if (!ref) continue;
+    const runner = ref.runner ?? "unknown-runner", env = ref.envelope, { run_id } = env;
+    const receiptOf = (r: PendingReference) => (r.processed ? store.receipts.findLast((x) => x.claim_key === keyOf(r)) : undefined), receipt = receiptOf(ref);
+    // A run that failed counts as failed until a newer result is read
+    const failed = (r: PendingReference) => !store.tookBack(r) && (receiptOf(r)?.outcome ?? (recordedFailure(r.runner ?? "unknown-runner", store.decisionOf(r, auth)) && "evaluation_failed")) === "evaluation_failed";
+    if (receipt) list(receipt, { run_id, runner: receipt.runner }, receipt.ref_id, view.receipt(receipt));
+    else count(unread, ![ref, ...(read ? [read] : []), ...all.filter((r) => !r.processed && counts(r) && store.stands(r))].some(failed));
   }
   const failedFirst = (r: ListedRun) => (r.outcome === "evaluation_failed" ? 0 : 1);
   return { runs: runs.sort((a, b) => failedFirst(a) - failedFirst(b)), unread, withheld };
@@ -310,7 +335,7 @@ export function runWeeklyCrossSuiteSynthesis(opts: {
   const scopeGaps = store.localGaps.filter((g) => g.scope === scope), gapAccess = scopeGaps.map((g) => view.gap(g));
   const gaps = scopeGaps.filter((_, i) => gapAccess[i] === "details").map((g) => `${g.claim_key}: ${g.reason}`), shownGaps = gaps.length;
 
-  const { runs, unread, withheld } = listRuns(store, scope, view);
+  const { runs, unread, withheld } = listRuns(store, reader, view);
   for (const [why, said] of [["audience", "are cleared only for another audience"], ["producer", "were recorded by a producer the policy does not list"]] as const) {
     const { runs: n, not_passed } = withheld[why];
     if (n > 0) gaps.push(`runs_withheld: ${n} run(s), ${not_passed} of which did not pass, ${said}`);

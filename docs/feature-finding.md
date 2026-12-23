@@ -57,13 +57,15 @@ Nothing runs this for you. No daemon and no schedule comes with it, so add it af
 }
 ```
 
-A run's details are shown only when its producer is listed now and every named audience was cleared for it by its first receipt. Removing a producer or an audience from the policy hides the runs already read too. What is left out is counted in `receipts_withheld` and `waiting_withheld`, without a name.
+A run's details are shown only when its producer is listed now and its receipt was written for every named audience. Removing a producer or an audience from the policy hides the runs already read too. What is left out is counted in `receipts_withheld` and `waiting_withheld`, without a name.
 
 The command exits 0 when every recorded run has a receipt, and 2 when one is still waiting. Each waiting run this reader may see prints [E_FF_PENDING_LEFT](errors.md#e_ff_pending_left) with its reason, and one more line counts the others. A run recorded or corrected while the command works counts as waiting, so run it again.
 
 A record from a producer the policy does not list stays waiting. It never gets a receipt, even after its result file expires.
 
-A correction keeps the first receipt's audience, less anyone the policy no longer lists. Another audience cannot read it and leaves it waiting.
+A new record keeps the audiences that every earlier receipt about its run was written for, less anyone the policy no longer lists. So does the same result file recorded under another run name. Another audience cannot read it and leaves it waiting. If no audience is on every one of those receipts, it waits until a newer result replaces it.
+
+Once a run has a receipt, an older gstack-evals cannot open the store, because it would not follow this rule. Update every machine that uses the store. The other way round, a store that an older version already read runs from is refused with `E_USAGE`, and left as it is, because that version did not keep who each result is for. Move that file and its `.history.jsonl` file away and the next run starts a new one. The runs' own result files stay where they are.
 
 `--verdict` and `--stage1-dir` print what one result shows and save nothing to a store. Name `--scope` there, or the result leaves its details out. With `--store` they are refused with `E_USAGE`: only `--pending` reads runs into the store.
 

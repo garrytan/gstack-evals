@@ -202,6 +202,8 @@ export interface ClaimRecord {
   invalidation_reason: string | null;
   superseded_by: string | null;
   unknown_generations: string[];
+  /** Somebody was given what this result holds, or it expired before anyone was. Either way it is for nobody without its receipt. */
+  read?: true | "expired";
 }
 
 export interface AuthPolicy {
@@ -318,6 +320,8 @@ export interface LocalGapRecord {
   /** Both are set when the line has no claim to take them from. */
   producer_id?: string;
   scope_source?: ScopeSource;
+  /** The result a manifest's line is about, because that may have been read under another run's name. */
+  verdict_digest?: string;
 }
 
 export type TrialTerminationClass =
@@ -587,7 +591,7 @@ export function verifyCanonicalSkillPin(skillPath: string): SkillPinCheck {
 }
 
 export function isValidScope(scope: string): boolean {
-  return SCOPE_RE.test(scope) && !scope.includes("::") && !scope.endsWith(":");
+  return typeof scope === "string" && SCOPE_RE.test(scope) && !scope.includes("::") && !scope.endsWith(":");
 }
 
 /** A scope somebody can mean. "unknown" is what a caller writes when it has none. */
@@ -674,7 +678,7 @@ export function canonicalLockOrder(ids: readonly string[]): string[] {
 
 /** A program's id as the first part of a run id. One a run id cannot hold is rewritten and gets a digest of the original, so two ids never read as one. */
 export function runIdPart(id: string): string {
-  if (id.length <= 100 && SAFE_ID_RE.test(id) && !hasPathTraversalOrUnsafePointer(id)) return id;
+  if (id.length <= 100 && SAFE_ID_RE.test(id) && isKeyPart(id) && !hasPathTraversalOrUnsafePointer(id)) return id;
   return `${id.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 87)}-${sha256Hex(id).slice(0, 12)}`;
 }
 
@@ -724,34 +728,43 @@ export function extractActionMechanismSignature(input: {
   return { mechanism_digest, normalized_actions };
 }
 
+/** Whether two records hold the same bytes, evidence included. Everything that joins, closes or refuses a record asks this. */
+export const sameResult = (a: ResultDigests, b: ResultDigests): boolean =>
+  a.verdict_digest === b.verdict_digest && a.evidence_digest === b.evidence_digest && a.manifest_digest === b.manifest_digest;
+type ResultDigests = Pick<TriggerEnvelope, "verdict_digest" | "evidence_digest" | "manifest_digest">;
+
+/** Claim keys join their parts with "::", so a part that holds or touches one would let two runs share a key. */
+const isKeyPart = (part: unknown): boolean => typeof part === "string" && part !== "" && !part.includes("::") && !part.startsWith(":") && !part.endsWith(":");
+
+/** Why no policy could ever let this record be read, or null. */
+export function malformedEnvelope(env: TriggerEnvelope): string | null {
+  if (env.contract_version !== CONTRACT_VERSION) return "unsupported_contract_version";
+  if (env.is_discovery_output !== false) return "recursive_discovery_output_forbidden";
+  if (!VALID_SUITES.has(env.suite)) return "invalid_suite";
+  if (!isValidScope(env.scope)) return "invalid_scope";
+  if (!isKeyPart(env.run_id) || !SAFE_ID_RE.test(env.run_id) || hasPathTraversalOrUnsafePointer(env.run_id)) return "malformed_run_id";
+  if (containsSealedOrSecretMaterial(env.run_id)) return "sealed_or_secret_disclosure_blocked";
+  if (!isKeyPart(env.authoritative_revision) || !REV_RE.test(env.authoritative_revision) || hasPathTraversalOrUnsafePointer(env.authoritative_revision)) return "malformed_revision";
+  if (!VALID_TRIGGERS.has(env.trigger_kind)) return "invalid_trigger_kind";
+  if (![env.manifest_digest, env.evidence_digest, env.verdict_digest].every((d) => typeof d === "string" && SHA256_RE.test(d))) return "invalid_digest";
+  if (typeof env.producer_id !== "string" || !env.producer_id || env.producer_id.length > 64) return "unauthorized_producer";
+  return [env.enqueued_at_utc, env.retention_expires_at_utc].every((t) => typeof t === "string" && ISO_UTC_RE.test(t)) ? null : "invalid_timestamp";
+}
+
+/** Whether the reader for this runner's results can take a record: skill-eval's reads only its own suite and makes all three digests from the one file. */
+export function readerAccepts(runner: string | undefined, env: TriggerEnvelope): boolean {
+  return runner !== "skill-eval" || env.trigger_kind === "invalidation" || (env.suite === GSTACK_EVALS_SUITE_ID && env.manifest_digest === env.verdict_digest && env.evidence_digest === env.verdict_digest);
+}
+
 export function validateTriggerEnvelope(
   env: TriggerEnvelope,
   auth: AuthPolicy,
 ): { ok: true } | { ok: false; reason: string } {
   if (!auth.available) return { ok: false, reason: "auth_unavailable_fail_closed" };
-  if (env.contract_version !== CONTRACT_VERSION) return { ok: false, reason: "unsupported_contract_version" };
-  if (env.is_discovery_output !== false) return { ok: false, reason: "recursive_discovery_output_forbidden" };
-  if (!VALID_SUITES.has(env.suite)) return { ok: false, reason: "invalid_suite" };
-  if (!isValidScope(env.scope)) return { ok: false, reason: "invalid_scope" };
+  const malformed = malformedEnvelope(env);
+  if (malformed) return { ok: false, reason: malformed };
   if (!getScopeAcl(auth, env.scope)) return { ok: false, reason: "scope_acl_unavailable" };
-  if (!SAFE_ID_RE.test(env.run_id) || hasPathTraversalOrUnsafePointer(env.run_id)) {
-    return { ok: false, reason: "malformed_run_id" };
-  }
-  if (containsSealedOrSecretMaterial(env.run_id)) return { ok: false, reason: "sealed_or_secret_disclosure_blocked" };
-  if (!REV_RE.test(env.authoritative_revision) || hasPathTraversalOrUnsafePointer(env.authoritative_revision)) {
-    return { ok: false, reason: "malformed_revision" };
-  }
-  if (!VALID_TRIGGERS.has(env.trigger_kind)) return { ok: false, reason: "invalid_trigger_kind" };
-  if (!SHA256_RE.test(env.manifest_digest) || !SHA256_RE.test(env.evidence_digest) || !SHA256_RE.test(env.verdict_digest)) {
-    return { ok: false, reason: "invalid_digest" };
-  }
-  if (!env.producer_id || env.producer_id.length > 64 || !auth.allowedProducers.has(env.producer_id)) {
-    return { ok: false, reason: "unauthorized_producer" };
-  }
-  if (!ISO_UTC_RE.test(env.enqueued_at_utc) || !ISO_UTC_RE.test(env.retention_expires_at_utc)) {
-    return { ok: false, reason: "invalid_timestamp" };
-  }
-  return { ok: true };
+  return auth.allowedProducers.has(env.producer_id) ? { ok: true } : { ok: false, reason: "unauthorized_producer" };
 }
 
 export function validateFindingContribution(c: FindingContribution): { ok: true } | { ok: false; reason: string } {

@@ -7,6 +7,8 @@ import {
   CANONICAL_SKILL_SHA256,
   formatAnalysisGeneration,
   buildClaimKey,
+  readerAccepts,
+  sameResult,
   sha256File,
   sha256Hex,
   validateTriggerEnvelope,
@@ -39,6 +41,7 @@ const WAITING = {
   late: "it was recorded while this command was running; run the command again",
   otherReader: "it was first read for another audience",
   noFile: "the record names no result file, and a missed run cannot be added later yet",
+  noRunner: "the record names no runner, so its result cannot be read until one is named",
   gone: "its result file is missing",
   changed: "its result file changed after the run was recorded",
   unreadable: "its result file, or the store, could not be read or written",
@@ -108,17 +111,18 @@ function loadSnapshot(ref: PendingReference, audiences: string[]): RunEvidenceSn
 /** Reads one recorded run inside a store transaction. Returns why it is still waiting, or null once it has a receipt. */
 function processReference(
   store: FeatureFindingStore,
-  ref: PendingReference,
+  recordedRef: PendingReference,
   opts: { audiences: string[]; auth: AuthPolicy; skillPath: string; nowUtc: string; verifySkillPin?: (path: string) => SkillPinCheck },
 ): string | null {
-  const env = ref.envelope;
+  const ref = { ...recordedRef, decision: store.decisionOf(recordedRef, opts.auth) }, env = ref.envelope;
   // Every path below can close the record or publish its reasons, so a record the policy refuses goes no further
   const allowed = validateTriggerEnvelope(env, opts.auth);
   if (!allowed.ok) return allowed.reason;
+  if (!readerAccepts(ref.runner, env)) return "snapshot_envelope_mismatch";
   const view = readerView(store, { scope: env.scope, audiences: opts.audiences, auth: opts.auth });
   if (isHidden(view.unread(ref))) return WAITING.otherReader;
-  // A correction stays with everyone its run was first read for, whoever reads it
-  const audiences = view.receiptAudiences(env.run_id);
+  // Everyone the run is for gets the receipt, whoever reads it
+  const audiences = view.receiptAudiences(env);
   const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
   const generation = formatAnalysisGeneration();
   const recorded = recordedVerdictFields(ref.runner ?? "unknown-runner", ref.decision);
@@ -146,9 +150,11 @@ function processReference(
 
   const needsEvidence = env.trigger_kind !== "invalidation";
   const id = receipt("", null, { outcome: "no_evidence", evidence: "insufficient", outcome_reason: null }).receipt_id;
+  const claim = store.claims.get(claimKey);
+  const sameAsClaim = claim !== undefined && sameResult(claim, env);
   if (
     needsEvidence &&
-    store.claims.get(claimKey)?.verdict_digest === env.verdict_digest &&
+    sameAsClaim &&
     store.receipts.some((r) => r.receipt_id === id && r.status !== "evidence_expired")
   ) {
     store.markReferenceProcessed(ref.ref_id, opts.nowUtc);
@@ -165,10 +171,28 @@ function processReference(
           : null;
   if (missing) {
     if (Date.parse(opts.nowUtc) <= Date.parse(env.retention_expires_at_utc)) return missing;
+    // An expired receipt would hide the real one. The same result needs no second one, and a changed one must stay in sight.
+    if (store.receipts.some((r) => r.claim_key === claimKey && r.status !== "evidence_expired")) {
+      if (!sameAsClaim) return "conflicting_evidence_digest";
+      store.markReferenceProcessed(ref.ref_id, opts.nowUtc);
+      return null;
+    }
+    // A record its run has moved past, or that contradicts it, never held this run's result, so no receipt may say it did
+    const refusal = store.claimRefusal(env, ref.authoritative_order);
+    if (refusal === "stale_authoritative_revision") {
+      store.markReferenceProcessed(ref.ref_id, opts.nowUtc, "superseded");
+      return null;
+    }
+    if (refusal) return refusal;
+    // The claim keeps this result's place in its run, so nothing older or different can take it later
+    store.claimRun(env, opts.auth, opts.nowUtc, ref.authoritative_order, ref.scope_source, true);
+    store.claims.get(claimKey)!.read ??= "expired";
     const failure = recordedFailure(ref.runner ?? "unknown-runner", ref.decision);
     store.recordReceipt(receipt("evidence_expired", null, { outcome: receiptOutcome(failure === null, null), evidence: "expired", outcome_reason: failure ?? `nobody read the run in time: ${missing}` }));
     return null;
   }
+
+  if (needsEvidence && !ref.runner) return WAITING.noRunner;
 
   // Each call of the command is one deliberate retry, so an earlier dead letter must not hide the real reason
   store.clearDeadLetter(claimKey, opts.nowUtc);
@@ -179,6 +203,7 @@ function processReference(
     skillPath: opts.skillPath,
     authoritativeOrder: ref.authoritative_order,
     scopeSource: ref.scope_source,
+    pending: true,
     loadAuthorizedSnapshot: () => loadSnapshot(ref, audiences),
     verifyVerdictDigestAfter: () => sha256File(ref.verdict_path!),
     nowUtc: opts.nowUtc,
