@@ -812,6 +812,11 @@ describe("a recorded run becomes one receipt", () => {
     shown("factory-evals");
     reconcile(["eng-leads"]);
     expect([shown("factory-evals"), shown("eng-leads")]).toEqual([[0, 0, 1, 1, 0], [0, 0, 1, 0, 0]]);
+    // A list that names nobody at all keeps nobody out
+    rmSync(store);
+    skillEval("run-a", "0", join(path, ".."));
+    FeatureFindingStore.mutateFile(store, (s) => reconcileMissingResults({ store: s, manifests: [{ envelope, authoritative_order: 1, eligible: false, gap_reason: "no_budget" }], auth: both, nowUtc }));
+    expect(shown("factory-evals")).toEqual([1, 0, 1, 1, 0]);
     // A second list can only take readers away
     rmSync(store);
     for (const listed of [["factory-evals", "eng-leads"], ["eng-leads"], ["factory-evals", "eng-leads"]]) reconcile(listed);
@@ -1139,6 +1144,7 @@ describe("a recorded run becomes one receipt", () => {
       FeatureFindingStore.mutateFile(store, (s) => {
         s.pendingReferences = [];
         expect(processTriggerEnvelope({ store: s, envelope: { ...envelope }, auth: two, authoritativeOrder: 1, skillPath: "stub", verifySkillPin, loadAuthorizedSnapshot: () => loaded.snapshot, verifyVerdictDigestAfter: () => loaded.verdictDigest, nowUtc: now }).ok).toBe(true);
+        s.localGaps = [];
       });
       same(path);
       record(path, { run_id: "run-one", scope: SCOPE, trigger_kind: "invalidation" });
