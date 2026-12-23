@@ -137,14 +137,12 @@ export function reconcileMissingResults(opts: {
       continue;
     }
     if (alreadyPending) {
-      if (!store.isReadable({ envelope: env, authoritative_order: entry.authoritative_order, runner: entry.runner })) {
+      const { runner } = alreadyPending;
+      if ((runner && entry.runner && runner !== entry.runner) || !store.isReadable({ envelope: env, authoritative_order: entry.authoritative_order, runner: entry.runner })) {
         skippedInvalid += 1;
         continue;
       }
-      if (!alreadyPending.verdict_path && entry.verdict_path) {
-        alreadyPending.verdict_path = resolve(entry.verdict_path);
-        if (entry.runner) alreadyPending.runner = entry.runner;
-      }
+      if (entry.verdict_path) alreadyPending.verdict_path ??= resolve(entry.verdict_path);
       if (entry.runner) alreadyPending.runner ??= entry.runner;
       continue;
     }

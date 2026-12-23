@@ -38,7 +38,7 @@ import {
   type SuiteId,
   type TriggerEnvelope,
 } from "./contract.ts";
-import { withEarlierFailure } from "./outcome.ts";
+import { addedDecision, withEarlierFailure } from "./outcome.ts";
 
 export interface ClaimRunResult {
   status: "claimed" | "existing" | "quarantined" | "rejected" | "stale_rejected";
@@ -367,12 +367,13 @@ export class FeatureFindingStore {
         this.isReadable(r) === this.isReadable({ envelope, authoritative_order: authoritativeOrder, runner: source.runner }),
     );
     if (existing) {
-      if (existing.decision?.passed === true && source.decision?.passed === false) {
-        existing.decision = source.decision;
+      const decision = addedDecision(existing, source);
+      if (existing.decision?.passed === true && decision?.passed === false) {
+        existing.decision = decision;
         this.save();
       }
       if (!existing.runner && source.runner) {
-        Object.assign(existing, { ...source, ...existing, runner: source.runner });
+        Object.assign(existing, { ...source, ...(decision ? { decision } : {}), ...existing, runner: source.runner });
         this.save();
       }
       return { ok: true, ref: existing, duplicate: true };
@@ -403,9 +404,9 @@ export class FeatureFindingStore {
     return { ok: true, ref, duplicate: false };
   }
 
-  /** Whether neither its own form, its runner's reader nor a claim keeps a waiting record from ever being read. */
+  /** Whether neither its own form or order, its runner's reader nor a claim keeps a waiting record from ever being read. */
   isReadable({ envelope, authoritative_order, runner }: Pick<PendingReference, "envelope" | "authoritative_order" | "runner">): boolean {
-    return malformedEnvelope(envelope) === null && readerAccepts(runner, envelope) && this.claimRefusal(envelope, authoritative_order) === null;
+    return Number.isSafeInteger(authoritative_order) && malformedEnvelope(envelope) === null && readerAccepts(runner, envelope) && this.claimRefusal(envelope, authoritative_order) === null;
   }
 
   /** Whether a record still says something about its run: it was read, or it waits and can be. One that was replaced doesn't. */
@@ -450,19 +451,21 @@ export class FeatureFindingStore {
     const latest = this.currentRecord(records.filter((r) => !theirs(r))), claimed = this.latestClaimByRun.get(runIndexKey(envelope.scope, envelope.suite, envelope.run_id));
     if (!claimed && records.length === 0) return this.enqueuePendingReference(envelope, 1, nowUtc, source);
     if (latest && malformedEnvelope(envelope) === null && readerAccepts(source.runner, envelope) && latest.envelope.producer_id === envelope.producer_id && sameResult(latest.envelope, envelope)) {
+      const claim = this.claims.get(buildClaimKey(envelope.scope, envelope.suite, envelope.run_id, latest.envelope.authoritative_revision));
+      // Its runner recording it once more doesn't bring back what somebody took back
+      if (latest.envelope.trigger_kind === "invalidation" || claim?.invalidated) return { ok: false, reason: "result_was_withdrawn" };
       if (latest.outcome === "evidence_expired") {
         const { authoritative_revision, trigger_kind } = latest.envelope;
         return this.enqueuePendingReference({ ...envelope, authoritative_revision, trigger_kind }, latest.authoritative_order, nowUtc, source);
       }
       // The same bytes with two decisions: a recorded failure is never lifted by a later pass
-      const decision = latest.decision?.passed === false ? latest.decision : (source.decision ?? latest.decision);
-      const { authoritative_revision } = latest.envelope, claim = this.claims.get(buildClaimKey(envelope.scope, envelope.suite, envelope.run_id, authoritative_revision));
+      const decision = latest.decision?.passed === false ? latest.decision : (addedDecision(latest, source) ?? latest.decision);
       // Naming the scope later opens the same result. Leaving it out later closes nothing
       const scope_source = source.scope_source === "set" ? "set" : latest.scope_source;
       const changed = !latest.processed && (latest.verdict_path !== source.verdict_path || latest.decision !== decision || (!latest.runner && source.runner !== undefined));
       if (changed || latest.scope_source !== scope_source) {
         Object.assign(latest, changed ? { ...source, ...(decision ? { decision } : {}) } : {}, { scope_source });
-        if (claim) claim.scope_source = scope_source;
+        if (claim?.producer_id === envelope.producer_id) claim.scope_source = scope_source;
         this.save();
       }
       return { ok: true, ref: latest, duplicate: true };
@@ -752,7 +755,7 @@ export class FeatureFindingStore {
 
     // Nobody has read this result yet, so its gaps and findings will be those of whoever recorded what is read now
     if (existing.read !== true) Object.assign(existing, { producer_id: env.producer_id, scope_source: scopeSource ?? "defaulted" });
-    if (scopeSource === "set") existing.scope_source = "set";
+    if (scopeSource === "set" && existing.producer_id === env.producer_id) existing.scope_source = "set";
     return { status: "existing", claim_key: claimKey, superseded_claim_key: null };
   }
 

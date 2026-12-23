@@ -751,9 +751,9 @@ export function malformedEnvelope(env: TriggerEnvelope): string | null {
   return [env.enqueued_at_utc, env.retention_expires_at_utc].every((t) => typeof t === "string" && ISO_UTC_RE.test(t)) ? null : "invalid_timestamp";
 }
 
-/** Whether the reader for this runner's results can take a record: skill-eval's makes all three digests from the one file. */
+/** Whether the reader for this runner's results can take a record: skill-eval's reads only its own suite and makes all three digests from the one file. */
 export function readerAccepts(runner: string | undefined, env: TriggerEnvelope): boolean {
-  return runner !== "skill-eval" || env.trigger_kind === "invalidation" || (env.manifest_digest === env.verdict_digest && env.evidence_digest === env.verdict_digest);
+  return runner !== "skill-eval" || env.trigger_kind === "invalidation" || (env.suite === GSTACK_EVALS_SUITE_ID && env.manifest_digest === env.verdict_digest && env.evidence_digest === env.verdict_digest);
 }
 
 export function validateTriggerEnvelope(
