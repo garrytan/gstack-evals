@@ -105,6 +105,9 @@ function runIndexKey(scope: string, suite: SuiteId, runId: string): string {
   return `${scope}::run::${suite}::${runId}`;
 }
 
+type RunResult = Pick<TriggerEnvelope, "scope" | "suite" | "run_id" | "verdict_digest" | "evidence_digest" | "manifest_digest">;
+const sameRun = (a: RunResult, b: RunResult) => a.scope === b.scope && a.suite === b.suite && a.run_id === b.run_id;
+
 /** Records are numbered as they arrive. */
 const recorded = (r: PendingReference) => Number(r.ref_id.slice("ref_".length));
 
@@ -454,7 +457,7 @@ export class FeatureFindingStore {
     // Another producer's waiting record may never be read, so it neither answers for this one nor is closed by it
     const theirs = (r: PendingReference) => !r.processed && r.envelope.producer_id !== envelope.producer_id;
     // Its runner recording it once more doesn't bring back what somebody took back
-    if (this.isWithdrawn(envelope, records)) return { ok: false, reason: "result_was_withdrawn" };
+    if (this.isWithdrawn(envelope)) return { ok: false, reason: "result_was_withdrawn" };
     const latest = this.currentRecord(records.filter((r) => !theirs(r) && r.envelope.trigger_kind !== "invalidation")), claimed = this.latestClaimByRun.get(runIndexKey(envelope.scope, envelope.suite, envelope.run_id));
     if (!claimed && records.length === 0) return this.enqueuePendingReference(envelope, 1, nowUtc, source);
     if (latest && malformedEnvelope(envelope) === null && readerAccepts(source.runner, envelope) && latest.envelope.producer_id === envelope.producer_id && sameResult(latest.envelope, envelope)) {
@@ -496,18 +499,11 @@ export class FeatureFindingStore {
     return res;
   }
 
-  /** Whether somebody took this result back, or asked to: by name, with everything its run held before, or before it was read. */
-  private isWithdrawn(envelope: TriggerEnvelope, records: readonly PendingReference[]): boolean {
-    const claims = [...this.claims.values()].filter((c) => c.scope === envelope.scope && c.suite === envelope.suite && c.run_id === envelope.run_id);
-    const claimOf = (e: TriggerEnvelope) => claims.find((c) => c.authoritative_revision === e.authoritative_revision);
-    // Another producer's waiting withdrawal may never be read
-    const asked = records.filter((r) => !r.processed && r.envelope.trigger_kind === "invalidation" && r.envelope.producer_id === envelope.producer_id && this.isReadable(r)).map((r) => r.envelope);
-    const upTo = Math.max(...asked.map((e) => claimOf(e)?.authoritative_order ?? -Infinity));
-    const gone = claims.filter((c) => c.invalidated || c.authoritative_order <= upTo);
-    if (gone.some((c) => sameResult(c, envelope))) return true;
-    // A withdrawal of what nobody had read names it by its revision
-    return [...gone, ...asked.filter((e) => !claimOf(e))].some((w) =>
-      w.trigger_kind === "invalidation" && (sameResult(w, envelope) || records.some((r) => r.envelope.trigger_kind !== "invalidation" && r.envelope.authoritative_revision === w.authoritative_revision && sameResult(r.envelope, envelope))));
+  /** Whether somebody took this result back. A withdrawal of what nobody had read names it only by its revision. */
+  private isWithdrawn(result: RunResult): boolean {
+    const gone = [...this.claims.values()].filter((c) => c.invalidated && sameRun(c, result));
+    return gone.some((c) => sameResult(c, result) || (c.trigger_kind === "invalidation" &&
+      this.pendingReferences.some(({ envelope: e }) => e.trigger_kind !== "invalidation" && e.authoritative_revision === c.authoritative_revision && sameRun(e, result) && sameResult(e, result))));
   }
 
   markReferenceProcessed(refId: string, nowUtc: string, outcome: PendingReference["outcome"] = "receipt"): void {
@@ -703,13 +699,7 @@ export class FeatureFindingStore {
 
     if (!existing) {
       const supersededKey = latestForRun && latestForRun.claim_key !== claimKey ? latestForRun.claim_key : null;
-      const effectiveOrder =
-        latestForRun &&
-        latestForRun.claim_key !== claimKey &&
-        authoritativeOrder === latestForRun.authoritative_order &&
-        (env.trigger_kind === "correction" || env.trigger_kind === "invalidation")
-          ? latestForRun.authoritative_order + 1
-          : authoritativeOrder;
+      const effectiveOrder = this.effectiveOrder(env, authoritativeOrder);
       this.claims.set(claimKey, {
         claim_key: claimKey,
         scope: env.scope,
@@ -779,6 +769,12 @@ export class FeatureFindingStore {
     return { status: "existing", claim_key: claimKey, superseded_claim_key: null };
   }
 
+  /** The order a new claim gets: a correction or withdrawal at the order of its run's latest claim goes above it. */
+  private effectiveOrder(env: TriggerEnvelope, order: number): number {
+    const latest = this.latestClaimByRun.get(runIndexKey(env.scope, env.suite, env.run_id));
+    return latest && order === latest.authoritative_order && (env.trigger_kind === "correction" || env.trigger_kind === "invalidation") ? order + 1 : order;
+  }
+
   /** The run's newest claim. A withdrawal looks past results that expired unread, because it takes back what was read. */
   private newestClaim(env: TriggerEnvelope): { claim_key: string; authoritative_order: number } | undefined {
     if (env.trigger_kind !== "invalidation") return this.latestClaimByRun.get(runIndexKey(env.scope, env.suite, env.run_id));
@@ -792,7 +788,7 @@ export class FeatureFindingStore {
     const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
     const afterKey = after && buildClaimKey(env.scope, env.suite, env.run_id, after.envelope.authoritative_revision);
     const existing = afterKey === claimKey ? after?.envelope : this.claims.get(claimKey);
-    const latest = after && afterKey ? { claim_key: afterKey, authoritative_order: after.authoritative_order } : this.newestClaim(env);
+    const latest = after && afterKey ? { claim_key: afterKey, authoritative_order: this.claims.get(afterKey)?.authoritative_order ?? this.effectiveOrder(after.envelope, after.authoritative_order) } : this.newestClaim(env);
     if (env.trigger_kind === "invalidation" && existing) return null;
     if (latest && latest.claim_key !== claimKey) {
       if (order < latest.authoritative_order) return "stale_authoritative_revision";
@@ -1051,6 +1047,11 @@ export class FeatureFindingStore {
         targets.push(other);
       }
     }
+
+    for (const t of targets) t.invalidated = true;
+    // The same result under a later revision goes with it, read or not: its runner may have recorded it again meanwhile
+    targets.push(...[...this.claims.values()].filter((c) => !c.invalidated && sameRun(c, claim) && this.isWithdrawn(c)));
+    for (const r of this.pendingReferences) if (!r.processed && r.envelope.trigger_kind !== "invalidation" && sameRun(r.envelope, claim) && this.isWithdrawn(r.envelope)) this.markReferenceProcessed(r.ref_id, nowUtc, "superseded");
 
     const affected = new Set<string>();
     for (const t of targets) {
