@@ -1016,6 +1016,53 @@ describe("a recorded run becomes one receipt", () => {
       }
     });
 
+    test("lets nobody else replace it with a newer result, or take that newer result under another name", () => {
+      const { path } = skillEval("run-one", "1");
+      read("aud-a", "aud-b");
+      const { path: second } = skillEval("run-two", "0");
+      read("aud-a");
+      writeFileSync(path, readFileSync(second));
+      same(path, "run-one");
+      read("aud-a");
+      const found = support();
+      expect(found.map(([state]) => state)).toEqual(["active", "active"]);
+      const { path: third } = skillEval("run-one", "1", join(dir, "third"), "3.0.0");
+      same(third, "run-three");
+      expect([read("aud-b"), support()]).toEqual([[["run-one"], 2, 2], found]);
+      expect(read("aud-a").slice(1)).toEqual([0, 0]);
+      expect(load().receipts.slice(-2).map((r) => [r.run_id, r.audience_scopes])).toEqual([["run-one", ["aud-a"]], ["run-three", ["aud-a"]]]);
+    });
+
+    test("lets nobody else withdraw a run that a gap line, a claim or the withdrawal itself ties to it", () => {
+      for (const tie of ["gap line", "claim", "withdrawal"]) {
+        skillEval("run-one", "0");
+        read("aud-a");
+        const { envelope } = load().pendingReferences[0]!;
+        FeatureFindingStore.mutateFile(store, (s) => {
+          if (tie === "gap line") reconcileMissingResults({ store: s, manifests: [{ envelope: { ...envelope, run_id: "run-two" }, authoritative_order: 1, eligible: false, gap_reason: "no_budget", scope_source: "set", audience_scopes: ["aud-a"] }], auth: two, nowUtc: now });
+          if (tie === "claim") s.claimRun({ ...envelope, run_id: "run-two" }, two, now);
+          s.enqueuePendingReference({ ...envelope, run_id: "run-two", trigger_kind: "invalidation", ...(tie === "withdrawal" ? {} : { verdict_digest: "e".repeat(64) }) }, 2, now, { runner: "skill-eval", scope_source: "set" });
+        });
+        expect([tie, read("aud-b")[1], load().receipts.length]).toEqual([tie, 1, 1]);
+        expect([tie, read("aud-a")[1], load().receipts.map((r) => r.audience_scopes)]).toEqual([tie, 0, [["aud-a"], ["aud-a"]]]);
+        rmSync(store);
+      }
+    });
+
+    test("leaves a run to those who may see every receipt it has, not only the first", () => {
+      const { path } = skillEval("run-one", "1");
+      read("aud-a", "aud-b");
+      const { path: second } = skillEval("run-two", "0");
+      read("aud-a", "aud-b");
+      writeFileSync(path, readFileSync(second));
+      same(path, "run-one");
+      processPendingRuns({ storePath: store, scope: SCOPE, audiences: ["aud-a"], auth: { ...two, allowedAudiencesByScope: { [SCOPE]: new Set(["aud-a"]) } }, skillPath: "stub", verifySkillPin });
+      expect(load().receipts.map((r) => r.audience_scopes)).toEqual([["aud-a", "aud-b"], ["aud-a", "aud-b"], ["aud-a"]]);
+      record(path, { run_id: "run-one", scope: SCOPE, trigger_kind: "invalidation" });
+      expect(read("aud-b")).toEqual([["run-one", "run-two"], 1, 1]);
+      expect([read("aud-a")[1], load().receipts.at(-1)!.audience_scopes]).toEqual([0, ["aud-a"]]);
+    });
+
     test("says who may see a gap line of its own run, and of no run whose key holds its name elsewhere", () => {
       for (const [run, shown] of [["run-one", false], ["claim", true], ["skill-eval", true]] as const) {
         skillEval(run, "0");
@@ -1042,9 +1089,9 @@ describe("a recorded run becomes one receipt", () => {
         }
         expect(list().local_gaps_recorded).toBe(0);
         expect([order, eligible, lines("aud-a"), lines("aud-b")]).toEqual([order, eligible, 1, 0]);
-        // Another result under the same key gets its own line, and that one is for both groups
+        // Another result under the same key gets its own line, for those who may read what the run already holds
         list({ verdict_digest: "e".repeat(64) });
-        expect([order, eligible, lines("aud-a"), lines("aud-b")]).toEqual([order, eligible, 2, 1]);
+        expect([order, eligible, lines("aud-a"), lines("aud-b")]).toEqual([order, eligible, 2, 0]);
         rmSync(store);
       }
     });

@@ -47,31 +47,35 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
   const covers = (written: readonly string[]) => audiences.every((a) => written.includes(a));
   const refs = new Map(store.pendingReferences.map((r) => [r.ref_id, r]));
   const { records, madeFrom, readBy } = store.heldResults(scope, auth);
-  const runRead = new Map<string, readonly string[]>();
-  for (const r of store.receipts) if (r.scope === scope && !runRead.has(r.run_id)) runRead.set(r.run_id, r.audience_scopes);
-  // A result nobody has read is for those who may read every run that holds it, and a run nobody has read is for those
-  // who may read every result it holds. One narrows the next, so this repeats until nothing changes.
-  const runReaders = new Map(runRead), resultReaders = new Map(readBy);
+  // Who each run was first read for, and who may read what still waits in it
+  const runRead = new Map<string, readonly string[]>(), runReaders = new Map<string, readonly string[]>(), resultReaders = new Map(readBy);
   const narrow = (into: Map<string, readonly string[]>, key: string, by: readonly string[] | undefined) => {
     const was = into.get(key), next = by && (was?.filter((a) => by.includes(a)) ?? by);
     if (!next || next.length === was?.length) return false;
     into.set(key, next);
     return true;
   };
+  // Every result a run holds: read, expired, waiting, claimed or named by a gap line
+  const held = records.map(({ envelope: e }) => ({ run: e.run_id, result: e.verdict_digest, waiting: !readBy.has(e.verdict_digest) }));
+  for (const c of store.claims.values()) if (c.scope === scope) held.push({ run: c.run_id, result: c.verdict_digest, waiting: false });
+  for (const g of store.localGaps) {
+    const run = g.scope === scope ? claimKeyRun(g.claim_key) : null;
+    if (run !== null && g.verdict_digest) held.push({ run, result: g.verdict_digest, waiting: false });
+  }
+  for (const r of store.receipts) {
+    if (r.scope !== scope) continue;
+    if (!runRead.has(r.run_id)) runRead.set(r.run_id, r.audience_scopes);
+    narrow(runReaders, r.run_id, r.audience_scopes);
+  }
+  // A new record can replace or withdraw all its run holds, so it is for those who may read all of that, and a result
+  // nobody has read is for those who may read every run it waits in. One narrows the other, so this repeats until nothing changes.
   for (let changed = true; changed; ) {
     changed = false;
-    for (const { envelope: e } of records) {
-      if (!readBy.has(e.verdict_digest) && narrow(resultReaders, e.verdict_digest, runReaders.get(e.run_id))) changed = true;
-      if (!runRead.has(e.run_id) && narrow(runReaders, e.run_id, resultReaders.get(e.verdict_digest))) changed = true;
+    for (const { run, result, waiting } of held) {
+      if (waiting && narrow(resultReaders, result, runReaders.get(run))) changed = true;
+      if (narrow(runReaders, run, resultReaders.get(result))) changed = true;
     }
   }
-  // A withdrawal is about every result of its run, read, expired or waiting, whatever its own record names
-  const resultsOf = (e: TriggerEnvelope) => {
-    if (e.trigger_kind !== "invalidation") return [e.verdict_digest];
-    const ofRun = (x: { scope: string; run_id: string }) => x.scope === scope && x.run_id === e.run_id;
-    const known = [...[...store.claims.values()].filter(ofRun).map((c) => madeFrom(c.claim_key)), ...store.receipts.filter(ofRun).map((r) => madeFrom(r.claim_key, r.ref_id))];
-    return [...known.flat(), ...records.filter((r) => ofRun(r.envelope)).map((r) => r.envelope.verdict_digest)];
-  };
   const claimOf = new Map([...store.claims.values()].flatMap((c) => c.active_contribution_keys.map((k) => [k, c] as const)));
 
   // The one rule: the policy lists the producer today, and the run's first receipt, the results the item was made from
@@ -82,7 +86,7 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
     if (producer === undefined || !auth.allowedProducers.has(producer)) return "producer";
     const run = item.run_id;
     // A line whose run can't be told may belong to one with other readers
-    if (run === null || ![runReaders.get(run), ...results.map((d) => resultReaders.get(d)), writtenFor].every((l) => covers(l ?? audiences))) return "audience";
+    if (run === null || ![runRead.get(run) ?? runReaders.get(run), ...results.map((d) => resultReaders.get(d)), writtenFor].every((l) => covers(l ?? audiences))) return "audience";
     return source === "set" ? "details" : "outline";
   };
   return {
@@ -90,7 +94,7 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
       const ref = refs.get(r.ref_id);
       return access(r, madeFrom(r.claim_key, r.ref_id), ref?.envelope.producer_id, ref?.scope_source, r.audience_scopes);
     },
-    unread: ({ envelope, scope_source }) => access(envelope, resultsOf(envelope), envelope.producer_id, scope_source, audiences),
+    unread: ({ envelope: e, scope_source }) => access(e, [e.verdict_digest], e.producer_id, scope_source, runReaders.get(e.run_id) ?? audiences),
     gap(g) {
       const claim = store.claims.get(g.claim_key), run_id = claimKeyRun(g.claim_key);
       return access({ scope: g.scope, run_id }, [...(g.verdict_digest ? [g.verdict_digest] : []), ...madeFrom(g.claim_key)], g.producer_id ?? claim?.producer_id, g.scope_source ?? claim?.scope_source, g.audience_scopes ?? []);
@@ -105,9 +109,9 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
       const from = hidden || !open ? {} : all.includes("outline") ? open : f.summary_fields;
       return { access: hidden ?? (open ? "details" : "outline"), status: from.status ?? f.summary_fields.status ?? "unknown", proposed_change: from.proposed_change ?? "", owner: from.owner ?? WITHHELD };
     },
-    receiptAudiences(envelope) {
-      const acl = getScopeAcl(auth, scope), lists = resultsOf(envelope).flatMap((d) => [resultReaders.get(d) ?? []].filter(() => resultReaders.has(d)));
-      return (runRead.get(envelope.run_id) ?? audiences).filter((a) => acl?.has(a) && lists.every((l) => l.includes(a)));
+    receiptAudiences(e) {
+      const acl = getScopeAcl(auth, scope), limits = [runReaders.get(e.run_id), resultReaders.get(e.verdict_digest)];
+      return [...(runRead.get(e.run_id) ?? audiences)].filter((a) => acl?.has(a) && limits.every((l) => l?.includes(a) ?? true));
     },
   };
 }
