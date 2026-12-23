@@ -30,6 +30,16 @@ if (!notes.error) for (const sha of window) {
   if (v.green) { candidate = sha; break; }
   if (sha === stable) break;
 }
+// When stable itself is the newest green commit, the Stable release before it (pre-run change 13): the nearest annotated v-tag
+// behind stable on its first-parent line, with a published GitHub release, the way release-cut.ts tells an earlier Stable.
+const previousStable = (): { sha: string; tag: string; commits: number } | { error: string } | null => {
+  const d = git(["describe", "--abbrev=0", "--first-parent", "--match", "v[0-9]*", stable + "^"]);
+  if (!d.ok || !d.out) return null;
+  const sha = rev("refs/tags/" + d.out), seen = gh(["release", "view", d.out, "--repo", repo, "--json", "isDraft"]);
+  let published = false;
+  try { published = seen.status === 0 && JSON.parse(seen.stdout).isDraft === false; } catch {}
+  return sha && published ? { sha, tag: d.out, commits: Number(git(["rev-list", "--count", "--first-parent", sha + ".." + stable]).out) } : { error: d.out + ", the v-tag before stable, has no published release that could be read" };
+};
 const tags = stable ? git(["tag", "--points-at", stable, "-l", "v*"]).out.split("\n").filter(Boolean).sort() : [];
 const facts = (sha: string | null) => {
   if (!sha) return null;
@@ -42,5 +52,5 @@ console.log(JSON.stringify({
   schema: 1, repo, now: new Date(now).toISOString(), gstack_main: main, gstack_main_version: main ? git(["show", main + ":VERSION"]).out.trim() : null,
   stable, stable_tags: tags, stable_version: stable ? git(["show", stable + ":VERSION"]).out.trim() : null,
   window: { days: cut.WINDOW_DAYS, commits: window.length, since }, notes_error: notes.error, hold: notes.freeze,
-  walked: rows, candidate: facts(candidate),
+  walked: rows, candidate: facts(candidate), ...(candidate && candidate === stable ? { previous_stable: previousStable() } : {}),
 }));

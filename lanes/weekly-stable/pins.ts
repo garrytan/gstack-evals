@@ -20,6 +20,7 @@ export const CHANGE9 = "wiki/plans/2026-12-05-weekly-stable-pre-run-change-9";
 export const CHANGE10 = "wiki/plans/2026-12-06-weekly-stable-pre-run-change-10";
 export const CHANGE11 = "wiki/plans/2026-12-06-weekly-stable-pre-run-change-11";
 export const CHANGE12 = "wiki/plans/2026-12-23-weekly-stable-pre-run-change-12";
+export const CHANGE13 = "wiki/plans/2026-12-23-weekly-stable-pre-run-change-13";
 export const ASTRA_PREREG = "wiki/plans/2026-12-12-astra63-coding-and-review-prereg";
 
 // tasks.txt: 80 "run" lines in run order, then the three "pilot" lines. s390-tasks.txt: all 130 in run order, its first 80
@@ -280,3 +281,11 @@ export const RECORD = {
   interval: 0.95,
   prereg: "https://github.com/garrytan/gstack-evals/tree/main/" + PREREG,
 } as const;
+
+/** What a week compares. "released" is Stable against the Stable release before it, when no newer commit is green (pre-run change
+ *  13). Its record goes under its own tag, which gstack's release cut never reads, and says REGRESSION where a candidate week says
+ *  HOLD, because the release has already shipped. */
+export type Comparison = "released";
+export const RELEASED_SUFFIX = "-released";
+export const releasedNote = (candidate: string, stable: string) =>
+  "This compares Stable " + candidate + " with the Stable release before it, " + stable + ", because no newer commit had passed gstack's release gate. " + candidate + " is already released, so this shows what that release changed. It is not advice on whether to release it.";
