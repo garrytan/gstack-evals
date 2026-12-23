@@ -1665,6 +1665,7 @@ describe("a recorded run becomes one receipt", () => {
         if (how.startsWith("with a later result")) (skillEval("run-one", "0", join(path, ".."), "2.0.0"), go());
         const over = how === "by another producer" ? { producer_id: "second" } : how === "with other digests" || how === "before it was read" ? digests("e") : {};
         FeatureFindingStore.mutateFile(store, (s) => void s.enqueuePendingReference({ ...envelope, ...over, authoritative_revision: s.pendingReferences.at(-1)!.envelope.authoritative_revision, trigger_kind: "invalidation" }, 9, now, { runner: "skill-eval" }));
+        if (how === "before it was read") FeatureFindingStore.mutateFile(store, (s) => void s.pendingReferences.reverse());
         if (how !== "with a later result, unread") go();
         const before = JSON.stringify(load().pendingReferences), findings = () => [...load().findings.values()].filter((f) => f.state === "active").length, active = findings();
         const again = FeatureFindingStore.mutateFile(store, (s) => s.recordRun(envelope, now, { runner: "skill-eval", scope_source: "set", verdict_path: path }));
