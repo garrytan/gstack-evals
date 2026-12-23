@@ -10,6 +10,7 @@ import type { Provider } from "../../../runner/pricing/prices.ts";
 import { passed, type Gate } from "./gates.ts";
 import { supplyFail } from "./git.ts";
 
+/** The review-models study's two readers. The study is finished and its saved reads name them, so they stay. */
 export const VIS_MODELS = {
   opus: { provider: "anthropic", api: "claude-opus-5-5", route: "/v1/messages" },
   astra: { provider: "openai", api: "gpt-6.2-astra", route: "/v1/responses" },

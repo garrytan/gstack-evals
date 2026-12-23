@@ -63,7 +63,7 @@ describe("Sol's policy route", () => {
 
   // Value: protects=adding Sol's OpenRouter route leaves the judge and adjudicator defaults, gpt-6.1-sol's own openai row, and other projects' policy files as they were; fails_when=a default or the openai row changes, or a policy that does not list the route gains it; why_new=GST-1019 (the brief bars any change to a default another project reads); seam=policy/models.json and loadPolicy; no_claim=which judge a preregistration picks
   test("leaves the judge and adjudicator defaults, gpt-6.1-sol's openai row and other policies as they were", () => {
-    const byProvider = { anthropic: "gpt-6.1-sol", openai: "claude-opus-5-5", openrouter: "claude-opus-5-5" };
+    const byProvider = { anthropic: "gpt-6.3-astra", openai: "claude-opus-5-6", openrouter: "claude-opus-5-6" };
     expect(policy.policy.defaults).toEqual({ judge: byProvider, adjudicator: byProvider, usersim: "gpt-6-luna" });
     expect(policy.policy.models["gpt-6.1-sol"]).toEqual({ provider: "openai", roles: ["subject", "judge", "adjudicator"] });
     for (const role of ["subject", "judge", "adjudicator"] as const) expect(modelProblem(policy, "gpt-6.1-sol", role, { smoke: false })).toBeNull();

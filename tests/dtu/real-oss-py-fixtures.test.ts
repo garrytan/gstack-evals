@@ -109,10 +109,10 @@ describe("dtu-e2e real-OSS Python fixtures: schema, overlay layout, provenance, 
     expect(body).toContain("packaging==");
     expect(body).toContain("pytest-asyncio==");
     const hostCli = JSON.parse(readFileSync(join(REPO_ROOT, "docker/host-cli.json"), "utf8")) as {
-      claude: string;
+      claude_dtu: string;
       codex: string;
     };
-    expect(body).toContain("claude-code-linux-x64-" + hostCli.claude + ".tgz");
+    expect(body).toContain("claude-code-linux-x64-" + hostCli.claude_dtu + ".tgz");
     expect(body).toContain("codex-" + hostCli.codex + "-linux-x64.tgz");
     const repWh = readFileSync(
       join(REAL_OSS_ROOT, "real-py-02-replicate/starter/replicate/webhook.py"),

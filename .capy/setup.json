@@ -1,0 +1,10 @@
+{
+  "$schema": "https://api.capy.ai/schemas/setup.v1.json",
+  "format_version": 1,
+  "scripts": {
+    "initialize": "bun scripts/blind-answers.ts install",
+    "refresh": "bun scripts/blind-answers.ts install"
+  },
+  "startup": [],
+  "commands": []
+}

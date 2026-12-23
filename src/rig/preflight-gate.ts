@@ -43,10 +43,10 @@ export const PROVIDER_KEY_ENV: Record<PreflightProvider, string> = {
 };
 
 export const DEFAULT_PROBE_MODELS: Record<PreflightProvider, string> = {
-  anthropic: "claude-opus-5-5",
+  anthropic: "claude-opus-5-6",
   openai: "gpt-6.3-astra",
   openrouter: "google/gemini-4-neon",
-  gemini: "gemini-2.5-flash",
+  gemini: "gemini-4-neon",
 };
 
 export const PREFLIGHT_GATE_BUDGET_THRESHOLD_USD = 100;
@@ -1969,7 +1969,7 @@ async function withLoopbackProxy<T>(
     const bind = (over: Partial<BindRequest> = {}) =>
       proxy.bind({
         cell: SELFTEST_CELL,
-        models: ["openrouter:google/gemini-4-neon", "anthropic:claude-opus-5-5"],
+        models: ["openrouter:google/gemini-4-neon", "anthropic:claude-opus-5-6"],
         allowance_micros: 50_000_000,
         ...over,
       });
@@ -2270,7 +2270,7 @@ async function checkCapStopReserve(): Promise<SelftestCheckResult> {
         );
       },
       async (rig) => {
-        const reqBody = { model: "claude-opus-5-5", max_tokens: 16, messages: [{ role: "user", content: "Reply OK." }] };
+        const reqBody = { model: "claude-opus-5-6", max_tokens: 16, messages: [{ role: "user", content: "Reply OK." }] };
 
         const roomySlot = rig.bind({ allowance_micros: 50_000_000 });
         const okRes = await rig.call(roomySlot, "/anthropic/v1/messages", reqBody);
@@ -2454,7 +2454,7 @@ async function checkJudgeConfigFormat(): Promise<SelftestCheckResult> {
   let mutationCaught = false;
 
   try {
-    const crossOpus = validateBenchmarkJudgeConfig({ subject: "google/gemini-4-neon", judge: "anthropic/claude-opus-5-5" });
+    const crossOpus = validateBenchmarkJudgeConfig({ subject: "google/gemini-4-neon", judge: "anthropic/claude-opus-5-6" });
     const crossAstra = validateBenchmarkJudgeConfig({ subject: "google/gemini-4-neon", judge: "openai/gpt-6.3-astra" });
     const neonPanel = seatVoters("google/gemini-4-neon");
     const panelExcludesGoogle = neonPanel.length >= 3 && neonPanel.every((v) => labOf(v) !== "google");

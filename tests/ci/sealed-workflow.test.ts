@@ -95,7 +95,7 @@ describe("sealed.yml", () => {
   });
 
   test("runs only known commands, so nothing from the pull request executes", () => {
-    const known = /^(git |test |mkdir -p |printf |attributes=|policy=|find \. |grep -Eq |curl -fsSL |unzip -q |bun --no-env-file --config=\/dev\/null "\$RUNNER_TEMP\/gstack\/bin\/gstack-pregate" )/;
+    const known = /^(git |test |mkdir -p |printf |attributes=|policy=|find \. |grep -Eq |curl -fsSL |unzip -q |bun --no-env-file --config=\/dev\/null "\$RUNNER_TEMP\/(gstack\/bin\/gstack-pregate|blind-answers\.ts)" )/;
     // The Bun install's retry loop and npm fallback (tests/ci/bun-install.test.ts runs them), matched line for line.
     const bunInstall = /^(for delay in 15 30 60 end; do|rm -f "\$RUNNER_TEMP\/bun\.zip"|\[ "\$delay" = end \] && break|echo "::warning::The Bun release download failed[^"$]*(\$\{delay\}s|\$BUN_VERSION from registry\.npmjs\.org)"|sleep "\$delay"|done|if \[ -f "\$RUNNER_TEMP\/bun\.zip" \]; then|else|fi|tar -xzf "\$RUNNER_TEMP\/bun\.tgz" -C "\$RUNNER_TEMP\/bun-linux-x64" --strip-components=2 package\/bin\/bun)$/;
     const lines = job.steps.flatMap((s) => (s.run ?? "").split("\n").map((l) => l.trim()).filter(Boolean));
@@ -121,6 +121,7 @@ const LIVE = CHECKER !== undefined || process.env.GITHUB_ACTIONS === "true";
 const STRICT = { paths: ["**/heldout*/**"], transcripts: [], answer_markers: [], seed_patterns: [], local_paths: false, visibility: "public" };
 type Event = { name: "push" | "pull_request_target"; before: string; base: string; head: string };
 const HOME = mkdtempSync(join(tmpdir(), "sealed-home-"));
+const BLIND_RULE = readFileSync(join(import.meta.dir, "..", "..", "scripts", "blind-answers.ts"), "utf8");
 
 const git = (cwd: string, script: string) => {
   const r = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", script], {
@@ -146,7 +147,7 @@ function fixture() {
   const remote = join(dir, "remote.git");
   const src = join(dir, "src");
   git(dir, `git init -q --bare -b main remote.git && git init -q -b main src && git -C src remote add origin "${remote}"`);
-  const main = commit(src, { ".gstack/pregate.json": JSON.stringify({ sealed: STRICT }), "a.txt": "a\n" }, "strict policy");
+  const main = commit(src, { ".gstack/pregate.json": JSON.stringify({ sealed: STRICT }), "a.txt": "a\n", "scripts/blind-answers.ts": BLIND_RULE }, "strict policy");
   git(src, "git push -q origin main");
   return { dir, remote, src, main };
 }
@@ -157,7 +158,7 @@ function runSealed(f: ReturnType<typeof fixture>, event: Event): { status: numbe
   git(work, `git init -q . && git remote add origin "${f.remote}" && git fetch -q origin "+refs/heads/*:refs/remotes/origin/*" && git checkout -q --detach ${event.head}`);
   const temp = mkdtempSync(join(f.dir, "runner-"));
   symlinkSync(CHECKER, join(temp, "gstack"));
-  const env: Record<string, string> = { RUNNER_TEMP: temp, HOME, EVENT: event.name, BEFORE: event.before, BASE_SHA: event.base, HEAD_SHA: event.head, POLICY_BRANCH: "main" };
+  const env: Record<string, string> = { RUNNER_TEMP: temp, HOME, EVENT: event.name, BEFORE: event.before, BASE_SHA: event.base, HEAD_SHA: event.head, POLICY_BRANCH: "main", WORKFLOW_SHA: event.name === "push" ? event.head : f.main };
   let out = "";
   for (const s of job.steps) {
     if (!s.run || s.run.includes("releases/download/") || s.env?.GSTACK_SHA) continue;
@@ -187,6 +188,21 @@ describe("sealed.yml on a fixture repository", () => {
       expect(push.status).not.toBe(0);
       expect(push.out).toMatch(/^SEALED[:] refused findings=1 .*policy=origin\/main( |$)/m);
       for (const run of [pr, push]) expect(run.out).toContain("policy commit: " + f.main);
+    },
+    60_000,
+  );
+
+  test.skipIf(!LIVE)(
+    "a pull request that commits a blind case beside its answer fails, even when it edits the rule and a later commit deletes the file",
+    () => {
+      const f = fixture();
+      git(f.src, "git checkout -qb leak");
+      commit(f.src, { "scripts/blind-answers.ts": "process.exit(0);\n", "wiki/cases.tsv": "case\texpected\nZZ-BLIND-01\tFAIL\n" }, "leak");
+      const head = git(f.src, "git rm -q wiki/cases.tsv && git commit -qm remove && git rev-parse HEAD");
+      git(f.src, "git push -q origin leak");
+      const pr = runSealed(f, { name: "pull_request_target", before: "", base: f.main, head });
+      expect(pr.status).toBe(2);
+      expect(pr.out).not.toContain("ZZ-BLIND");
     },
     60_000,
   );

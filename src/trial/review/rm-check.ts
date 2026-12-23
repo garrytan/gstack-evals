@@ -43,7 +43,7 @@ import { runReviewUnits, type PreparedUnit } from "./run.ts";
 import { unitTaskId } from "./unit.ts";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..", "..");
-/** The Claude Code CLI the Agent SDK in package.json bundles (2.1.314). */
+/** The Claude Code CLI the Agent SDK in package.json bundles. */
 export const SDK_CLAUDE = join(REPO, "node_modules", "@anthropic-ai", "claude-agent-sdk-" + process.platform + "-" + process.arch, "claude");
 export const TOY_LINES = 200;
 const SUB_MARK = "RM_CHECK_SUBAGENT";

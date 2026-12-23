@@ -13,7 +13,7 @@ import { codeParse, mainAgentTurns } from "../../src/trial/review/held.ts";
 import { loadReaderMap, readerUsage, readTranscript } from "../../src/trial/review/readers.ts";
 import { chatPrice, priceRequest, usageCost } from "../../src/runner/pricing/prices.ts";
 import { DEFAULT_MAX_OUTPUT_TOKENS } from "../../src/runner/proxy/metering-proxy.ts";
-import { trialEnv } from "../../src/trial/env.ts";
+import { HOST_ENV, trialEnv } from "../../src/trial/env.ts";
 import { gradeTrial, type VerdictTask } from "../../src/skill-eval/verdict/grade.ts";
 import type { SidecarTask } from "../../src/skill-eval/contract/sidecar.ts";
 import type { TrialRecord } from "../../src/types.ts";
@@ -592,10 +592,29 @@ describe("GEVA-109: system prompt and turn cap on the pinned Agent SDK against a
     expect(claudeCodeEnv(base).GSTACK_SESSION_KIND).toBeUndefined();
     expect(claudeCodeEnv({ ...base, sessionKind: "unattended" }).GSTACK_SESSION_KIND).toBe("unattended");
   });
+  test("a model with a smaller window than Claude Code assumes gets its real one, and disable1mContext wins over it", () => {
+    const env = (model: string, disable1mContext = false) => { const e = claudeCodeEnv({ model, provider: "openrouter", proxy: { baseUrl: "http://p", slot: "s", token: "t" }, disable1mContext }); return [e.CLAUDE_CODE_MAX_CONTEXT_TOKENS ?? "unset", e.CLAUDE_CODE_DISABLE_1M_CONTEXT ?? "unset"]; };
+    expect([env("x-ai/grok-4.7"), env("openai/gpt-6.1-sol"), env("x-ai/grok-4.7", true), env("google/gemini-4-neon")]).toEqual([["500000", "unset"], ["922000", "unset"], ["unset", "1"], ["unset", "unset"]]);
+    expect(HOST_ENV).toContain("CLAUDE_CODE_MAX_CONTEXT_TOKENS");
+  });
 });
 
 // Value: protects=GEVA-109 on the real CLI: under claude-code-preset the first model request carries Claude Code's system guidance, under sdk-default only the SDK's short blocks, and a configured turn cap ends a session the way an error_max_turns result does; fails_when=the preset never reaches the request, sdk-default grows a system prompt, or the cap is ignored; why_new=GEVA-108 runs both system prompts in one invocation; seam=the driver's options through the pinned SDK into CLI 2.1.314
 describe.skipIf(!HAS_CLAUDE_CLI)("GEVA-109: system prompt and turn cap on the real CLI", () => {
+  test("the pinned CLI works in 400,000 tokens on a Claude model, 1,000,000 on one it does not know and Grok's real 500,000; disable1mContext gives 200,000", async () => {
+    const window = async (model: string, disable1mContext = false) => {
+      const home = mkdtempSync(join(tmpdir(), "window-"));
+      const env = { PATH: process.env.PATH ?? "", HOME: home, ...claudeCodeEnv({ model, provider: model.includes("/") ? "openrouter" : "anthropic", proxy: { baseUrl: "http://127.0.0.1:9", slot: "s", token: "t" }, disable1mContext }) };
+      const q = query({ prompt: (async function* () { yield { type: "user" as const, message: { role: "user" as const, content: "Go." }, parent_tool_use_id: null, session_id: "" }; await new Promise((r) => setTimeout(r, 5_000)); })(), options: { cwd: home, env, model, settingSources: [] } });
+      for await (const m of q) if (m.type === "system" && m.subtype === "init") {
+        const u = await q.getContextUsage();
+        q.close();
+        return [u.maxTokens, u.autoCompactThreshold];
+      }
+      return null;
+    };
+    expect([await window("claude-opus-5-6"), await window("google/gemini-4-neon"), await window("x-ai/grok-4.7"), await window("claude-opus-5-6", true)]).toEqual([[400_000, 367_000], [1_000_000, 967_000], [500_000, 467_000], [200_000, 167_000]]);
+  }, 120_000);
   const text: Script = () => [{ type: "text", text: "FINAL: done." }];
   const system = (r: Awaited<ReturnType<typeof run>>) => {
     const first = r.h.upstream.find((u) => new URL(u.url).pathname.endsWith("/v1/messages") && JSON.stringify(u.body.messages ?? []).includes("Go."))!;

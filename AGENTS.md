@@ -17,6 +17,8 @@ Plans, designs, research, decisions, findings, handoffs and reports worth keepin
 - Sealed task bodies, hidden tests or answer keys. Held-out material stays outside this repo; commit only counts and digests.
 - Code, text or transcripts copied verbatim from private repos or sessions.
 
+A pre-push hook (`bun run blind:check` runs the same rule by hand) refuses a blind, held-out or sealed case ID beside its answer. `bun install` and Capy's machine setup install it. Never push with `--no-verify`. If you push some other way than `git push`, run the command first, because a push to this public repo can't be undone.
+
 The repo will be public, so commit only what is safe to publish.
 
 ## Shared registries
@@ -32,6 +34,13 @@ Several build units share these files. Edit only the lines your unit owns.
 ## Write plainly
 
 Short paragraphs, active verbs, no marketing words, no em dashes.
+
+## Serious findings and blocking checks
+
+- A serious finding closes in only two ways: a test that fails with the bug and passes with the fix, at the exact commit, or Garry Tan accepting the risk in his own words. To show that a finding is wrong, give a test or run where the bug does not happen.
+- The author never deletes, leaves out or downgrades a serious finding.
+- A new check may block only if it names the permanent harm it prevents, such as leaked data, lost data or unapproved spending. Otherwise it warns. Tests, type checks and builds still block.
+- Fix titles, wording and formatting once, before the pull request opens. After that they never hold it up.
 
 ## Checks
 

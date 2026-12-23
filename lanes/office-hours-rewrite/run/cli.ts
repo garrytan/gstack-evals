@@ -9,7 +9,7 @@
 // upstream override; a launch, model or arm the prereg does not name for that launch; an out dir that exists without
 // --resume; and caps whose sum passes the launch's frozen ledger line. runLaunch then refuses a null pin, a T8 brief
 // that cannot seed, a manifest that differs from the frozen one, an out dir that ended in a cap stop, a build whose
-// tracked files differ from HEAD, and gstack trees that are not the pins. Pre-run change 3 (rule R113) runs stage 2 in
+// tracked files differ from HEAD, and gstack trees that are not the pins. A trial image on another Claude Code is refused too. Pre-run change 3 (rule R113) runs stage 2 in
 // two parts: --part first runs the preregistered half, and --part second runs the rest only with the interim read's
 // record (--interim) and only when that read continued or stopped for the new skill; any other launch takes no part.
 import { randomBytes } from "node:crypto";
@@ -22,7 +22,7 @@ import { dockerRig } from "../../../src/skill-eval/cli/run-host.ts";
 import { receiptsSink } from "../../../src/trial/durable.ts";
 import { insideRepo } from "../../review-noloss/suite.ts";
 import { openMeter } from "../../product-value/meter.ts";
-import { ARMS, EMPTY_BOUND, HOSTS, MODEL_KEYS, PINS } from "../frozen.ts";
+import { ARMS, CLAUDE_CODE_VERSION, EMPTY_BOUND, HOSTS, MODEL_KEYS, PINS } from "../frozen.ts";
 import { withCodex } from "./codex-rig.ts";
 import { parseBlock } from "../score/block.ts";
 import { readLook } from "../read/look.ts";
@@ -138,6 +138,11 @@ export function planRun(argv: readonly string[], env: Env): RunPlan {
   return { input: { launch, briefsDir, out, models, arms, dropped, cap, simCap, parallel, ...(look ? { look } : {}) }, item: one("--item")!, simItem: one("--sim-item")!, ledger: one("--ledger"), record: one("--record"), policy: one("--policy") ?? DEFAULT_POLICY, sink: path };
 }
 
+/** Why this checkout's trial image can't run the study: its Claude Code isn't the frozen one, so every such row would be refused after it was paid for. */
+export function imageProblem(models: readonly ModelId[], installed: string): string | null {
+  return models.some((m) => HOSTS[m] === "claude") && installed !== CLAUDE_CODE_VERSION ? "this checkout's trial image runs Claude Code " + installed + " and the study is frozen on " + CLAUDE_CODE_VERSION + "; check out a commit whose docker/host-cli.json pins " + CLAUDE_CODE_VERSION : null;
+}
+
 /** gstack-evals ohr run: one launch on the Docker rig. */
 export async function runCommand(argv: string[], io: Io, env: Env): Promise<number> {
   if (argv.includes("--help")) {
@@ -155,6 +160,11 @@ export async function runCommand(argv: string[], io: Io, env: Env): Promise<numb
   const policy = loadPolicy(plan.policy);
   if ("problem" in policy) {
     io.err("E_USAGE ohr run: --policy " + plan.policy + ": " + policy.problem);
+    return 2;
+  }
+  const image = imageProblem(plan.input.models, (JSON.parse(readFileSync(join(import.meta.dir, "../../../docker/host-cli.json"), "utf8")) as { claude: string }).claude);
+  if (image) {
+    io.err("E_USAGE ohr run: " + image);
     return 2;
   }
   const out = plan.input.out;

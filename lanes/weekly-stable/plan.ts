@@ -11,7 +11,7 @@ import { appendRow, fromMicros, Ledger, readRows, toMicros, type Row } from "../
 import { loadMultiLangPool, MULTILANG_POOL_FILE, MULTILANG_POOL_SHA256, parseMultiLangPayloadPins } from "../../quick/laneb/runner/materialize-multilang.ts";
 import { blockUsd } from "../delivery-route/money.ts";
 import { frontMatterDigests, sha256, TASK_SETUP } from "../delivery-route/pins.ts";
-import { armNamesOf, armOfLabel, ASTRA_PILOT, ASTRA_PREREG, ASTRA_VM_SIZE, ASTRA_TASK_SETUP, CHANGE1, CHANGE6, CHANGE9, CHANGE11, isPilot, isTaskSetId, isWeeklyArm, labelOf, labelsOf, MODELS, modelOfItem, PART_CAPS, partsOf, PILOTS, PREREG, REPO, S390, S390_TASKS, sessionsPerTaskOf, specOf, tarNameOf, TASK_SET, TASK_SETS, TASKS, V2_ASTRA_TASKS, V2_NEON_TASKS, V2_TASKS, WEEK_CAPS, WEEK_ITEM, weekStop, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, wingPaid, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
+import { armNamesOf, armOfLabel, type Comparison, ASTRA_PILOT, ASTRA_PREREG, ASTRA_VM_SIZE, ASTRA_TASK_SETUP, CHANGE1, CHANGE6, CHANGE9, CHANGE11, CHANGE12, CHANGE13, isPilot, isTaskSetId, isWeeklyArm, labelOf, labelsOf, MODELS, modelOf, modelOfItem, PART_CAPS, partsOf, PILOT_SPENT, PILOTS, PREREG, REPO, S390, S390_TASKS, seriesOf, sessionsPerTaskOf, specOf, tarNameOf, TASK_SET, TASK_SETS, TASKS, V2_ASTRA_TASKS, V2_NEON_TASKS, V2_TASKS, WEEK_CAPS, WEEK_ITEM, weekStop, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, wingPaid, type ModelKey, type TaskSetId, type WeeklyArm } from "./pins.ts";
 
 /** Task-set names Lane B's prepare-run.ts and L1 ItemDef materialize natively. */
 export const HARNESS_TASK_SETS = ["swerebench-r3a4", "swerebench-multilang", "tb2"] as const satisfies readonly ItemDef["taskSet"][];
@@ -473,7 +473,14 @@ export function partProjection(p: PartPlan) {
   const sessions = sessionsOf(p), first = armOfLabel(p.rects[0]?.arms[0] ?? "") ?? usage("part " + p.name + " plans no weekly arm");
   return { sessions, model, vm: toMicros(Math.max(1, Math.ceil((sessions * MODELS[first.model].vmHoursPerSession) / Number(L1.vm.reserveHours))) * blockUsd) };
 }
-export const capOf = (item: string) => (isPilot(item) ? PILOTS[modelOfItem(item)].capUsd : PART_CAPS[modelOfItem(item)][partOf(item) - 1]!);
+/** What a model's own pilot already spent of the limit of the week an item belongs to (PILOT_SPENT). A re-measure's item names
+ *  the day it runs, not the week it measures, so one run in the pilots' week or later gives up the same amount. */
+function pilotSpent(item: string, m: ModelKey) {
+  partOf(item);
+  const [, date, again] = /^ws-(\d{4}-\d{2}-\d{2})(-r\d+)?/.exec(item)!, week = isoWeek(date!).label;
+  return Object.entries(PILOT_SPENT).reduce((x, [w, spent]) => x + (w === week || (again && w < week) ? (spent[m] ?? 0) : 0), 0);
+}
+export const capOf = (item: string) => (isPilot(item) ? PILOTS[modelOfItem(item)].capUsd : PART_CAPS[modelOfItem(item)][partOf(item) - 1]! - (partOf(item) === 1 ? pilotSpent(item, modelOfItem(item)) : 0));
 export const concurrentOf = (item: string) => (isPilot(item) ? PILOTS[modelOfItem(item)].concurrent : MODELS[modelOfItem(item)].concurrent);
 const allowanceOf = (item: string) => MODELS[modelOfItem(item)].allowanceUsd;
 const parallelUsd = (item: string, parts: PartPlan[]) => Math.min(concurrentOf(item), Math.max(0, ...parts.map(sessionsOf))) * allowanceOf(item);
@@ -484,7 +491,7 @@ export function projection(item: string, parts: PartPlan[]) {
   return { sessions: proj.reduce((x, p) => x + p.sessions, 0), expected, parallel: parallelUsd(item, parts), vm, cap: capOf(item) };
 }
 
-export type WeekState = { date: string; base: string; seed: number; candidate: string; stable: string; stable_tag: string; dropped: string[]; models?: ModelKey[]; sol_effort?: string | null; task_set?: TaskSetId; task_set_file?: string | null; task_set_sha256?: string | null; model_task_sets?: Partial<Record<ModelKey, ModelTaskSetRef>> | null; multilang_payload_pins_file?: string | null; multilang_payload_pins_sha256?: string | null; [WEEK_DIR_SYM]?: string };
+export type WeekState = { series?: number; comparison?: Comparison; date: string; base: string; seed: number; candidate: string; stable: string; stable_tag: string; dropped: string[]; models?: ModelKey[]; sol_effort?: string | null; task_set?: TaskSetId; task_set_file?: string | null; task_set_sha256?: string | null; model_task_sets?: Partial<Record<ModelKey, ModelTaskSetRef>> | null; multilang_payload_pins_file?: string | null; multilang_payload_pins_sha256?: string | null; [WEEK_DIR_SYM]?: string };
 /** The models a week runs: those resolve recorded, Opus alone for a week resolved before pre-run change 6. */
 export const modelsOf = (w: { models?: ModelKey[] } | null) => w?.models ?? (["opus"] as ModelKey[]);
 /** Sol's pinned effort for a week: sol_effort recorded at resolve, "low" for historical weeks resolved before sol_effort existed, or MODELS.sol.effort when no week is given. */
@@ -500,7 +507,8 @@ export function profileFor(item: string, week: WeekState | null, repo = REPO, ba
   const baseTs = isPilot(item) ? pilotTaskSetOf(ref, m, repo, baseDir) : taskSetOf(ref, repo, baseDir);
   const ts = isPilot(item) ? baseTs : taskSetForModel(ref, m, repo, baseDir);
   const seed = week?.seed ?? weekSeed(new Date().toISOString().slice(0, 10));
-  const def: ItemDef = { capUsd: capOf(item), taskSet: ts.harnessTaskSet, cells: M.cells, allowanceUsd: M.allowanceUsd, model: M.id };
+  const series = seriesOf(week);
+  const def: ItemDef = { capUsd: capOf(item), taskSet: ts.harnessTaskSet, cells: M.cells, allowanceUsd: M.allowanceUsd, model: modelOf(m, series).id };
   const payloadPins = resolveModelMultiLangPins(baseTs, ts, ref, baseDir);
   return {
     items: { [item]: def },
@@ -518,7 +526,7 @@ export function profileFor(item: string, week: WeekState | null, repo = REPO, ba
     ...(payloadPins ? { payloadPins } : {}),
     attempt2: { skip: () => null, owed: (runs) => owedReruns(runs, m === "sol" ? solEffortOf(week) : m === "astra" ? MODELS.astra.effort : undefined) },
     parts: (name, _frozen, inputs) => {
-      for (const dir of [PREREG, CHANGE1, ...(m === "sol" || m === "astra" ? [CHANGE6] : []), ...(m === "neon" || m === "astra" || ts.id === "v2" ? [CHANGE9] : []), ...(m === "neon" ? [CHANGE11] : []), ...(m === "astra" ? [ASTRA_PREREG] : [])]) for (const [f, d] of frontMatterDigests(readFileSync(join(repo, dir, "README.md"), "utf8"))) inputs[dir.split("/").pop() + "/" + f] = d;
+      for (const dir of [PREREG, CHANGE1, ...(m === "sol" || m === "astra" ? [CHANGE6] : []), ...(m === "neon" || m === "astra" || ts.id === "v2" ? [CHANGE9] : []), ...(m === "neon" ? [CHANGE11] : []), ...(m === "astra" ? [ASTRA_PREREG] : []), ...(series >= 2 ? [CHANGE12] : []), ...(week?.comparison ? [CHANGE13] : [])]) for (const [f, d] of frontMatterDigests(readFileSync(join(repo, dir, "README.md"), "utf8"))) inputs[dir.split("/").pop() + "/" + f] = d;
       if (week) {
         inputs["week:candidate"] = week.candidate; inputs["week:stable"] = week.stable; inputs["week:dropped"] = week.dropped.join(",") || "-";
       }
@@ -529,10 +537,10 @@ export function profileFor(item: string, week: WeekState | null, repo = REPO, ba
   };
 }
 /** Lightweight profile for attach, recover, and host-down that never reads external task-set manifests so teardown and salvage stay resilient if a source file moves. */
-export function teardownProfileFor(item: string, planTaskSet?: string): Profile {
+export function teardownProfileFor(item: string, planTaskSet?: string, week: WeekState | null = null): Profile {
   const m = modelOfItem(item), M = MODELS[m];
   const taskSet: HarnessTaskSet = isHarnessTaskSet(planTaskSet ?? "") ? (planTaskSet as HarnessTaskSet) : TASK_SET.name;
-  const def: ItemDef = { capUsd: capOf(item), taskSet, cells: M.cells, allowanceUsd: M.allowanceUsd, model: M.id };
+  const def: ItemDef = { capUsd: capOf(item), taskSet, cells: M.cells, allowanceUsd: M.allowanceUsd, model: modelOf(m, seriesOf(week)).id };
   return {
     items: { [item]: def },
     armSpecs: Object.fromEntries(armNamesOf(m).map((a) => [labelOf(m, a), specOf(m, a)])),
@@ -567,7 +575,7 @@ export function approve(path: string, item: string, capUsd: number, by: string) 
       : m === "astra"
         ? "Astra's one-time pilot's $" + PILOTS.astra.capUsd + " cap (Codex CLI 0.170.0 with model_catalog_gpt63.json)"
         : "the one-time pilot's $" + PILOTS.opus.capUsd + " cap (pre-run change 3)";
-  new Ledger(path, item).approve(capUsd, { approved_by: by, source: isPilot(item) ? "weekly stable number: " + pilotSource : "weekly stable number: " + wing + "part " + partOf(item) + "'s share of the week's $" + wingPaid(m) + " " + wing + "paid cap" });
+  new Ledger(path, item).approve(capUsd, { approved_by: by, source: isPilot(item) ? "weekly stable number: " + pilotSource : "weekly stable number: " + wing + "part " + partOf(item) + "'s share of the week's $" + (wingPaid(m) - pilotSpent(item, m)) + " " + wing + "paid cap" });
   itemCheck(readRows(path), item, capOf(item));
 }
 const VM_ID = /(^|\/)vm(-\d+)?$|^host-\d+$/;
@@ -648,14 +656,14 @@ function itemProjection(item: string, rows: Row[], plan: { parts: PartPlan[]; fi
   return { item, ...t, closed, total, left: left.length, counted: t.done ? t.settled : Math.max(t.settled + t.open, total) };
 }
 /** The launch guard. The item's projection against its cap; for a week's part, every part of the week's models plus the
- *  weekly thread's own meter against the week stop ($645 Opus alone, $1,145 Opus+Neon, $1,020 Opus+Sol, $1,520 Opus+Sol+Neon). The other items
+ *  weekly thread's own meter against the week stop ($645 Opus alone, $1,145 Opus+Neon, $1,020 Opus+Sol, $1,520 Opus+Sol+Neon, less what a pilot already spent of that week's limit). The other items
  *  of a closed model (Sol after its build failed before ./setup, pre-run change 7) count only what they spent, since none of
  *  their parts will run. A relaunch is never refused on money: an overshoot prints OVERSHOOT for the Captain and the relaunch
  *  salvages first. Astra's own items also answer to Wing 1's $406 hard cap, which counts each Astra item at its full ledger
  *  authorization and Astra's meter (its own when given, else the whole thread's). A launch over it is refused; a relaunch
  *  over it salvages first and is refused before any VM boots (strict, run from the relaunch's beforeBoot). */
 export function guard(item: string, ledgers: Record<string, Row[]>, plans: Record<string, { parts: PartPlan[]; finished: string[] }>, meterUsd: number, relaunching?: string, models: readonly ModelKey[] = ["opus"], closed: readonly ModelKey[] = [], astra: { meterUsd?: number; strict?: boolean; weekBase?: string } = {}) {
-  const why: string[] = [], usd = (m: number) => "$" + fromMicros(m).toFixed(2), week = !isPilot(item), stop = weekStop(models);
+  const why: string[] = [], usd = (m: number) => "$" + fromMicros(m).toFixed(2), week = !isPilot(item), stop = weekStop(models) - (week ? models.reduce((x, m) => x + pilotSpent(item, m), 0) : 0);
   if (week && !models.includes(modelOfItem(item))) usage("refused: " + item + " is " + modelOfItem(item) + "'s, and this week runs " + models.join(" and "));
   const astraPilotBound = item === ASTRA_PILOT.item && astra.weekBase !== undefined;
   const items = week ? partItems(baseOf(item), models) : astraPilotBound ? [item, ...partItems(astra.weekBase!, ["astra"])] : [item];

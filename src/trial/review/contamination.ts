@@ -36,6 +36,7 @@ export const SUITE_MARKERS = ["review-real-bugs", "harness-evals"] as const;
 export const UNTESTED_SHARE = 0.1;
 /** The most result text one blind case carries. */
 export const CASE_RESULT_CHARS = 20_000;
+/** The review-models study's two second readers. The study is finished and its saved reads name them, so they stay. */
 export const SECOND_READERS = { claude: "openai/gpt-6.2-astra", voice: "anthropic/claude-opus-5-5" } as const;
 
 /** One unit's markers: its PR and fix PR, its fix commit, its advisory and CVE ids. */

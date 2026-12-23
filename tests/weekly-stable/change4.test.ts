@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { gunzipSha, noneArchiveProblem } from "../../lanes/weekly-stable/arms.ts";
 import { main, paidGate, partProblems, recordLook, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
 import { partItems, taskLists } from "../../lanes/weekly-stable/plan.ts";
-import { MODELS } from "../../lanes/weekly-stable/pins.ts";
+import { MODELS, SERIES } from "../../lanes/weekly-stable/pins.ts";
 const MODEL = MODELS.opus;
 import { pulledInputs } from "../../lanes/delivery-route/table.ts";
 import { beyond, buildWeeklyTable, look, openCells, owed, pairsOf, reading, uniqueTrials, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
@@ -26,7 +26,7 @@ const TARS = { candidate: "tar-c", stable: "tar-s", none: "tar-n" };
 const RUN = taskLists().run;
 const week = (o: Partial<WeekFile> = {}): WeekFile => ({
   date: "2026-11-28", week_of: null, base: "ws-2026-11-28", seed: 1, start: "2026-11-28T06:00:00.000Z", candidate: "c".repeat(40), stable: "s".repeat(40), stable_tag: "v1.0.0.0",
-  decision: { kind: "run" } as WeekFile["decision"], held: null, dropped: [], setup_failed: [], contamination: {}, smoke: { rig: [], flag: null, detail: [] }, arms: { pass: true, tars: TARS }, look: null, ...o,
+  series: SERIES, decision: { kind: "run" } as WeekFile["decision"], held: null, dropped: [], setup_failed: [], contamination: {}, smoke: { rig: [], flag: null, detail: [] }, arms: { pass: true, tars: TARS }, look: null, ...o,
 });
 let n = 0;
 const row = (task: string, arm: WeeklyRow["arm"], pass: boolean, o: Partial<WeeklyRow> = {}): WeeklyRow => ({

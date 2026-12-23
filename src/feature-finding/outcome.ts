@@ -23,6 +23,7 @@ export const EVAL_STATES: Readonly<Record<string, EvalState>> = {
   PROCEED_TO_CALIBRATION: "passed",
   AA_GATE_PASSED: "passed",
   FAIL: "failed",
+  REGRESSION: "failed",
   AA_GATE_FAILED: "failed",
   HOLD: "held",
   STAGE0_STOP_HOLD: "held",

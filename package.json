@@ -12,6 +12,8 @@
     "gstack-evals": "bin/gstack-evals"
   },
   "scripts": {
+    "prepare": "[ ! -e .git ] || bun scripts/blind-answers.ts install || true",
+    "blind:check": "bun scripts/blind-answers.ts",
     "test": "bun test",
     "test:core": "bun scripts/ci-tree.ts test --core",
     "typecheck": "tsc --noEmit && tsc -p quick/replay/tsconfig.json",
@@ -30,7 +32,7 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "0.3.314",
+    "@anthropic-ai/claude-agent-sdk": "0.3.354",
     "@ast-grep/lang-go": "0.0.6",
     "@ast-grep/lang-python": "0.0.6",
     "@ast-grep/lang-rust": "0.0.7",

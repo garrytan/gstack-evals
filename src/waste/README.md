@@ -49,7 +49,7 @@ Tool results in exports are cut to a few thousand characters (`cut_results` coun
 
 ## receipts: R5 from /ship receipts
 
-Each file is a PR body or any text that holds a /ship receipt. The reader takes the last `gstack-ship-receipt` block's `review_loop`, or failing that the last `REVIEW_LOOP:` line. Rounds follow gstack's rule: `review_loop.rounds`, or else passes plus fix-checks, with fix-checks counted as 0 when not recorded. R51 caps rounds at 2. It counts files with no receipt, passes and rounds, how far each goes past the cap, the PRs past it, and rounds by count.
+Each file is a PR body or any text that holds a /ship receipt. The reader takes the last `gstack-ship-receipt` block's `review_loop`, or failing that the last `REVIEW_LOOP:` line. Rounds follow gstack's rule: `review_loop.rounds`, or else passes plus fix-checks, with fix-checks counted as 0 when not recorded. It counts files with no receipt, passes, rounds, and rounds by count.
 
 ## prs: per-PR replay data
 
@@ -57,7 +57,7 @@ One JSON file with a `prs` array and an optional `catches` array, in the shape o
 
 - `ci`: heads with and without CI jobs, heads whose job count is not measured, workflow runs, reruns, red heads, job minutes, and wall minutes over all heads and over final heads.
 - `local_checks`: pregate, ship_preflight, ubicloud_verify and train_gate, the local deterministic gates that rerun what CI runs at the same tree. Runs and wall minutes are summed from numbers only; a run count that isn't a number counts as `runs_not_measured`, and a wall time given as text, an estimate, counts as `wall_estimate_only`.
-- `review`: /ship passes (from receipt_loop, review_loop or the ship_panel gate), passes per head over the PRs whose heads are measured, rounds (gstack's rule, as for receipts), passes and rounds past the cap of 2 and the PRs past it, /ship runs, and platform review runs per head over the PRs whose heads are measured.
+- `review`: /ship passes (from receipt_loop, review_loop or the ship_panel gate), passes per head over the PRs whose heads are measured, rounds (gstack's rule, as for receipts), /ship runs, and platform review runs per head over the PRs whose heads are measured.
 - `catches`: catches by first-gate family, weighted by `count`. Escapes, catches marked `strict: false` and catches outside the sample window are counted apart and left out of `counted`.
 
 ## Tests

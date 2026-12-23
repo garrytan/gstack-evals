@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { main, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
-import { MODELS } from "../../lanes/weekly-stable/pins.ts";
+import { MODELS, SERIES } from "../../lanes/weekly-stable/pins.ts";
 import { taskLists, weekSeed } from "../../lanes/weekly-stable/plan.ts";
 import {
   claudeWeeklyRow,
@@ -323,7 +323,7 @@ describe("weekly-stable additive R149 reliability, lanes, and slice matrix", () 
       stable: "s".repeat(40),
       stable_tag: "v1.108.0.0",
       start: "2026-12-06T00:00:00.000Z",
-      decision: { kind: "run", stable: { tag: "v1.108.0.0", sha: "s".repeat(40) } } as WeekFile["decision"],
+      series: SERIES, decision: { kind: "run", stable: { tag: "v1.108.0.0", sha: "s".repeat(40) } } as WeekFile["decision"],
       held: null,
       dropped: [],
       setup_failed: [],

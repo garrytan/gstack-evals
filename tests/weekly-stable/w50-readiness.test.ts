@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { contaminationSearch, formsOf, otherPattern, scanText } from "../../lanes/weekly-stable/arms.ts";
 import { main as weeklyMain, multiLangPinGate, planPinsGate, recordInput, resultsCheck, tableGate, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
-import { CHANGE6, CHANGE8, CHANGE9, CHANGE10, MODELS, NEON_ENABLED, neonEnabled, NONE_TAR_SHA256, PART_CAPS, TASK_SETS, V2_TASKS, WEEK_CAPS, weekModels, weekStop, wingPaid } from "../../lanes/weekly-stable/pins.ts";
+import { CHANGE6, CHANGE8, CHANGE9, CHANGE10, modelOf, MODELS, NEON_ENABLED, neonEnabled, NONE_TAR_SHA256, PART_CAPS, SERIES, TASK_SETS, V2_TASKS, WEEK_CAPS, weekModels, weekStop, wingPaid } from "../../lanes/weekly-stable/pins.ts";
 import { HARNESS_TASK_SETS, itemsOf, loadTaskSetFile, pinnedV2TaskSet, plannedMddPoints, profileFor, projection, resolveMultiLangPins, taskSetOf, weekBase, weekPlan, weekSeed } from "../../lanes/weekly-stable/plan.ts";
 import { weeklyProxyConfig } from "../../lanes/weekly-stable/proxy.ts";
 import { armIds, buildWeeklyTable, claudeWeeklyRow, owed, pilotCheck, reading, resultsMarkdown, weekRecord, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
@@ -82,7 +82,7 @@ function makeWeeklyRow(o: {
     schema: "b1-session/1",
     trial: o.trial,
     task: o.task,
-    model: MODELS[wing].id,
+    model: modelOf(wing, 1).id,
     wing,
     label: wing === "sol" ? "cx-" + o.arm : wing === "neon" ? "neon-" + o.arm : o.arm,
     arm: o.arm,
@@ -435,10 +435,10 @@ describe("pre-run change 9 bundle, oracle-verified MultiLang v2 manifest, and Ne
       );
       writeFileSync(join(out, "results.md"), resultsMarkdown([], [], "2026-W50", ["opus", "sol", "neon"]));
 
-      expect(resultsCheck(work, out, ["opus", "sol"])).toBe("pass");
+      expect(resultsCheck(work, out, ["opus", "sol"], "results.md", 1)).toBe("pass");
       expect(readFileSync(argsLog, "utf8")).toBe(join(REPO, CHANGE6, "eval-plan.md"));
 
-      expect(resultsCheck(work, out, ["opus", "sol", "neon"])).toBe("pass");
+      expect(resultsCheck(work, out, ["opus", "sol", "neon"], "results.md", 1)).toBe("pass");
       expect(readFileSync(argsLog, "utf8")).toBe(join(REPO, CHANGE9, "eval-plan.md"));
     } finally {
       rmSync(tmp, { recursive: true, force: true });
@@ -1443,8 +1443,8 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       ],
       recordInput(w, "pass", specZeroNone).input,
     );
-    expect("vs_none" in rec.models[MODELS.opus.id]!).toBe(false);
-    expect("vs_none" in rec.models[MODELS.sol.id]!).toBe(false);
+    expect("vs_none" in rec.models[modelOf("opus", 1).id]!).toBe(false);
+    expect("vs_none" in rec.models[modelOf("sol", 1).id]!).toBe(false);
   });
 
   test("profileFor threads week-bound sol_effort into attempt2.owed() using recorded Codex 0.170.0 rollout", () => {
@@ -1616,7 +1616,7 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       let i = 0;
       const pilotRows: WeeklyRow[] = spec.pilot.flatMap((task) =>
         (["candidate", "stable", "none"] as const).map((arm) =>
-          makeWeeklyRow({ trial: "pt-" + ++i, task, wing: "opus", arm, tar_sha256: shaByArm[arm], part: "pilot", run_id: "pilot-run-ts-check", payload_pins_sha256: pilotPinsSha }),
+          ({ ...makeWeeklyRow({ trial: "pt-" + ++i, task, wing: "opus", arm, tar_sha256: shaByArm[arm], part: "pilot", run_id: "pilot-run-ts-check", payload_pins_sha256: pilotPinsSha }), model: MODELS.opus.id }),
         ),
       );
       const pilotTable = join(tmp, "pilot-table.jsonl");
@@ -1773,8 +1773,8 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       const rec = JSON.parse(readFileSync(join(out, "weekly.json"), "utf8"));
       expect(rec.verdict).toBe("NO_CHANGE");
       expect(rec.task_set).toBe("v2");
-      expect("vs_none" in rec.models[MODELS.opus.id]).toBe(false);
-      expect("vs_none" in rec.models[MODELS.sol.id]).toBe(false);
+      expect("vs_none" in rec.models[modelOf("opus", 1).id]).toBe(false);
+      expect("vs_none" in rec.models[modelOf("sol", 1).id]).toBe(false);
       expect(readFileSync(join(out, "report.txt"), "utf8")).toContain("n/a (0 pairs)");
       expect(readFileSync(join(out, "page-row.md"), "utf8")).toContain("vs none n/a");
     } finally {
@@ -2595,7 +2595,7 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       const shaA = sha256File(pinsA), shaB = sha256File(pinsB);
       const weekB = join(tmp, "week-b");
       mkdirSync(weekB, { recursive: true });
-      writeFileSync(join(weekB, "week.json"), JSON.stringify(makeWeek({ task_set: "v2", task_set_file: v2ManPath, task_set_sha256: v2ManSha, multilang_payload_pins_file: pinsB, multilang_payload_pins_sha256: shaB }), null, 2) + "\n");
+      writeFileSync(join(weekB, "week.json"), JSON.stringify(makeWeek({ series: SERIES, task_set: "v2", task_set_file: v2ManPath, task_set_sha256: v2ManSha, multilang_payload_pins_file: pinsB, multilang_payload_pins_sha256: shaB }), null, 2) + "\n");
       const pilotWorkB = join(tmp, "pilot-work-b");
       mkdirSync(join(pilotWorkB, "pilot/pulled/jobs/job-b"), { recursive: true });
       mkdirSync(join(pilotWorkB, "pilot/pulled/out"), { recursive: true });
@@ -2616,6 +2616,7 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
           writeFileSync(join(td, "result.json"), JSON.stringify({ trial_name: tn, task_name: tid, verifier_result: { rewards: { reward: 1 } } }));
           writeFileSync(join(td, "evaluator/usersim-events.jsonl"), JSON.stringify({ event: "arm", tar_sha256: shaByArm[arm] }) + "\n");
           writeFileSync(join(td, "evaluator/sdk-messages.jsonl"), JSON.stringify({ type: "SystemMessage", init: { skills: arm === "none" ? [] : ["gstack", "ship"] } }) + "\n");
+          mkdirSync(join(td, "evaluator/claude-projects/w"), { recursive: true }); writeFileSync(join(td, "evaluator/claude-projects/w/s.jsonl"), JSON.stringify({ type: "attachment", attachment: { type: "skill_listing", content: "- gstack: Routes to the right skill" } }) + "\n");
           if (arm !== "none") writeFileSync(join(td, "evaluator/gstack-hooks/hooks/skill-route.log"), "event=route skill=ship\n");
           proxySessLines.push(JSON.stringify({ id: "s-" + tn, trial: tn, ok_responses: 2, spent_micros: 100000, opened_at: "2026-12-05T12:00:00Z" }));
         }
@@ -3510,7 +3511,7 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
       let idx3 = 0;
       const rowsNoRun3 = v2Spec.pilot.flatMap((tid) =>
         (["candidate", "stable", "none"] as const).map((arm) =>
-          makeWeeklyRow({ trial: "nw-" + ++idx3, task: tid, wing: "opus", arm, outcome: "graded", pass: true, tar_sha256: shaByArm3[arm], part: "pilot", payload_pins_sha256: pinsSha3 }),
+          ({ ...makeWeeklyRow({ trial: "nw-" + ++idx3, task: tid, wing: "opus", arm, outcome: "graded", pass: true, tar_sha256: shaByArm3[arm], part: "pilot", payload_pins_sha256: pinsSha3 }), model: MODELS.opus.id }),
         ),
       );
       const tableNoRun3 = join(tmp, "table-no-run.jsonl");
