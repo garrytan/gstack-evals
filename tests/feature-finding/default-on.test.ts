@@ -920,8 +920,8 @@ describe("a recorded run becomes one receipt", () => {
       skillEval("run-one", "1", join(path, ".."));
       same(path);
       expect([read("aud-b"), weekly("aud-b")]).toEqual([[[], 2, 1], [[], false]]);
-      // So does a correction of the second name, which nobody has read either, and the same file under a third
-      same(skillEval("run-two", "0", join(dir, "other"), "2.0.0").path, "run-three");
+      // So does the same file under a third name
+      same(path, "run-three");
       expect(read("aud-b")).toEqual([[], 3, 1]);
       expect(read("aud-a")).toEqual([["run-one", "run-one", "run-two", "run-three"], 0, 0]);
       expect(read("aud-b")).toEqual([[], 0, 4]);
@@ -1049,6 +1049,56 @@ describe("a recorded run becomes one receipt", () => {
       }
     });
 
+    test("nobody has read stays with the readers of a run that only claimed it or has only a gap line about it", () => {
+      for (const held of ["gap line", "claim"]) {
+        skillEval("run-one", "1");
+        read("aud-a", "aud-b");
+        const later = { authoritative_revision: "c".repeat(40), trigger_kind: "correction" as const };
+        const { envelope } = load().pendingReferences[0]!;
+        skillEval("run-two", "0");
+        const waiting = load().pendingReferences[1]!.envelope;
+        FeatureFindingStore.mutateFile(store, (s) => {
+          s.receipts[0]!.audience_scopes = ["aud-a"];
+          if (held === "gap line") reconcileMissingResults({ store: s, manifests: [{ envelope: { ...waiting, ...later, run_id: "run-one" }, authoritative_order: 2, eligible: false, gap_reason: "no_budget", scope_source: "set", audience_scopes: ["aud-a", "aud-b"] }], auth: two, nowUtc: now });
+          else expect(s.claimRun({ ...envelope, ...later, verdict_digest: waiting.verdict_digest, evidence_digest: waiting.evidence_digest }, two, now, 2).status).toBe("claimed");
+        });
+        const seen = (audience: string) => runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: audience, nowUtc: now, auth: two }).evidence_gaps.some((g) => g.includes("no_budget"));
+        expect([held, seen("aud-a"), seen("aud-b")]).toEqual([held, held === "gap line", false]);
+        expect([held, read("aud-b")[1]]).toEqual([held, 1]);
+        expect([held, read("aud-a")[1], load().receipts.at(-1)!.audience_scopes]).toEqual([held, 0, ["aud-a"]]);
+        rmSync(store);
+      }
+    });
+
+    test("holds nothing up once a newer result replaced it unread", () => {
+      const { path } = skillEval("run-one", "0");
+      read("aud-a");
+      const { path: second } = skillEval("run-two", "1");
+      read("aud-b");
+      writeFileSync(path, readFileSync(second));
+      same(path, "run-one");
+      expect([read("aud-a")[1], read("aud-b")[1]]).toEqual([1, 1]);
+      skillEval("run-one", "0", join(dir, "third"), "3.0.0");
+      expect(load().pendingReferences.map((r) => r.outcome ?? null)).toEqual(["receipt", "receipt", "superseded", null]);
+      expect([read("aud-b")[1], read("aud-a")[1]]).toEqual([1, 0]);
+    });
+
+    test("committed without a receipt is still only for those its findings were written for", () => {
+      const { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!;
+      const loaded = loadSkillEvalVerdictSnapshot({ verdictPath: path, scope: SCOPE, safePointer: "eval-runs/verdict.json", audienceScopes: ["aud-a"] });
+      FeatureFindingStore.mutateFile(store, (s) => {
+        s.pendingReferences = [];
+        expect(processTriggerEnvelope({ store: s, envelope: { ...envelope }, auth: two, authoritativeOrder: 1, skillPath: "stub", verifySkillPin, loadAuthorizedSnapshot: () => loaded.snapshot, verifyVerdictDigestAfter: () => loaded.verdictDigest, nowUtc: now }).ok).toBe(true);
+      });
+      same(path);
+      record(path, { run_id: "run-one", scope: SCOPE, trigger_kind: "invalidation" });
+      FeatureFindingStore.mutateFile(store, (s) => s.enqueuePendingReference({ ...envelope, trigger_kind: "invalidation" }, 1, now, { runner: "skill-eval", scope_source: "set" }));
+      const found = support();
+      expect([load().receipts, found.map(([state]) => state)]).toEqual([[], ["active", "active"]]);
+      expect([read("aud-b")[0], load().receipts, support()]).toEqual([[], [], found]);
+      expect([read("aud-a")[1], new Set(load().receipts.flatMap((r) => r.audience_scopes))]).toEqual([0, new Set(["aud-a"])]);
+    });
+
     test("leaves a run to those who may see every receipt it has, not only the first", () => {
       const { path } = skillEval("run-one", "1");
       read("aud-a", "aud-b");
@@ -1093,9 +1143,9 @@ describe("a recorded run becomes one receipt", () => {
         }
         expect(list({ authoritative_revision: "b".repeat(40) }).local_gaps_recorded).toBe(0);
         expect([order, eligible, lines("aud-a"), lines("aud-b")]).toEqual([order, eligible, 1, 0]);
-        // Another result under the same key gets its own line. If nobody has read the run, it is for those who may read what the run holds
+        // Another result under the same key gets its own line, for those who may read what the run already holds
         list({ authoritative_revision: "b".repeat(40), verdict_digest: "e".repeat(64) });
-        expect([order, eligible, lines("aud-a"), lines("aud-b")]).toEqual([order, eligible, 2, order === "its run read by both" ? 1 : 0]);
+        expect([order, eligible, lines("aud-a"), lines("aud-b")]).toEqual([order, eligible, 2, 0]);
         rmSync(store);
       }
     });

@@ -56,23 +56,22 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
     return true;
   };
   // Every result a run holds: read, expired, waiting, claimed or named by a gap line
-  const held = records.map(({ envelope: e }) => ({ run: e.run_id, result: e.verdict_digest, waiting: !readBy.has(e.verdict_digest) }));
-  for (const c of store.claims.values()) if (c.scope === scope) held.push({ run: c.run_id, result: c.verdict_digest, waiting: false });
-  for (const g of store.localGaps) {
-    const run = g.scope === scope ? claimKeyRun(g.claim_key) : null;
-    if (run !== null && g.verdict_digest) held.push({ run, result: g.verdict_digest, waiting: false });
-  }
+  const held: Array<[run: string | null, result: string | undefined]> = records.map(({ envelope: e }) => [e.run_id, e.verdict_digest]);
+  for (const c of store.claims.values()) if (c.scope === scope) held.push([c.run_id, c.verdict_digest]);
+  for (const g of store.localGaps) if (g.scope === scope) held.push([claimKeyRun(g.claim_key), g.verdict_digest]);
+  for (const c of store.contributions.values()) if (c.scope === scope) narrow(runReaders, c.run_id, c.audience_scopes);
   for (const r of store.receipts) {
     if (r.scope !== scope) continue;
     if (!runRead.has(r.run_id)) runRead.set(r.run_id, r.audience_scopes);
     narrow(runReaders, r.run_id, r.audience_scopes);
   }
   // A new record can replace or withdraw all its run holds, so it is for those who may read all of that, and a result
-  // nobody has read is for those who may read every run it waits in. One narrows the other, so this repeats until nothing changes.
+  // nobody has read is for those who may read every run that holds it. One narrows the other, so this repeats until nothing changes.
   for (let changed = true; changed; ) {
     changed = false;
-    for (const { run, result, waiting } of held) {
-      if (waiting && narrow(resultReaders, result, runReaders.get(run))) changed = true;
+    for (const [run, result] of held) {
+      if (run === null || !result) continue;
+      if (!readBy.has(result) && narrow(resultReaders, result, runReaders.get(run))) changed = true;
       if (narrow(runReaders, run, resultReaders.get(result))) changed = true;
     }
   }

@@ -961,10 +961,10 @@ export class FeatureFindingStore {
     return { ok: true, affected: locks };
   }
 
-  /** Which runs hold which results. A record the policy or its claim refuses holds none. */
+  /** Which runs hold which results. A record that was refused, or replaced before anyone read it, holds none. */
   heldResults(scope: string, auth: AuthPolicy): HeldResults {
     const records = this.pendingReferences.filter(({ envelope: e, processed, outcome, authoritative_order }) =>
-      e.scope === scope && e.trigger_kind !== "invalidation" && validateTriggerEnvelope(e, auth).ok && ((processed && outcome !== "superseded") || this.claimRefusal(e, authoritative_order) === null));
+      e.scope === scope && e.trigger_kind !== "invalidation" && validateTriggerEnvelope(e, auth).ok && (processed ? outcome !== "superseded" : this.claimRefusal(e, authoritative_order) === null));
     const waiting = new Map<string, string[]>();
     for (const { envelope: e } of records) {
       const key = buildClaimKey(e.scope, e.suite, e.run_id, e.authoritative_revision);
