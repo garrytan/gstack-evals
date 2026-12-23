@@ -1016,9 +1016,30 @@ describe("a recorded run becomes one receipt", () => {
         skillEval(run, "0");
         read("aud-a");
         const { envelope } = load().pendingReferences[0]!;
-        FeatureFindingStore.mutateFile(store, (s) => reconcileMissingResults({ store: s, manifests: [{ envelope: { ...envelope, run_id: "run-one", authoritative_revision: "b".repeat(40) }, authoritative_order: 1, eligible: false, gap_reason: "no_budget", scope_source: "set", audience_scopes: ["aud-a", "aud-b"] }], auth: two, nowUtc: now }));
+        FeatureFindingStore.mutateFile(store, (s) => reconcileMissingResults({ store: s, manifests: [{ envelope: { ...envelope, run_id: "run-one", authoritative_revision: "b".repeat(40), verdict_digest: "e".repeat(64) }, authoritative_order: 1, eligible: false, gap_reason: "no_budget", scope_source: "set", audience_scopes: ["aud-a", "aud-b"] }], auth: two, nowUtc: now }));
         const seen = (audience: string) => runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: audience, nowUtc: now, auth: two }).evidence_gaps.some((g) => g.includes("no_budget"));
         expect([run, seen("aud-a"), seen("aud-b")]).toEqual([run, true, shown]);
+        rmSync(store);
+      }
+    });
+
+    test("hides a gap line about it from everyone it was not first read for, listed before or after that reading", () => {
+      for (const order of ["read first", "listed first"]) for (const eligible of [false, true]) {
+        skillEval("run-one", "0");
+        const { envelope } = load().pendingReferences[0]!;
+        const list = (over: object = {}) => FeatureFindingStore.mutateFile(store, (s) => reconcileMissingResults({ store: s, manifests: [{ envelope: { ...envelope, run_id: "run-two", ...over }, authoritative_order: 1, eligible, gap_reason: "no_budget", scope_source: "set", audience_scopes: ["aud-a", "aud-b"] }], auth: two, nowUtc: now }));
+        const lines = (audience: string) => runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: audience, nowUtc: now, auth: two }).evidence_gaps.filter((g) => g.includes("::run-two::")).length;
+        if (order === "read first") read("aud-a");
+        list();
+        if (order === "listed first") {
+          expect([order, eligible, lines("aud-a"), lines("aud-b")]).toEqual([order, eligible, 1, 1]);
+          read("aud-a");
+        }
+        expect(list().local_gaps_recorded).toBe(0);
+        expect([order, eligible, lines("aud-a"), lines("aud-b")]).toEqual([order, eligible, 1, 0]);
+        // Another result under the same key gets its own line, and that one is for both groups
+        list({ verdict_digest: "e".repeat(64) });
+        expect([order, eligible, lines("aud-a"), lines("aud-b")]).toEqual([order, eligible, 2, 1]);
         rmSync(store);
       }
     });

@@ -315,9 +315,10 @@ export interface LocalGapRecord {
   reason: string;
   at_utc: string;
   audience_scopes?: string[];
-  /** Both are set when the line has no claim to take them from. */
+  /** All three are set when the line has no claim to take them from. */
   producer_id?: string;
   scope_source?: ScopeSource;
+  verdict_digest?: string;
 }
 
 export type TrialTerminationClass =

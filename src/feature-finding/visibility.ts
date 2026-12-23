@@ -91,7 +91,7 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
     unread: ({ envelope, scope_source }) => access(envelope, resultsOf(envelope), envelope.producer_id, scope_source, audiences),
     gap(g) {
       const claim = store.claims.get(g.claim_key), run_id = claimKeyRun(g.claim_key);
-      return access({ scope: g.scope, run_id }, madeFrom(g.claim_key), g.producer_id ?? claim?.producer_id, g.scope_source ?? claim?.scope_source, g.audience_scopes ?? []);
+      return access({ scope: g.scope, run_id }, [...(g.verdict_digest ? [g.verdict_digest] : []), ...madeFrom(g.claim_key)], g.producer_id ?? claim?.producer_id, g.scope_source ?? claim?.scope_source, g.audience_scopes ?? []);
     },
     finding(f) {
       const parts = f.supporting_keys.map((k) => {
