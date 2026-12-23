@@ -591,7 +591,7 @@ export function verifyCanonicalSkillPin(skillPath: string): SkillPinCheck {
 }
 
 export function isValidScope(scope: string): boolean {
-  return SCOPE_RE.test(scope) && !scope.includes("::") && !scope.endsWith(":");
+  return typeof scope === "string" && SCOPE_RE.test(scope) && !scope.includes("::") && !scope.endsWith(":");
 }
 
 /** A scope somebody can mean. "unknown" is what a caller writes when it has none. */
@@ -746,9 +746,9 @@ export function malformedEnvelope(env: TriggerEnvelope): string | null {
   if (containsSealedOrSecretMaterial(env.run_id)) return "sealed_or_secret_disclosure_blocked";
   if (!isKeyPart(env.authoritative_revision) || !REV_RE.test(env.authoritative_revision) || hasPathTraversalOrUnsafePointer(env.authoritative_revision)) return "malformed_revision";
   if (!VALID_TRIGGERS.has(env.trigger_kind)) return "invalid_trigger_kind";
-  if (![env.manifest_digest, env.evidence_digest, env.verdict_digest].every((d) => SHA256_RE.test(d))) return "invalid_digest";
-  if (!env.producer_id || env.producer_id.length > 64) return "unauthorized_producer";
-  return ISO_UTC_RE.test(env.enqueued_at_utc) && ISO_UTC_RE.test(env.retention_expires_at_utc) ? null : "invalid_timestamp";
+  if (![env.manifest_digest, env.evidence_digest, env.verdict_digest].every((d) => typeof d === "string" && SHA256_RE.test(d))) return "invalid_digest";
+  if (typeof env.producer_id !== "string" || !env.producer_id || env.producer_id.length > 64) return "unauthorized_producer";
+  return [env.enqueued_at_utc, env.retention_expires_at_utc].every((t) => typeof t === "string" && ISO_UTC_RE.test(t)) ? null : "invalid_timestamp";
 }
 
 export function validateTriggerEnvelope(

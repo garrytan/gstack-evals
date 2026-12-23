@@ -1438,7 +1438,75 @@ describe("a recorded run becomes one receipt", () => {
         });
         expect([over, load().pendingReferences.length, shown(two)]).toEqual([over, 3, withheld]);
       }
+      // Nor does its own producer's later pass take the failure out of the count, because nobody will read that one either
+      FeatureFindingStore.mutateFile(store, (s) => {
+        s.pendingReferences.splice(2);
+        const { envelope } = s.pendingReferences[1]!;
+        s.recordRun({ ...envelope, verdict_digest: "e".repeat(64) }, now, { runner: "skill-eval", scope_source: "set", decision: { passed: true, verdict: "PASS", reasons: [] } });
+      });
+      expect(runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: "aud-a", nowUtc: now, auth: two }).unread_runs).toEqual({ runs: 1, not_passed: 1 });
       expect(existsSync(path)).toBe(true);
+    });
+
+    test("that failed counts as failed until a newer result that passed is read", () => {
+      const counts = () => {
+        const w = runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: "aud-a", nowUtc: now, auth: two });
+        return [w.runs.map((r) => r.outcome), w.unread_runs];
+      };
+      skillEval("run-one", "0");
+      read("aud-a");
+      const pass = { passed: true, verdict: "PASS", reasons: [] }, { path } = skillEval("run-two", "1", join(dir, "better"));
+      FeatureFindingStore.mutateFile(store, (s) => void s.pendingReferences.pop());
+      record(path, { run_id: "run-one", scope: SCOPE, decision: pass });
+      expect(counts()).toEqual([[], { runs: 1, not_passed: 1 }]);
+      FeatureFindingStore.mutateFile(store, (s) => void Object.assign(s.pendingReferences[1]!, { verdict_path: null, envelope: { ...s.pendingReferences[1]!.envelope, retention_expires_at_utc: "2020-01-01T00:00:00Z" } }));
+      read("aud-a");
+      expect(counts()).toEqual([["no_evidence"], { runs: 0, not_passed: 0 }]);
+      // The older failure is replaced now, so another unread pass counts as one
+      FeatureFindingStore.mutateFile(store, (s) => void s.recordRun({ ...s.pendingReferences[0]!.envelope, verdict_digest: "e".repeat(64) }, now, { runner: "skill-eval", scope_source: "set", decision: pass }));
+      expect(counts()).toEqual([[], { runs: 1, not_passed: 0 }]);
+      // A failure that was withdrawn counts for nothing
+      rmSync(store);
+      skillEval("run-one", "0");
+      read("aud-a");
+      FeatureFindingStore.mutateFile(store, (s) => void s.enqueuePendingReference({ ...s.pendingReferences[0]!.envelope, trigger_kind: "invalidation" }, 1, now, { runner: "skill-eval", scope_source: "set" }));
+      read("aud-a");
+      record(path, { run_id: "run-one", scope: SCOPE, decision: pass });
+      expect(counts()).toEqual([[], { runs: 1, not_passed: 0 }]);
+    });
+
+    test("that failed stays failed when the same bytes are recorded again as a pass, also by another listed producer", () => {
+      const both = { ...two, allowedProducers: new Set(["geva-runner", "second"]) };
+      const outcomes = (auth: contract.AuthPolicy) => {
+        processPendingRuns({ storePath: store, scope: SCOPE, audiences: ["aud-a"], auth, skillPath: "stub", verifySkillPin });
+        return load().receipts.map((r) => [r.outcome, r.eval_state]);
+      };
+      for (const [producer_id, auth, last] of [["geva-runner", both, "evaluation_failed"], ["second", both, "evaluation_failed"], ["someone-else", two, "no_evidence"]] as const) for (const first of ["waiting", "expired"]) {
+        const { path } = skillEval("run-one", "0"), pass = { passed: true, verdict: "PASS", reasons: [] };
+        const expire = () => FeatureFindingStore.mutateFile(store, (s) => {
+          for (const r of s.pendingReferences) if (!r.processed) Object.assign(r, { verdict_path: null, envelope: { ...r.envelope, retention_expires_at_utc: "2020-01-01T00:00:00Z" } });
+        });
+        FeatureFindingStore.mutateFile(store, (s) => void Object.assign(s.pendingReferences[0]!.envelope, { producer_id }));
+        if (first === "expired") {
+          expire();
+          outcomes(auth);
+        }
+        record(path, { run_id: "run-one", scope: SCOPE, decision: pass });
+        const { unread_runs } = runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: "aud-a", nowUtc: now, auth });
+        expect([producer_id, first, unread_runs]).toEqual([producer_id, first, { runs: 1, not_passed: last === "evaluation_failed" ? 1 : 0 }]);
+        expire();
+        expect([producer_id, first, outcomes(auth).at(-1)![0]]).toEqual([producer_id, first, last]);
+        rmSync(store);
+      }
+    });
+
+    test("is replaced only by a record that can be read under the revision it is given", () => {
+      skillEval("run-one", "0");
+      FeatureFindingStore.mutateFile(store, (s) => {
+        const [{ envelope, verdict_path }] = s.pendingReferences as [contract.PendingReference];
+        for (const [i, authoritative_revision] of ["version.", `${"a".repeat(39)}.${"b".repeat(5)}`].entries()) s.recordRun({ ...envelope, authoritative_revision, manifest_digest: `${i}`.repeat(64) }, now, { runner: "skill-eval", scope_source: "set", verdict_path, decision: { passed: false, verdict: "FAIL", reasons: [] } });
+      });
+      expect(load().pendingReferences.map((r) => [r.outcome ?? null, contract.malformedEnvelope(r.envelope)])).toEqual([["superseded", null], ["superseded", null], [null, null]]);
     });
 
     test("is not closed unread by a newer record that can never be read", () => {
@@ -1514,6 +1582,35 @@ describe("a recorded run becomes one receipt", () => {
           else reconcileMissingResults({ store: s, manifests: [{ envelope, authoritative_order: 1, eligible: true, runner: "skill-eval", verdict_path: path, scope_source: "set" }], auth: two, nowUtc: now });
         });
         expect([how, read("aud-a")[0], load().pendingReferences.map((r) => r.outcome ?? null)]).toEqual([how, ["run-one"], [null, "receipt"]]);
+        rmSync(store);
+      }
+    });
+
+    test("gets its runner from a manifest, or is queued by it, though another result waits under its revision and can never be read", () => {
+      for (const queued of [true, false]) {
+        const { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!;
+        FeatureFindingStore.mutateFile(store, (s) => {
+          s.pendingReferences.pop();
+          expect(s.claimRun(envelope, two, now).status).toBe("claimed");
+          s.enqueuePendingReference({ ...envelope, verdict_digest: "e".repeat(64) }, 1, now);
+          if (queued) s.enqueuePendingReference(envelope, 1, now);
+          const r = reconcileMissingResults({ store: s, manifests: [{ envelope, authoritative_order: 1, eligible: true, runner: "skill-eval", verdict_path: path, scope_source: "set" }], auth: two, nowUtc: now });
+          expect([queued, r.skipped_stale_or_invalid]).toEqual([queued, 0]);
+          expect([queued, s.pendingReferences.map((x) => [x.runner ?? null, x.verdict_path ?? null])]).toEqual([queued, [[null, null], ["skill-eval", path]]]);
+        });
+        rmSync(store);
+      }
+    });
+
+    test("waits beside a record whose scope, producer, digest or time is not text", () => {
+      for (const over of [{ scope: 42 }, { scope: null }, { producer_id: 42 }, { verdict_digest: ["e".repeat(64)] }, { enqueued_at_utc: [now] }]) {
+        const { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!, bad = { ...envelope, ...over } as unknown as contract.TriggerEnvelope;
+        expect([over, contract.malformedEnvelope(bad) === null, contract.validateTriggerEnvelope(bad, two).ok]).toEqual([over, false, false]);
+        FeatureFindingStore.mutateFile(store, (s) => {
+          s.pendingReferences[0]!.envelope = bad;
+          reconcileMissingResults({ store: s, manifests: [{ envelope, authoritative_order: 1, eligible: true, runner: "skill-eval", verdict_path: path, scope_source: "set" }], auth: two, nowUtc: now });
+        });
+        expect([over, read("aud-a")[0]]).toEqual([over, ["run-one"]]);
         rmSync(store);
       }
     });

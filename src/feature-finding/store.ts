@@ -361,7 +361,7 @@ export class FeatureFindingStore {
         r.envelope.authoritative_revision === envelope.authoritative_revision &&
         sameResult(r.envelope, envelope) &&
         r.envelope.trigger_kind === envelope.trigger_kind &&
-        malformedEnvelope(r.envelope) === malformedEnvelope(envelope),
+        (this.isReadable(r) || !this.isReadable({ envelope, authoritative_order: authoritativeOrder })),
     );
     if (existing) {
       if (!existing.runner && source.runner) {
@@ -396,10 +396,27 @@ export class FeatureFindingStore {
     return { ok: true, ref, duplicate: false };
   }
 
-  /** The newest of one run's records. One that was replaced, or that a claim or its own form keeps from ever being read, never stands for the run. */
+  /** Whether neither its own form nor a claim keeps a waiting record from ever being read. */
+  isReadable({ envelope, authoritative_order }: Pick<PendingReference, "envelope" | "authoritative_order">): boolean {
+    return malformedEnvelope(envelope) === null && this.claimRefusal(envelope, authoritative_order) === null;
+  }
+
+  /** Whether a record still says something about its run: it was read, or it waits and can be. One that was replaced doesn't. */
+  stands(r: PendingReference): boolean {
+    return r.processed ? r.outcome !== "superseded" : this.isReadable(r);
+  }
+
+  /** What was decided about a record's result. The same bytes with two decisions: a failure is never lifted by a pass, whichever listed producer recorded it. */
+  decisionOf(ref: PendingReference, auth: AuthPolicy): PendingReference["decision"] {
+    const { scope, suite, run_id } = ref.envelope;
+    const failed = this.pendingReferences.find((r) => r.decision?.passed === false && r.envelope.scope === scope && r.envelope.suite === suite && r.envelope.run_id === run_id && sameResult(r.envelope, ref.envelope) && auth.allowedProducers.has(r.envelope.producer_id));
+    return ref.decision?.passed === false ? ref.decision : (failed?.decision ?? ref.decision);
+  }
+
+  /** The newest of one run's records that still stands. */
   currentRecord(records: readonly PendingReference[]): PendingReference | undefined {
     return records
-      .filter((r) => (r.processed ? r.outcome !== "superseded" : malformedEnvelope(r.envelope) === null && this.claimRefusal(r.envelope, r.authoritative_order) === null))
+      .filter((r) => this.stands(r))
       .reduce<PendingReference | undefined>((a, b) => (a && a.authoritative_order > b.authoritative_order ? a : b), undefined);
   }
 
@@ -436,7 +453,8 @@ export class FeatureFindingStore {
       return { ok: true, ref: latest, duplicate: true };
     }
     const order = Math.max(claimed?.authoritative_order ?? 0, ...records.map((r) => r.authoritative_order)) + 1;
-    const revision = `${envelope.authoritative_revision.slice(0, 40)}.r${order}.${envelope.verdict_digest.slice(0, 8)}`;
+    // A dot at the cut would make two in a row, which no revision may hold
+    const revision = `${envelope.authoritative_revision.slice(0, 40).replace(/\.+$/, "")}.r${order}.${envelope.verdict_digest.slice(0, 8)}`;
     const res = this.enqueuePendingReference(
       { ...envelope, authoritative_revision: revision, trigger_kind: "correction" },
       order,
@@ -444,8 +462,8 @@ export class FeatureFindingStore {
       source,
     );
     // A withdrawal is not a result a newer one replaces: it still has to take the older result back. Nor does one nobody can read replace anything
-    const replaces = (r: PendingReference) => !r.processed && !theirs(r) && r.envelope.trigger_kind !== "invalidation" && (malformedEnvelope(envelope) === null || malformedEnvelope(r.envelope) !== null);
-    if (res.ok) for (const r of records) if (replaces(r)) this.markReferenceProcessed(r.ref_id, nowUtc, "superseded");
+    const replaces = (r: PendingReference, by: PendingReference) => !r.processed && !theirs(r) && r.envelope.trigger_kind !== "invalidation" && (malformedEnvelope(by.envelope) === null || malformedEnvelope(r.envelope) !== null);
+    if (res.ok) for (const r of records) if (replaces(r, res.ref)) this.markReferenceProcessed(r.ref_id, nowUtc, "superseded");
     return res;
   }
 

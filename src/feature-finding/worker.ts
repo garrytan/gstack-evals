@@ -110,10 +110,10 @@ function loadSnapshot(ref: PendingReference, audiences: string[]): RunEvidenceSn
 /** Reads one recorded run inside a store transaction. Returns why it is still waiting, or null once it has a receipt. */
 function processReference(
   store: FeatureFindingStore,
-  ref: PendingReference,
+  recordedRef: PendingReference,
   opts: { audiences: string[]; auth: AuthPolicy; skillPath: string; nowUtc: string; verifySkillPin?: (path: string) => SkillPinCheck },
 ): string | null {
-  const env = ref.envelope;
+  const ref = { ...recordedRef, decision: store.decisionOf(recordedRef, opts.auth) }, env = ref.envelope;
   // Every path below can close the record or publish its reasons, so a record the policy refuses goes no further
   const allowed = validateTriggerEnvelope(env, opts.auth);
   if (!allowed.ok) return allowed.reason;

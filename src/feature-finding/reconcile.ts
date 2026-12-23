@@ -7,7 +7,6 @@ import {
   getScopeAcl,
   sameResult,
   sanitizeUntrustedText,
-  malformedEnvelope,
   validateTriggerEnvelope,
   type AuthPolicy,
   type PendingReference,
@@ -120,10 +119,10 @@ export function reconcileMissingResults(opts: {
     }
 
     const preservedKind = env.trigger_kind === "correction" || env.trigger_kind === "invalidation" ? env.trigger_kind : "nightly_reconcile";
-    const alreadyPending = store.pendingReferences.find(
+    const waiting = store.pendingReferences.filter(
       (r) =>
         !r.processed &&
-        malformedEnvelope(r.envelope) === null &&
+        store.isReadable(r) &&
         r.envelope.producer_id === env.producer_id &&
         r.envelope.scope === env.scope &&
         r.envelope.suite === env.suite &&
@@ -131,12 +130,13 @@ export function reconcileMissingResults(opts: {
         r.envelope.authoritative_revision === env.authoritative_revision &&
         (preservedKind === "nightly_reconcile" || r.envelope.trigger_kind === preservedKind),
     );
+    const alreadyPending = waiting.find((r) => sameResult(r.envelope, env));
+    // Another result's file or runner would have this one read as something it is not
+    if (!alreadyPending && waiting.length > 0) {
+      skippedInvalid += 1;
+      continue;
+    }
     if (alreadyPending) {
-      // Another result's file or runner would have this one read as something it is not
-      if (!sameResult(alreadyPending.envelope, env)) {
-        skippedInvalid += 1;
-        continue;
-      }
       if (!alreadyPending.verdict_path && entry.verdict_path) {
         alreadyPending.verdict_path = resolve(entry.verdict_path);
         if (entry.runner) alreadyPending.runner = entry.runner;
@@ -239,6 +239,7 @@ function listRuns(store: FeatureFindingStore, { scope, auth }: Reader, view: Rea
     const run = `${r.envelope.suite}::${r.envelope.run_id}`;
     byRun.set(run, [...(byRun.get(run) ?? []), r]);
   }
+  const keyOf = ({ envelope: e }: PendingReference) => buildClaimKey(e.scope, e.suite, e.run_id, e.authoritative_revision);
   for (const all of byRun.values()) {
     // What waits from a producer the policy does not list is never read, so it stands only for that producer's own result
     const read = store.currentRecord(all.filter((r) => r.processed));
@@ -246,10 +247,11 @@ function listRuns(store: FeatureFindingStore, { scope, auth }: Reader, view: Rea
     const ref = store.currentRecord(all.filter(counts)) ?? store.currentRecord(all) ?? all.findLast((r) => !r.processed);
     if (!ref) continue;
     const runner = ref.runner ?? "unknown-runner", env = ref.envelope, { run_id } = env;
-    const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
-    const receipt = ref.processed ? store.receipts.findLast((r) => r.claim_key === claimKey) : undefined;
+    const receiptOf = (r: PendingReference) => (r.processed ? store.receipts.findLast((x) => x.claim_key === keyOf(r)) : undefined), receipt = receiptOf(ref);
+    // A run that failed counts as failed until a newer result is read
+    const failed = (r: PendingReference) => !store.claims.get(keyOf(r))?.invalidated && (receiptOf(r)?.outcome ?? (recordedFailure(r.runner ?? "unknown-runner", store.decisionOf(r, auth)) && "evaluation_failed")) === "evaluation_failed";
     if (receipt) list(receipt, { run_id, runner }, receipt.ref_id, view.receipt(receipt));
-    else count(unread, recordedFailure(runner, ref.decision) === null);
+    else count(unread, ![ref, ...(read ? [read] : []), ...all.filter((r) => !r.processed && counts(r) && store.stands(r))].some(failed));
   }
   const failedFirst = (r: ListedRun) => (r.outcome === "evaluation_failed" ? 0 : 1);
   return { runs: runs.sort((a, b) => failedFirst(a) - failedFirst(b)), unread, withheld };
