@@ -322,7 +322,7 @@ export class FeatureFindingStore {
 
   /** Whether somebody has read from this file. From then on only processPendingRuns may, because it asks who a result is for. */
   get pendingOnly(): boolean {
-    return this.isSaved && (this.receipts.length > 0 || [...this.claims.values()].some((c) => c.read));
+    return this.isSaved && [...this.claims.values()].some((c) => c.read);
   }
 
   setConsumerEnabled(enabled: boolean, nowUtc: string): void {
