@@ -41,7 +41,7 @@
           "counts github.token as naming a secret",
           "counts secrets: inherit as naming a secret",
           "installs Bun only by the checksummed download, at one version and digest",
-          "fetches gstack at one pinned commit",
+          "fetches gstack's stable branch with one identical step in ci.yml and sealed.yml",
           "runs the gate's command cases in ci.yml"
         ]
       }
