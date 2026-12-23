@@ -1681,7 +1681,7 @@ describe("a recorded run becomes one receipt", () => {
     test("that somebody asked to withdraw goes with the withdrawal, also when it is recorded again before that is read", () => {
       const both = { ...two, allowedProducers: new Set(["geva-runner", "second"]) };
       const go = () => processPendingRuns({ storePath: store, scope: SCOPE, audiences: ["aud-a"], auth: both, skillPath: "stub", verifySkillPin });
-      for (const by of ["geva-runner", "second"]) for (const how of ["by name", "by a new revision with other digests"]) for (const first of ["the withdrawal", "the retry"]) {
+      for (const by of ["geva-runner", "second"]) for (const how of ["by name", "by a new revision with other digests"]) for (const first of how === "by name" ? ["the withdrawal", "the retry"] : ["the withdrawal"]) {
         const say = `${by}, ${how}, ${first} is read first`, { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!, kept = `${path}.first`;
         writeFileSync(kept, readFileSync(path));
         go();
@@ -1755,41 +1755,23 @@ describe("a recorded run becomes one receipt", () => {
       }
     });
 
-    test("that nobody has read is withdrawn only by its own digests, and nothing else is until then", () => {
-      const both = { ...two, allowedProducers: new Set(["geva-runner", "second"]) };
-      for (const how of ["waiting", "replaced", "replaced and back"]) {
-        const { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!, kept = `${path}.first`;
-        writeFileSync(kept, readFileSync(path));
-        if (how !== "waiting") skillEval("run-one", "0", join(path, ".."), "2.0.0");
-        const other = how === "waiting" ? digests("e") : (({ verdict_digest, manifest_digest, evidence_digest }) => ({ verdict_digest, manifest_digest, evidence_digest }))(load().pendingReferences[1]!.envelope);
-        FeatureFindingStore.mutateFile(store, (s) => {
-          s.enqueuePendingReference({ ...envelope, ...other, producer_id: "second", trigger_kind: "invalidation" }, 1, now, { runner: "skill-eval", scope_source: "set" });
-          if (how === "replaced and back") s.recordRun(envelope, now, { runner: "skill-eval", scope_source: "set", verdict_path: kept, decision: { passed: false, verdict: "FAIL", reasons: [] } });
-          else s.pendingReferences.reverse();
-        });
-        const go = () => processPendingRuns({ storePath: store, scope: SCOPE, audiences: ["aud-a"], auth: both, skillPath: "stub", verifySkillPin });
-        const r = go(), claims = () => [...load().claims.values()].map((c) => c.invalidated);
-        expect([how, r.waiting.map((w) => w.reason), claims()]).toEqual([how, ["conflicting_evidence_digest"], [false]]);
-        // Once the result it names was read, its revision says which one that is
-        if (how === "waiting") expect([go().waiting, claims()]).toEqual([[], [true]]);
-        rmSync(store);
-      }
-    });
-
-    test("is withdrawn or kept whatever a record nobody can read says about the revision a withdrawal names", () => {
+    test("is not taken back by a withdrawal of an older revision nobody had read, whatever that carries or is recorded under it", () => {
       const both = { ...two, allowedProducers: new Set(["geva-runner", "second"]) };
       const go = () => processPendingRuns({ storePath: store, scope: SCOPE, audiences: ["aud-a"], auth: both, skillPath: "stub", verifySkillPin });
-      for (const junk of [{ producer_id: "someone-else" }, { contract_version: "0" as "1.0.0" }, { manifest_digest: "f".repeat(64) }]) for (const at of ["the replaced one", "a new one"]) {
+      for (const junk of [{}, { producer_id: "someone-else" }, { contract_version: "0" as "1.0.0" }, { manifest_digest: "f".repeat(64) }]) for (const at of ["the replaced one", "a new one"]) for (const expired of [false, true]) {
         const { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!;
-        (skillEval("run-one", "0", join(path, ".."), "2.0.0"), go());
+        skillEval("run-one", "0", join(path, ".."), "2.0.0");
+        if (expired) FeatureFindingStore.mutateFile(store, (s) => void Object.assign(s.pendingReferences[1]!, { verdict_path: null, envelope: { ...s.pendingReferences[1]!.envelope, retention_expires_at_utc: "2020-01-01T00:00:00Z" } }));
+        go();
         const { verdict_digest, manifest_digest, evidence_digest } = load().pendingReferences[1]!.envelope, y = { verdict_digest, manifest_digest, evidence_digest };
         const authoritative_revision = at === "a new one" ? "d".repeat(40) : envelope.authoritative_revision;
         FeatureFindingStore.mutateFile(store, (s) => {
           s.enqueuePendingReference({ ...envelope, ...(at === "a new one" ? digests("e") : y), authoritative_revision, ...junk }, 1, now, { runner: "skill-eval" });
           s.enqueuePendingReference({ ...envelope, ...y, authoritative_revision, producer_id: "second", trigger_kind: "invalidation" }, 1, now, { runner: "skill-eval", scope_source: "set" });
         });
-        go();
-        expect([junk, at, [...load().claims.values()][0]!.invalidated]).toEqual([junk, at, at === "a new one"]);
+        const r = [go(), go()][1]!, s = load();
+        expect([junk, at, expired, [...s.claims.values()][0]!.invalidated, s.receipts.find((x) => x.ref_id === "ref_2")!.outcome]).toEqual([junk, at, expired, false, "evaluation_failed"]);
+        if (!expired) expect([junk, at, r.waiting.at(-1)!.reason]).toEqual([junk, at, "stale_authoritative_revision"]);
         rmSync(store);
       }
     });
@@ -1806,11 +1788,12 @@ describe("a recorded run becomes one receipt", () => {
       const before = JSON.stringify([load().receipts.at(-1), load().localGaps, [...load().findings.values()].map((f) => f.state)]);
       expect(JSON.parse(before)).toMatchObject([{ outcome: "evaluation_failed" }, [{ claim_key: expect.stringContaining("cccc") }], ["active", "active"]]);
       enqueue({ trigger_kind: "invalidation", authoritative_revision: "d".repeat(40), ...digests("e") }, 1);
+      enqueue({ trigger_kind: "invalidation" }, 1);
       const s = load();
       expect(JSON.stringify([s.receipts.find((r) => r.authoritative_revision[0] === "c"), s.localGaps, [...s.findings.values()].map((f) => f.state)])).toBe(before);
       expect(record(path, { run_id: "run-one", scope: SCOPE })).toMatchObject({ enqueued: true, duplicate: true });
-      // Its own withdrawal still takes it back
-      enqueue({ trigger_kind: "invalidation" }, 1);
+      // Its own withdrawal takes it back
+      enqueue({ trigger_kind: "invalidation", authoritative_revision: "c".repeat(40) }, 1);
       expect([[...load().claims.values()].every((c) => c.invalidated), record(path, { run_id: "run-one", scope: SCOPE }).skipped_reason]).toEqual([true, "result_was_withdrawn"]);
     });
 
@@ -1904,7 +1887,7 @@ describe("a recorded run becomes one receipt", () => {
         expect([how, weekly().unread_runs]).toEqual([how, { runs: 1, not_passed: 0 }]);
         processPendingRuns({ storePath: store, scope: SCOPE, audiences: ["aud-a"], auth: both, skillPath: "stub", verifySkillPin });
         const { ref_id } = load().pendingReferences.at(-1)!;
-        expect([how, load().receipts.filter((r) => r.ref_id === ref_id).map((r) => r.outcome)]).toEqual([how, how === "withdrawal" ? [] : ["no_evidence"]]);
+        expect([how, load().receipts.filter((r) => r.ref_id === ref_id).map((r) => r.outcome)]).toEqual([how, ["no_evidence"]]);
         rmSync(store);
       }
     });

@@ -674,12 +674,7 @@ export class FeatureFindingStore {
       return { status: "existing", claim_key: claimKey, superseded_claim_key: null };
     }
 
-    // What nobody has read has only the record under its revision to go by, so its withdrawal must carry the same digests
-    const named = env.trigger_kind !== "invalidation" ? [] : this.pendingReferences.filter((r) =>
-      r.envelope.trigger_kind !== "invalidation" && r.envelope.authoritative_revision === env.authoritative_revision && sameRun(r.envelope, env) &&
-      Number.isSafeInteger(r.authoritative_order) && validateTriggerEnvelope(r.envelope, auth).ok && readerAccepts(r.runner, r.envelope));
-    const contradicted = named.length > 0 && !named.some((r) => sameResult(r.envelope, env));
-    const refusal = contradicted ? "conflicting_evidence_digest" : this.claimRefusal(env, authoritativeOrder);
+    const refusal = this.claimRefusal(env, authoritativeOrder);
     if (latestForRun && refusal === "stale_authoritative_revision") {
       this.appendHistory({
         at_utc: nowUtc,
@@ -784,17 +779,24 @@ export class FeatureFindingStore {
     return latest && order === latest.authoritative_order && (env.trigger_kind === "correction" || env.trigger_kind === "invalidation") ? order + 1 : order;
   }
 
+  /** The run's newest claim. A withdrawal looks past results that expired unread, because it takes back what was read. */
+  private newestClaim(env: TriggerEnvelope): { claim_key: string; authoritative_order: number } | undefined {
+    if (env.trigger_kind !== "invalidation") return this.latestClaimByRun.get(runIndexKey(env.scope, env.suite, env.run_id));
+    return [...this.claims.values()]
+      .filter((c) => c.scope === env.scope && c.suite === env.suite && c.run_id === env.run_id && c.read !== "expired")
+      .reduce<ClaimRecord | undefined>((a, b) => (a && a.authoritative_order > b.authoritative_order ? a : b), undefined);
+  }
+
   /** Why a claim turns this record away, or null when it can be read. With a second record: why that one's claim would. */
   claimRefusal(env: TriggerEnvelope, order: number, after?: PendingReference): "stale_authoritative_revision" | "ambiguous_equal_order_revision_conflict" | "conflicting_evidence_digest" | null {
     const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
     const afterKey = after && buildClaimKey(env.scope, env.suite, env.run_id, after.envelope.authoritative_revision);
     const existing = afterKey === claimKey ? after?.envelope : this.claims.get(claimKey);
-    const latest = after && afterKey ? { claim_key: afterKey, authoritative_order: this.claims.get(afterKey)?.authoritative_order ?? this.effectiveOrder(after.envelope, after.authoritative_order) } : this.latestClaimByRun.get(runIndexKey(env.scope, env.suite, env.run_id));
-    // A withdrawal takes back what its run held up to its own order, however far the run has moved on
-    if (env.trigger_kind === "invalidation") return null;
+    const latest = after && afterKey ? { claim_key: afterKey, authoritative_order: this.claims.get(afterKey)?.authoritative_order ?? this.effectiveOrder(after.envelope, after.authoritative_order) } : this.newestClaim(env);
+    if (env.trigger_kind === "invalidation" && existing) return null;
     if (latest && latest.claim_key !== claimKey) {
       if (order < latest.authoritative_order) return "stale_authoritative_revision";
-      if (order === latest.authoritative_order && env.trigger_kind !== "correction") return "ambiguous_equal_order_revision_conflict";
+      if (order === latest.authoritative_order && env.trigger_kind !== "correction" && env.trigger_kind !== "invalidation") return "ambiguous_equal_order_revision_conflict";
     }
     return !existing || sameResult(existing, env) ? null : "conflicting_evidence_digest";
   }
@@ -1051,8 +1053,8 @@ export class FeatureFindingStore {
     }
 
     // The same results under a later revision go with them, read or not: their runner may have recorded them again meanwhile.
-    // One that was taken back before may have been approved again since, so it takes nothing with it
-    const gone = targets.filter((t) => t === claim || !t.invalidated), isGone = (e: RunResult) => sameRun(e, claim) && gone.some((t) => sameResult(t, e));
+    // One taken back before may have been approved again since, and a withdrawal of what nobody had read holds no result
+    const gone = targets.filter((t) => !t.invalidated && t.trigger_kind !== "invalidation"), isGone = (e: RunResult) => sameRun(e, claim) && gone.some((t) => sameResult(t, e));
     targets.push(...[...this.claims.values()].filter((c) => !targets.includes(c) && isGone(c)));
     for (const r of this.pendingReferences) if (!r.processed && r.envelope.trigger_kind !== "invalidation" && isGone(r.envelope)) this.markReferenceProcessed(r.ref_id, nowUtc, "superseded");
 
