@@ -1106,6 +1106,7 @@ describe("a recorded run becomes one receipt", () => {
       read("aud-a", "aud-b");
       writeFileSync(path, readFileSync(second));
       same(path, "run-one");
+      FeatureFindingStore.mutateFile(store, (s) => void Object.assign(s.pendingReferences[2]!, { verdict_path: null, envelope: { ...s.pendingReferences[2]!.envelope, retention_expires_at_utc: "2020-01-01T00:00:00Z" } }));
       processPendingRuns({ storePath: store, scope: SCOPE, audiences: ["aud-a"], auth: { ...two, allowedAudiencesByScope: { [SCOPE]: new Set(["aud-a"]) } }, skillPath: "stub", verifySkillPin });
       expect(load().receipts.map((r) => r.audience_scopes)).toEqual([["aud-a", "aud-b"], ["aud-a", "aud-b"], ["aud-a"]]);
       record(path, { run_id: "run-one", scope: SCOPE, trigger_kind: "invalidation" });
