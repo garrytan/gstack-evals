@@ -456,9 +456,9 @@ export class FeatureFindingStore {
     const records = this.pendingReferences.filter((r) => r.envelope.scope === envelope.scope && r.envelope.suite === envelope.suite && r.envelope.run_id === envelope.run_id);
     // Another producer's waiting record may never be read, so it neither answers for this one nor is closed by it
     const theirs = (r: PendingReference) => !r.processed && r.envelope.producer_id !== envelope.producer_id;
-    // Its runner recording it once more doesn't bring back what somebody took back
-    if (this.isWithdrawn(envelope, records)) return { ok: false, reason: "result_was_withdrawn" };
     const latest = this.currentRecord(records.filter((r) => !theirs(r) && r.envelope.trigger_kind !== "invalidation")), claimed = this.latestClaimByRun.get(runIndexKey(envelope.scope, envelope.suite, envelope.run_id));
+    // Its runner recording it once more doesn't bring back what somebody took back
+    if (this.isWithdrawn(envelope, records, latest)) return { ok: false, reason: "result_was_withdrawn" };
     if (!claimed && records.length === 0) return this.enqueuePendingReference(envelope, 1, nowUtc, source);
     if (latest && malformedEnvelope(envelope) === null && readerAccepts(source.runner, envelope) && latest.envelope.producer_id === envelope.producer_id && sameResult(latest.envelope, envelope)) {
       const claim = this.claims.get(buildClaimKey(envelope.scope, envelope.suite, envelope.run_id, latest.envelope.authoritative_revision));
@@ -500,19 +500,21 @@ export class FeatureFindingStore {
   }
 
   /** Whether somebody took this result back, and nobody has recorded it by name since. */
-  private isWithdrawn(result: RunResult, records: readonly PendingReference[]): boolean {
+  private isWithdrawn(result: TriggerEnvelope, records: readonly PendingReference[], latest: PendingReference | undefined): boolean {
     const held = [...this.claims.values()].filter((c) => c.trigger_kind !== "invalidation" && sameRun(c, result) && sameResult(c, result));
     if (held.length > 0) return held.every((c) => c.invalidated);
-    // Nobody had read it. The run's last record answers: a withdrawal of a revision nobody recorded, or this result under one taken back
-    const last = records.at(-1);
-    if (!last || !sameResult(last.envelope, result)) return false;
-    if (last.envelope.trigger_kind !== "invalidation") return this.tookBack(last);
-    return !records.some((r) => r.envelope.trigger_kind !== "invalidation" && r.envelope.authoritative_revision === last.envelope.authoritative_revision);
+    // Nobody had read it. While it still waits for its own producer it is a duplicate, and is read or taken back with that record
+    if (latest && !latest.processed && latest.envelope.producer_id === result.producer_id && sameResult(latest.envelope, result)) return false;
+    // Else what was recorded last answers: a withdrawal of it since the run's last result, or this result under a revision taken back
+    const at = records.findLastIndex((r) => r.envelope.trigger_kind !== "invalidation"), since = records.slice(at + 1), last = records[at]?.envelope;
+    if (since.length > 0) return since.some((r) => sameResult(r.envelope, result));
+    return !!last && sameResult(last, result) && this.claims.get(buildClaimKey(last.scope, last.suite, last.run_id, last.authoritative_revision))?.invalidated === true;
   }
 
-  /** Whether somebody took back what this record's revision holds. */
+  /** Whether somebody took back the result this record holds under its revision. */
   tookBack({ envelope: e }: PendingReference): boolean {
-    return this.claims.get(buildClaimKey(e.scope, e.suite, e.run_id, e.authoritative_revision))?.invalidated === true;
+    const claim = this.claims.get(buildClaimKey(e.scope, e.suite, e.run_id, e.authoritative_revision));
+    return claim?.invalidated === true && sameResult(claim, e);
   }
 
   markReferenceProcessed(refId: string, nowUtc: string, outcome: PendingReference["outcome"] = "receipt"): void {

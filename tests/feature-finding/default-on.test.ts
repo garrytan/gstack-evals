@@ -1797,6 +1797,34 @@ describe("a recorded run becomes one receipt", () => {
       }
     });
 
+    test("that was withdrawn before anybody read it stays out, though a newer result replaced it or another producer records it", () => {
+      const both = { ...two, allowedProducers: new Set(["geva-runner", "second"]) };
+      const go = () => processPendingRuns({ storePath: store, scope: SCOPE, audiences: ["aud-a"], auth: both, skillPath: "stub", verifySkillPin });
+      for (const how of ["replaced", "recorded by another producer"]) for (const readFirst of [false, true]) {
+        const { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!, kept = `${path}.first`;
+        writeFileSync(kept, readFileSync(path));
+        if (how === "replaced") skillEval("run-one", "0", join(path, ".."), "2.0.0");
+        FeatureFindingStore.mutateFile(store, (s) => void s.enqueuePendingReference({ ...envelope, trigger_kind: "invalidation" }, 1, now, { runner: "skill-eval" }));
+        if (readFirst) go();
+        const again = record(kept, { run_id: "run-one", scope: SCOPE, ...(how === "replaced" ? {} : { producer_id: "second" }) });
+        expect([how, readFirst, again.skipped_reason]).toEqual([how, readFirst, "result_was_withdrawn"]);
+        go();
+        expect([how, readFirst, [...load().claims.values()].filter((c) => c.active_contribution_keys.length > 0).map((c) => c.verdict_digest)]).toEqual([how, readFirst, how === "replaced" ? [sha256File(path)] : []]);
+        rmSync(store);
+      }
+    });
+
+    test("that failed and was withdrawn before anybody read it does not count while its own record still waits", () => {
+      skillEval("run-one", "0");
+      const { envelope } = load().pendingReferences[0]!, unread = () => runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: "aud-a", nowUtc: now, auth: two }).unread_runs;
+      expect(unread()).toEqual({ runs: 1, not_passed: 1 });
+      FeatureFindingStore.mutateFile(store, (s) => {
+        const c = s.claimRun({ ...envelope, trigger_kind: "invalidation" }, two, now);
+        s.invalidateSource("claim_key" in c ? c.claim_key! : "", "withdrawn", two, now);
+      });
+      expect(unread()).toEqual({ runs: 1, not_passed: 0 });
+    });
+
     test("is not withdrawn because a withdrawal of another, unread result carries its digests, and a failure waiting there still counts", () => {
       const both = { ...two, allowedProducers: new Set(["geva-runner", "second"]) };
       const go = () => processPendingRuns({ storePath: store, scope: SCOPE, audiences: ["aud-a"], auth: both, skillPath: "stub", verifySkillPin });
