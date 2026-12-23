@@ -1814,6 +1814,31 @@ describe("a recorded run becomes one receipt", () => {
       }
     });
 
+    test("that was withdrawn stays out when it was withdrawn twice, when two producers recorded it, and when another producer copies the result after it", () => {
+      const both = { ...two, allowedProducers: new Set(["geva-runner", "second"]) };
+      const active = () => [...load().claims.values()].filter((c) => c.active_contribution_keys.length > 0).map((c) => c.verdict_digest);
+      for (const how of ["twice", "two producers", "a copy"]) {
+        const { path } = skillEval("run-one", "0"), first = load().pendingReferences[0]!, kept = `${path}.first`;
+        writeFileSync(kept, readFileSync(path));
+        const withdraw = (over: Partial<contract.TriggerEnvelope> = {}) => FeatureFindingStore.mutateFile(store, (s) => void s.enqueuePendingReference({ ...first.envelope, ...over, trigger_kind: "invalidation" }, 1, now, { runner: "skill-eval" }));
+        const again = () => record(kept, { run_id: "run-one", scope: SCOPE }).skipped_reason;
+        if (how === "two producers") {
+          record(kept, { run_id: "run-one", scope: SCOPE, producer_id: "second" });
+          withdraw({ authoritative_revision: "d".repeat(40) });
+        } else {
+          if (how === "twice") withdraw();
+          skillEval("run-one", "0", join(path, ".."), "2.0.0");
+          withdraw();
+          if (how === "a copy") record(path, { run_id: "run-one", scope: SCOPE, producer_id: "second" });
+          expect([how, again()]).toEqual([how, "result_was_withdrawn"]);
+        }
+        const r = processPendingRuns({ storePath: store, scope: SCOPE, audiences: ["aud-a"], auth: both, skillPath: "stub", verifySkillPin });
+        // A withdrawal of an older result nobody had read waits, as before
+        expect([how, r.waiting.map((w) => w.reason), [...new Set(active())]]).toEqual([how, how === "a copy" ? ["stale_authoritative_revision"] : [], how === "two producers" ? [] : [sha256File(path)]]);
+        rmSync(store);
+      }
+    });
+
     test("that failed and was withdrawn before anybody read it does not count while its own record still waits", () => {
       skillEval("run-one", "0");
       const { envelope } = load().pendingReferences[0]!, unread = () => runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: "aud-a", nowUtc: now, auth: two }).unread_runs;

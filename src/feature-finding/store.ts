@@ -360,9 +360,12 @@ export class FeatureFindingStore {
       return { ok: false, reason: "recursive_discovery_output_forbidden" };
     }
     if (!Number.isSafeInteger(authoritativeOrder)) return { ok: false, reason: "invalid_authoritative_order" };
+    // A withdrawal made again after another result of its run was recorded is a new one
+    const { trigger_kind } = envelope, from = trigger_kind === "invalidation" ? this.pendingReferences.findLastIndex((r) => sameRun(r.envelope, envelope) && r.envelope.trigger_kind !== "invalidation") : -1;
     const existing = this.pendingReferences.find(
-      (r) =>
+      (r, i) =>
         !r.processed &&
+        i > from &&
         r.envelope.producer_id === envelope.producer_id &&
         r.envelope.scope === envelope.scope &&
         r.envelope.suite === envelope.suite &&
@@ -499,14 +502,19 @@ export class FeatureFindingStore {
     return res;
   }
 
-  /** Whether somebody took this result back, and nobody has recorded it by name since. */
+  /**
+   * Whether somebody took this result back, and nobody has recorded it by name since. A result nobody had read has two known
+   * limits: it comes back when another result was recorded after its withdrawal, and any withdrawal recorded last counts, even one that is never read.
+   */
   private isWithdrawn(result: TriggerEnvelope, records: readonly PendingReference[], latest: PendingReference | undefined): boolean {
     const held = [...this.claims.values()].filter((c) => c.trigger_kind !== "invalidation" && sameRun(c, result) && sameResult(c, result));
     if (held.length > 0) return held.every((c) => c.invalidated);
     // Nobody had read it. While it still waits for its own producer it is a duplicate, and is read or taken back with that record
     if (latest && !latest.processed && latest.envelope.producer_id === result.producer_id && sameResult(latest.envelope, result)) return false;
-    // Else what was recorded last answers: a withdrawal of it since the run's last result, or this result under a revision taken back
-    const at = records.findLastIndex((r) => r.envelope.trigger_kind !== "invalidation"), since = records.slice(at + 1), last = records[at]?.envelope;
+    // Else what was recorded last answers: a withdrawal of it since the run's last new result, or this result under a revision taken back
+    const results = records.filter((r) => r.envelope.trigger_kind !== "invalidation"), last = results.at(-1)?.envelope;
+    const copies = ({ envelope: e }: PendingReference, i: number) => results.slice(0, i).some((r) => r.envelope.producer_id !== e.producer_id && sameResult(r.envelope, e));
+    const newest = results.findLast((r, i) => !copies(r, i)), since = records.slice(newest ? records.indexOf(newest) + 1 : 0).filter((r) => r.envelope.trigger_kind === "invalidation");
     if (since.length > 0) return since.some((r) => sameResult(r.envelope, result));
     return !!last && sameResult(last, result) && this.claims.get(buildClaimKey(last.scope, last.suite, last.run_id, last.authoritative_revision))?.invalidated === true;
   }
@@ -786,12 +794,17 @@ export class FeatureFindingStore {
     return latest && order === latest.authoritative_order && (env.trigger_kind === "correction" || env.trigger_kind === "invalidation") ? order + 1 : order;
   }
 
-  /** The run's newest claim. A withdrawal looks past results that expired unread, because it takes back what was read. */
+  /**
+   * The run's newest claim. A withdrawal looks past results that expired unread, because it takes back what was read, and
+   * past copies of the result it names, because two producers may have recorded the same one.
+   */
   private newestClaim(env: TriggerEnvelope): { claim_key: string; authoritative_order: number } | undefined {
     if (env.trigger_kind !== "invalidation") return this.latestClaimByRun.get(runIndexKey(env.scope, env.suite, env.run_id));
-    return [...this.claims.values()]
-      .filter((c) => c.scope === env.scope && c.suite === env.suite && c.run_id === env.run_id && c.read !== "expired")
-      .reduce<ClaimRecord | undefined>((a, b) => (a && a.authoritative_order > b.authoritative_order ? a : b), undefined);
+    const read = [...this.claims.values()].filter((c) => sameRun(c, env) && c.read !== "expired").reverse().sort((a, b) => b.authoritative_order - a.authoritative_order);
+    const named = (c: ClaimRecord | undefined) => !!c && !c.invalidated && sameResult(c, env);
+    let at = 0;
+    while (named(read[at]) && named(read[at + 1])) at += 1;
+    return read[at];
   }
 
   /** Why a claim turns this record away, or null when it can be read. With a second record: why that one's claim would. */
