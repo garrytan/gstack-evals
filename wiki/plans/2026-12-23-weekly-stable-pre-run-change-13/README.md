@@ -12,8 +12,8 @@ links:
   - 2026-12-23-weekly-stable-pre-run-change-12
   - lanes/weekly-stable/
 attachments:
-  - cfe2534c4e0f070924a6357595c85627649828e9b1d2898d3906472ae06112ef  eval-plan.md
-  - a2fc5720a14f39a18bf25ff5b603eb310a5103be4e2b903d83539783a15f42a0  eval-plan-opus.md
+  - 06407495fa483d0c1aa8ed6a0def751f279a23ec16f7b5cfaf1d6550b7054e37  eval-plan.md
+  - dc0337034ca2d33d80c46c265425c0f1fc062728e6156668ec5584c930562516  eval-plan-opus.md
   - eac709d112e0b8e88ca38690f9adddff2f057d6f6ea30c1eb6b08069b3974446  grader-selftest.json
 ---
 
@@ -35,15 +35,15 @@ From this change, such a week compares Stable with the Stable release before it,
 | Stable itself, with no Stable release before it | Runs nothing, as today |
 | None in the window | Runs nothing, as today |
 
-**The two releases.** Stable's own release is the annotated tag its VERSION file names, and its GitHub release must be published. The Stable before is the nearest such release behind it on Stable's first-parent line. A release that a rollback withdrew (gstack marks it a prerelease) is skipped, because people moved past it. Release-candidate tags are skipped too.
+**The two releases.** A commit is a release when an annotated tag for its own VERSION points at it. Stable's must have a published GitHub release. The Stable before is the nearest such release behind it on Stable's first-parent line. A release that a rollback withdrew (gstack marks it a prerelease) is skipped, because people moved past it. Every other tag is ignored.
 
-**When something can't be read, the week is INCOMPLETE and doesn't guess.** That covers either release, an earlier released comparison's record, and gstack's gate on any commit newer than Stable, since that commit might have been green.
+**When something can't be read, the week is INCOMPLETE and doesn't guess.** That covers either release, an earlier released comparison's record, and gstack's gate on any commit newer than Stable, since that commit might have been green. Any failed read inside the gate counts, whatever the gate then says about the commit. Nothing is spent, so resolve again before publishing that week's record.
 
 **A pair is measured once.** Any published weekly record that compared the same two commits and gave a result counts, a usual week's included. So a candidate that was measured and then released isn't measured again against the same Stable. An INCOMPLETE record gave no result, so its pair can run in a later week.
 
 **A commit any HOLD named is never measured again** as a released comparison, even after a later result cleared that HOLD.
 
-**One record a week, and no re-measure.** `resolve` refuses to start a second released comparison in a week that already published one, because it could never publish. `--remeasure` never starts one, and refuses a week that ran as one. A wrong published result is corrected by a new post here.
+**One record a week, and no re-measure.** `resolve` refuses to start a released comparison in a week that already has a published record, because the page takes one row a week. `--remeasure` never starts one, and refuses a week that ran as one. A wrong published result is corrected by a new post here.
 
 ## 2. What the result says
 

@@ -18,10 +18,10 @@ const dirs: string[] = [];
 const scratch = () => { const d = mkdtempSync(join(tmpdir(), "weekly-released-")); dirs.push(d); return d; };
 afterAll(() => { for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
 
-type Commit = { tag?: string; light?: string; stable?: boolean; green?: boolean; why?: string; version?: string };
+type Commit = { tag?: string; extra?: string; light?: string; stable?: boolean; green?: boolean; why?: string; version?: string };
 type Published = { tag: string; candidate: number; stable: number; verdict: string; start?: string };
 /** A made-up gstack: commits oldest first, green ones by the fake gate, and the weekly records already published. */
-function resolveHistory(commits: Commit[], o: { published?: Published[]; unpublished?: string[]; withdrawn?: string[]; unreadable?: string[]; args?: string[]; start?: string } = {}) {
+function resolveHistory(commits: Commit[], o: { published?: Published[]; unpublished?: string[]; withdrawn?: string[]; unreadTag?: number; unreadable?: string[]; args?: string[]; start?: string } = {}) {
   const dir = scratch(), repo = join(dir, "gstack"), bin = join(dir, "bin"), work = join(dir, "week"), pins = join(dir, "pins.json"), recs = join(dir, "recs");
   for (const d of [join(repo, "crew/scripts"), join(repo, "bin"), bin, recs]) mkdirSync(d, { recursive: true });
   const git = (...a: string[]) => spawnSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@example.com", ...a], { encoding: "utf8" }).stdout.trim();
@@ -29,15 +29,16 @@ function resolveHistory(commits: Commit[], o: { published?: Published[]; unpubli
   writeFileSync(join(repo, "crew/scripts/release-cut.ts"), `import { spawnSync } from "node:child_process";
 export const WINDOW_DAYS = 3650, WINDOW_COMMITS = 99;
 export const runGh = (a: string[]) => { const r = spawnSync("gh", a, { encoding: "utf8" }); return { status: r.status, stdout: r.stdout, stderr: r.stderr }; };
-export const gitIn = (cwd: string) => (a: string[]) => { const r = spawnSync("git", a, { cwd, encoding: "utf8" }); return { ok: r.status === 0, out: r.stdout.trim() }; };
+export const gitIn = (cwd: string) => (a: string[]) => { if (a[0] === "for-each-ref" && a.includes("--points-at=" + process.env.UNREAD_TAG)) return { ok: false, out: "" }; const r = spawnSync("git", a, { cwd, encoding: "utf8" }); return { ok: r.status === 0, out: r.stdout.trim() }; };
 export const readTrainNotes = () => ({ evidence: {}, error: null, freeze: null });
-export const gateVerdict = (_gh: unknown, _repo: string, sha: string) => process.env.GREEN!.split(",").includes(sha) ? { green: true, via: "test" } : { green: false, why: JSON.parse(process.env.WHY!)[sha] ?? "no run", pending: false };
+export const gateVerdict = (_gh: (a: string[]) => { status: number }, _repo: string, sha: string) => process.env.READS!.split(",").includes(sha) && _gh(["api", "runs"]).status !== 0 ? { green: false, why: "red check runs: Stable release", pending: false } : process.env.GREEN!.split(",").includes(sha) ? { green: true, via: "test" } : { green: false, why: JSON.parse(process.env.WHY!)[sha] ?? "no run", pending: false };
 `);
   git("init", "-q", "-b", "main");
   const shas = commits.map((c, i) => {
     writeFileSync(join(repo, "VERSION"), (c.version ?? c.tag?.slice(1) ?? "1.0.0.0") + "\n");
     git("add", "."); git("commit", "-q", "--allow-empty", "-m", "c" + i);
     if (c.tag) git("tag", "-a", c.tag, "-m", c.tag);
+    if (c.extra) git("tag", "-a", c.extra, "-m", c.extra);
     if (c.light) git("tag", c.light);
     if (c.stable) git("branch", "-f", "stable");
     return git("rev-parse", "HEAD");
@@ -52,7 +53,7 @@ exit 9
 `, { mode: 0o755 });
   const v2 = JSON.parse(readFileSync(join(REPO, V2_TASKS.file), "utf8"));
   writeFileSync(pins, JSON.stringify({ schema: 1, payload_digests: Object.fromEntries([...v2.run, ...v2.pilot].map((t: string) => [t, "sha256:" + "a".repeat(64)])) }));
-  const r = spawnSync(process.execPath, [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", work, "--now", "2026-12-25T22:00:00Z", "--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--multilang-payload-pins", pins, ...(o.args ?? [])], { encoding: "utf8", env: { PATH: bin + ":" + process.env.PATH, HOME: dir, GSTACK_CLONE_URL: repo, GREEN: commits.flatMap((c, i) => (c.green ? [shas[i]!] : [])).join(","), WHY: JSON.stringify(Object.fromEntries(commits.map((c, i) => [shas[i]!, c.why]))) } });
+  const r = spawnSync(process.execPath, [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", work, "--now", "2026-12-25T22:00:00Z", "--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--multilang-payload-pins", pins, ...(o.args ?? [])], { encoding: "utf8", env: { PATH: bin + ":" + process.env.PATH, HOME: dir, GSTACK_CLONE_URL: repo, GREEN: commits.flatMap((c, i) => (c.green ? [shas[i]!] : [])).join(","), UNREAD_TAG: o.unreadTag === undefined ? "none" : shas[o.unreadTag]!, READS: commits.flatMap((c, i) => (c.why === "failed read" ? [shas[i]!] : [])).join(","), WHY: JSON.stringify(Object.fromEntries(commits.map((c, i) => [shas[i]!, c.why]))) } });
   const week = existsSync(join(work, "week.json")) ? JSON.parse(readFileSync(join(work, "week.json"), "utf8")) as WeekFile : null;
   return { shas, week, work, out: r.stdout + r.stderr, reason: (week?.decision as { reason?: string } | undefined)?.reason };
 }
@@ -105,18 +106,32 @@ describe("which two commits a week compares", () => {
       const { week, reason } = resolveHistory(HISTORY, o);
       expect([week!.decision.kind, reason]).toEqual(["incomplete", expect.stringContaining("v1.2.0.0, stable's own release, is not published")]);
     }
-    expect(resolveHistory([OLD, { light: "v1.2.0.0", version: "1.2.0.0", stable: true, green: true }]).reason).toContain("no annotated v1.2.0.0 tag points at stable");
+    expect(resolveHistory([OLD, { light: "v1.2.0.0", version: "1.2.0.0", stable: true, green: true }]).reason).toContain("no annotated tag for its VERSION points at stable");
     const extra = resolveHistory([OLD, { ...NOW, light: "v9.0.0.0" }]).week!.decision as { candidate: { tag: string } };
     expect(extra.candidate.tag).toBe("v1.2.0.0");
   }, 60_000);
   test("a newer commit whose gate could not be read stops the week, because Stable may not be the newest green commit", () => {
-    const { week, reason } = resolveHistory([...HISTORY, { why: "cannot read its check runs" }]);
-    expect([week!.decision.kind, reason]).toEqual(["incomplete", expect.stringContaining("so stable may not be the newest green commit")]);
+    for (const why of ["cannot read its check runs", "failed read"]) {
+      const { week, reason } = resolveHistory([...HISTORY, { why }]);
+      expect([why, week!.decision.kind, reason]).toEqual([why, "incomplete", expect.stringContaining("so stable may not be the newest green commit")]);
+    }
+  }, 60_000);
+  test("only the tag a commit's own VERSION names makes it a release, and a tag that can't be read stops the week", () => {
+    const { shas, week } = resolveHistory([OLD, { extra: "v9.0.0.0", version: "1.1.0.0" }, NOW]);
+    expect([week!.stable, week!.stable_tag]).toEqual([shas[0], "v1.1.0.0"]);
+    const two = resolveHistory([{}, { ...OLD, extra: "v1.1.0.1" }, NOW]);
+    expect(two.week!.stable_tag).toBe("v1.1.0.0");
+    const failed = resolveHistory([{ tag: "v1.0.0.0" }, OLD, NOW], { unreadTag: 1 });
+    expect([failed.week!.decision.kind, failed.reason]).toEqual(["incomplete", expect.stringContaining("could not be read")]);
   }, 60_000);
   test("a second try in the week its record was published is refused before any spending, and so is a re-measure of it", () => {
     const published = [{ tag: "weekly-2026-w52-released", candidate: 4, stable: 1, verdict: "INCOMPLETE" }];
     const again = resolveHistory(HISTORY, { published });
     expect([again.week, again.out]).toEqual([null, expect.stringContaining("weekly-2026-w52-released is already published")]);
+    for (const p of [{ ...published[0]!, verdict: "GAIN" }, { tag: "weekly-2026-w52", candidate: 4, stable: 4, verdict: "INCOMPLETE" }]) {
+      const r = resolveHistory(HISTORY, { published: [p] });
+      expect([r.week, r.out]).toEqual([null, expect.stringContaining(p.tag + " is already published")]);
+    }
     const remeasure = resolveHistory([...HISTORY, { green: true }], { published, args: ["--remeasure", "1", "--week", "2026-12-25"] });
     expect([remeasure.week, remeasure.out]).toEqual([null, expect.stringContaining("weekly-2026-w52 ran as a released comparison")]);
   }, 60_000);
@@ -214,6 +229,8 @@ describe("the interim look of a released comparison", () => {
       expect(said.join("\n")).toContain("WEEKLY LOOK STOP " + word + ":");
       expect(said.join("\n")).toContain("--stopped " + word);
       expect([said.join("\n").includes(other), said.join("\n").includes("already released")]).toEqual([false, comparison === "released"]);
+      const missed = await quietly(["report", join(work, "table.jsonl"), work, "--out", join(work, "missed")]).catch((e) => ({ code: 2, err: String(e) }));
+      expect([missed.code, missed.err.includes("--stopped " + word), missed.err.includes(other)]).toEqual([2, true, false]);
       const stopped = await quietly(["report", join(work, "table.jsonl"), work, "--out", join(work, "stopped"), "--stopped", word]);
       expect([stopped.code, JSON.parse(readFileSync(join(work, "stopped/weekly.json"), "utf8")).verdict]).toEqual([0, word]);
     }

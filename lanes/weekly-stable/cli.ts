@@ -183,7 +183,7 @@ export function paidGate(w: WeekFile, cmd: string, workPart: string, part?: stri
   const st = stateOf(w, model), flag = modelFlag(model), baseTs = taskSetOf(w), ts = taskSetForModel(w, model);
   const runSet = new Set(ts.run), modelDropped = w.dropped.filter((t) => runSet.has(t));
   if (codexBuildFailed(w, model)) return [modelTitle(model) + "'s arm build failed before ./setup for " + (w.build_failed ?? []).filter((x) => tarMatchesModel(x, model)).join(" and ") + " (BUILD_FAILED), a final state for the week, so " + modelTitle(model) + " runs nothing paid"];
-  if (st.look?.stop) return [(model === "opus" ? "the " : modelTitle(model) + "'s ") + "look stopped for " + st.look.stop + " at " + st.look.at + "; after a STOP only attach, recover and host-down run"];
+  if (st.look?.stop) return [(model === "opus" ? "the " : modelTitle(model) + "'s ") + "look stopped for " + stopWord(w, st.look.stop) + " at " + st.look.at + "; after a STOP only attach, recover and host-down run"];
   const why: string[] = [];
   if (!st.arms?.pass) why.push("the arms check has not passed for this week; run weekly arms check" + flag);
   why.push(...contaminationGate(w, [...new Set([...modelsOf(w), model])]));
@@ -298,10 +298,12 @@ export function tableGate(w: WeekFile, rows: WeeklyRow[]): string[] {
   if (!rows.length && !w.arms?.pass) why.push("the arms check has not passed for this week");
   return why;
 }
+/** A look's stop as a reader sees it: a released comparison has nothing to hold. */
+const stopWord = (w: WeekFile, v: "HOLD" | "GAIN") => (w.comparison && v === "HOLD" ? "REGRESSION" : v);
 export function reportGate(w: WeekFile, rows: WeeklyRow[], stopped: "HOLD" | "GAIN" | undefined, model: ModelKey = "opus"): string[] {
   const why = tableGate(w, rows), st = stateOf(w, model), flag = model === "opus" ? "" : model + "=";
-  if (st.look?.stop && stopped !== st.look.stop) why.push((model === "opus" ? "the " : modelTitle(model) + "'s ") + "look stopped for " + st.look.stop + " at " + st.look.at + "; report with --stopped " + flag + st.look.stop);
-  else if (stopped && !st.look?.stop) why.push("--stopped " + flag + stopped + " but no look recorded a stop");
+  if (st.look?.stop && stopped !== st.look.stop) why.push((model === "opus" ? "the " : modelTitle(model) + "'s ") + "look stopped for " + stopWord(w, st.look.stop) + " at " + st.look.at + "; report with --stopped " + flag + stopWord(w, st.look.stop));
+  else if (stopped && !st.look?.stop) why.push("--stopped " + flag + stopWord(w, stopped) + " but no look recorded a stop");
   else if (stopped && !st.look?.rows_sha256) why.push("the stopped look has no frozen rows");
   return why;
 }
@@ -786,7 +788,8 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
     const wk = isoWeek(weekOf ?? date).tag;
     if (remeasure && "tags" in prior && prior.tags.includes(wk + RELEASED_SUFFIX) && !prior.tags.includes(wk)) return usage(wk + " ran as a released comparison, " + wk + RELEASED_SUFFIX + ", and --remeasure would measure another pair under that week; a pair with no result runs again on the next week");
     const d = "error" in prior ? { kind: "incomplete" as const, reason: "the latest published record could not be read (" + prior.error + "), so a HOLD cannot be ruled out", candidate: shim.candidate ? { sha: shim.candidate.sha } : null, stable: null, hold: shim.hold ?? null } : decide(shim, held, remeasure ? null : prior.measured), comparison = d.kind === "run" ? d.comparison : undefined;
-    if (comparison && "tags" in prior && prior.tags.includes(wk + RELEASED_SUFFIX)) return usage(wk + RELEASED_SUFFIX + " is already published and a released comparison has one record a week, so this one could never publish; nothing was spent. A pair with no result runs again on the next week");
+    const taken = !remeasure && "tags" in prior ? prior.tags.find((t) => (d.kind !== "run" && t === wk + RELEASED_SUFFIX) || (comparison && (t === wk || t === wk + RELEASED_SUFFIX))) : undefined;
+    if (taken) return usage(taken + " is already published, and a week that ran or would run a released comparison has one record, so this one could never publish; nothing was spent. A pair with no result runs again on the next week");
     writeJson(join(work, "resolve.json"), shim);
     if (d.kind === "run" && measured.length) {
       const check = madeUpCheck(work, measured, d.comparison ? releasedNote(d.candidate.tag!, d.stable.tag) : undefined);
@@ -1062,9 +1065,9 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
     if (!modelsOf(w).includes(m)) return usage("this week runs " + modelsOf(w).join(" and ") + ", not " + m);
     const gate = tableGate(w, m === "astra" ? ofModel(rows, m) : rows.filter((r) => wingOf(r) !== "astra"));
     if (gate.length) return usage("refused: " + gate.join("; "));
-    const l = look(rows, ts.run, w.dropped, m, ts.lookTasks), tasks = new Set(l.tasks), body = jsonl(ofModel(rows, m).filter((r) => tasks.has(r.task))), file = lookRowsFile(m), stopWord = (v: "HOLD" | "GAIN") => (w.comparison && v === "HOLD" ? "REGRESSION" : v);
+    const l = look(rows, ts.run, w.dropped, m, ts.lookTasks), tasks = new Set(l.tasks), body = jsonl(ofModel(rows, m).filter((r) => tasks.has(r.task))), file = lookRowsFile(m);
     withWeek(work, (fresh) => { if (recordLook(stateOf(fresh, m), l, new Date().toISOString(), { rows: file, rows_sha256: createHash("sha256").update(body).digest("hex") })) writeFileSync(join(work, file), body); });
-    console.log(modelBanner(m) + (!l.ready ? "WEEKLY LOOK NOT READY: " + l.open.length + " arms of the first " + l.tasks.length + " tasks have not settled (" + l.open.slice(0, 3).join("; ") + ")" : l.stop ? "WEEKLY LOOK STOP " + stopWord(l.stop) + ": prepare, host-up, launch, relaunch and rerun are refused, and parts already running finish their planned cells; report with --stopped " + (m === "opus" ? "" : m + "=") + stopWord(l.stop) + ", which reads the frozen rows and decides the verdict" + (w.comparison ? ". " + noteOf(w) : "") : "WEEKLY LOOK CONTINUE"));
+    console.log(modelBanner(m) + (!l.ready ? "WEEKLY LOOK NOT READY: " + l.open.length + " arms of the first " + l.tasks.length + " tasks have not settled (" + l.open.slice(0, 3).join("; ") + ")" : l.stop ? "WEEKLY LOOK STOP " + stopWord(w, l.stop) + ": prepare, host-up, launch, relaunch and rerun are refused, and parts already running finish their planned cells; report with --stopped " + (m === "opus" ? "" : m + "=") + stopWord(w, l.stop) + ", which reads the frozen rows and decides the verdict" + (w.comparison ? ". " + noteOf(w) : "") : "WEEKLY LOOK CONTINUE"));
     return 0;
   }
   if (cmd === "pilot-report") {
@@ -1267,7 +1270,7 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
       rec = publicRecord(w, weekRecord(models.map((m) => ({ model: m, r: null, verdict: "INCOMPLETE" as Verdict, reason: why(m), effort: m === "sol" ? solEffortOf(w) : m === "astra" ? MODELS.astra.effort : undefined })), recordInput(w, "not run: no session ran", ts).input));
       lines = ["WEEKLY RECORD INCOMPLETE " + w.base + ": " + models.map((m) => (models.length > 1 ? m + ": " : "") + why(m)).join("; "), ...(w.comparison ? [noteOf(w)!] : [])];
     } else {
-      const stops = opts("stopped").map((x) => { const [m, said] = x.includes("=") ? x.split("=") : ["opus", x], v = w.comparison && said === "REGRESSION" ? "HOLD" : said; if (!isModelKey(m!) || (v !== "HOLD" && v !== "GAIN")) usage("--stopped is HOLD, GAIN, sol=HOLD, sol=GAIN, neon=HOLD, neon=GAIN, astra=HOLD or astra=GAIN"); return [m, v] as [ModelKey, "HOLD" | "GAIN"]; });
+      const stops = opts("stopped").map((x) => { const [m, said] = x.includes("=") ? x.split("=") : ["opus", x], v = w.comparison && said === "REGRESSION" ? "HOLD" : said; if (!isModelKey(m!) || (v !== "HOLD" && v !== "GAIN")) usage("--stopped is HOLD, GAIN, sol=HOLD, sol=GAIN, neon=HOLD, neon=GAIN, astra=HOLD or astra=GAIN" + (w.comparison ? "; this week, REGRESSION for HOLD" : "")); return [m, v] as [ModelKey, "HOLD" | "GAIN"]; });
       const stoppedOf = (m: ModelKey) => stops.find((x) => x[0] === m)?.[1];
       const table = rest[0] ?? usage(USAGE);
       let live: WeeklyRow[] | undefined;

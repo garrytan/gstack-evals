@@ -19,7 +19,7 @@ lesson: whether gstack's current Stable release fixes as many real software bugs
 
 ## Arms
 - `claude-opus-5-6#candidate`: gstack at refs/heads/stable, peeled to its v-tag, when that is the newest commit gstack's release cut reads as gated green as the week resolves, Friday 22:00 UTC, installed by its own ./setup (full loadout, auto_escalate forced off, GSTACK_EVAL_SUBJECT=1); three sessions a task across 120 tasks; $3 session allowance; planning rate $0.48 a session.
-- `claude-opus-5-6#stable`: gstack at the Stable release before it, the nearest annotated v-tag behind refs/heads/stable with a published release, installed the same way; three sessions a task across 120 tasks; $3 session allowance; planning rate $0.48 a session.
+- `claude-opus-5-6#stable`: gstack at the Stable release before it, the nearest published release behind refs/heads/stable that no rollback withdrew, installed the same way; three sessions a task across 120 tasks; $3 session allowance; planning rate $0.48 a session.
 - `claude-opus-5-6#no-gstack`: B1's none tar, no gstack; one session a task across 120 tasks; $3 session allowance; planning rate $0.31 a session.
 
 ## Comparison

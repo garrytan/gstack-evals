@@ -20,7 +20,7 @@ export type ShimOut = {
   window?: { days: number; commits: number; since: string };
   notes_error?: string | null;
   hold?: string | null;
-  walked?: { sha: string; green: boolean; via?: string; why?: string; pending?: boolean }[];
+  walked?: { sha: string; green: boolean; via?: string; why?: string; pending?: boolean; /** One of the gate's own reads failed. */ unread?: true }[];
   candidate?: { sha: string; date: string; version: string | null; contains_stable: boolean | null; first_parent_commits_since_stable: number | null } | null;
   /** Only when the candidate is stable itself: stable's own release, and the one before it, null when there is none. */
   stable_release?: { sha: string; tag: string } | { error: string };
@@ -69,7 +69,7 @@ export function decide(o: ShimOut, held: Held | null = null, measured: readonly 
   if (c.sha === o.stable) {
     const itself = "no candidate: the newest gated green commit is stable itself (" + tag + ")", prev = o.previous_stable, now = o.stable_release;
     if (measured === null || prev === undefined || now === undefined) return stop("no-candidate", itself, stable, c.sha);
-    const unread = o.walked?.find((w) => !w.green && /cannot read/i.test(w.why ?? ""));
+    const unread = o.walked?.find((w) => !w.green && (w.unread || /cannot read/i.test(w.why ?? "")));
     if (unread) return stop("incomplete", "resolver: gstack's release gate could not read " + unread.sha.slice(0, 12) + ", which is newer than stable (" + unread.why + "), so stable may not be the newest green commit", stable, c.sha);
     if ("error" in now) return stop("incomplete", "resolver: " + now.error, stable, c.sha);
     if (prev === null) return stop("no-candidate", itself + ", and there is no Stable release before it to compare it with", stable, c.sha);
