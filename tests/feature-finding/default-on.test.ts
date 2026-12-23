@@ -1475,11 +1475,6 @@ describe("a recorded run becomes one receipt", () => {
         record(path, { run_id: "run-one", scope: SCOPE, decision: pass });
         expect([over, counts()]).toEqual([over, [[], { runs: 1, not_passed: 0 }]]);
       }
-      // The bytes that failed are back, called a pass
-      rmSync(store);
-      const { path: failed } = skillEval("run-one", "0");
-      for (const p of [path, failed]) record(p, { run_id: "run-one", scope: SCOPE, decision: pass });
-      expect(counts()).toEqual([[], { runs: 1, not_passed: 1 }]);
     });
 
     test("that failed stays failed when the same bytes are recorded again as a pass, also by another listed producer", () => {
@@ -1534,9 +1529,80 @@ describe("a recorded run becomes one receipt", () => {
       skillEval("run-one", "0");
       FeatureFindingStore.mutateFile(store, (s) => {
         const [{ envelope, verdict_path }] = s.pendingReferences as [contract.PendingReference];
-        for (const [i, authoritative_revision] of ["version.", `${"a".repeat(39)}.${"b".repeat(5)}`].entries()) s.recordRun({ ...envelope, authoritative_revision, manifest_digest: `${i}`.repeat(64) }, now, { runner: "skill-eval", scope_source: "set", verdict_path, decision: { passed: false, verdict: "FAIL", reasons: [] } });
+        for (const [i, authoritative_revision] of ["version.", `${"a".repeat(39)}.${"b".repeat(5)}`].entries()) s.recordRun({ ...envelope, authoritative_revision, verdict_digest: `${i}`.repeat(64) }, now, { runner: "skill-eval", scope_source: "set", verdict_path, decision: { passed: false, verdict: "FAIL", reasons: [] } });
       });
       expect(load().pendingReferences.map((r) => [r.outcome ?? null, contract.malformedEnvelope(r.envelope)])).toEqual([["superseded", null], ["superseded", null], [null, null]]);
+    });
+
+    test("is not closed unread by a record that differs only in its manifest, which its reader refuses", () => {
+      const { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!;
+      FeatureFindingStore.mutateFile(store, (s) => void s.recordRun({ ...envelope, manifest_digest: "e".repeat(64) }, now, { runner: "skill-eval", scope_source: "set", verdict_path: path, decision: { passed: true, verdict: "PASS", reasons: [] } }));
+      const { unread_runs } = runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: "aud-a", nowUtc: now, auth: two });
+      expect(unread_runs).toEqual({ runs: 1, not_passed: 1 });
+      expect([read("aud-a")[0], load().receipts.map((r) => r.outcome)]).toEqual([["run-one"], ["evaluation_failed"]]);
+      expect(processPendingRuns({ storePath: store, scope: SCOPE, audiences: ["aud-a"], auth: two, skillPath: "stub", verifySkillPin }).waiting.map((w) => w.reason)).toEqual(["snapshot_envelope_mismatch"]);
+    });
+
+    test("is not failed by a record that is refused, was replaced or only withdraws it", () => {
+      for (const how of ["refused", "replaced", "withdrawal"]) {
+        const { envelope } = (skillEval("run-one", "0"), load().pendingReferences[0]!), fail = { passed: false, verdict: "FAIL", reasons: [] }, pass = { passed: true, verdict: "PASS", reasons: [] };
+        const both = { ...two, allowedProducers: new Set(["geva-runner", "second"]) }, gone = { ...envelope, retention_expires_at_utc: "2020-01-01T00:00:00Z" };
+        FeatureFindingStore.mutateFile(store, (s) => {
+          s.pendingReferences.pop();
+          s.claimRun({ ...envelope, authoritative_revision: "c".repeat(40), verdict_digest: "e".repeat(64) }, both, now, 2);
+          const source = { runner: "skill-eval", scope_source: "set" } as const;
+          s.enqueuePendingReference({ ...gone, authoritative_revision: (how === "refused" ? "c" : "b").repeat(40), ...(how === "withdrawal" ? { trigger_kind: "invalidation" as const } : {}) }, how === "withdrawal" ? 3 : 1, now, { ...source, decision: fail });
+          if (how === "replaced") s.markReferenceProcessed(s.pendingReferences[0]!.ref_id, now, "superseded");
+          s.recordRun({ ...gone, producer_id: "second" }, now, { ...source, decision: pass });
+        });
+        const weekly = () => runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: "aud-a", nowUtc: now, auth: both });
+        expect([how, weekly().unread_runs]).toEqual([how, { runs: 1, not_passed: 0 }]);
+        processPendingRuns({ storePath: store, scope: SCOPE, audiences: ["aud-a"], auth: both, skillPath: "stub", verifySkillPin });
+        const { ref_id } = load().pendingReferences.at(-1)!;
+        expect([how, load().receipts.filter((r) => r.ref_id === ref_id).map((r) => r.outcome)]).toEqual([how, ["no_evidence"]]);
+        rmSync(store);
+      }
+    });
+
+    test("that failed stays failed for a third record too, once the first can no longer be read", () => {
+      const all = { ...two, allowedProducers: new Set(["geva-runner", "second", "third"]) }, { envelope } = (skillEval("run-one", "0"), load().pendingReferences[0]!);
+      const gone = { ...envelope, retention_expires_at_utc: "2020-01-01T00:00:00Z" }, pass = { passed: true, verdict: "PASS", reasons: [] };
+      const go = () => processPendingRuns({ storePath: store, scope: SCOPE, audiences: ["aud-a"], auth: all, skillPath: "stub", verifySkillPin });
+      FeatureFindingStore.mutateFile(store, (s) => {
+        s.recordRun({ ...gone, producer_id: "second" }, now, { runner: "skill-eval", scope_source: "set", decision: pass });
+        s.pendingReferences.reverse();
+      });
+      go();
+      expect(load().pendingReferences.filter((r) => load().stands(r)).map((r) => r.envelope.producer_id)).toEqual(["second"]);
+      FeatureFindingStore.mutateFile(store, (s) => void s.recordRun({ ...gone, producer_id: "third" }, now, { runner: "skill-eval", scope_source: "set", decision: pass }));
+      go();
+      expect(load().receipts.map((r) => [r.outcome, r.eval_state])).toEqual([["evaluation_failed", "failed"], ["evaluation_failed", "unknown"]]);
+    });
+
+    test("takes no runner, file or decision from a record of it that can never be read", () => {
+      for (const how of ["queued", "recorded"]) {
+        const { envelope, verdict_path } = (skillEval("run-one", "0"), load().pendingReferences[0]!), broken = { ...envelope, enqueued_at_utc: "2026-12-23T00:00:00+00:00" };
+        const source = { runner: "weekly-stable", scope_source: "set", verdict_path: "/elsewhere", decision: { passed: true, verdict: "PASS", reasons: [] } } as const;
+        FeatureFindingStore.mutateFile(store, (s) => {
+          Object.assign(s.pendingReferences[0]!, { runner: undefined, decision: undefined });
+          if (how === "queued") s.enqueuePendingReference(broken, 1, now, { ...source, decision: { ...source.decision, reasons: [] } });
+          else s.recordRun(broken, now, { ...source, decision: { ...source.decision, reasons: [] } });
+          const [one] = s.pendingReferences;
+          expect([how, one!.runner, one!.verdict_path, one!.decision, one!.processed, s.pendingReferences.length]).toEqual([how, undefined, verdict_path, undefined, false, 2]);
+        });
+        rmSync(store);
+      }
+    });
+
+    test("is refused, not waited for, when its order can't be counted any further", () => {
+      skillEval("run-one", "0");
+      FeatureFindingStore.mutateFile(store, (s) => {
+        const [{ envelope }] = s.pendingReferences as [contract.PendingReference], bad = { ok: false, reason: "invalid_authoritative_order" };
+        for (const order of [2 ** 53, Number.NaN, Infinity, 1.5]) expect(s.enqueuePendingReference({ ...envelope, authoritative_revision: "b".repeat(40) }, order, now)).toEqual(bad as never);
+        // The next order would be this one again, and so would the revision made from it
+        Object.assign(s.pendingReferences[0]!, { authoritative_order: 2 ** 53, envelope: { ...envelope, authoritative_revision: `version.r${2 ** 53}.aaaaaaaa` } });
+        for (const c of "abc") expect(s.recordRun({ ...envelope, authoritative_revision: "version", verdict_digest: c.repeat(64) }, now, { runner: "skill-eval" })).toEqual(bad as never);
+      });
     });
 
     test("is not closed unread by a newer record that can never be read", () => {

@@ -79,11 +79,11 @@ const wellFormed = (d: RunnerDecision | undefined) => (typeof d?.verdict === "st
 const stated = (o: { passed: boolean; verdict: string }): string => `${o.verdict} (${o.passed === true ? "passed" : "not passed"})`;
 
 /**
- * A pass whose result another record says did not pass. It takes that record's verdict when it is a known word, and none
+ * A pass whose result another record says did not pass. It takes that record's verdict if it is a known word, and none
  * of its text, which may be for other readers.
  */
-export function withEarlierFailure(decision: RunnerDecision, earlier: RunnerDecision): RunnerDecision {
-  const word = Object.hasOwn(EVAL_STATES, earlier.verdict) ? ` ${earlier.verdict}` : "";
+export function withEarlierFailure(decision: RunnerDecision, earlier: string | null | undefined): RunnerDecision {
+  const word = earlier && Object.hasOwn(EVAL_STATES, earlier) ? ` ${earlier}` : "";
   return { ...decision, passed: false, reasons: [...decision.reasons, `earlier-record${word}: the same result was recorded as one that did not pass`] };
 }
 

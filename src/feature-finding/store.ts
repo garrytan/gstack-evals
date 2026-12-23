@@ -352,6 +352,7 @@ export class FeatureFindingStore {
     if (envelope.is_discovery_output !== false) {
       return { ok: false, reason: "recursive_discovery_output_forbidden" };
     }
+    if (!Number.isSafeInteger(authoritativeOrder)) return { ok: false, reason: "invalid_authoritative_order" };
     const existing = this.pendingReferences.find(
       (r) =>
         !r.processed &&
@@ -362,7 +363,7 @@ export class FeatureFindingStore {
         r.envelope.authoritative_revision === envelope.authoritative_revision &&
         sameResult(r.envelope, envelope) &&
         r.envelope.trigger_kind === envelope.trigger_kind &&
-        (this.isReadable(r) || !this.isReadable({ envelope, authoritative_order: authoritativeOrder })),
+        this.isReadable(r) === this.isReadable({ envelope, authoritative_order: authoritativeOrder }),
     );
     if (existing) {
       if (!existing.runner && source.runner) {
@@ -411,8 +412,14 @@ export class FeatureFindingStore {
   decisionOf(ref: PendingReference, auth: AuthPolicy): PendingReference["decision"] {
     const { scope, suite, run_id } = ref.envelope, own = ref.decision;
     if (own?.passed !== true) return own;
-    const earlier = this.pendingReferences.find((r) => r.decision?.passed === false && r.envelope.scope === scope && r.envelope.suite === suite && r.envelope.run_id === run_id && sameResult(r.envelope, ref.envelope) && validateTriggerEnvelope(r.envelope, auth).ok);
-    return earlier ? withEarlierFailure(own, earlier.decision!) : own;
+    for (const r of this.pendingReferences) {
+      if (r.envelope.scope !== scope || r.envelope.suite !== suite || r.envelope.run_id !== run_id || r.envelope.trigger_kind === "invalidation") continue;
+      if (!sameResult(r.envelope, ref.envelope) || !validateTriggerEnvelope(r.envelope, auth).ok || !this.stands(r)) continue;
+      // Its receipt says so too when the failure came from a record that stood before it
+      const read = this.receipts.find((x) => x.ref_id === r.ref_id && x.outcome === "evaluation_failed");
+      if (r.decision?.passed === false || read) return withEarlierFailure(own, r.decision?.passed === false ? r.decision.verdict : read?.eval_verdict);
+    }
+    return own;
   }
 
   /** The newest of one run's records that still stands. */
@@ -436,7 +443,7 @@ export class FeatureFindingStore {
     const theirs = (r: PendingReference) => !r.processed && r.envelope.producer_id !== envelope.producer_id;
     const latest = this.currentRecord(records.filter((r) => !theirs(r))), claimed = this.latestClaimByRun.get(runIndexKey(envelope.scope, envelope.suite, envelope.run_id));
     if (!claimed && records.length === 0) return this.enqueuePendingReference(envelope, 1, nowUtc, source);
-    if (latest && latest.envelope.producer_id === envelope.producer_id && sameResult(latest.envelope, envelope)) {
+    if (latest && malformedEnvelope(envelope) === null && latest.envelope.producer_id === envelope.producer_id && sameResult(latest.envelope, envelope)) {
       if (latest.outcome === "evidence_expired") {
         const { authoritative_revision, trigger_kind } = latest.envelope;
         return this.enqueuePendingReference({ ...envelope, authoritative_revision, trigger_kind }, latest.authoritative_order, nowUtc, source);
@@ -456,16 +463,20 @@ export class FeatureFindingStore {
     }
     let order = Math.max(claimed?.authoritative_order ?? 0, ...records.map((r) => r.authoritative_order)), revision: string;
     // A dot at the cut would make two in a row, which no revision may hold. A revision its run already has would make this another result's
-    do revision = `${envelope.authoritative_revision.slice(0, 40).replace(/\.+$/, "")}.r${++order}.${envelope.verdict_digest.slice(0, 8)}`;
-    while (this.claims.has(buildClaimKey(envelope.scope, envelope.suite, envelope.run_id, revision)) || records.some((r) => r.envelope.authoritative_revision === revision));
+    do {
+      if (!Number.isSafeInteger(order + 1)) return { ok: false, reason: "invalid_authoritative_order" };
+      revision = `${envelope.authoritative_revision.slice(0, 40).replace(/\.+$/, "")}.r${++order}.${envelope.verdict_digest.slice(0, 8)}`;
+    } while (this.claims.has(buildClaimKey(envelope.scope, envelope.suite, envelope.run_id, revision)) || records.some((r) => r.envelope.authoritative_revision === revision));
     const res = this.enqueuePendingReference(
       { ...envelope, authoritative_revision: revision, trigger_kind: "correction" },
       order,
       nowUtc,
       source,
     );
-    // A withdrawal is not a result a newer one replaces: it still has to take the older result back. Nor does one nobody can read replace anything
-    const replaces = (r: PendingReference, by: PendingReference) => !r.processed && !theirs(r) && r.envelope.trigger_kind !== "invalidation" && (this.isReadable(by) || malformedEnvelope(r.envelope) !== null);
+    // A withdrawal is not a result a newer one replaces: it still has to take the older result back. Nor does a record
+    // nobody can read replace anything, or one whose only difference is a manifest its reader may refuse
+    const sameFiles = ({ envelope: e }: PendingReference) => e.verdict_digest === envelope.verdict_digest && e.evidence_digest === envelope.evidence_digest;
+    const replaces = (r: PendingReference, by: PendingReference) => !r.processed && !theirs(r) && r.envelope.trigger_kind !== "invalidation" && (this.isReadable(r) ? this.isReadable(by) && !sameFiles(r) : this.isReadable(by) || malformedEnvelope(r.envelope) !== null);
     if (res.ok) for (const r of records) if (replaces(r, res.ref)) this.markReferenceProcessed(r.ref_id, nowUtc, "superseded");
     return res;
   }
