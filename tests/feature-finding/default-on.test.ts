@@ -777,62 +777,29 @@ describe("a recorded run becomes one receipt", () => {
     expect([after.receipts, after.waiting.map((w) => [w.run_id, w.reason])]).toEqual([read, [["run-a", "conflicting_evidence_digest"]]]);
   });
 
-  test("a missed run that reconcile lists for one group only is not recorded, so a second group in the same scope never sees it", () => {
+  test("a manifest that names who may see a run is refused before anything changes, so no run is recorded for anyone else", () => {
     const { path } = skillEval("run-a", "0"), { envelope } = FeatureFindingStore.loadFromFile(store).pendingReferences[0]!, nowUtc = envelope.enqueued_at_utc;
-    const both = { ...auth, allowedAudiencesByScope: { [SCOPE]: new Set(["factory-evals", "eng-leads"]) } };
-    const load = () => FeatureFindingStore.loadFromFile(store);
-    const reconcile = (audience_scopes?: string[]) => FeatureFindingStore.mutateFile(store, (s) => reconcileMissingResults({ store: s, manifests: [{ envelope, authoritative_order: 1, eligible: true, scope_source: "set", runner: "skill-eval", verdict_path: path, ...(audience_scopes ? { audience_scopes } : {}) }], auth: both, nowUtc }));
-    const shown = (audience: string) => {
-      const r = processPendingRuns({ storePath: store, scope: SCOPE, audiences: [audience], auth: both, skillPath: "stub", verifySkillPin });
-      const w = runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: audience, nowUtc, auth: both });
-      return [r.processed, r.waiting.length + r.waiting_withheld, r.receipts.length + r.receipts_withheld, w.runs.length, w.evidence_gaps.filter((g) => g.includes("audience_limit_not_supported")).length];
-    };
-    for (const [listed, leads] of [[["eng-leads"], 1], [["eng-leads", "outsiders"], 1], [["outsiders"], 0], [[], 0]] as Array<[string[], number]>) {
-      rmSync(store);
-      for (const adds of [1, 0]) {
-        const r = reconcile(listed);
-        expect([listed, r.enqueued_missing, r.local_gaps_recorded, load().pendingReferences]).toEqual([listed, 0, adds, []]);
-        expect([listed, shown("factory-evals"), shown("eng-leads")]).toEqual([listed, [0, 0, 0, 0, 0], [0, 0, 0, 0, leads]]);
+    const bytes = () => (existsSync(store) ? readFileSync(store, "utf8") : null);
+    const entry = (over: object) => ({ envelope, authoritative_order: 1, eligible: true, scope_source: "set" as const, runner: "skill-eval", verdict_path: path, ...over });
+    const reconcile = (...over: object[]) => FeatureFindingStore.mutateFile(store, (s) => reconcileMissingResults({ store: s, manifests: over.map(entry), auth, nowUtc }));
+    for (const recorded of [true, false]) {
+      if (!recorded) rmSync(store);
+      for (const over of [{}, { eligible: false, gap_reason: "no_budget" }]) for (const audience_scopes of [["factory-evals"], ["outsiders"], []]) {
+        const before = bytes();
+        // The entry before it is not recorded either
+        expect(() => reconcile({}, { ...over, audience_scopes })).toThrow("audience_scopes_not_supported");
+        expect([recorded, over, audience_scopes, bytes()]).toEqual([recorded, over, audience_scopes, before]);
       }
     }
-    // Without a named group the run is recorded as before
-    rmSync(store);
-    expect([reconcile().enqueued_missing, shown("factory-evals")]).toEqual([1, [1, 0, 1, 1, 0]]);
-    // A run its runner already recorded is kept for them too, under every name, unless somebody else has read it
-    for (const recorded of ["run-a", "run-b"]) {
-      rmSync(store);
-      skillEval("run-a", "0", join(path, ".."));
-      if (recorded === "run-b") FeatureFindingStore.mutateFile(store, (s) => void (s.pendingReferences[0]!.envelope.run_id = "run-b"));
-      const was = load().pendingReferences;
-      expect([recorded, reconcile(["eng-leads"]).local_gaps_recorded, load().pendingReferences]).toEqual([recorded, 1, was]);
-      expect([recorded, shown("factory-evals"), shown("eng-leads")]).toEqual([recorded, [0, 1, 0, 0, 0], [1, 0, 1, 1, 1]]);
-    }
-    rmSync(store);
-    skillEval("run-a", "0", join(path, ".."));
-    shown("factory-evals");
-    reconcile(["eng-leads"]);
-    expect([shown("factory-evals"), shown("eng-leads")]).toEqual([[0, 0, 1, 1, 0], [0, 0, 1, 0, 0]]);
-    // A list that names nobody at all keeps nobody out
-    rmSync(store);
-    skillEval("run-a", "0", join(path, ".."));
-    FeatureFindingStore.mutateFile(store, (s) => reconcileMissingResults({ store: s, manifests: [{ envelope, authoritative_order: 1, eligible: false, gap_reason: "no_budget" }], auth: both, nowUtc }));
-    expect(shown("factory-evals")).toEqual([1, 0, 1, 1, 0]);
-    // A second list can only take readers away
-    rmSync(store);
-    for (const listed of [["factory-evals", "eng-leads"], ["eng-leads"], ["factory-evals", "eng-leads"]]) reconcile(listed);
-    expect([load().localGaps.map((g) => g.audience_scopes), shown("factory-evals"), shown("eng-leads")]).toEqual([[["eng-leads"]], [0, 0, 0, 0, 0], [0, 0, 0, 0, 1]]);
-  });
-
-  test("a gap line whose key could stand for two runs is shown to nobody", () => {
-    skillEval("run-a", "0");
-    const { envelope } = FeatureFindingStore.loadFromFile(store).pendingReferences[0]!, nowUtc = envelope.enqueued_at_utc;
-    const shown = (end: string) => {
-      const s = new FeatureFindingStore();
-      s.localGaps.push({ claim_key: `${SCOPE}::claim::${envelope.suite}::${end}`, scope: SCOPE, reason: "no_budget", at_utc: nowUtc, audience_scopes: ["factory-evals"], producer_id: envelope.producer_id, scope_source: "set" });
-      return runWeeklyCrossSuiteSynthesis({ store: s, scope: SCOPE, requiredCommonAudience: "factory-evals", nowUtc, auth }).evidence_gaps.some((g) => g.includes("no_budget"));
-    };
-    expect(shown("run-a::1234567")).toBe(true);
-    for (const end of ["run-a::x::1234567", "run-a:::1234567", "::1234567", "run-a::1234567:", "run-a::"]) expect([end, shown(end)]).toEqual([end, false]);
+    // A store without a file refuses to record one too
+    const own = new FeatureFindingStore();
+    expect(() => reconcileMissingResults({ store: own, manifests: [entry({ audience_scopes: ["factory-evals"] })], auth, nowUtc })).toThrow("audience_scopes_not_supported");
+    expect([own.pendingReferences, own.localGaps]).toEqual([[], []]);
+    // Without a named group the run is recorded as before, and an ineligible one leaves a line that says for whom to nobody
+    expect(reconcile({}, { envelope: { ...envelope, run_id: "run-b" }, eligible: false, gap_reason: "no_budget" })).toMatchObject({ enqueued_missing: 1, local_gaps_recorded: 1 });
+    expect(process_(store).receipts.map((r) => r.run_id)).toEqual(["run-a"]);
+    const w = runWeeklyCrossSuiteSynthesis({ store: FeatureFindingStore.loadFromFile(store), scope: SCOPE, requiredCommonAudience: "factory-evals", nowUtc, auth });
+    expect([w.evidence_gaps.filter((g) => g.includes("run-b")), w.evidence_gaps_withheld]).toEqual([[], 1]);
   });
 
   test("two runs can't share a key: a name or revision that holds or touches the separator is refused", () => {
@@ -1051,13 +1018,12 @@ describe("a recorded run becomes one receipt", () => {
       expect(load().receipts.slice(-2).map((r) => [r.run_id, r.audience_scopes])).toEqual([["run-one", ["aud-a"]], ["run-three", ["aud-a"]]]);
     });
 
-    test("lets nobody else withdraw a run that a gap line, a claim or the withdrawal itself ties to it", () => {
-      for (const tie of ["gap line", "claim", "withdrawal"]) {
+    test("lets nobody else withdraw a run that a claim or the withdrawal itself ties to it", () => {
+      for (const tie of ["claim", "withdrawal"]) {
         skillEval("run-one", "0");
         read("aud-a");
         const { envelope } = load().pendingReferences[0]!;
         FeatureFindingStore.mutateFile(store, (s) => {
-          if (tie === "gap line") reconcileMissingResults({ store: s, manifests: [{ envelope: { ...envelope, run_id: "run-two" }, authoritative_order: 1, eligible: false, gap_reason: "no_budget", scope_source: "set", audience_scopes: ["aud-a"] }], auth: two, nowUtc: now });
           if (tie === "claim") s.claimRun({ ...envelope, run_id: "run-two" }, two, now);
           s.enqueuePendingReference({ ...envelope, run_id: "run-two", trigger_kind: "invalidation", ...(tie === "withdrawal" ? {} : { verdict_digest: "e".repeat(64) }) }, 2, now, { runner: "skill-eval", scope_source: "set" });
         });
@@ -1091,38 +1057,18 @@ describe("a recorded run becomes one receipt", () => {
       expect([read("aud-b")[1], read("aud-a")[1]]).toEqual([1, 0]);
     });
 
-    test("committed without a receipt and with nothing found is still only for those its gap line names", () => {
-      skillEval("run-one", "0");
+    test("nobody has read stays with the readers of a run that only claimed it", () => {
+      skillEval("run-one", "1");
+      read("aud-a", "aud-b");
       const { envelope } = load().pendingReferences[0]!;
+      skillEval("run-two", "0");
+      const { verdict_digest, evidence_digest } = load().pendingReferences[1]!.envelope;
       FeatureFindingStore.mutateFile(store, (s) => {
-        s.pendingReferences = [];
-        const { claim_key } = s.claimRun(envelope, two, now);
-        s.noteEvalNotPassed(claim_key!, "eval_not_passed: FAIL", ["aud-a"], now);
-        for (const run_id of ["run-one", "run-two"]) s.enqueuePendingReference({ ...envelope, run_id, trigger_kind: run_id === "run-one" ? "invalidation" : "durable_completion" }, 1, now, { runner: "skill-eval", verdict_path: join(dir, "run-one", "verdict.json"), scope_source: "set" });
+        s.receipts[0]!.audience_scopes = ["aud-a"];
+        expect(s.claimRun({ ...envelope, authoritative_revision: "c".repeat(40), trigger_kind: "correction", verdict_digest, evidence_digest }, two, now, 2).status).toBe("claimed");
       });
-      expect([read("aud-b"), load().localGaps.length]).toEqual([[[], 2, 0], 1]);
-      expect([read("aud-a")[1], new Set(load().receipts.flatMap((r) => r.audience_scopes))]).toEqual([0, new Set(["aud-a"])]);
-    });
-
-    test("nobody has read stays with the readers of a run that only claimed it or has only a gap line about it", () => {
-      for (const held of ["gap line", "claim"]) {
-        skillEval("run-one", "1");
-        read("aud-a", "aud-b");
-        const later = { authoritative_revision: "c".repeat(40), trigger_kind: "correction" as const };
-        const { envelope } = load().pendingReferences[0]!;
-        skillEval("run-two", "0");
-        const waiting = load().pendingReferences[1]!.envelope;
-        FeatureFindingStore.mutateFile(store, (s) => {
-          s.receipts[0]!.audience_scopes = ["aud-a"];
-          if (held === "gap line") reconcileMissingResults({ store: s, manifests: [{ envelope: { ...waiting, ...later, run_id: "run-one" }, authoritative_order: 2, eligible: false, gap_reason: "no_budget", scope_source: "set", audience_scopes: ["aud-a", "aud-b"] }], auth: two, nowUtc: now });
-          else expect(s.claimRun({ ...envelope, ...later, verdict_digest: waiting.verdict_digest, evidence_digest: waiting.evidence_digest }, two, now, 2).status).toBe("claimed");
-        });
-        const seen = (audience: string) => runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: audience, nowUtc: now, auth: two }).evidence_gaps.some((g) => g.includes("no_budget"));
-        expect([held, seen("aud-a"), seen("aud-b")]).toEqual([held, held === "gap line", false]);
-        expect([held, read("aud-b")[1]]).toEqual([held, 1]);
-        expect([held, read("aud-a")[1], load().receipts.at(-1)!.audience_scopes]).toEqual([held, 0, ["aud-a"]]);
-        rmSync(store);
-      }
+      expect(read("aud-b")[1]).toBe(1);
+      expect([read("aud-a")[1], load().receipts.at(-1)!.audience_scopes]).toEqual([0, ["aud-a"]]);
     });
 
     test("holds nothing up once a newer result replaced it unread", () => {
@@ -1136,23 +1082,6 @@ describe("a recorded run becomes one receipt", () => {
       skillEval("run-one", "0", join(dir, "third"), "3.0.0");
       expect(load().pendingReferences.map((r) => r.outcome ?? null)).toEqual(["receipt", "receipt", "superseded", null]);
       expect([read("aud-b")[1], read("aud-a")[1]]).toEqual([1, 0]);
-    });
-
-    test("committed without a receipt is still only for those its findings were written for", () => {
-      const { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!;
-      const loaded = loadSkillEvalVerdictSnapshot({ verdictPath: path, scope: SCOPE, safePointer: "eval-runs/verdict.json", audienceScopes: ["aud-a"] });
-      FeatureFindingStore.mutateFile(store, (s) => {
-        s.pendingReferences = [];
-        expect(processTriggerEnvelope({ store: s, envelope: { ...envelope }, auth: two, authoritativeOrder: 1, skillPath: "stub", verifySkillPin, loadAuthorizedSnapshot: () => loaded.snapshot, verifyVerdictDigestAfter: () => loaded.verdictDigest, nowUtc: now }).ok).toBe(true);
-        s.localGaps = [];
-      });
-      same(path);
-      record(path, { run_id: "run-one", scope: SCOPE, trigger_kind: "invalidation" });
-      FeatureFindingStore.mutateFile(store, (s) => s.enqueuePendingReference({ ...envelope, trigger_kind: "invalidation" }, 1, now, { runner: "skill-eval", scope_source: "set" }));
-      const found = support();
-      expect([load().receipts, found.map(([state]) => state)]).toEqual([[], ["active", "active"]]);
-      expect([read("aud-b")[0], load().receipts, support()]).toEqual([[], [], found]);
-      expect([read("aud-a")[1], new Set(load().receipts.flatMap((r) => r.audience_scopes))]).toEqual([0, new Set(["aud-a"])]);
     });
 
     test("leaves a run to those who may see every receipt it has, not only the first", () => {
@@ -1170,139 +1099,78 @@ describe("a recorded run becomes one receipt", () => {
       expect([read("aud-a")[1], load().receipts.at(-1)!.audience_scopes]).toEqual([0, ["aud-a"]]);
     });
 
-    test("says who may see a gap line of its own run, and of no run whose key holds its name elsewhere", () => {
-      for (const [run, shown] of [["run-one", false], ["claim", true], ["gstack-evals", true]] as const) {
-        skillEval(run, "0");
-        read("aud-a");
-        const { envelope } = load().pendingReferences[0]!;
-        FeatureFindingStore.mutateFile(store, (s) => reconcileMissingResults({ store: s, manifests: [{ envelope: { ...envelope, run_id: "run-one", authoritative_revision: "b".repeat(40), verdict_digest: "e".repeat(64) }, authoritative_order: 1, eligible: false, gap_reason: "no_budget", scope_source: "set", audience_scopes: ["aud-a", "aud-b"] }], auth: two, nowUtc: now }));
-        const seen = (audience: string) => runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: audience, nowUtc: now, auth: two }).evidence_gaps.some((g) => g.includes("no_budget"));
-        expect([run, seen("aud-a"), seen("aud-b")]).toEqual([run, true, shown]);
-        rmSync(store);
-      }
-    });
-
-    test("hides a gap line about it from everyone it was not first read for, listed before or after that reading", () => {
-      for (const order of ["read first", "listed first", "its run read by both"]) for (const eligible of [false, true]) {
-        if (order === "its run read by both") {
-          skillEval("run-two", "1");
-          read("aud-a", "aud-b");
-        }
-        skillEval("run-one", "0");
-        const { envelope } = load().pendingReferences.at(-1)!;
-        const list = (over: object = {}) => FeatureFindingStore.mutateFile(store, (s) => reconcileMissingResults({ store: s, manifests: [{ envelope: { ...envelope, run_id: "run-two", ...over }, authoritative_order: 1, eligible, gap_reason: "no_budget", scope_source: "set", audience_scopes: ["aud-a", "aud-b"] }], auth: two, nowUtc: now }));
-        const lines = (audience: string) => runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: audience, nowUtc: now, auth: two }).evidence_gaps.filter((g) => g.includes("::run-two::bbbb")).length;
-        if (order !== "listed first") read("aud-a");
-        list({ authoritative_revision: "b".repeat(40) });
-        if (order === "listed first") {
-          expect([order, eligible, lines("aud-a"), lines("aud-b")]).toEqual([order, eligible, 1, 1]);
-          read("aud-a");
-        }
-        expect(list({ authoritative_revision: "b".repeat(40) }).local_gaps_recorded).toBe(0);
-        expect([order, eligible, lines("aud-a"), lines("aud-b")]).toEqual([order, eligible, 1, 0]);
-        // Another result under the same key gets its own line, for those who may read what the run already holds
-        list({ authoritative_revision: "b".repeat(40), verdict_digest: "e".repeat(64) });
-        expect([order, eligible, lines("aud-a"), lines("aud-b")]).toEqual([order, eligible, 2, 0]);
-        rmSync(store);
-      }
-    });
-
     const direct = (s: FeatureFindingStore, envelope: contract.TriggerEnvelope, path: string, ...audienceScopes: string[]) => {
       const { snapshot, verdictDigest } = loadSkillEvalVerdictSnapshot({ verdictPath: path, scope: SCOPE, runId: envelope.run_id, authoritativeRevision: envelope.authoritative_revision, safePointer: "eval-runs/verdict.json", audienceScopes });
       return processTriggerEnvelope({ store: s, envelope: { ...envelope }, auth: two, authoritativeOrder: 1, scopeSource: "set", skillPath: "stub", verifySkillPin, loadAuthorizedSnapshot: () => snapshot, verifyVerdictDigestAfter: () => verdictDigest, nowUtc: now });
     };
 
-    test("is refused to everyone else when it is read directly, so nothing is found, kept or sent for them", () => {
-      for (const held of ["read", "listed"]) {
-        const { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!;
-        if (held === "read") read("aud-a");
-        else FeatureFindingStore.mutateFile(store, (s) => reconcileMissingResults({ store: s, manifests: [{ envelope, authoritative_order: 1, eligible: true, scope_source: "set", audience_scopes: ["aud-a"] }], auth: two, nowUtc: now }));
-        const found = support(), other = { ...envelope, run_id: "run-two" };
-        // Refusing them again and again takes the result from nobody
-        for (let i = 0; i < 5; i++) {
-          const res = FeatureFindingStore.mutateFile(store, (s) => direct(s, other, path, "aud-b"));
-          expect([held, res.ok, res.reason, res.record, res.outcome]).toEqual([held, false, "result_is_for_another_audience", undefined, undefined]);
+    const directly = (s: FeatureFindingStore, how: string, envelope: contract.TriggerEnvelope, path: string) => {
+      if (how === "adapter") return direct(s, envelope, path, "aud-a");
+      const { claim_key } = s.claimRun(envelope, two, now);
+      if (how === "failed line") return s.noteEvalNotPassed(claim_key!, "eval_not_passed: FAIL", ["aud-a"], now);
+      return s.commitAnalysis({ claim_key: claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: envelope.verdict_digest, trace_available: how !== "no trace", contributions: [], auth: two, nowUtc: now, gap_audiences: ["aud-a"], ...(how === "gap" ? { budget_or_permission_gap: "no_budget" } : {}) });
+    };
+
+    test("is read only with --pending once anything in its store was read, whoever asks and however", () => {
+      for (const first of ["pending", "adapter", "no trace", "gap", "nothing found", "failed line"]) {
+        const { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!, other = { ...envelope, run_id: "run-two" };
+        if (first === "pending") read("aud-a");
+        else FeatureFindingStore.mutateFile(store, (s) => void directly(s, first, envelope, path));
+        const before = load().serialize();
+        for (const [e, audience] of [[envelope, "aud-a"], [envelope, "aud-b"], [other, "aud-a"], [other, "aud-b"], [{ ...other, trigger_kind: "invalidation" as const }, "aud-b"], [{ ...envelope, trigger_kind: "invalidation" as const }, "aud-b"]] as const) {
+          const res = FeatureFindingStore.mutateFile(store, (s) => direct(s, e, path, audience));
+          expect([first, res]).toEqual([first, { ok: false, status: "rejected", reason: "store_is_read_with_pending_only", skill_pin: verifySkillPin() }]);
         }
-        expect([held, support(), load().outbox.filter((o) => o.audience === "aud-b"), load().failures]).toEqual([held, found, [], []]);
-        expect([held, FeatureFindingStore.mutateFile(store, (s) => direct(s, other, path, "aud-a")).status]).toEqual([held, "committed"]);
+        // Nothing was claimed, found, counted against the result or sent
+        expect([first, load().serialize()]).toEqual([first, before]);
+        FeatureFindingStore.mutateFile(store, (s) => {
+          for (const how of ["nothing found", "gap", "no trace"]) expect([first, how, directly(s, how, other, path)]).toEqual([first, how, { ok: false, status: "rejected", reason: "store_is_read_with_pending_only" }]);
+        });
         rmSync(store);
       }
     });
 
-    test("read directly is still only for its readers when nothing was found, and for nobody once the last of them is taken off", () => {
-      for (const found of ["nothing", "a gap", "a failed eval"]) for (const taken of [false, true]) {
-        const { path } = skillEval("run-one", found === "a failed eval" ? "0" : "1"), { envelope } = load().pendingReferences[0]!;
+    test("is for nobody after a direct reading, which leaves no receipt that says who it was for", () => {
+      for (const how of ["adapter", "no trace", "gap", "nothing found", "failed line"]) {
+        const { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!;
         FeatureFindingStore.mutateFile(store, (s) => {
-          s.pendingReferences = [];
-          const { claim_key } = s.claimRun(envelope, two, now);
-          const commit = (gap?: string) => s.commitAnalysis({ claim_key: claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: envelope.verdict_digest, trace_available: true, contributions: [], auth: two, nowUtc: now, budget_or_permission_gap: gap, gap_audiences: ["aud-a"] }).status;
-          if (found === "nothing") expect([commit(), s.localGaps]).toEqual(["committed_true_zero", []]);
-          if (found === "a gap") expect(commit("no_budget")).toBe("gap_recorded_local");
-          if (found === "a failed eval") s.noteEvalNotPassed(claim_key!, "eval_not_passed: FAIL", ["aud-a"], now);
-          if (taken) s.revokeAudience(SCOPE, "aud-a", two, now);
+          directly(s, how, envelope, path);
           s.enqueuePendingReference({ ...envelope, authoritative_revision: "b".repeat(40), trigger_kind: "invalidation" }, 2, now, { runner: "skill-eval", scope_source: "set" });
         });
         same(path);
-        expect([found, taken, read("aud-b")]).toEqual([found, taken, [[], 2, 0]]);
-        expect([found, taken, read("aud-a")[1]]).toEqual([found, taken, taken ? 2 : 0]);
+        for (const audience of ["aud-a", "aud-b"]) expect([how, audience, read(audience)]).toEqual([how, audience, [[], 3, 0]]);
         rmSync(store);
       }
     });
 
-    test("read directly before claims kept their readers is only for those its findings or its gap line name", () => {
-      for (const [found, after] of [["findings", "0"], ["a gap line", "1"]] as const) {
-        const { path } = skillEval("run-one", after), { envelope } = load().pendingReferences[0]!;
-        FeatureFindingStore.mutateFile(store, (s) => {
-          s.pendingReferences = [];
-          expect(direct(s, envelope, path, "aud-a").ok).toBe(true);
-          for (const c of s.claims.values()) {
-            delete c.audience_scopes;
-            if (found === "a gap line") c.active_generation = null;
-          }
-          if (found === "findings") s.localGaps = [];
-          expect([found, s.contributions.size > 0, s.localGaps.length]).toEqual(found === "findings" ? [found, true, 0] : [found, false, 1]);
-        });
-        same(path);
-        expect([found, read("aud-b"), read("aud-a")[1]]).toEqual([found, [[], 1, 0], 0]);
-        rmSync(store);
-      }
-    });
-
-    test("read by a direct call that named nobody and found nothing is for nobody", () => {
-      const { path } = skillEval("run-one", "1"), { envelope } = load().pendingReferences[0]!;
-      FeatureFindingStore.mutateFile(store, (s) => {
-        s.pendingReferences = [];
-        const { claim_key } = s.claimRun(envelope, two, now);
-        expect(s.commitAnalysis({ claim_key: claim_key!, analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: envelope.verdict_digest, trace_available: true, contributions: [], auth: two, nowUtc: now }).status).toBe("committed_true_zero");
-      });
+    test("is in a store an older version can't open once anybody read from it", () => {
+      const { path } = skillEval("run-one", "0"), raw = () => JSON.parse(readFileSync(store, "utf8"));
+      // What an older version does with every list it opens
+      const opens = () => new Map(raw().consumerAppliedVersion);
+      expect(opens()).toEqual(new Map());
+      read("aud-a");
+      expect(opens).toThrow(TypeError);
+      const { outbox } = load();
+      FeatureFindingStore.mutateFile(store, (s) => void s.applyOutboxRecord(outbox[0]!));
+      expect([load().consumerAppliedVersion.size, raw().consumerVersions.length]).toEqual([1, 1]);
       same(path);
-      expect([read("aud-b"), read("aud-a")]).toEqual([[[], 1, 0], [[], 1, 0]]);
+      expect([read("aud-b"), read("aud-a")[0]]).toEqual([[[], 1, 1], ["run-one", "run-two"]]);
     });
 
-    test("stays with the readers a list names when a later pass clears the run's failed line, whatever the list says", () => {
-      const { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!;
-      FeatureFindingStore.mutateFile(store, (s) => {
-        reconcileMissingResults({ store: s, manifests: [{ envelope, authoritative_order: 1, eligible: false, gap_reason: "eval_not_passed: FAIL", scope_source: "set", audience_scopes: ["aud-a"] }], auth: two, nowUtc: now });
-        s.pendingReferences = [];
-        s.noteEvalNotPassed(s.claimRun({ ...envelope, verdict_digest: "e".repeat(64), evidence_digest: "e".repeat(64) }, two, now).claim_key!, null, [], now);
-      });
-      expect(load().localGaps.map((g) => g.audience_scopes)).toEqual([["aud-a"]]);
-      same(path);
-      expect([read("aud-b"), read("aud-a")[1]]).toEqual([[[], 1, 0], 0]);
-    });
-
-    test("is in a store an older version can't open while only a list or a direct reading says who it is for", () => {
-      const opens = () => { try { return JSON.parse(readFileSync(store, "utf8")) !== null; } catch { return false; } };
-      for (const held of ["listed", "read directly"]) {
-        const { path } = skillEval("run-one", "1"), { envelope } = load().pendingReferences[0]!;
-        expect([held, opens()]).toEqual([held, true]);
+    test("is held back by no record of another run that its run had moved past, or that contradicts it, once that expired unread", () => {
+      for (const [order, outcome] of [[0, "superseded"], [1, null]] as const) {
+        skillEval("run-one", "0");
+        read("aud-a");
+        skillEval("run-two", "1");
+        read("aud-a", "aud-b");
         FeatureFindingStore.mutateFile(store, (s) => {
-          if (held === "listed") reconcileMissingResults({ store: s, manifests: [{ envelope, authoritative_order: 1, eligible: true, scope_source: "set", audience_scopes: ["aud-a"] }], auth: two, nowUtc: now });
-          else direct(s, envelope, path, "aud-a");
+          const [one, { verdict_digest, evidence_digest }] = s.pendingReferences.map((r) => r.envelope) as [contract.TriggerEnvelope, contract.TriggerEnvelope];
+          s.enqueuePendingReference({ ...one, authoritative_revision: "b".repeat(40), verdict_digest, evidence_digest, retention_expires_at_utc: "2020-01-01T00:00:00Z" }, order, now, { runner: "skill-eval", scope_source: "set" });
         });
-        expect([held, opens(), read("aud-b"), read("aud-a")[0]]).toEqual([held, false, [[], 1, 0], ["run-one"]]);
-        // A receipt says it too, and every version reads that
-        expect([held, opens()]).toEqual([held, held === "read directly"]);
+        read("aud-a");
+        expect([order, load().pendingReferences[2]!.outcome ?? null, load().receipts.length]).toEqual([order, outcome, 2]);
+        skillEval("run-two", "0", join(dir, "run-two"), "3.0.0");
+        expect([order, read("aud-b")[0]]).toEqual([order, ["run-two", "run-two"]]);
         rmSync(store);
       }
     });
@@ -1317,27 +1185,6 @@ describe("a recorded run becomes one receipt", () => {
       // Nor does the second suite's reading close the first suite's run
       skillEval("run-one", "0", join(path, ".."), "3.0.0");
       expect(read("aud-b")[1]).toBe(0);
-    });
-
-    test("is held back by no record of another run that its run had moved past, or that contradicts it, once that expired unread", () => {
-      for (const [order, revision, outcome] of [[0, "b".repeat(40), "superseded"], [1, "b".repeat(40), null], [1, undefined, null]] as const) {
-        const { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!;
-        FeatureFindingStore.mutateFile(store, (s) => {
-          s.pendingReferences = [];
-          expect(direct(s, envelope, path, "aud-a").ok).toBe(true);
-        });
-        skillEval("run-two", "1");
-        read("aud-a", "aud-b");
-        FeatureFindingStore.mutateFile(store, (s) => {
-          const { verdict_digest, evidence_digest } = s.pendingReferences[0]!.envelope;
-          s.enqueuePendingReference({ ...envelope, ...(revision ? { authoritative_revision: revision } : {}), verdict_digest, evidence_digest, retention_expires_at_utc: "2020-01-01T00:00:00Z" }, order, now, { runner: "skill-eval", scope_source: "set" });
-        });
-        read("aud-a");
-        expect([order, revision, load().pendingReferences[1]!.outcome ?? null, load().receipts.length]).toEqual([order, revision, outcome, 1]);
-        skillEval("run-two", "0", join(dir, "run-two"), "3.0.0");
-        expect([order, revision, read("aud-b")[0]]).toEqual([order, revision, ["run-two", "run-two"]]);
-        rmSync(store);
-      }
     });
 
     test("counts until it is withdrawn under every name", () => {

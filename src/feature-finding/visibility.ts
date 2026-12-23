@@ -2,7 +2,7 @@
 // What one reader may see in a store, and how much of it. feature-finding:run and feature-finding:weekly print and save
 // nothing else.
 
-import { claimKeyRun, getScopeAcl, isNamedScope, type AuthPolicy, type CanonicalFindingState, type LocalGapRecord, type PendingReference, type RunReceipt, type RunStanding, type ScopeSource, type TriggerEnvelope } from "./contract.ts";
+import { getScopeAcl, isNamedScope, type AuthPolicy, type CanonicalFindingState, type LocalGapRecord, type PendingReference, type RunReceipt, type RunStanding, type ScopeSource, type TriggerEnvelope } from "./contract.ts";
 import type { ProcessRunResult } from "./adapter.ts";
 import { EVAL_STATES, RUNNERS } from "./outcome.ts";
 import type { FeatureFindingStore } from "./store.ts";
@@ -42,56 +42,34 @@ export interface ReaderView {
 }
 
 /**
- * Who a run and its results are for: everyone that all written about them so far was written for, or undefined while
- * nothing was. Runs that hold the same result share one group, so it doesn't matter under which name or revision, or in
- * which order, anything is read, corrected or withdrawn.
+ * Who a run and its results are for: everyone each receipt about them so far was written for, or undefined while there is
+ * none. Runs that hold the same result share one group, so it doesn't matter under which name or revision, or in which
+ * order, anything is read, corrected or withdrawn. A reading without a receipt doesn't say who it was for, so it is for nobody.
  */
 function readerGroups(store: FeatureFindingStore, scope: string, auth: AuthPolicy) {
-  const above = new Map<string, string>(), groups = new Map<string, readonly string[]>(), read = new Set<string>();
+  const above = new Map<string, string>(), groups = new Map<string, readonly string[]>();
   const top = (key: string): string => {
     while (above.has(key)) key = above.get(key)!;
     return key;
   };
   // Two suites may use one run ID, so a run is named by both
-  type Run = { suite: string; run_id: string };
-  const runKey = (r: Run) => top(`run ${r.suite}::${r.run_id}`);
-  const join = (run: Run, result: string) => {
-    const [a, b] = [runKey(run), top(`result ${result}`)];
+  const runKey = (r: { suite: string; run_id: string }) => top(`run ${r.suite}::${r.run_id}`);
+  const refs = new Map(store.pendingReferences.map((r) => [r.ref_id, r.envelope]));
+  for (const r of [...store.standingRecords(scope, auth).map((r) => r.envelope), ...[...store.claims.values()].filter((c) => c.scope === scope)]) {
+    const [a, b] = [runKey(r), top(`result ${r.verdict_digest}`)];
     if (a !== b) above.set(a, b);
-  };
-  const lines = store.localGaps.filter((g) => g.scope === scope).map((g) => ({ ...g, run: claimKeyRun(g.claim_key) }));
-  for (const { envelope: e } of store.standingRecords(scope, auth)) join(e, e.verdict_digest);
-  const claims = [...store.claims.values()].filter((c) => c.scope === scope), receipts = store.receipts.filter((r) => r.scope === scope);
-  for (const c of claims) join(c, c.verdict_digest);
-  for (const g of lines) if (g.run !== null && g.verdict_digest) join(g.run, g.verdict_digest);
-
-  const written = (run: Run, to: readonly string[], isReading: boolean) => {
-    const key = runKey(run);
-    if (isReading) read.add(key);
-    groups.set(key, groups.get(key)?.filter((a) => to.includes(a)) ?? to);
-  };
-  for (const c of store.contributions.values()) if (c.scope === scope) written(c, c.audience_scopes, true);
-  const receipted = new Set(receipts.map((r) => r.claim_key)), refs = new Map(store.pendingReferences.map((r) => [r.ref_id, r.envelope]));
+  }
+  const written = (key: string, to: readonly string[]) => groups.set(key, groups.get(key)?.filter((a) => to.includes(a)) ?? to);
+  const receipts = store.receipts.filter((r) => r.scope === scope), receipted = new Set(receipts.map((r) => r.claim_key));
   for (const r of receipts) {
-    const run = refs.get(r.ref_id) ?? store.claims.get(r.claim_key) ?? claimKeyRun(r.claim_key);
-    if (run) written(run, r.audience_scopes, true);
+    const run = refs.get(r.ref_id) ?? store.claims.get(r.claim_key);
+    if (run) written(runKey(run), r.audience_scopes);
   }
-  for (const c of claims) {
-    // Read, and nothing says for whom
-    const unnamed = c.active_generation !== null && !receipted.has(c.claim_key) && c.active_contribution_keys.length === 0;
-    if (c.audience_scopes || unnamed) written(c, c.audience_scopes ?? [], true);
-  }
-  for (const g of lines) {
-    if (g.run === null) continue;
-    // A manifest can only keep readers out, and its line has a result only when it named some. Any other line is a
-    // reading's, and one that names nobody was written before anyone was named
-    if (g.verdict_digest) written(g.run, g.audience_scopes ?? [], false);
-    else if (g.producer_id === undefined && g.audience_scopes?.length) written(g.run, g.audience_scopes, true);
-  }
+  for (const c of store.readClaims()) if (c.scope === scope && !receipted.has(c.claim_key)) written(runKey(c), []);
 
-  return (run: Run, result?: string): { to: readonly string[] | undefined; isRead: boolean } => {
-    const keys = [runKey(run), ...(result ? [top(`result ${result}`)] : [])], lists = keys.map((k) => groups.get(k)).filter((l) => l !== undefined);
-    return { to: lists[0]?.filter((a) => lists.every((l) => l.includes(a))), isRead: keys.some((k) => read.has(k)) };
+  return (e: TriggerEnvelope): readonly string[] | undefined => {
+    const [run, result] = [groups.get(runKey(e)), groups.get(top(`result ${e.verdict_digest}`))];
+    return run && result ? run.filter((a) => result.includes(a)) : (run ?? result);
   };
 }
 
@@ -116,12 +94,10 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
       const ref = refs.get(r.ref_id);
       return access(r, ref?.envelope.producer_id, ref?.scope_source, r.audience_scopes);
     },
-    unread: ({ envelope: e, scope_source }) => access(e, e.producer_id, scope_source, groupOf(e, e.verdict_digest).to ?? audiences),
+    unread: ({ envelope: e, scope_source }) => access(e, e.producer_id, scope_source, groupOf(e) ?? audiences),
     gap(g) {
-      const claim = store.claims.get(g.claim_key), run = claimKeyRun(g.claim_key);
-      // A line whose run can't be told may be about one that is for others
-      const open = run !== null && covers(groupOf(run, g.verdict_digest).to ?? audiences);
-      return access(g, g.producer_id ?? claim?.producer_id, g.scope_source ?? claim?.scope_source, open ? (g.audience_scopes ?? []) : []);
+      const claim = store.claims.get(g.claim_key);
+      return access(g, g.producer_id ?? claim?.producer_id, g.scope_source ?? claim?.scope_source, g.audience_scopes ?? []);
     },
     finding(f) {
       const parts = f.supporting_keys.map((k) => {
@@ -134,8 +110,8 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
       return { access: hidden ?? (open ? "details" : "outline"), status: from.status ?? f.summary_fields.status ?? "unknown", proposed_change: from.proposed_change ?? "", owner: from.owner ?? WITHHELD };
     },
     receiptAudiences(e) {
-      const acl = getScopeAcl(auth, scope), { to, isRead } = groupOf(e, e.verdict_digest);
-      return ((isRead && to) || audiences).filter((a) => acl?.has(a));
+      const acl = getScopeAcl(auth, scope);
+      return (groupOf(e) ?? audiences).filter((a) => acl?.has(a));
     },
   };
 }

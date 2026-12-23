@@ -197,6 +197,7 @@ function processReference(
     skillPath: opts.skillPath,
     authoritativeOrder: ref.authoritative_order,
     scopeSource: ref.scope_source,
+    pending: true,
     loadAuthorizedSnapshot: () => loadSnapshot(ref, audiences),
     verifyVerdictDigestAfter: () => sha256File(ref.verdict_path!),
     nowUtc: opts.nowUtc,

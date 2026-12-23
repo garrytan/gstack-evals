@@ -202,8 +202,6 @@ export interface ClaimRecord {
   invalidation_reason: string | null;
   superseded_by: string | null;
   unknown_generations: string[];
-  /** Everyone each reading of this result was for. Taking the last one off leaves it empty, and closed. */
-  audience_scopes?: string[];
 }
 
 export interface AuthPolicy {
@@ -320,8 +318,6 @@ export interface LocalGapRecord {
   /** Both are set when the line has no claim to take them from. */
   producer_id?: string;
   scope_source?: ScopeSource;
-  /** Set when a manifest named who this result is for. */
-  verdict_digest?: string;
 }
 
 export type TrialTerminationClass =
@@ -634,12 +630,6 @@ export function buildScopeNamespacedFindingId(c: StableIdComponents): string {
 
 export function buildClaimKey(scope: string, suite: SuiteId, runId: string, rev: string): string {
   return `${scope}::claim::${suite}::${runId}::${rev}`;
-}
-
-/** The suite and run a claim key was built for, or null when the key could stand for more than one. */
-export function claimKeyRun(claimKey: string): { suite: string; run_id: string } | null {
-  const parts = claimKey.split("::");
-  return parts.length === 5 && parts.every(isKeyPart) ? { suite: parts[2]!, run_id: parts[3]! } : null;
 }
 
 export function buildContributionKey(claimKey: string, generation: string, findingId: string): string {

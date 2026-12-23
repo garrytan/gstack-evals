@@ -59,6 +59,8 @@ export interface CommitAnalysisParams {
   generation_order?: number;
   budget_or_permission_gap?: string | null;
   gap_audiences?: string[];
+  /** Set by processPendingRuns, which has checked who this result is for and writes its receipt. */
+  pending?: boolean;
 }
 
 export interface CommitAnalysisResult {
@@ -87,6 +89,8 @@ export interface SerializedStoreState {
   lockHistory: string[][];
   accessControllerRevocations: AccessRevocationEvent[];
   consumerAppliedVersion: Array<[string, number]>;
+  /** Holds consumerAppliedVersion once NEEDS_UPDATE stands there. */
+  consumerVersions?: Array<[string, number]>;
   consumerState: Array<[string, { version: number; kind: string; finding_id: string }]>;
   localGaps: LocalGapRecord[];
   historyLog: HistoryEntry[];
@@ -97,12 +101,19 @@ function runIndexKey(scope: string, suite: SuiteId, runId: string): string {
   return `${scope}::run::${suite}::${runId}`;
 }
 
-/**
- * First line of a store that names readers no receipt names. A version from before those lists would show and record such
- * a run for anyone, and this makes it refuse the file as invalid JSON, so it changes nothing. Any other store is plain JSON.
- */
-const READERS_LINE = "// This store limits who may see some runs. Update gstack-evals to open it.\n";
+export const PENDING_ONLY = "store_is_read_with_pending_only";
 
+/**
+ * Stands where a version from before readerGroups looks for a list, once anything in the store was read. That version would
+ * show and record what comes next for the wrong people. It fails on this instead, before it changes anything.
+ */
+const NEEDS_UPDATE = "update gstack-evals to open this store";
+
+/**
+ * A store with a file is shared by many readers. processPendingRuns and the weekly summary decide what each of them gets, and
+ * once anybody has read from the file they are the only way in. A store without a file belongs to the code that made it: that
+ * code holds everything in it, so nothing in it is kept from anyone.
+ */
 export class FeatureFindingStore {
   public claims = new Map<string, ClaimRecord>();
   public latestClaimByRun = new Map<string, { claim_key: string; authoritative_order: number }>();
@@ -188,7 +199,7 @@ export class FeatureFindingStore {
     store.savedDigest = sha256Hex(text);
     let raw: SerializedStoreState;
     try {
-      raw = JSON.parse(text.startsWith(READERS_LINE) ? text.slice(READERS_LINE.length) : text) as SerializedStoreState;
+      raw = JSON.parse(text) as SerializedStoreState;
     } catch {
       // The parser's own message repeats a word of the store
       throw new Error("E_USAGE the store file is not valid JSON");
@@ -210,7 +221,7 @@ export class FeatureFindingStore {
     store.pendingReferences = raw.pendingReferences;
     store.lockHistory = raw.lockHistory;
     store.accessControllerRevocations = raw.accessControllerRevocations;
-    store.consumerAppliedVersion = new Map(raw.consumerAppliedVersion);
+    store.consumerAppliedVersion = new Map(raw.consumerVersions ?? raw.consumerAppliedVersion);
     store.consumerState = new Map(raw.consumerState);
     store.localGaps = raw.localGaps;
     store.historyLog = raw.historyLog;
@@ -248,9 +259,8 @@ export class FeatureFindingStore {
 
   private writeState(): void {
     if (!this.filePath) return;
-    const receipted = new Set(this.receipts.map((r) => r.claim_key));
-    const limited = this.localGaps.some((g) => g.verdict_digest) || [...this.claims.values()].some((c) => c.audience_scopes && !receipted.has(c.claim_key));
-    const tmp = this.filePath + ".tmp", text = (limited ? READERS_LINE : "") + JSON.stringify(this.serialize(), null, 2) + "\n";
+    const tmp = this.filePath + ".tmp", state = this.serialize();
+    const text = JSON.stringify(this.claims.size + this.receipts.length > 0 ? { ...state, consumerAppliedVersion: NEEDS_UPDATE, consumerVersions: state.consumerAppliedVersion } : state, null, 2) + "\n";
     const fd = openSync(tmp, "w", 0o600);
     try {
       writeFileSync(fd, text, "utf8");
@@ -298,6 +308,15 @@ export class FeatureFindingStore {
 
   private appendHistory(entry: Omit<HistoryEntry, "seq">): void {
     this.historyLog.push({ seq: ++this.historySeq, ...entry });
+  }
+
+  get isSaved(): boolean {
+    return this.filePath !== null;
+  }
+
+  /** Whether somebody has read from this file. From then on only processPendingRuns may, because it asks who a result is for. */
+  get pendingOnly(): boolean {
+    return this.isSaved && (this.receipts.length > 0 || this.readClaims().length > 0);
   }
 
   setConsumerEnabled(enabled: boolean, nowUtc: string): void {
@@ -705,6 +724,7 @@ export class FeatureFindingStore {
       generation_order,
       budget_or_permission_gap,
       gap_audiences,
+      pending,
     } = params;
     const emptyStatus = true_zero ? "committed_true_zero" : "committed_without_findings";
 
@@ -718,6 +738,8 @@ export class FeatureFindingStore {
       const fenceCheck = this.verifyFence(claim_key, fence_token, nowMs ?? Date.parse(nowUtc));
       if (!fenceCheck.ok) return { ok: false, status: "rejected", reason: fenceCheck.reason };
     }
+
+    if (!pending && this.pendingOnly) return { ok: false, status: "rejected", reason: PENDING_ONLY };
 
     const rKey = runIndexKey(claim.scope, claim.suite, claim.run_id);
     const latest = this.latestClaimByRun.get(rKey);
@@ -757,13 +779,7 @@ export class FeatureFindingStore {
       }
     }
 
-    const readers = gap_audiences ?? (contributions.length > 0 ? contributions[0]!.audience_scopes.filter((a) => contributions.every((c) => c.audience_scopes.includes(a))) : undefined);
-    const noteReaders = () => {
-      if (readers) claim.audience_scopes = [...new Set((claim.audience_scopes ?? readers).filter((a) => readers.includes(a) && allowedAudiences.has(a)))].sort();
-    };
-
     if (!trace_available) {
-      noteReaders();
       claim.unknown_generations.push(analysis_generation);
       this.appendHistory({
         at_utc: nowUtc,
@@ -790,7 +806,6 @@ export class FeatureFindingStore {
         return { ok: false, status: "rejected", reason: "unauthorized_audience_scope" };
       }
     }
-    noteReaders();
 
     if (budget_or_permission_gap) {
       const cleanGap = sanitizeUntrustedText(budget_or_permission_gap, 240);
@@ -903,17 +918,13 @@ export class FeatureFindingStore {
     const claim = this.claims.get(claimKey);
     if (!claim) return;
     const held = this.localGaps.filter((g) => {
-      // A line with its own producer came from a manifest, whatever it says
-      const c = g.producer_id === undefined && g.reason.startsWith("eval_not_passed: ") ? this.claims.get(g.claim_key) : undefined;
+      const c = g.reason.startsWith("eval_not_passed: ") ? this.claims.get(g.claim_key) : undefined;
       return c !== undefined && c.scope === claim.scope && c.suite === claim.suite && c.run_id === claim.run_id;
     });
     if (held.length === 0 && line === null) return;
     const readers = held.filter((g) => g.claim_key === claimKey && g.reason === line).flatMap((g) => g.audience_scopes ?? []);
     this.localGaps = this.localGaps.filter((g) => !held.includes(g));
-    if (line !== null) {
-      this.localGaps.push({ claim_key: claimKey, scope: claim.scope, reason: line, at_utc: nowUtc, audience_scopes: [...new Set([...readers, ...audiences])].sort() });
-      claim.audience_scopes ??= [...new Set(audiences)].sort();
-    }
+    if (line !== null) this.localGaps.push({ claim_key: claimKey, scope: claim.scope, reason: line, at_utc: nowUtc, audience_scopes: [...new Set([...readers, ...audiences])].sort() });
     this.save();
   }
 
@@ -970,6 +981,12 @@ export class FeatureFindingStore {
     this.noteEvalNotPassed(claimKey, null, [], nowUtc);
     this.save();
     return { ok: true, affected: locks };
+  }
+
+  /** The claims somebody read, whatever the reading left behind. */
+  readClaims(): ClaimRecord[] {
+    const lines = new Set(this.localGaps.filter((g) => g.producer_id === undefined).map((g) => g.claim_key));
+    return [...this.claims.values()].filter((c) => c.active_generation !== null || c.unknown_generations.length > 0 || lines.has(c.claim_key));
   }
 
   /** The records that say which run holds which result. One that was refused, or replaced before anyone read it, says nothing. */
@@ -1029,7 +1046,7 @@ export class FeatureFindingStore {
     for (const r of this.receipts) {
       if (r.scope === scope) for (const item of [r, ...(r.record?.findings ?? [])]) item.audience_scopes = item.audience_scopes.filter((a) => a !== removedAudience);
     }
-    for (const g of [...this.localGaps, ...this.claims.values()]) {
+    for (const g of this.localGaps) {
       if (g.scope === scope && Array.isArray(g.audience_scopes)) {
         g.audience_scopes = g.audience_scopes.filter((a) => a !== removedAudience);
       }

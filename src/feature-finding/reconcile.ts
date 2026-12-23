@@ -22,7 +22,7 @@ export interface TerminalManifestEntry {
   authoritative_order: number;
   eligible: boolean;
   gap_reason?: string | null;
-  /** The only audiences this run or gap may reach. A record cannot keep them yet, so an eligible run that names any leaves a gap line and is not recorded. If the run was recorded too, what is not read yet is for them alone. */
+  /** Who may see an ineligible run's gap line in a store without a file. No record can keep them yet, so anything else that names any is refused. */
   audience_scopes?: string[];
   /** The runner and its result file on this machine. Without them the run is recorded but cannot be read. */
   runner?: string;
@@ -61,6 +61,7 @@ export function reconcileMissingResults(opts: {
   let skippedInvalid = 0;
   let localGaps = 0;
   const missingClaimKeys: string[] = [];
+  if (manifests.some((m) => m.audience_scopes && (m.eligible || store.isSaved))) throw new Error("audience_scopes_not_supported: a manifest names who may see a run, and no record can keep that yet, so nothing was reconciled");
 
   for (const entry of manifests) {
     const env = entry.envelope;
@@ -75,16 +76,14 @@ export function reconcileMissingResults(opts: {
     }
 
     const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
-    if (!entry.eligible || entry.audience_scopes) {
-      const reason = entry.eligible ? "audience_limit_not_supported" : sanitizeUntrustedText(entry.gap_reason ?? "ineligible_or_missing_permission", 240);
+    if (!entry.eligible) {
+      const reason = sanitizeUntrustedText(entry.gap_reason ?? "ineligible_or_missing_permission", 240);
       const scopeAcl = getScopeAcl(auth, env.scope);
       const clearedGapAudiences = entry.audience_scopes && scopeAcl
         ? [...new Set(entry.audience_scopes.filter((a) => scopeAcl.has(a)))].sort()
         : [];
-      const result = entry.audience_scopes ? env.verdict_digest : undefined;
-      const already = store.localGaps.find((g) => g.claim_key === claimKey && g.reason === reason && g.verdict_digest === result);
-      if (already && result) already.audience_scopes = already.audience_scopes?.filter((a) => clearedGapAudiences.includes(a));
-      if (!already) {
+      const alreadyGap = store.localGaps.some((g) => g.claim_key === claimKey && g.reason === reason);
+      if (!alreadyGap) {
         store.localGaps.push({
           claim_key: claimKey,
           scope: env.scope,
@@ -93,7 +92,6 @@ export function reconcileMissingResults(opts: {
           audience_scopes: clearedGapAudiences,
           producer_id: env.producer_id,
           scope_source: entry.scope_source,
-          ...(result ? { verdict_digest: result } : {}),
         });
         localGaps += 1;
       }

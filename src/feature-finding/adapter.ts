@@ -36,8 +36,7 @@ import {
 } from "./contract.ts";
 import { stateRoot } from "../trial/image.ts";
 import { readEvalOutcome, receiptOutcome, verdictFields } from "./outcome.ts";
-import { FeatureFindingStore } from "./store.ts";
-import { isHidden, readerView } from "./visibility.ts";
+import { FeatureFindingStore, PENDING_ONLY } from "./store.ts";
 
 export interface SuiteLineageEntry {
   suite_id: string;
@@ -444,6 +443,8 @@ export interface ProcessRunOptions {
   workerId?: string;
   authoritativeOrder?: number;
   scopeSource?: ScopeSource;
+  /** Set by processPendingRuns. See CommitAnalysisParams. */
+  pending?: boolean;
   leaseTtlMs?: number;
   nowUtc: string;
   nowMs?: number;
@@ -486,6 +487,8 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
       skill_pin: pin,
     };
   }
+
+  if (!opts.pending && opts.store.pendingOnly) return { ok: false, status: "rejected", reason: PENDING_ONLY, skill_pin: pin };
 
   const claimRes = opts.store.claimRun(opts.envelope, opts.auth, opts.nowUtc, opts.authoritativeOrder ?? 1, opts.scopeSource);
   if (claimRes.status === "rejected" || claimRes.status === "quarantined" || claimRes.status === "stale_rejected") {
@@ -546,6 +549,7 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
         nowUtc: opts.nowUtc,
         fence_token: fenceToken,
         nowMs,
+        pending: opts.pending,
       });
       return {
         ok: commitMissing.ok,
@@ -585,18 +589,6 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
         ok: false,
         status: "rejected",
         reason,
-        claim_key: claimKey,
-        skill_pin: pin,
-        analysis_generation: analysisGeneration,
-      };
-    }
-
-    // The result is sound and only these readers are not, so nothing is counted against it
-    if (isHidden(readerView(opts.store, { scope: snapshot.scope, audiences: snapshot.audience_scopes, auth: opts.auth }).unread({ envelope: opts.envelope, scope_source: opts.scopeSource }))) {
-      return {
-        ok: false,
-        status: "rejected",
-        reason: "result_is_for_another_audience",
         claim_key: claimKey,
         skill_pin: pin,
         analysis_generation: analysisGeneration,
@@ -715,6 +707,7 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
       nowMs,
       budget_or_permission_gap: !snapshot.integration_available && snapshot.integration_gap_reason ? snapshot.integration_gap_reason : null,
       gap_audiences: snapshot.audience_scopes,
+      pending: opts.pending,
     });
 
     if (!commitRes.ok) {
