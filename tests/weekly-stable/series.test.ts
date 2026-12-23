@@ -10,7 +10,7 @@ import { runtimeStagesText } from "../../quick/laneb/runner/prepare-run.ts";
 import { addPageRow, costLines, evalPlanOf, main, publishArgs, publishMismatch, readWeek, refusedOnlyForNotDone, resultsCheck, tableGate, weekSmoke, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
 import { gradeAnswer } from "../../lanes/weekly-stable/grader-selftest.ts";
 import { armNamesOf, CHANGE11, CHANGE12, CLAUDE_CODE, labelOf, modelOf, MODELS, NOT_DONE, OPUS_RUNTIME_STAGES, PILOT_SPENT, REPO, SERIES, SERIES_FIRST_WEEK, seriesOf, seriesOfLabel, sessionsPerTaskOf, SOL_LINE, V2_TASKS, type ModelKey, type WeeklyArm } from "../../lanes/weekly-stable/pins.ts";
-import { capOf, guard, partItems, profileFor, taskLists } from "../../lanes/weekly-stable/plan.ts";
+import { approve, capOf, guard, partItems, profileFor, taskLists } from "../../lanes/weekly-stable/plan.ts";
 import { bareSkills, claudeWeeklyRow, reading, resultsMarkdown, smokeCheck, weekRecord, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
 import { frontMatterDigests, sha256 } from "../../lanes/delivery-route/pins.ts";
 import { toMicros } from "../../quick/laneb/runner/ledger.ts";
@@ -97,6 +97,19 @@ export const gateVerdict = () => ({ green: true, via: "test" });
       const at = (meter: number) => guard(all[0]!, ledgers, plans, meter, undefined, ["opus", "neon"]);
       expect([at(stop).ok, at(stop + 0.01).ok, at(stop + 0.01).why.join()]).toEqual([true, false, expect.stringContaining("passes the $" + stop + " week stop")]);
     }
+  });
+  test("a re-measure of 2026-W52 run in a later week still pays for the pilots, and the guard names an unknown item", () => {
+    const both: ModelKey[] = ["opus", "neon"], plansOf = (all: string[]) => Object.fromEntries(all.map((i) => [i, { parts: [], finished: [] }]));
+    expect(partItems("ws-2026-12-20-r1", both).map(capOf)).toEqual([204, 203, 203, 480]);
+    for (const base of ["ws-2026-12-27-r1", "ws-2026-12-28-r1", "ws-2027-01-05-r2"]) {
+      const all = partItems(base, both), at = (meter: number, models: ModelKey[]) => guard(all[0]!, {}, plansOf(all), meter, undefined, models);
+      expect(all.map(capOf)).toEqual([200, 203, 203, 455]);
+      expect([at(1116, both).ok, at(1116.01, both).ok, at(641, ["opus"]).ok, at(641.01, ["opus"]).ok]).toEqual([true, false, true, false]);
+      const ledger = join(scratch(), "l.jsonl");
+      approve(ledger, all[3]!, 455, "test");
+      expect(readFileSync(ledger, "utf8")).toContain("$455 Neon paid cap");
+    }
+    expect(() => guard("nonsense", {}, {}, 0)).toThrow(/unknown item nonsense/);
   });
   test("only the Opus wing installs the newer Claude Code, from a tarball checked by its digest", () => {
     const stages = runtimeStagesText({ RUNTIME_STAGES: OPUS_RUNTIME_STAGES.file, RUNTIME_STAGES_SHA256: OPUS_RUNTIME_STAGES.sha256 }), lane = runtimeStagesText({});

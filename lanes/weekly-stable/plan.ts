@@ -473,8 +473,13 @@ export function partProjection(p: PartPlan) {
   const sessions = sessionsOf(p), first = armOfLabel(p.rects[0]?.arms[0] ?? "") ?? usage("part " + p.name + " plans no weekly arm");
   return { sessions, model, vm: toMicros(Math.max(1, Math.ceil((sessions * MODELS[first.model].vmHoursPerSession) / Number(L1.vm.reserveHours))) * blockUsd) };
 }
-/** What a model's own pilot already spent of the limit of the week an item belongs to (PILOT_SPENT). */
-const pilotSpent = (item: string, m: ModelKey) => PILOT_SPENT[isoWeek(/^ws-(\d{4}-\d{2}-\d{2})/.exec(item)![1]!).label]?.[m] ?? 0;
+/** What a model's own pilot already spent of the limit of the week an item belongs to (PILOT_SPENT). A re-measure's item names
+ *  the day it runs, not the week it measures, so one run in the pilots' week or later gives up the same amount. */
+function pilotSpent(item: string, m: ModelKey) {
+  partOf(item);
+  const [, date, again] = /^ws-(\d{4}-\d{2}-\d{2})(-r\d+)?/.exec(item)!, week = isoWeek(date!).label;
+  return Object.entries(PILOT_SPENT).reduce((x, [w, spent]) => x + (w === week || (again && w < week) ? (spent[m] ?? 0) : 0), 0);
+}
 export const capOf = (item: string) => (isPilot(item) ? PILOTS[modelOfItem(item)].capUsd : PART_CAPS[modelOfItem(item)][partOf(item) - 1]! - (partOf(item) === 1 ? pilotSpent(item, modelOfItem(item)) : 0));
 export const concurrentOf = (item: string) => (isPilot(item) ? PILOTS[modelOfItem(item)].concurrent : MODELS[modelOfItem(item)].concurrent);
 const allowanceOf = (item: string) => MODELS[modelOfItem(item)].allowanceUsd;

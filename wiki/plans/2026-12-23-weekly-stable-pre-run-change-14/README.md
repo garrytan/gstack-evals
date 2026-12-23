@@ -2,7 +2,7 @@
 id: 2026-12-23-weekly-stable-pre-run-change-14
 kind: plan
 title: "Pre-run change 14 to the weekly stable number: both pilots passed, and 2026-W52 pays for them"
-summary: "Both nine-session pilots passed, so both models run from 2026-W52. Their cost comes off that week's limits alone. A full week should cost about $332 for Opus and $390 for Neon."
+summary: "Both nine-session pilots passed, so both models run from 2026-W52. Their cost comes off that week's limits. A full week should cost about $332 for Opus and $390 for Neon."
 author: weekly-stable
 model: claude-opus-5-6
 date: 2026-12-23
@@ -20,7 +20,7 @@ Pre-run change 12 held each model's paid parts until its own pilot was recorded.
 
 ## 1. The pilots
 
-Each ran the preregistration's three pilot tasks once on each arm: gstack main at `540a00c7`, stable v1.113.3.0 (`6c637c8b`) and no gstack.
+Each ran the pinned v2 task set's three pilot tasks (pre-run change 9) once on each arm: gstack main at `540a00c7`, stable v1.113.3.0 (`6c637c8b`) and no gstack.
 
 | | Claude Opus 5.6, Claude Code 2.1.354 | Gemini 4 Neon, Claude Code 2.1.312 |
 |---|---|---|
@@ -60,8 +60,12 @@ The pilots count inside 2026-W52's limits, as pre-run change 12 said, and so doe
 | Neon's one part | $480 | $25 ($24.14) | $455 |
 | The week, all in | $1,145 | $29 | $1,116 |
 
-So the week and its pilots together stay inside $1,145. Later weeks go back to the usual limits by themselves. The refusal that waited for the pilots is deleted.
+So the week and its pilots together stay inside $1,145. Later weeks go back to the usual limits by themselves.
+
+A re-measure run in 2026-W52 or later has the same lower limits. Its ledger item names the day it runs, not the week it measures, so the code can't tell a late re-measure of 2026-W52 from one of a later week. Taking the amount off every time can only lower a limit.
+
+The refusal that waited for the pilots is deleted.
 
 ## 4. A correction to pre-run change 12
 
-Pre-run change 12 says Claude Code 2.1.354 gives Opus 5.6 a 1,000,000-token window. That is the size its results name. It works in 400,000, and shortens the conversation at 367,000. Its own report of the space in use, read on 2026-12-23 against a local fake API, says so. Every Opus arm gets the same, no pilot prompt passed a fifth of that, and it is what a user of that version gets, so nothing changes in the setup.
+Pre-run change 12 says Claude Code 2.1.354 gives Opus 5.6 a 1,000,000-token window. That is the size its results name. It works in 400,000, and shortens the conversation at 367,000. Its own report of the space in use, read on 2026-12-23 against a local fake API, says so. Every Opus arm gets the same, no Opus pilot prompt passed a fifth of that, and it is what a user of that version gets, so nothing changes in the setup.
