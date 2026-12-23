@@ -1125,10 +1125,11 @@ describe("a recorded run becomes one receipt", () => {
     };
 
     test("is read only with --pending once anything in its store was read, whoever asks and however", () => {
-      for (const first of ["pending", "expired", "adapter", "no trace", "gap", "nothing found", "failed line"]) {
+      for (const first of ["pending", "withdrawn", "expired", "adapter", "no trace", "gap", "nothing found", "failed line"]) {
         const { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!, other = { ...envelope, run_id: "run-two" };
         if (first === "expired") FeatureFindingStore.mutateFile(store, (s) => void Object.assign(s.pendingReferences[0]!, { verdict_path: null, envelope: { ...envelope, retention_expires_at_utc: "2020-01-01T00:00:00Z" } }));
-        if (first === "pending" || first === "expired") read("aud-a");
+        if (first === "withdrawn") FeatureFindingStore.mutateFile(store, (s) => void (s.pendingReferences[0]!.envelope.trigger_kind = "invalidation"));
+        if (first === "pending" || first === "withdrawn" || first === "expired") read("aud-a");
         else FeatureFindingStore.mutateFile(store, (s) => void directly(s, first, envelope, path));
         const before = load().serialize();
         for (const [e, audience] of [[envelope, "aud-a"], [envelope, "aud-b"], [other, "aud-a"], [other, "aud-b"], [{ ...other, trigger_kind: "invalidation" as const }, "aud-b"], [{ ...envelope, trigger_kind: "invalidation" as const }, "aud-b"]] as const) {
