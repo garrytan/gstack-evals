@@ -1197,10 +1197,15 @@ describe("a recorded run becomes one receipt", () => {
       expect(read("aud-a")).toEqual([["run-one"], 0, 0]);
       kept(older(good()), "E_USAGE an older gstack-evals read runs from this store file");
       for (const verdict_digest of [null, 42, "x"]) {
-        const [ref, claim] = [good(), good()];
-        ref.pendingReferences[0].envelope.verdict_digest = verdict_digest;
+        const [ref, claim] = [good(), good()], was = readFileSync(store, "utf8");
         claim.claims[0][1].verdict_digest = verdict_digest;
-        for (const raw of [ref, claim]) kept(raw, "E_USAGE the store file is damaged");
+        kept(claim, "E_USAGE the store file is damaged");
+        // A record says nothing about readers once its result has a claim
+        ref.pendingReferences[0].envelope.verdict_digest = verdict_digest;
+        writeFileSync(store, JSON.stringify(ref));
+        same(path);
+        expect(read("aud-b")).toEqual([[], 1, 1]);
+        writeFileSync(store, was);
       }
       expect(read("aud-a")).toEqual([["run-one"], 0, 0]);
     });
@@ -1337,6 +1342,10 @@ describe("a recorded run becomes one receipt", () => {
         writeFileSync(store, JSON.stringify(x));
         expect([read("aud-b")[1], load().receipts.length]).toEqual([1, 1]);
       }
+      for (const receipts of [[], [{ ...good.receipts[0], scope: "other" }]]) {
+        writeFileSync(store, JSON.stringify({ ...good, receipts }));
+        expect([read("aud-a")[1], read("aud-b")[1]]).toEqual([1, 1]);
+      }
       writeFileSync(store, JSON.stringify({ ...good, claims: [] }));
       expect(() => read("aud-b")).toThrow("E_USAGE the store file is damaged");
     });
@@ -1393,6 +1402,65 @@ describe("a recorded run becomes one receipt", () => {
       read("aud-a");
       record(path, { run_id: "run-one", producer_id: "someone-else", trigger_kind: "correction", authoritative_order: 5, authoritative_revision: "b".repeat(40) });
       expect([read("aud-a")[1], weekly("aud-a")[0]]).toEqual([1, ["run-one"]]);
+    });
+
+    test("is not replaced in the weekly list by the result it corrected when its producer is no longer listed", () => {
+      const both = { ...two, allowedProducers: new Set(["geva-runner", "second"]) }, { path } = skillEval("run-one", "1");
+      const go = () => processPendingRuns({ storePath: store, scope: SCOPE, audiences: ["aud-a"], auth: both, skillPath: "stub", verifySkillPin });
+      go();
+      const { path: worse } = skillEval("run-two", "0", join(dir, "worse"));
+      FeatureFindingStore.mutateFile(store, (s) => void s.pendingReferences.pop());
+      record(worse, { run_id: "run-one", producer_id: "second", decision: { passed: false, verdict: "FAIL", reasons: [] } });
+      go();
+      const shown = (auth: contract.AuthPolicy) => {
+        const w = runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: "aud-a", nowUtc: now, auth });
+        return [w.runs.map((r) => [r.ref_id, r.outcome]), w.unread_runs.runs, w.evidence_gaps.filter((g) => g.startsWith("runs_withheld: "))];
+      };
+      const last = load().pendingReferences.at(-1)!.ref_id;
+      expect(shown(both)).toEqual([[[last, "evaluation_failed"]], 0, []]);
+      const withheld = [[], 0, ["runs_withheld: 1 run(s), 1 of which did not pass, were recorded by a producer the policy does not list"]];
+      expect(shown(two)).toEqual(withheld);
+      // Nor when the listed producer's record was replaced before anyone read it, or is refused
+      for (const outcome of ["superseded", undefined] as const) {
+        FeatureFindingStore.mutateFile(store, (s) => {
+          Object.assign(s.pendingReferences[0]!, { processed: outcome !== undefined, outcome });
+          s.receipts = s.receipts.slice(-1);
+        });
+        expect([outcome, shown(two)]).toEqual([outcome, withheld]);
+      }
+      expect(existsSync(path)).toBe(true);
+    });
+
+    test("is neither hidden, swallowed nor closed by a record that can never be read", () => {
+      for (const over of [{ authoritative_revision: "bad::rev" }, { verdict_digest: "x" }, { producer_id: "someone-else" }]) {
+        skillEval("run-one", "0");
+        read("aud-a");
+        const { path: second } = skillEval("run-two", "1", join(dir, "other"));
+        FeatureFindingStore.mutateFile(store, (s) => {
+          const { envelope } = s.pendingReferences.pop()!;
+          s.enqueuePendingReference({ ...envelope, run_id: "run-one", authoritative_revision: "b".repeat(40), trigger_kind: "correction", ...over }, 5, now, { runner: "skill-eval", scope_source: "set", verdict_path: second });
+        });
+        expect([over, read("aud-a")[0], weekly("aud-a")[0]]).toEqual([over, ["run-one"], ["run-one"]]);
+        same(second, "run-one");
+        const kept = "producer_id" in over;
+        expect([over, load().pendingReferences.map((r) => r.outcome ?? null)]).toEqual([over, ["receipt", kept ? null : "superseded", null]]);
+        expect([over, read("aud-a")[0], load().pendingReferences.map((r) => r.outcome ?? null)]).toEqual([over, ["run-one", "run-one"], ["receipt", kept ? null : "superseded", "receipt"]]);
+        rmSync(store);
+      }
+    });
+
+    test("waits beside the same result from another producer, whichever way it is queued", () => {
+      for (const how of ["recorded", "queued", "reconciled"]) {
+        const { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!;
+        FeatureFindingStore.mutateFile(store, (s) => void (s.pendingReferences[0]!.envelope.producer_id = "someone-else"));
+        if (how === "recorded") same(path, "run-one");
+        else FeatureFindingStore.mutateFile(store, (s) => {
+          if (how === "queued") s.enqueuePendingReference(envelope, 1, now, { runner: "skill-eval", scope_source: "set", verdict_path: path });
+          else reconcileMissingResults({ store: s, manifests: [{ envelope, authoritative_order: 1, eligible: true, runner: "skill-eval", verdict_path: path, scope_source: "set" }], auth: two, nowUtc: now });
+        });
+        expect([how, read("aud-a")[0], load().pendingReferences.map((r) => r.outcome ?? null)]).toEqual([how, ["run-one"], [null, "receipt"]]);
+        rmSync(store);
+      }
     });
 
     test("stands for its run though an older record is queued after it", () => {

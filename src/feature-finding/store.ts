@@ -14,6 +14,7 @@ import {
   canonicalLockOrder,
   compareAnalysisGeneration,
   getScopeAcl,
+  malformedEnvelope,
   sameResult,
   sanitizeUntrustedText,
   sha256Hex,
@@ -206,9 +207,9 @@ export class FeatureFindingStore {
       throw new Error("E_USAGE the store file is not valid JSON");
     }
     if (!raw.consumerVersions && raw.claims.length + (raw.receipts ?? []).length > 0) throw new Error("E_USAGE an older gstack-evals read runs from this store file and did not keep who each result is for; move it and its .history.jsonl file away and a new one is started");
-    const named = [...raw.pendingReferences.filter((r) => r.processed).map((r) => r.envelope), ...raw.claims.map(([, c]) => c)];
+    // Who may read a result hangs on the claims alone
     const claimed = new Set(raw.claims.map(([key]) => key));
-    if (named.some((e) => !/^[0-9a-f]{64}$/.test(e.verdict_digest)) || (raw.receipts ?? []).some((r) => !claimed.has(r.claim_key))) throw new Error("E_USAGE the store file is damaged: a run that was read names no result");
+    if (raw.claims.some(([, c]) => !/^[0-9a-f]{64}$/.test(c.verdict_digest)) || (raw.receipts ?? []).some((r) => !claimed.has(r.claim_key))) throw new Error("E_USAGE the store file is damaged: a run that was read names no result");
     store.consumerEnabled = raw.consumerEnabled;
     store.outboxSeq = raw.outboxSeq;
     store.historySeq = raw.historySeq;
@@ -353,6 +354,7 @@ export class FeatureFindingStore {
     const existing = this.pendingReferences.find(
       (r) =>
         !r.processed &&
+        r.envelope.producer_id === envelope.producer_id &&
         r.envelope.scope === envelope.scope &&
         r.envelope.suite === envelope.suite &&
         r.envelope.run_id === envelope.run_id &&
@@ -393,10 +395,10 @@ export class FeatureFindingStore {
     return { ok: true, ref, duplicate: false };
   }
 
-  /** The newest of one run's records. One that was replaced, or that a claim turns away, never stands for the run. */
+  /** The newest of one run's records. One that was replaced, or that a claim or its own form keeps from ever being read, never stands for the run. */
   currentRecord(records: readonly PendingReference[]): PendingReference | undefined {
     return records
-      .filter((r) => (r.processed ? r.outcome !== "superseded" : this.claimRefusal(r.envelope, r.authoritative_order) === null))
+      .filter((r) => (r.processed ? r.outcome !== "superseded" : malformedEnvelope(r.envelope) === null && this.claimRefusal(r.envelope, r.authoritative_order) === null))
       .reduce<PendingReference | undefined>((a, b) => (a && a.authoritative_order > b.authoritative_order ? a : b), undefined);
   }
 
@@ -410,9 +412,11 @@ export class FeatureFindingStore {
     source: Pick<PendingReference, "runner" | "verdict_path" | "decision" | "scope_source">,
   ): { ok: true; ref: PendingReference; duplicate: boolean } | { ok: false; reason: string } {
     const records = this.pendingReferences.filter((r) => r.envelope.scope === envelope.scope && r.envelope.suite === envelope.suite && r.envelope.run_id === envelope.run_id);
-    const latest = this.currentRecord(records), claimed = this.latestClaimByRun.get(runIndexKey(envelope.scope, envelope.suite, envelope.run_id));
-    if (!claimed && !latest) return this.enqueuePendingReference(envelope, 1, nowUtc, source);
-    if (latest && sameResult(latest.envelope, envelope)) {
+    // Another producer's waiting record may never be read, so it neither answers for this one nor is closed by it
+    const theirs = (r: PendingReference) => !r.processed && r.envelope.producer_id !== envelope.producer_id;
+    const latest = this.currentRecord(records.filter((r) => !theirs(r))), claimed = this.latestClaimByRun.get(runIndexKey(envelope.scope, envelope.suite, envelope.run_id));
+    if (!claimed && records.length === 0) return this.enqueuePendingReference(envelope, 1, nowUtc, source);
+    if (latest && latest.envelope.producer_id === envelope.producer_id && sameResult(latest.envelope, envelope)) {
       if (latest.outcome === "evidence_expired") {
         const { authoritative_revision, trigger_kind } = latest.envelope;
         return this.enqueuePendingReference({ ...envelope, authoritative_revision, trigger_kind }, latest.authoritative_order, nowUtc, source);
@@ -430,7 +434,7 @@ export class FeatureFindingStore {
       }
       return { ok: true, ref: latest, duplicate: true };
     }
-    const order = Math.max(claimed?.authoritative_order ?? 0, latest?.authoritative_order ?? 0) + 1;
+    const order = Math.max(claimed?.authoritative_order ?? 0, ...records.map((r) => r.authoritative_order)) + 1;
     const revision = `${envelope.authoritative_revision.slice(0, 40)}.r${order}.${envelope.verdict_digest.slice(0, 8)}`;
     const res = this.enqueuePendingReference(
       { ...envelope, authoritative_revision: revision, trigger_kind: "correction" },
@@ -439,7 +443,7 @@ export class FeatureFindingStore {
       source,
     );
     // A withdrawal is not a result a newer one replaces: it still has to take the older result back
-    if (res.ok) for (const r of records) if (!r.processed && r.envelope.trigger_kind !== "invalidation") this.markReferenceProcessed(r.ref_id, nowUtc, "superseded");
+    if (res.ok) for (const r of records) if (!r.processed && !theirs(r) && r.envelope.trigger_kind !== "invalidation") this.markReferenceProcessed(r.ref_id, nowUtc, "superseded");
     return res;
   }
 
@@ -713,9 +717,8 @@ export class FeatureFindingStore {
   /** The run's newest claim. A withdrawal looks past results that expired unread, because it takes back what was read. */
   private newestClaim(env: TriggerEnvelope): { claim_key: string; authoritative_order: number } | undefined {
     if (env.trigger_kind !== "invalidation") return this.latestClaimByRun.get(runIndexKey(env.scope, env.suite, env.run_id));
-    const expired = new Set(this.receipts.filter((r) => r.status === "evidence_expired").map((r) => r.claim_key));
     return [...this.claims.values()]
-      .filter((c) => c.scope === env.scope && c.suite === env.suite && c.run_id === env.run_id && (c.read || !expired.has(c.claim_key)))
+      .filter((c) => c.scope === env.scope && c.suite === env.suite && c.run_id === env.run_id && c.read !== "expired")
       .reduce<ClaimRecord | undefined>((a, b) => (a && a.authoritative_order > b.authoritative_order ? a : b), undefined);
   }
 

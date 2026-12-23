@@ -202,8 +202,8 @@ export interface ClaimRecord {
   invalidation_reason: string | null;
   superseded_by: string | null;
   unknown_generations: string[];
-  /** Somebody was given what this result holds. */
-  read?: boolean;
+  /** Somebody was given what this result holds, or it expired before anyone was. Either way it is for nobody without its receipt. */
+  read?: true | "expired";
 }
 
 export interface AuthPolicy {
@@ -736,6 +736,15 @@ type ResultDigests = Pick<TriggerEnvelope, "verdict_digest" | "evidence_digest" 
 /** Claim keys join their parts with "::", so a part that holds or touches one would let two runs share a key. */
 const isKeyPart = (part: unknown): boolean => typeof part === "string" && part !== "" && !part.includes("::") && !part.startsWith(":") && !part.endsWith(":");
 
+/** Why no policy could ever let this record be read, or null. */
+export function malformedEnvelope(env: TriggerEnvelope): string | null {
+  if (!isKeyPart(env.run_id) || !SAFE_ID_RE.test(env.run_id) || hasPathTraversalOrUnsafePointer(env.run_id)) return "malformed_run_id";
+  if (containsSealedOrSecretMaterial(env.run_id)) return "sealed_or_secret_disclosure_blocked";
+  if (!isKeyPart(env.authoritative_revision) || !REV_RE.test(env.authoritative_revision) || hasPathTraversalOrUnsafePointer(env.authoritative_revision)) return "malformed_revision";
+  if (!VALID_TRIGGERS.has(env.trigger_kind)) return "invalid_trigger_kind";
+  return [env.manifest_digest, env.evidence_digest, env.verdict_digest].every((d) => SHA256_RE.test(d)) ? null : "invalid_digest";
+}
+
 export function validateTriggerEnvelope(
   env: TriggerEnvelope,
   auth: AuthPolicy,
@@ -746,17 +755,8 @@ export function validateTriggerEnvelope(
   if (!VALID_SUITES.has(env.suite)) return { ok: false, reason: "invalid_suite" };
   if (!isValidScope(env.scope)) return { ok: false, reason: "invalid_scope" };
   if (!getScopeAcl(auth, env.scope)) return { ok: false, reason: "scope_acl_unavailable" };
-  if (!isKeyPart(env.run_id) || !SAFE_ID_RE.test(env.run_id) || hasPathTraversalOrUnsafePointer(env.run_id)) {
-    return { ok: false, reason: "malformed_run_id" };
-  }
-  if (containsSealedOrSecretMaterial(env.run_id)) return { ok: false, reason: "sealed_or_secret_disclosure_blocked" };
-  if (!isKeyPart(env.authoritative_revision) || !REV_RE.test(env.authoritative_revision) || hasPathTraversalOrUnsafePointer(env.authoritative_revision)) {
-    return { ok: false, reason: "malformed_revision" };
-  }
-  if (!VALID_TRIGGERS.has(env.trigger_kind)) return { ok: false, reason: "invalid_trigger_kind" };
-  if (!SHA256_RE.test(env.manifest_digest) || !SHA256_RE.test(env.evidence_digest) || !SHA256_RE.test(env.verdict_digest)) {
-    return { ok: false, reason: "invalid_digest" };
-  }
+  const malformed = malformedEnvelope(env);
+  if (malformed) return { ok: false, reason: malformed };
   if (!env.producer_id || env.producer_id.length > 64 || !auth.allowedProducers.has(env.producer_id)) {
     return { ok: false, reason: "unauthorized_producer" };
   }

@@ -184,6 +184,7 @@ function processReference(
     if (refusal) return refusal;
     // The claim keeps this result's place in its run, so nothing older or different can take it later
     store.claimRun(env, opts.auth, opts.nowUtc, ref.authoritative_order, ref.scope_source, true);
+    store.claims.get(claimKey)!.read ??= "expired";
     const failure = recordedFailure(ref.runner ?? "unknown-runner", ref.decision);
     store.recordReceipt(receipt("evidence_expired", null, { outcome: receiptOutcome(failure === null, null), evidence: "expired", outcome_reason: failure ?? `nobody read the run in time: ${missing}` }));
     return null;

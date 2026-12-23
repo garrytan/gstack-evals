@@ -122,6 +122,7 @@ export function reconcileMissingResults(opts: {
     const alreadyPending = store.pendingReferences.find(
       (r) =>
         !r.processed &&
+        r.envelope.producer_id === env.producer_id &&
         r.envelope.scope === env.scope &&
         r.envelope.suite === env.suite &&
         r.envelope.run_id === env.run_id &&
@@ -237,9 +238,9 @@ function listRuns(store: FeatureFindingStore, { scope, auth }: Reader, view: Rea
     byRun.set(run, [...(byRun.get(run) ?? []), r]);
   }
   for (const all of byRun.values()) {
-    // A record the policy refuses is never read, so it can't stand in for one that was
-    const listed = all.filter((r) => auth.allowedProducers.has(r.envelope.producer_id)), records = listed.length ? listed : all;
-    const ref = store.currentRecord(records) ?? records.findLast((r) => !r.processed);
+    // A waiting record the policy refuses is never read, so it can't stand in for a listed producer's
+    const read = store.currentRecord(all.filter((r) => r.processed || validateTriggerEnvelope(r.envelope, auth).ok));
+    const ref = read && auth.allowedProducers.has(read.envelope.producer_id) ? read : (store.currentRecord(all) ?? all.findLast((r) => !r.processed));
     if (!ref) continue;
     const runner = ref.runner ?? "unknown-runner", env = ref.envelope, { run_id } = env;
     const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
