@@ -393,11 +393,11 @@ export class FeatureFindingStore {
     return { ok: true, ref, duplicate: false };
   }
 
-  /** The newest of one run's records, or undefined. One a claim turns away, or whose producer is not listed, counts only while there is no other. */
-  currentRecord(records: readonly PendingReference[], auth?: AuthPolicy): PendingReference | undefined {
-    const refused = (r: PendingReference) => !r.processed && (this.claimRefusal(r.envelope, r.authoritative_order) !== null || (auth !== undefined && !validateTriggerEnvelope(r.envelope, auth).ok));
-    const open = records.filter((r) => r.outcome !== "superseded"), standing = open.filter((r) => !refused(r));
-    return (standing.length ? standing : open).reduce<PendingReference | undefined>((a, b) => (a && a.authoritative_order > b.authoritative_order ? a : b), undefined);
+  /** The newest of one run's records. One that was replaced, or that a claim turns away, never stands for the run. */
+  currentRecord(records: readonly PendingReference[]): PendingReference | undefined {
+    return records
+      .filter((r) => (r.processed ? r.outcome !== "superseded" : this.claimRefusal(r.envelope, r.authoritative_order) === null))
+      .reduce<PendingReference | undefined>((a, b) => (a && a.authoritative_order > b.authoritative_order ? a : b), undefined);
   }
 
   /**
@@ -412,7 +412,7 @@ export class FeatureFindingStore {
     const records = this.pendingReferences.filter((r) => r.envelope.scope === envelope.scope && r.envelope.suite === envelope.suite && r.envelope.run_id === envelope.run_id);
     const latest = this.currentRecord(records), claimed = this.latestClaimByRun.get(runIndexKey(envelope.scope, envelope.suite, envelope.run_id));
     if (!claimed && !latest) return this.enqueuePendingReference(envelope, 1, nowUtc, source);
-    if (latest && sameResult(latest.envelope, envelope) && (latest.processed || this.claimRefusal(latest.envelope, latest.authoritative_order) === null)) {
+    if (latest && sameResult(latest.envelope, envelope)) {
       if (latest.outcome === "evidence_expired") {
         const { authoritative_revision, trigger_kind } = latest.envelope;
         return this.enqueuePendingReference({ ...envelope, authoritative_revision, trigger_kind }, latest.authoritative_order, nowUtc, source);
@@ -430,7 +430,7 @@ export class FeatureFindingStore {
       }
       return { ok: true, ref: latest, duplicate: true };
     }
-    const order = Math.max(claimed?.authoritative_order ?? 0, ...records.map((r) => r.authoritative_order)) + 1;
+    const order = Math.max(claimed?.authoritative_order ?? 0, latest?.authoritative_order ?? 0) + 1;
     const revision = `${envelope.authoritative_revision.slice(0, 40)}.r${order}.${envelope.verdict_digest.slice(0, 8)}`;
     const res = this.enqueuePendingReference(
       { ...envelope, authoritative_revision: revision, trigger_kind: "correction" },

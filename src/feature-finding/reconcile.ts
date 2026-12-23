@@ -17,7 +17,7 @@ import {
 } from "./contract.ts";
 import { recordedFailure } from "./outcome.ts";
 import { FeatureFindingStore } from "./store.ts";
-import { DETAILS_WITHHELD, isHidden, readerRefusal, readerView, shownRun, shownStanding, WITHHELD, type Access, type HiddenBy, type Reader, type ReaderView } from "./visibility.ts";
+import { DETAILS_WITHHELD, isHidden, readerRefusal, readerView, shownRun, shownStanding, WITHHELD, type Access, type HiddenBy, type ReaderView } from "./visibility.ts";
 
 export interface TerminalManifestEntry {
   envelope: TriggerEnvelope;
@@ -219,7 +219,7 @@ export interface WeeklySynthesisReport {
 }
 
 /** Every run in one scope by its newest record: the ones this reader may see by name, the rest as counts. */
-function listRuns(store: FeatureFindingStore, { scope, auth }: Reader, view: ReaderView): { runs: ListedRun[]; unread: RunCount; withheld: Record<HiddenBy, RunCount> } {
+function listRuns(store: FeatureFindingStore, scope: string, view: ReaderView): { runs: ListedRun[]; unread: RunCount; withheld: Record<HiddenBy, RunCount> } {
   const runs: ListedRun[] = [], none = (): RunCount => ({ runs: 0, not_passed: 0 });
   const unread = none(), withheld = { producer: none(), audience: none() };
   const list = (standing: Parameters<typeof shownStanding>[0], run: { run_id: string; runner: string }, ref_id: string, access: Access): void => {
@@ -237,7 +237,7 @@ function listRuns(store: FeatureFindingStore, { scope, auth }: Reader, view: Rea
     byRun.set(run, [...(byRun.get(run) ?? []), r]);
   }
   for (const records of byRun.values()) {
-    const ref = store.currentRecord(records, auth);
+    const ref = store.currentRecord(records) ?? records.findLast((r) => !r.processed);
     if (!ref) continue;
     const runner = ref.runner ?? "unknown-runner", env = ref.envelope, { run_id } = env;
     const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
@@ -325,7 +325,7 @@ export function runWeeklyCrossSuiteSynthesis(opts: {
   const scopeGaps = store.localGaps.filter((g) => g.scope === scope), gapAccess = scopeGaps.map((g) => view.gap(g));
   const gaps = scopeGaps.filter((_, i) => gapAccess[i] === "details").map((g) => `${g.claim_key}: ${g.reason}`), shownGaps = gaps.length;
 
-  const { runs, unread, withheld } = listRuns(store, reader, view);
+  const { runs, unread, withheld } = listRuns(store, scope, view);
   for (const [why, said] of [["audience", "are cleared only for another audience"], ["producer", "were recorded by a producer the policy does not list"]] as const) {
     const { runs: n, not_passed } = withheld[why];
     if (n > 0) gaps.push(`runs_withheld: ${n} run(s), ${not_passed} of which did not pass, ${said}`);

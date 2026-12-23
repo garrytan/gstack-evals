@@ -1378,8 +1378,33 @@ describe("a recorded run becomes one receipt", () => {
       expect([read("aud-a")[1], load().pendingReferences.at(-1)!.outcome]).toEqual([0, "receipt"]);
     });
 
+    test("is not swallowed by its only record when that is refused, and the run still counts as unread", () => {
+      const { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!;
+      FeatureFindingStore.mutateFile(store, (s) => void s.claimRun({ ...envelope, authoritative_revision: "c".repeat(40), verdict_digest: "e".repeat(64) }, two, now, 3));
+      const unread = () => runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: "aud-a", nowUtc: now, auth: two }).unread_runs;
+      expect(unread()).toEqual({ runs: 1, not_passed: 1 });
+      same(path, "run-one");
+      expect(load().pendingReferences.map((r) => [r.authoritative_order, r.outcome ?? null])).toEqual([[1, "superseded"], [4, null]]);
+      expect([read("aud-a")[1], unread().runs]).toEqual([0, 0]);
+    });
+
+    test("stands for its run though an older record is queued after it", () => {
+      const { path } = skillEval("run-one", "0");
+      FeatureFindingStore.mutateFile(store, (s) => {
+        const [one] = s.pendingReferences;
+        one!.authoritative_order = 3;
+        s.enqueuePendingReference({ ...one!.envelope, authoritative_revision: "b".repeat(40), verdict_digest: "e".repeat(64), evidence_digest: "e".repeat(64) }, 1, now, { runner: "skill-eval", scope_source: "set", decision: { passed: true, verdict: "PASS", reasons: [] } });
+      });
+      const w = runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: "aud-a", nowUtc: now, auth: two });
+      expect(w.unread_runs).toEqual({ runs: 1, not_passed: 1 });
+      same(path, "run-one");
+      expect(load().pendingReferences.length).toBe(2);
+      skillEval("run-one", "1", join(path, ".."), "3.0.0");
+      expect(load().pendingReferences.map((r) => [r.authoritative_order, r.outcome ?? null])).toEqual([[3, "superseded"], [1, "superseded"], [4, null]]);
+    });
+
     test("is neither hidden nor swallowed by a record that is refused", () => {
-      for (const how of ["same revision", "another revision", "older", "unlisted"]) for (const expired of [true, false]) {
+      for (const how of ["same revision", "another revision", "older"]) for (const expired of [true, false]) {
         const { path } = skillEval("run-one", "0"), { path: second } = skillEval("run-two", "1", join(dir, "other"));
         FeatureFindingStore.mutateFile(store, (s) => {
           const [one, two] = s.pendingReferences.splice(0) as [contract.PendingReference, contract.PendingReference];
@@ -1392,8 +1417,8 @@ describe("a recorded run becomes one receipt", () => {
         FeatureFindingStore.mutateFile(store, (s) => {
           const [one, two] = s.pendingReferences.splice(0, 2) as [contract.PendingReference, contract.PendingReference];
           s.pendingReferences.push(one);
-          const over = how === "same revision" ? {} : { authoritative_revision: "b".repeat(40), ...(how === "unlisted" ? { producer_id: "someone-else" } : {}) };
-          s.enqueuePendingReference({ ...two.envelope, run_id: "run-one", authoritative_revision: one.envelope.authoritative_revision, ...over }, how === "older" ? 1 : how === "unlisted" ? 3 : 2, now, { runner: "skill-eval", scope_source: "set", verdict_path: second, decision: { passed: true, verdict: "PASS", reasons: [] } });
+          const over = how === "same revision" ? {} : { authoritative_revision: "b".repeat(40) };
+          s.enqueuePendingReference({ ...two.envelope, run_id: "run-one", authoritative_revision: one.envelope.authoritative_revision, ...over }, how === "older" ? 1 : 2, now, { runner: "skill-eval", scope_source: "set", verdict_path: second, decision: { passed: true, verdict: "PASS", reasons: [] } });
         });
         const at = [how, expired], list = () => {
           read("aud-a");
@@ -1402,10 +1427,8 @@ describe("a recorded run becomes one receipt", () => {
         };
         expect([...at, list()]).toEqual([...at, [[["run-one", "evaluation_failed"]], 0, 1]]);
         // Nobody read those bytes, so the runner recording them makes them the run's newest result
-        if (how !== "unlisted") {
-          expect([...at, record(second, { run_id: "run-one", decision: { passed: true, verdict: "PASS", reasons: [] } }).duplicate ?? false]).toEqual([...at, false]);
-          expect([...at, list(), load().pendingReferences.map((r) => r.outcome)]).toEqual([...at, [[["run-one", expect.any(String)]], 0, 0], [expired ? "evidence_expired" : "receipt", "superseded", "receipt"]]);
-        }
+        expect([...at, record(second, { run_id: "run-one", decision: { passed: true, verdict: "PASS", reasons: [] } }).duplicate ?? false]).toEqual([...at, false]);
+        expect([...at, list(), load().pendingReferences.map((r) => r.outcome)]).toEqual([...at, [[["run-one", expect.any(String)]], 0, 0], [expired ? "evidence_expired" : "receipt", "superseded", "receipt"]]);
         expect(existsSync(path)).toBe(true);
         rmSync(store);
       }
