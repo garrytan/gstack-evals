@@ -246,7 +246,8 @@ export function multiLangPinGate(w: WeekFile, rows: WeeklyRow[]): string[] {
   return why;
 }
 /** Why some of a model's rows aren't this week's sessions: another model, and from series 2 another run than this week's prepared
- *  parts, or a session whose own init record names another model or Claude Code than the week pins. */
+ *  parts, or a session whose own init record names another model or Claude Code than the week pins. Neon's id is the same in both
+ *  series though its context window changed, so a Neon session that names no run is refused even when no part was prepared. */
 export function sessionGate(w: WeekFile, rows: WeeklyRow[], m: ModelKey): string[] {
   const why: string[] = [], mine = ofModel(rows, m), series = seriesOf(w), want = modelOf(m, series).id, count = (xs: unknown[]) => xs.length + " session" + (xs.length === 1 ? "" : "s");
   const names = (xs: (string | undefined)[]) => [...new Set(xs.map((x) => x ?? "none"))].join("/");
@@ -254,7 +255,7 @@ export function sessionGate(w: WeekFile, rows: WeeklyRow[], m: ModelKey): string
   if (other.length) why.push(count(other) + " ran " + [...new Set(other.map((r) => r.model ?? "an unnamed model"))].join("/") + ", not this week's " + want + "; two models never share a table");
   if (series === 1) return why;
   const dir = (w as { [WEEK_DIR_SYM]?: string })[WEEK_DIR_SYM], runs = new Set(dir ? partDirs(m).map((p) => join(dir, p, "plan.json")).filter((f) => existsSync(f)).map((f) => readJson(f).run_id).filter((x): x is string => typeof x === "string") : []);
-  const stray = mine.filter((r) => (runs.size || r.run_id) && !runs.has(r.run_id ?? ""));
+  const stray = mine.filter((r) => (runs.size || r.run_id || (dir && m === "neon")) && !runs.has(r.run_id ?? ""));
   if (stray.length) why.push(count(stray) + " came from run " + names(stray.map((r) => r.run_id)) + ", which no part of this week prepared");
   const ran = mine.filter((r) => r.ran_model && r.ran_model !== want);
   if (ran.length) why.push(count(ran) + " reported running " + names(ran.map((r) => r.ran_model)) + ", not " + want);
@@ -587,7 +588,7 @@ export function addPageRow(page: string, row: string, rec: { week: string; serie
   if (start < 0) {
     const first = page.indexOf("\n## "), at = first < 0 ? page.length : first + 1;
     const models = Object.keys(rec.model_verdicts ?? {}).map(nameOfId).join(" and ") || modelOf("opus", series).name;
-    const section = "## Series " + series + ", from " + SERIES_FIRST_WEEK + "\n\n" + pageMarker(series) + "\n\n" + models + ". Never compare these numbers with an earlier series: the models changed.\n\n| Week | Stable | Candidate | Verdict | Passes, candidate minus stable | Flags |\n|---|---|---|---|---|---|\n" + row + "\n\n";
+    const section = "## Series " + series + ", from " + SERIES_FIRST_WEEK + "\n\n" + pageMarker(series) + "\n\n" + models + ". Never compare these numbers with an earlier series: a model or its setup changed.\n\n| Week | Stable | Candidate | Verdict | Passes, candidate minus stable | Flags |\n|---|---|---|---|---|---|\n" + row + "\n\n";
     if (series !== SERIES) return usage("the page has no " + pageMarker(series) + " marker, so a series " + series + " row has no table");
     return page.slice(0, at) + (at && !page.slice(0, at).endsWith("\n\n") ? "\n" : "") + section + page.slice(at);
   }
@@ -906,7 +907,7 @@ async function run(argv: string[], deps: WeeklyCliDeps = {}): Promise<number> {
     if (week && week.decision.kind !== "run") return usage("the week runs nothing: " + (week.decision as { reason: string }).reason);
     if (week && !partItems(week.base, modelsOf(week)).includes(item)) return usage(item + " is not a part of this week, " + week.base + " (" + modelsOf(week).join(" and ") + ")");
     if (week && PAID.includes(cmd) && seriesOf(week) !== SERIES) return usage("refused: this week is series " + seriesOf(week) + ", on " + modelOf(modelOfItem(item), seriesOf(week)).name + "; this lane now runs series " + SERIES + ", so an old week can be read and torn down but never run");
-    if (week && PAID.includes(cmd) && PILOT_DUE && isoWeek(week.date).label >= SERIES_FIRST_WEEK) return usage("refused: " + PILOT_DUE);
+    if (week && PAID.includes(cmd) && PILOT_DUE[modelOfItem(item)] && isoWeek(week.date).label >= SERIES_FIRST_WEEK) return usage("refused: " + PILOT_DUE[modelOfItem(item)]);
     if (week && basename(work) !== dirOf(item)) return usage(item + "'s work dir is " + join(dirname(work), dirOf(item)) + ", beside week.json");
     if (week && PAID.includes(cmd)) { const gate = paidGate(week, cmd, basename(work), ["launch", "relaunch", "rerun"].includes(cmd) ? (opt("part") ?? usage(USAGE)) : undefined, modelOfItem(item)); if (gate.length) return usage("refused: " + gate.join("; ")); }
     if (week && ["host-up", "launch", "relaunch", "rerun"].includes(cmd)) { const p = readJson(join(work, "plan.json")); const gate = [...planDroppedGate(p, week, work), ...planPinsGate(p, week, dirname(work))]; if (gate.length) return usage("refused: " + gate.join("; ")); }

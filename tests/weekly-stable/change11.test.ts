@@ -448,7 +448,7 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
       ["n1", "ws-2026-12-11-neon-1", ["neon-smoke", "neon-s390-1"]],
     ] as const) {
       mkdirSync(join(work, dirName), { recursive: true });
-      writeFileSync(join(work, dirName, "plan.json"), JSON.stringify({ item, parts: parts.map((name) => ({ name })) }));
+      writeFileSync(join(work, dirName, "plan.json"), JSON.stringify({ item, ...(dirName === "n1" ? { run_id: "run-n1" } : {}), parts: parts.map((name) => ({ name })) }));
       for (const p of parts) writeFileSync(join(work, dirName, p + ".result.json"), JSON.stringify({ cap_stop: [], pulled: true }));
     }
 
@@ -459,9 +459,9 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     ]);
     // Neon candidate beats stable on 10 of 20 tasks (clear GAIN), stable passes half
     const neonRows = neonTs.run.flatMap((t, idx) => [
-      ...Array.from({ length: 3 }, (_, k) => mkRow(t, "candidate", "neon", { trial: t + "_nc" + k, pass: true, reward: 1, payload_pins_sha256: pins.sha256 })),
-      ...Array.from({ length: 3 }, (_, k) => mkRow(t, "stable", "neon", { trial: t + "_ns" + k, pass: idx % 2 === 0, reward: idx % 2 === 0 ? 1 : 0, payload_pins_sha256: pins.sha256 })),
-      mkRow(t, "none", "neon", { trial: t + "_nn", pass: idx % 2 === 0, reward: idx % 2 === 0 ? 1 : 0, payload_pins_sha256: pins.sha256 }),
+      ...Array.from({ length: 3 }, (_, k) => mkRow(t, "candidate", "neon", { trial: t + "_nc" + k, run_id: "run-n1", pass: true, reward: 1, payload_pins_sha256: pins.sha256 })),
+      ...Array.from({ length: 3 }, (_, k) => mkRow(t, "stable", "neon", { trial: t + "_ns" + k, run_id: "run-n1", pass: idx % 2 === 0, reward: idx % 2 === 0 ? 1 : 0, payload_pins_sha256: pins.sha256 })),
+      mkRow(t, "none", "neon", { trial: t + "_nn", run_id: "run-n1", pass: idx % 2 === 0, reward: idx % 2 === 0 ? 1 : 0, payload_pins_sha256: pins.sha256 }),
     ]);
     const tablePath = join(work, "table.jsonl");
     writeFileSync(tablePath, [...opusRows, ...neonRows].map((r) => JSON.stringify(r)).join("\n") + "\n");

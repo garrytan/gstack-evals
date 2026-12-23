@@ -90,9 +90,13 @@ export const MODEL_KEYS = Object.keys(MODELS) as ModelKey[];
  *  first ISO week it covers and move the old ids into PAST_SERIES. Numbers from two series are never compared or put in one table. */
 export const SERIES = 2;
 export const SERIES_FIRST_WEEK = "2026-W52";
-/** Why no paid part runs yet: the preregistration's pilot after a rig change (its line on pilots) hasn't run on this series. The
- *  dated change that records the pilot's result deletes this and the line in cli.ts that reads it. */
-export const PILOT_DUE: string | null = "the nine-session pilot on Claude Opus 5.6 and Claude Code 2.1.354 has no recorded result yet; run weekly-pilot, and record it in a dated pre-run change";
+/** Why a model's paid parts don't start yet: the preregistration asks for its pilot again after a rig change, and this series' hasn't
+ *  been recorded. Each model waits only for its own pilot. The dated change that records a pilot deletes its line here; the one that
+ *  records the last also deletes this and the line in cli.ts that reads it. */
+export const PILOT_DUE: Partial<Record<ModelKey, string>> = {
+  opus: "the nine-session pilot on Claude Opus 5.6 and Claude Code 2.1.354 has no recorded result yet; run weekly-pilot, and record it in a dated pre-run change",
+  neon: "the nine-session pilot on Gemini 4 Neon with its 1,048,576-token window has no recorded result yet; run weekly-pilot-neon, and record it in a dated pre-run change",
+};
 /** The two checks gstack asks of a plan this size that pre-run change 12 skipped. The record and the release notes name them. gstack
  *  only warns when they are missing, so on their own they never make a week INCOMPLETE. */
 export const NOT_DONE: readonly string[] = ["a smoke run with a no-gstack baseline before the plan was frozen", "a comparison of stable with itself to measure noise"];
