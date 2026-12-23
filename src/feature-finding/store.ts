@@ -775,24 +775,17 @@ export class FeatureFindingStore {
     return latest && order === latest.authoritative_order && (env.trigger_kind === "correction" || env.trigger_kind === "invalidation") ? order + 1 : order;
   }
 
-  /** The run's newest claim. A withdrawal looks past results that expired unread, because it takes back what was read. */
-  private newestClaim(env: TriggerEnvelope): { claim_key: string; authoritative_order: number } | undefined {
-    if (env.trigger_kind !== "invalidation") return this.latestClaimByRun.get(runIndexKey(env.scope, env.suite, env.run_id));
-    return [...this.claims.values()]
-      .filter((c) => c.scope === env.scope && c.suite === env.suite && c.run_id === env.run_id && c.read !== "expired")
-      .reduce<ClaimRecord | undefined>((a, b) => (a && a.authoritative_order > b.authoritative_order ? a : b), undefined);
-  }
-
   /** Why a claim turns this record away, or null when it can be read. With a second record: why that one's claim would. */
   claimRefusal(env: TriggerEnvelope, order: number, after?: PendingReference): "stale_authoritative_revision" | "ambiguous_equal_order_revision_conflict" | "conflicting_evidence_digest" | null {
     const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
     const afterKey = after && buildClaimKey(env.scope, env.suite, env.run_id, after.envelope.authoritative_revision);
     const existing = afterKey === claimKey ? after?.envelope : this.claims.get(claimKey);
-    const latest = after && afterKey ? { claim_key: afterKey, authoritative_order: this.claims.get(afterKey)?.authoritative_order ?? this.effectiveOrder(after.envelope, after.authoritative_order) } : this.newestClaim(env);
-    if (env.trigger_kind === "invalidation" && existing) return null;
+    const latest = after && afterKey ? { claim_key: afterKey, authoritative_order: this.claims.get(afterKey)?.authoritative_order ?? this.effectiveOrder(after.envelope, after.authoritative_order) } : this.latestClaimByRun.get(runIndexKey(env.scope, env.suite, env.run_id));
+    // A withdrawal takes back what its run held up to its own order, however far the run has moved on
+    if (env.trigger_kind === "invalidation") return null;
     if (latest && latest.claim_key !== claimKey) {
       if (order < latest.authoritative_order) return "stale_authoritative_revision";
-      if (order === latest.authoritative_order && env.trigger_kind !== "correction" && env.trigger_kind !== "invalidation") return "ambiguous_equal_order_revision_conflict";
+      if (order === latest.authoritative_order && env.trigger_kind !== "correction") return "ambiguous_equal_order_revision_conflict";
     }
     return !existing || sameResult(existing, env) ? null : "conflicting_evidence_digest";
   }
