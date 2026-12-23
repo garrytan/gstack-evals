@@ -13,7 +13,7 @@ import { codeParse, mainAgentTurns } from "../../src/trial/review/held.ts";
 import { loadReaderMap, readerUsage, readTranscript } from "../../src/trial/review/readers.ts";
 import { chatPrice, priceRequest, usageCost } from "../../src/runner/pricing/prices.ts";
 import { DEFAULT_MAX_OUTPUT_TOKENS } from "../../src/runner/proxy/metering-proxy.ts";
-import { trialEnv } from "../../src/trial/env.ts";
+import { HOST_ENV, trialEnv } from "../../src/trial/env.ts";
 import { gradeTrial, type VerdictTask } from "../../src/skill-eval/verdict/grade.ts";
 import type { SidecarTask } from "../../src/skill-eval/contract/sidecar.ts";
 import type { TrialRecord } from "../../src/types.ts";
@@ -591,6 +591,11 @@ describe("GEVA-109: system prompt and turn cap on the pinned Agent SDK against a
     const base = { model: MODEL, provider: "anthropic" as const, proxy: { baseUrl: "http://p", slot: "s", token: "t" } };
     expect(claudeCodeEnv(base).GSTACK_SESSION_KIND).toBeUndefined();
     expect(claudeCodeEnv({ ...base, sessionKind: "unattended" }).GSTACK_SESSION_KIND).toBe("unattended");
+  });
+  test("a model with a smaller window than Claude Code assumes gets its real one, and disable1mContext wins over it", () => {
+    const env = (model: string, disable1mContext = false) => { const e = claudeCodeEnv({ model, provider: "openrouter", proxy: { baseUrl: "http://p", slot: "s", token: "t" }, disable1mContext }); return [e.CLAUDE_CODE_MAX_CONTEXT_TOKENS ?? "unset", e.CLAUDE_CODE_DISABLE_1M_CONTEXT ?? "unset"]; };
+    expect([env("x-ai/grok-4.7"), env("x-ai/grok-4.7", true), env("google/gemini-4-neon")]).toEqual([["500000", "unset"], ["unset", "1"], ["unset", "unset"]]);
+    expect(HOST_ENV).toContain("CLAUDE_CODE_MAX_CONTEXT_TOKENS");
   });
 });
 

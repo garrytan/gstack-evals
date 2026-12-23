@@ -17,8 +17,9 @@
 //   not allow) stays a missing cell either way.
 //   sessionKind unattended or interactive adds GSTACK_SESSION_KIND with that value to the agent env; unset, the adapter
 //   sets no session kind.
-//   disable1mContext adds CLAUDE_CODE_DISABLE_1M_CONTEXT=1, so a model the CLI would give a 1,000,000-token window (Opus 5.5
-//   at Claude Code 2.1.314, compacting at 967,000) gets 200,000 and compacts at 167,000, as every other model does.
+//   disable1mContext adds CLAUDE_CODE_DISABLE_1M_CONTEXT=1, so every model gets a 200,000-token window. Claude Code
+//   2.1.354 gives every model 1,000,000 otherwise, models it does not know included, so one that has less gets its real
+//   window from CONTEXT_WINDOWS. (2.1.314 gave 1,000,000 only to models it knew, such as Opus 5.5, and 200,000 to the rest.)
 //   skillGateDeadlineMs adds GSTACK_SKILL_GATE_DEADLINE_MS to the agent env. settings runs its command in the session's
 //   sandbox at session start, so paths it prints are the ones the session sees, and passes what make returns as the Agent
 //   SDK's settings option, written to settings.json; a command that fails, or printed text make refuses, is a missing
@@ -84,7 +85,7 @@
 //   adapter's settings, retries off) and the voice's model, and OPENAI_API_KEY carries the slot's bearer, so no file
 //   holds a credential and no provider key enters the session. A step that cannot write it leaves a missing cell,
 //   E_CODEX_CONFIG.
-// - Background work (GST-734). Claude Code 2.1.314 runs Agent calls in the background by default, and while its input
+// - Background work (GST-734). Claude Code 2.1.354 runs Agent calls in the background by default, and while its input
 //   stays open it starts a turn of its own when a background task finishes or a ScheduleWakeup fires. The hold is opt-in
 //   (GSTA-2's C1 ruling on #141): only a run that sets backgroundWaitMs gets it (review-units always does), and any other
 //   session ends at its turn's result as before and records no session_end. With a wait set, when a turn ends and the
@@ -95,7 +96,7 @@
 //   finish, and session_end lists it under released_wakeups with when it was set, its delay and what ran then. R2's three
 //   fallback sessions (GEVA-151) are why: their 1200 s wakeups would fire after the report and leave a later last turn.
 //   The wait is bounded: in all, the session may sit idle at most backgroundWaitMs, counted from each such turn's result
-//   to the start of the main agent's next turn: the system init the CLI sends when it starts a turn of its own (2.1.314
+//   to the start of the main agent's next turn: the system init the CLI sends when it starts a turn of its own (2.1.354
 //   sends one on every task-notification turn) or the main agent's next message, whichever comes first. At that deadline the session ends as a missing cell, E_BACKGROUND_DEADLINE, never as
 //   the arm finding nothing, and so does a session whose timeout comes while it sits idle on held work (GSTA-2's B1
 //   ruling on #141); a timeout during an active turn stays the arm's. Every other stop (a cap stop, the turn cap or the
@@ -168,7 +169,7 @@ export interface ClaudeCodeOptions {
   sessionKind?: "unattended" | "interactive";
   /** GSTACK_SKILL_GATE_DEADLINE_MS for the agent env, the gstack gate hooks' own deadline; unset, the adapter sets none. */
   skillGateDeadlineMs?: number;
-  /** CLAUDE_CODE_DISABLE_1M_CONTEXT=1 for the agent env, so the CLI's window is 200,000 tokens on every model; unset, the CLI's own window. */
+  /** CLAUDE_CODE_DISABLE_1M_CONTEXT=1 for the agent env, so the CLI's window is 200,000 tokens on every model; unset, the CLI's own window or the model's real one when that is smaller. */
   disable1mContext?: boolean;
   /** Settings printed at session start by command in the session's sandbox; make turns the printed text into the SDK's settings option, or says why it can't. */
   settings?: { command: string; make: (printed: string) => Record<string, unknown> | string };
@@ -216,6 +217,9 @@ type SdkMessage = Record<string, any>;
 export const assistantText = (m: SdkMessage): string => (m.message?.content ?? []).filter((b: SdkMessage) => b.type === "text").map((b: SdkMessage) => b.text ?? "").join("");
 type QueryFn = (args: { prompt: AsyncIterable<SdkMessage>; options: Record<string, unknown> }) => AsyncIterable<SdkMessage>;
 
+/** Real context windows below the 1,000,000 tokens Claude Code 2.1.354 assumes, so a long session compacts before the provider refuses it. */
+const CONTEXT_WINDOWS: Readonly<Record<string, number>> = { "x-ai/grok-4.7": 500_000 };
+
 /** The agent env the adapter adds: proxy, bearer, model purity and host settings. Every name is on U9's agent allowlist. */
 export function claudeCodeEnv(o: Pick<ClaudeCodeOptions, "model" | "provider" | "proxy" | "codex" | "sessionKind" | "skillGateDeadlineMs" | "disable1mContext" | "codexNoSandbox" | "offering">): Record<string, string> {
   return {
@@ -239,7 +243,7 @@ export function claudeCodeEnv(o: Pick<ClaudeCodeOptions, "model" | "provider" | 
     [EVAL_SUBJECT_ENV]: "1",
     ...(o.sessionKind ? { GSTACK_SESSION_KIND: o.sessionKind } : {}),
     ...(o.skillGateDeadlineMs ? { GSTACK_SKILL_GATE_DEADLINE_MS: String(o.skillGateDeadlineMs) } : {}),
-    ...(o.disable1mContext ? { CLAUDE_CODE_DISABLE_1M_CONTEXT: "1" } : {}),
+    ...(o.disable1mContext ? { CLAUDE_CODE_DISABLE_1M_CONTEXT: "1" } : CONTEXT_WINDOWS[o.model] ? { CLAUDE_CODE_MAX_CONTEXT_TOKENS: String(CONTEXT_WINDOWS[o.model]) } : {}),
     ...(o.offering ? { GSTACK_EVAL_RESOLVER_MODE: o.offering.mode } : {}),
   };
 }

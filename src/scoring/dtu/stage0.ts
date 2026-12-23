@@ -113,7 +113,7 @@ export interface Stage0PinsVerification {
 
 /**
  * Verifies Stage-0 runtime pins without making any network or API calls:
- * - docker/host-cli.json pins Claude Code 2.1.314
+ * - docker/host-cli.json pins Claude Code 2.1.314 as claude_dtu, the version the DTU images install
  * - metering proxy routes anthropic:claude-opus-5-5
  * - free input-token counting (countPlan -> /v1/messages/count_tokens) is active
  */
@@ -150,10 +150,10 @@ export function verifyStage0Pins(opts: {
   } else {
     try {
       const parsed = JSON.parse(readFileSync(hostCliPath, "utf8")) as Record<string, unknown>;
-      cliVersion = typeof parsed.claude === "string" ? parsed.claude : "";
+      cliVersion = typeof parsed.claude_dtu === "string" ? parsed.claude_dtu : "";
       if (cliVersion !== DTU_PINNED_CLAUDE_CODE_VERSION) {
         problems.push(
-          "docker/host-cli.json claude pin is " +
+          "docker/host-cli.json claude_dtu pin is " +
             JSON.stringify(cliVersion) +
             ", expected " +
             DTU_PINNED_CLAUDE_CODE_VERSION,

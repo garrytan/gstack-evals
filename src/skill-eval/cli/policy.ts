@@ -12,7 +12,7 @@
 // Every model must also be routable by the metering proxy (a route for its provider and a price row), or its spend could
 // not be held against a cap; a policy may list a model before the proxy can route it.
 //
-// The default policy lists the active recommended frontier subjects (claude-opus-5-5 and google/gemini-4-neon, plus
+// The default policy lists the active recommended frontier subjects (claude-opus-5-6 and google/gemini-4-neon, plus
 // particle-1 low-cost) alongside retained frozen-plan and optional Codex-host rows (gpt-6.2-sol, gpt-6.1-sol). Default
 // judges are claude-opus-5-6 for OpenRouter (non-Google for Neon) and OpenAI subjects, and gpt-6.3-astra for Anthropic
 // subjects; multi-family pairs pass a third-family judge. A new judge starts a new series: scores from an older default

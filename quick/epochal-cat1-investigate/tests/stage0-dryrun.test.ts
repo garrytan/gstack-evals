@@ -237,12 +237,12 @@ describe("Category 1 Stage-0 scorer and keyless --dry-run runner", () => {
     expect(scored.verdict.reasons.some((r) => r.includes("incomplete or unpaired"))).toBe(true);
   });
 
-  test("Phase 2 reference subjects use Opus 5.5 + Gemini 4 Neon (+ particle-1) and selectCrossFamilyJudges excludes every subject family per policy", () => {
+  test("Phase 2 reference subjects use Opus 5.6 + Gemini 4 Neon (+ particle-1) and selectCrossFamilyJudges excludes every subject family per policy", () => {
     const loaded = loadPolicy(DEFAULT_POLICY);
     if ("problem" in loaded) throw new Error(loaded.problem);
     const policy: LoadedPolicy = loaded;
 
-    expect([...DEFAULT_FRONTIER_SUBJECTS]).toEqual(["claude-opus-5-5", "google/gemini-4-neon"]);
+    expect([...DEFAULT_FRONTIER_SUBJECTS]).toEqual(["claude-opus-5-6", "google/gemini-4-neon"]);
     expect(DEFAULT_LOW_COST_SUBJECT).toBe("particle-ai/particle-1");
     expect(DEFAULT_FRONTIER_SUBJECTS.some((m) => m.includes("sol"))).toBe(false);
 
@@ -251,7 +251,7 @@ describe("Category 1 Stage-0 scorer and keyless --dry-run runner", () => {
     }
 
     const cases: Array<{ subjects: readonly string[]; judges: readonly string[] }> = [
-      { subjects: ["claude-opus-5-5"], judges: DEFAULT_CROSS_FAMILY_JUDGES["claude-opus-5-5"] },
+      { subjects: ["claude-opus-5-6"], judges: DEFAULT_CROSS_FAMILY_JUDGES["claude-opus-5-6"] },
       { subjects: ["google/gemini-4-neon"], judges: DEFAULT_CROSS_FAMILY_JUDGES["google/gemini-4-neon"] },
       { subjects: ["particle-ai/particle-1"], judges: DEFAULT_CROSS_FAMILY_JUDGES["particle-ai/particle-1"] },
       { subjects: DEFAULT_FRONTIER_SUBJECTS, judges: DEFAULT_CROSS_FAMILY_JUDGES.paired_frontier },

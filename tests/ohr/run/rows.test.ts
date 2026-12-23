@@ -21,7 +21,7 @@ const said = (model?: string) => ({ type: "assistant", message: { ...(model === 
 
 describe("served model and CLI version", () => {
   test("Claude Code's version pin is docker/host-cli.json's", () => {
-    expect(JSON.parse(readFileSync(join(REPO, "docker/host-cli.json"), "utf8")).claude).toBe(CLAUDE_CODE_VERSION);
+    expect(JSON.parse(readFileSync(join(REPO, "docker/host-cli.json"), "utf8")).claude_office_hours_rewrite).toBe(CLAUDE_CODE_VERSION);
   });
 
   test("a Claude Code transcript names its reply models, each once with <synthetic> skipped, and its version", () => {
