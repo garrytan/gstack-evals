@@ -7,11 +7,11 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { runtimeStagesText } from "../../quick/laneb/runner/prepare-run.ts";
-import { addPageRow, evalPlanOf, main, publishArgs, refusedOnlyForNotDone, resultsCheck, tableGate, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
+import { addPageRow, costLines, evalPlanOf, main, publishArgs, publishMismatch, readWeek, refusedOnlyForNotDone, resultsCheck, tableGate, weekSmoke, type WeekFile } from "../../lanes/weekly-stable/cli.ts";
 import { gradeAnswer } from "../../lanes/weekly-stable/grader-selftest.ts";
-import { armNamesOf, CHANGE11, CHANGE12, CLAUDE_CODE, labelOf, modelOf, MODELS, NOT_DONE, OPUS_RUNTIME_STAGES, REPO, SERIES, SERIES_FIRST_WEEK, seriesOf, seriesOfLabel, sessionsPerTaskOf, V2_TASKS, type ModelKey, type WeeklyArm } from "../../lanes/weekly-stable/pins.ts";
+import { armNamesOf, CHANGE11, CHANGE12, CLAUDE_CODE, labelOf, modelOf, MODELS, NOT_DONE, OPUS_RUNTIME_STAGES, PILOT_DUE, REPO, SERIES, SERIES_FIRST_WEEK, seriesOf, seriesOfLabel, sessionsPerTaskOf, SOL_LINE, V2_TASKS, type ModelKey, type WeeklyArm } from "../../lanes/weekly-stable/pins.ts";
 import { profileFor, taskLists } from "../../lanes/weekly-stable/plan.ts";
-import { resultsMarkdown, weekRecord, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
+import { claudeWeeklyRow, resultsMarkdown, weekRecord, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
 import { frontMatterDigests, sha256 } from "../../lanes/delivery-route/pins.ts";
 import { CHAT_PRICES } from "../../src/runner/pricing/prices.ts";
 
@@ -45,7 +45,7 @@ describe("the current series", () => {
     for (const m of ["opus", "neon"] as const) expect(JSON.parse(readFileSync(join(REPO, "quick/laneb/config", MODELS[m].cells), "utf8")).models.map((x: { id: string }) => x.id)).toEqual([MODELS[m].id]);
     expect(Object.keys(JSON.parse(readFileSync(join(REPO, "lanes/weekly-stable/proxy-routes.json"), "utf8")).models)).toEqual([MODELS.opus.id, MODELS.sol.id, MODELS.neon.id, MODELS.astra.id]);
   });
-  const resolveWith = (evalPlanTool: string) => {
+  const resolveWith = (evalPlanTool: string, now = "2026-12-25T22:00:00Z", tasks: string[] | null = null, env: Record<string, string> = {}) => {
     const dir = scratch(), repo = join(dir, "gstack"), bin = join(dir, "bin"), work = join(dir, "week"), pins = join(dir, "pins.json");
     mkdirSync(join(repo, "crew/scripts"), { recursive: true }); mkdirSync(join(repo, "bin")); mkdirSync(bin);
     writeFileSync(join(repo, "bin/gstack-eval-plan"), evalPlanTool);
@@ -62,7 +62,7 @@ export const gateVerdict = () => ({ green: true, via: "test" });
     writeFileSync(join(bin, "gh"), "#!/bin/sh\necho '[]'\n", { mode: 0o755 });
     const v2 = JSON.parse(readFileSync(join(REPO, V2_TASKS.file), "utf8"));
     writeFileSync(pins, JSON.stringify({ schema: 1, pool_sha256: JSON.parse(readFileSync(join(REPO, V2_TASKS.file), "utf8")).pool_sha256 ?? undefined, payload_digests: Object.fromEntries([...v2.run, ...v2.pilot].map((t: string) => [t, "sha256:" + "a".repeat(64)])) }));
-    const r = spawnSync(process.execPath, [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", work, "--now", "2026-12-25T22:00:00Z", "--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--multilang-payload-pins", pins], { encoding: "utf8", env: { PATH: bin + ":" + process.env.PATH, HOME: dir, GSTACK_CLONE_URL: repo } });
+    const r = spawnSync(process.execPath, [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", work, "--now", now, ...(tasks ?? ["--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--multilang-payload-pins", pins])], { encoding: "utf8", env: { PATH: bin + ":" + process.env.PATH, HOME: dir, GSTACK_CLONE_URL: repo, ...env } });
     return { r, work };
   };
   test("a new week resolves as series 2 on the new models, and its launcher profile runs them", () => {
@@ -76,6 +76,16 @@ export const gateVerdict = () => ({ green: true, via: "test" });
     const { r, work } = resolveWith("console.error('refused'); process.exit(1);\n");
     expect([r.status, r.stderr]).toEqual([2, expect.stringContaining("could never publish; nothing was spent: fail:")]);
     expect(existsSync(join(work, "week.json"))).toBe(false);
+  });
+  test("resolve refuses a run date from series 1, and tasks the series 2 eval plan doesn't describe, before anything is spent", () => {
+    const late = resolveWith("process.exit(0);\n", "2026-12-18T22:00:00Z"), v1 = resolveWith("process.exit(0);\n", undefined, [], { NEON_ENABLED: "false" }); // pregate-literal: NEON_ENABLED=false env override test
+    expect([late.r.status, late.r.stderr, existsSync(join(late.work, "week.json"))]).toEqual([2, expect.stringContaining("the run date 2026-12-18 is 2026-W51, from series 1"), false]);
+    expect([v1.r.status, v1.r.stderr, existsSync(join(v1.work, "week.json"))]).toEqual([2, expect.stringContaining("Opus's 130 tasks are not the 120 the eval plan describes"), false]);
+  });
+  test("no paid part starts until the pilot on the new model is recorded", async () => {
+    const dir = scratch();
+    writeFileSync(join(dir, "week.json"), JSON.stringify(week("2026-12-25", { series: 2 })));
+    expect(await quietly(["prepare", join(dir, "p1"), "--item", "ws-2026-12-25-1"])).toEqual({ code: 2, err: expect.stringContaining(PILOT_DUE!) });
   });
   test("only the Opus wing installs the newer Claude Code, from a tarball checked by its digest", () => {
     const stages = runtimeStagesText({ RUNTIME_STAGES: OPUS_RUNTIME_STAGES.file, RUNTIME_STAGES_SHA256: OPUS_RUNTIME_STAGES.sha256 }), lane = runtimeStagesText({});
@@ -103,7 +113,7 @@ describe("an old week keeps its own models", () => {
   test("a week.json with no series is series 1; a series this lane never ran is refused", () => {
     expect([seriesOf(week("2026-11-28")), seriesOf(week("2026-12-25", { series: 2 })), seriesOf(null)]).toEqual([1, 2, 2]);
     expect(["2026-W48", "2026-W51", "2026-W52", "2027-W01"].map(seriesOfLabel)).toEqual([1, 1, 2, 2]);
-    for (const series of [0, 3, "2" as unknown as number]) expect(() => seriesOf({ series })).toThrow(/^E_WEEKLY_PIN/);
+    for (const series of [0, 3, "1" as unknown as number, "2" as unknown as number]) expect(() => seriesOf({ series })).toThrow(/^E_WEEKLY_PIN/);
     expect((["opus", "sol", "neon", "astra"] as const).map((m) => modelOf(m, 1).id)).toEqual([OLD, "gpt-6.2-sol", "google/gemini-4-neon-20261118", "gpt-6.3-astra"]);
   });
   test("its report names Opus 5.5 in the record, the table and the text", async () => {
@@ -138,6 +148,36 @@ describe("two series never share a table", () => {
     writeFileSync(table, mixed.map((r) => JSON.stringify(r)).join("\n") + "\n");
     for (const argv of [["look", table, dir], ["report", table, dir, "--out", join(dir, "out")]]) expect(await quietly(argv)).toEqual({ code: 2, err: expect.stringContaining("two models never share a table") });
   });
+  test("a series 2 table holds only sessions this week's own parts ran, on the model and Claude Code they report", () => {
+    const dir = scratch(), good = { ...row(NEW, "a__b-1", "candidate"), run_id: "r1", ran_model: NEW, claude_code: CLAUDE_CODE.opus } as WeeklyRow;
+    writeFileSync(join(dir, "week.json"), JSON.stringify(week("2026-12-25", { series: 2 })));
+    expect(tableGate(readWeek(dir), [good])).toEqual(["1 session came from run r1, which no part of this week prepared"]);
+    mkdirSync(join(dir, "p1")); writeFileSync(join(dir, "p1/plan.json"), JSON.stringify({ run_id: "r1" }));
+    const w = readWeek(dir), gate = (o: Partial<WeeklyRow>) => tableGate(w, [good, { ...good, trial: "x", ...o }]);
+    expect(gate({})).toEqual([]);
+    expect(gate({ arm: "none", tar_sha256: "tn", run_id: "last-week" })).toEqual(["1 session came from run last-week, which no part of this week prepared"]);
+    expect(gate({ run_id: undefined })).toEqual(["1 session came from run none, which no part of this week prepared"]);
+    expect(gate({ ran_model: OLD })).toEqual(["1 session reported running " + OLD + ", not " + NEW]);
+    expect(gate({ claude_code: "2.1.312" })).toEqual(["1 session reported Claude Code 2.1.312, not 2.1.354"]);
+  });
+  test("a session's row carries the model and Claude Code its init record names", () => {
+    const d = join(scratch(), "t__1");
+    mkdirSync(join(d, "evaluator"), { recursive: true });
+    writeFileSync(join(d, "config.json"), JSON.stringify({ agent: { name: "laneb-claude-code", kwargs: { arm: "candidate", upstream_model: NEW } }, task: { path: "x/a__b-1" } }));
+    writeFileSync(join(d, "evaluator/sdk-messages.jsonl"), JSON.stringify({ type: "SystemMessage", init: { skills: [], model: OLD, claude_code_version: "2.1.312" } }) + "\n");
+    expect(claudeWeeklyRow(d, { part: "p", sessions: new Map(), home: "/root" } as unknown as Parameters<typeof claudeWeeklyRow>[1])).toMatchObject({ model: NEW, ran_model: OLD, claude_code: "2.1.312" });
+  });
+  test("a smoke or pilot on the old model fails, and a cost over the plan warns", async () => {
+    const dir = scratch(), table = join(dir, "t.jsonl"), pilot = taskLists().pilot;
+    writeFileSync(join(dir, "week.json"), JSON.stringify(week("2026-12-25", { series: 2, smoke: null })));
+    writeFileSync(table, pilot.map((t) => JSON.stringify(row(OLD, t, "candidate"))).join("\n") + "\n");
+    const smoked = (id: string) => weekSmoke(readWeek(dir), pilot.map((t) => row(id, t, "candidate")), TARS, pilot, "opus").rig;
+    expect(smoked(NEW)).toEqual([]);
+    expect(smoked(OLD)).toContain("3 sessions ran " + OLD + ", not this week's " + NEW + "; two models never share a table");
+    expect(await quietly(["pilot-report", table])).toEqual({ code: 2, err: expect.stringContaining("ran " + OLD + ", not " + NEW) });
+    const paid = (cost_usd: number) => costLines([{ ...row(NEW, "a", "candidate"), cost_usd }], "opus");
+    expect([paid(0.5), paid(0.65)]).toEqual([["COST candidate: $0.50 a session over 1, planned $0.48"], [expect.stringContaining("WARNING: over 1.25 times the plan")]]);
+  });
   test("each series' results pass its own eval plan, whose digests its post pins", () => {
     expect([evalPlanOf(["opus", "neon"], 1), evalPlanOf(["opus", "neon"], 2), evalPlanOf(["opus"], 2), evalPlanOf(["opus", "sol"], 2)]).toEqual([CHANGE11 + "/eval-plan.md", CHANGE12 + "/eval-plan.md", CHANGE12 + "/eval-plan-opus.md", null]);
     const digests = frontMatterDigests(readFileSync(join(REPO, CHANGE12, "README.md"), "utf8"));
@@ -166,6 +206,29 @@ describe("two series never share a table", () => {
   });
 });
 
+describe("publishing", () => {
+  const p = { tag: "weekly-2026-w52", week: "2026-W52", verdict: "GAIN" };
+  test("a publish.json that isn't the record's, or a record in the wrong series, is never released", async () => {
+    expect([publishMismatch(p, { week: "2026-W52", verdict: "GAIN", series: 2 }), publishMismatch({ ...p, tag: p.tag + "-r1" }, { week: "2026-W52", verdict: "GAIN", series: 2 })]).toEqual([null, null]);
+    expect(publishMismatch(p, { week: "2026-W50", verdict: "INCOMPLETE" })).toContain("run weekly report again");
+    expect(publishMismatch({ ...p, tag: "weekly-2026-w51", week: "2026-W51" }, { week: "2026-W51", verdict: "GAIN", series: 2 })).toBe("2026-W51 is a series 1 week, but its record says series 2");
+    const out = scratch();
+    writeFileSync(join(out, "publish.json"), JSON.stringify(p)); writeFileSync(join(out, "weekly.json"), JSON.stringify({ week: "2026-W50", verdict: "INCOMPLETE" }));
+    expect(await quietly(["publish", out, "--dry-run"])).toEqual({ code: 2, err: expect.stringContaining("run weekly report again") });
+  });
+  test("a report that stops halfway leaves no older publish.json behind", async () => {
+    const dir = scratch(), out = join(dir, "out");
+    mkdirSync(out); writeFileSync(join(out, "publish.json"), JSON.stringify(p)); writeFileSync(join(dir, "week.json"), JSON.stringify(week("2026-12-25", { series: 2 })));
+    expect((await quietly(["report", join(dir, "missing.jsonl"), dir, "--out", out])).code).not.toBe(0);
+    expect(existsSync(join(out, "publish.json"))).toBe(false);
+  });
+  test("2026-W52's record says it is the bridge week, and no series 2 record says Sol is waiting for its pilot", () => {
+    const o = { week: "2026-W52", candidate: "c", stable: { tag: "v1", sha: "s" }, window: { start: "2026-12-25T22:00:00Z", end: "2026-12-26T05:00:00Z" }, results_check: "pass", results: "r", run: "u" };
+    expect(weekRecord(null, o).flags).toEqual(["bridge week: the first on series 2's models and Claude Code"]);
+    expect([weekRecord(null, { ...o, week: "2026-W53" }).flags, weekRecord(null, { ...o, week: "2026-W50", series: 1 }).flags]).toEqual([[], [SOL_LINE]]);
+  });
+});
+
 describe("the checks pre-run change 12 didn't do", () => {
   const STAGE0 = { code: "EVAL_STAGE0_UNPROVEN", message: "## Stage 0: missing: a counted run paid $500 or more first runs a Stage-0 smoke check" };
   const NOISE = { code: "EVAL_AA_FAILED", message: "## Stage 0: aa-noise: missing A/A noise-floor receipt" };
@@ -179,10 +242,11 @@ describe("the checks pre-run change 12 didn't do", () => {
       { code: "EVAL_REPORT_NO_GSTACK_ROW", message: "no filled row for x#no-gstack in the table that holds the other arms" },
       { code: "PREREG_INCOMPLETE", message: "## Bars: missing" },
       { code: "EVAL_AA_FAILED", message: "## Stage 0: aa-noise: x.json has status fail (must be pass with ok: true)" },
+      { code: "EVAL_AA_FAILED", message: "## Stage 0: aa-noise: missing noise.json has status fail (must be pass with ok: true)" },
       { code: "EVAL_STAGE0_UNPROVEN", message: "## Stage 0: baseline: below 75%" },
     ]) expect(only([STAGE0, NOISE, ECHO, extra])).toBe(false);
     expect(only([ECHO])).toBe(false);
-    for (const bad of [{ ...PREREG, no_gstack: { ok: false, problems: ["x"] } }, { ...PREREG, diagnostics: { errors: ["x"] } }, { ...PREREG, missing: ["Bars"] }, { ...PREREG, a_new_check: { ok: false } }]) expect(only([STAGE0, NOISE, ECHO], bad)).toBe(false);
+    for (const bad of [{ ...PREREG, no_gstack: { ok: false, problems: ["x"] } }, { ...PREREG, diagnostics: { errors: ["x"] } }, { ...PREREG, missing: ["Bars"] }, { ...PREREG, a_new_check: { ok: false } }, { ...PREREG, a_new_check: { pass: false, problems: ["leak"] } }]) expect(only([STAGE0, NOISE, ECHO], bad)).toBe(false);
     expect([refusedOnlyForNotDone("", ""), refusedOnlyForNotDone("{}", "{}"), refusedOnlyForNotDone("null", "null")]).toEqual([false, false, false]);
   });
   test("resultsCheck passes series 2 with the warning named, and never excuses series 1 or another failure", () => {
@@ -207,7 +271,8 @@ describe("the checks pre-run change 12 didn't do", () => {
     const receipt = JSON.parse(readFileSync(join(REPO, CHANGE12, "grader-selftest.json"), "utf8"));
     expect([receipt.status, receipt.keyless]).toEqual(["pass", true]);
     const controls = new Map<string, string>(receipt.controls.map((c: { fixture: string; kind: string }) => [c.fixture, c.kind]));
-    expect([...controls.keys()].sort()).toEqual(readdirSync(join(REPO, "lanes/weekly-stable/grader-controls")).map((f) => "lanes/weekly-stable/grader-controls/" + f).sort());
+    const patches = join(REPO, "lanes/weekly-stable/grader-controls");
+    expect([...controls.keys()].sort()).toEqual(readdirSync(patches).map((f) => "lanes/weekly-stable/grader-controls/" + f).sort());
     expect([...controls.values()].filter((k) => k === "pass").length).toBe(1);
     for (const [f, kind] of controls) expect([f, gradeAnswer(join(REPO, f)).reward]).toEqual([f, kind === "pass" ? 1 : 0]);
   }, 60_000);
@@ -231,6 +296,12 @@ describe("the running page", () => {
     expect(() => addPageRow(old, line("2026-W50"), { week: "2026-W50" })).toThrow(/on the page already/);
     expect(() => addPageRow(old, line("2026-W52"), { week: "2026-W53", series: 2 })).toThrow(/not 2026-W53/);
     expect(() => addPageRow("# x\n\n" + HEAD + line("2026-W50") + "\n", line("2026-W51"), { week: "2026-W51" })).toThrow(/no <!-- weekly series 1 --> marker/);
+  });
+  test("the heading names the record's models, and neither a repeated row nor an unmarked history is taken", () => {
+    const rec = { week: "2026-W52", series: 2, model_verdicts: { [NEW]: {} } }, one = addPageRow(old, line("2026-W52"), rec);
+    expect(one).toContain("Claude Opus 5.6 in Claude Code. Never compare");
+    expect(() => addPageRow(one, line("2026-W52"), { ...rec, supersedes: "weekly-2026-w52" })).toThrow(/this row is on the page already/);
+    expect(() => addPageRow(old.replace("<!-- weekly series 1 -->\n\n", ""), line("2026-W52"), rec)).toThrow(/weekly rows and no <!-- weekly series 1 --> marker/);
   });
   test("weekly page writes the row weekly report made", async () => {
     const dir = scratch(), page = join(dir, "page.md");

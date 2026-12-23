@@ -47,10 +47,12 @@ One paid check ran on 2026-12-23: two short sessions, one with gstack and one wi
 ## 3. How the two series stay apart
 
 - `weekly resolve` writes `series: 2` in week.json, and weekly.json carries it. A week.json with no `series` is series 1 and still opens under its own models and its own eval plan.
-- `look` and `report` refuse a table with any session on a model that isn't the week's, so two series can't be pooled.
+- `smoke`, `look` and `report` refuse a session on a model that isn't the week's, one from a run this week didn't prepare, or one whose own record names another model or Claude Code version. So two series can't be pooled.
+- `weekly resolve` refuses a run date before 2026-W52, and tasks other than the ones this post's eval plans describe.
 - A series 1 week can be read and torn down but can't run paid work, and `--remeasure` refuses a week before 2026-W52. A re-measure on the new model would otherwise replace the old model's record.
 - `weekly page <out> <page.md>` adds a week's row to its own series' table on the running page, and refuses a table that mixes them.
-- The release notes of a series 2 record say it can't be compared with earlier weeks.
+- The release notes of a series 2 record say it can't be compared with earlier weeks. `publish` refuses a record whose series doesn't match its week, or a publish.json left over from another report.
+- 2026-W52's record carries a flag that says it is the bridge week.
 - `weekly resolve` refuses a roster with Sol in it, because series 2 has no eval plan for one.
 
 ## 4. Eval plans
@@ -68,6 +70,15 @@ One paid check ran on 2026-12-23: two short sessions, one with gstack and one wi
 gstack's owner ruled on 2026-12-23 that skipping these two is a warning for this weekly, not a refusal. So a week isn't marked INCOMPLETE because of them alone. Every series 2 record lists both under `not_done`, and so do its release notes. Any other failure of gstack's check still counts.
 
 `weekly resolve` now runs gstack's check on made-up sessions before anything is spent. If the check would refuse the week's plan, the week stops there.
+
+## 6. The pilot runs before the first counted week
+
+The preregistration asks for a new pilot after any rig change: its three pilot tasks on all three arms, nine sessions. This change moves the model and Claude Code, so it needs one. It hadn't run when this post was written.
+
+- The cap is $20 for model and VM together, counted inside the first week's $1,145. The preregistration's $14 no longer applies.
+- `prepare`, `host-up`, `launch`, `relaunch` and `rerun` refuse the week's parts until a dated change records the pilot's result. That change also deletes the refusal, so later weeks carry no extra check.
+- The result gives each arm's average cost per session, what that projects for the 120 Opus tasks, and whether every arm built, graded and saw gstack. If the projection passes Opus's $645, no limit is raised and no part starts.
+- Pilot sessions never enter a reading.
 
 ## What result changes what
 

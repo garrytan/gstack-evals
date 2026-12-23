@@ -35,7 +35,7 @@ import { codexTranscript, detectB2 } from "../test-first/scorer.ts";
 import { codexGstackLoads, codexListed, meteredEfforts, SKILL_LINES } from "../test-first/table.ts";
 import type { SkillSwitch } from "./arms.ts";
 import { setOwedReruns, type TaskSetSpec } from "./plan.ts";
-import { armNamesOf, armOfLabel, baselineArmOf, CODEX, GSTACK_ARMS, isCodexModel, labelOf, modelOf, MODELS, NOT_DONE, PILOTS, RECORD, S390, SERIES, sessionsPerTaskOf, SOL_LINE, TASK_SET, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, WEEKLY_CLAUDE_AGENT, WEEKLY_CODEX_AGENT, type GstackArm, type ModelKey, type WeeklyArm } from "./pins.ts";
+import { armNamesOf, armOfLabel, baselineArmOf, CODEX, GSTACK_ARMS, isCodexModel, labelOf, modelOf, MODELS, NOT_DONE, PILOTS, RECORD, S390, SERIES, SERIES_FIRST_WEEK, seriesOfLabel, sessionsPerTaskOf, SOL_LINE, TASK_SET, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, WEEKLY_CLAUDE_AGENT, WEEKLY_CODEX_AGENT, type GstackArm, type ModelKey, type WeeklyArm } from "./pins.ts";
 
 // ---- Session rows: B1's row shape, plus when the session opened, the arm tar it ran, and exposure.
 export type WeeklyRow = Omit<B1Row, "arm"> & {
@@ -61,6 +61,8 @@ export type WeeklyRow = Omit<B1Row, "arm"> & {
   payload_pins_sha256?: string;
   /** L1 plan.json run_id when built from an L1 pulled part directory. */
   run_id?: string;
+  /** What Claude Code's own init record says it ran, and its version; absent with no init record. */
+  ran_model?: string; claude_code?: string;
   /** Optional trial wall-clock duration in milliseconds (from proxy opened_at/closed_at or result.json timestamps). */
   wall_ms?: number | null;
 };
@@ -665,6 +667,7 @@ export function claudeWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | nul
     detect: detect(recs, existsSync(patchFile) ? readFileSync(patchFile, "utf8") : ""),
     wing: a.model, label: labelOf(a.model, a.arm),
     responded: outcome !== "cap_stop" && ((last ? (last.ok_responses ?? 0) > 0 : b.length > 0 || (summary?.session?.ok_responses ?? 0) > 0) || exc === "WeeklyPatchExportError"), opened_at: sessions[0]?.opened_at ?? null, tar_sha256: armEvent(dir),
+    ...(typeof init?.model === "string" ? { ran_model: init.model } : {}), ...(typeof init?.claude_code_version === "string" ? { claude_code: init.claude_code_version } : {}),
     listing: init ? init.skills.includes("gstack") : null, listed: init ? init.skills.length : null,
     hook_events: log === null ? null : log.split("\n").filter((l) => /\bevent=/.test(l)).length, routed: namedOf(log),
     skill_calls: b.filter((x) => x?.name === "Skill" && x.input).map((x) => String(x.input?.skill ?? "").replace(/^\//, "")),
@@ -1209,7 +1212,7 @@ export function combinedVerdict(vs: Verdict[]): Verdict {
  *  from the model rows (hi below 0) always agrees with the verdict; an INCOMPLETE model carries no model row, area or
  *  realized figure, so it can never recompute as a HOLD (its partial numbers stay in the private report). Each model's own
  *  verdict, reason, stop, effort and realized figure are in model_verdicts; realized at the top stays Opus's. With multiple
- *  models every flag names its model. A week that runs Opus alone carries SOL_LINE last. */
+ *  models every flag names its model. A series 1 week that ran Opus alone carries SOL_LINE last. */
 export function weekRecord(input: Reading | null | ModelReading[], o: RecordInput, verdict?: Verdict, reason?: string | null) {
   const parts: ModelReading[] = Array.isArray(input) ? input : [{ model: "opus", r: input, verdict, reason }];
   const start = Date.parse(o.window.start);
@@ -1228,7 +1231,8 @@ export function weekRecord(input: Reading | null | ModelReading[], o: RecordInpu
   const flags = [
     ...each.flatMap((x) => (x.r?.flags ?? []).map((f) => (multi ? id(x.model) + ": " + f : f))),
     ...(verdictScope.length > 1 && top !== "INCOMPLETE" ? verdictScope.filter((x) => x.v === "INCOMPLETE").map((x) => id(x.model) + " INCOMPLETE: " + (x.why ?? "no reason recorded")) : []),
-    ...(releaseEach.length === 1 && releaseEach[0]!.model === "opus" && advisoryEach.length === 0 ? [SOL_LINE] : []),
+    ...(releaseEach.length === 1 && releaseEach[0]!.model === "opus" && advisoryEach.length === 0 && Math.min(series, seriesOfLabel(o.week)) === 1 ? [SOL_LINE] : []),
+    ...(o.week === SERIES_FIRST_WEEK && series === SERIES ? ["bridge week: the first on series " + SERIES + "'s models and Claude Code"] : []),
   ];
   const modelMeta = (x: ModelReading) => {
     const eff = x.r?.effort ?? x.effort ?? (x.model === "sol" ? (o.sol_effort ?? MODELS.sol.effort) : MODELS[x.model].effort);
