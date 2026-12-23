@@ -78,6 +78,15 @@ export function readEvalOutcome(runner: string, result: unknown, decision?: Runn
 const wellFormed = (d: RunnerDecision | undefined) => (typeof d?.verdict === "string" && Array.isArray(d.reasons) ? d : undefined);
 const stated = (o: { passed: boolean; verdict: string }): string => `${o.verdict} (${o.passed === true ? "passed" : "not passed"})`;
 
+/**
+ * A pass whose result another record says did not pass. It takes that record's verdict when it is a known word, and none
+ * of its text, which may be for other readers.
+ */
+export function withEarlierFailure(decision: RunnerDecision, earlier: RunnerDecision): RunnerDecision {
+  const word = Object.hasOwn(EVAL_STATES, earlier.verdict) ? ` ${earlier.verdict}` : "";
+  return { ...decision, passed: false, reasons: [...decision.reasons, `earlier-record${word}: the same result was recorded as one that did not pass`] };
+}
+
 /** The outcome a receipt reports: a pass needs the runner's own recorded decision and a result file that agrees with it. */
 export function settleEvalOutcome(runner: string, result: unknown, recorded: RunnerDecision | undefined): EvalOutcome {
   const decision = wellFormed(recorded);

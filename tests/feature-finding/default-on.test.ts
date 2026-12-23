@@ -1488,12 +1488,16 @@ describe("a recorded run becomes one receipt", () => {
         processPendingRuns({ storePath: store, scope: SCOPE, audiences: ["aud-a"], auth, skillPath: "stub", verifySkillPin });
         return load().receipts.map((r) => [r.outcome, r.eval_state]);
       };
-      for (const [producer_id, auth, last] of [["geva-runner", both, "evaluation_failed"], ["second", both, "evaluation_failed"], ["someone-else", two, "no_evidence"]] as const) for (const first of ["waiting", "expired"]) {
+      for (const [producer_id, auth, last] of [["geva-runner", both, "evaluation_failed"], ["second", both, "evaluation_failed"], ["someone-else", two, "no_evidence"], ["broken", both, "no_evidence"]] as const) for (const first of ["waiting", "expired"]) {
         const { path } = skillEval("run-one", "0"), pass = { passed: true, verdict: "PASS", reasons: [] };
         const expire = () => FeatureFindingStore.mutateFile(store, (s) => {
           for (const r of s.pendingReferences) if (!r.processed) Object.assign(r, { verdict_path: null, envelope: { ...r.envelope, retention_expires_at_utc: "2020-01-01T00:00:00Z" } });
         });
-        FeatureFindingStore.mutateFile(store, (s) => void Object.assign(s.pendingReferences[0]!.envelope, { producer_id }));
+        FeatureFindingStore.mutateFile(store, (s) => {
+          const [one] = s.pendingReferences;
+          Object.assign(one!.envelope, producer_id === "broken" ? { enqueued_at_utc: "7" } : { producer_id });
+          Object.assign(one!, { scope_source: "defaulted", decision: { passed: false, verdict: "FAIL", reasons: ["first-private"] } });
+        });
         if (first === "expired") {
           expire();
           outcomes(auth);
@@ -1502,7 +1506,26 @@ describe("a recorded run becomes one receipt", () => {
         const { unread_runs } = runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: "aud-a", nowUtc: now, auth });
         expect([producer_id, first, unread_runs]).toEqual([producer_id, first, { runs: 1, not_passed: last === "evaluation_failed" ? 1 : 0 }]);
         expire();
-        expect([producer_id, first, outcomes(auth).at(-1)![0]]).toEqual([producer_id, first, last]);
+        expect([producer_id, first, outcomes(auth).at(-1)]).toEqual([producer_id, first, [last, last === "evaluation_failed" ? "failed" : "passed"]]);
+        // One record keeps its own reason. Another record takes only the word, because the reason may be for others
+        expect([producer_id, first, load().receipts.at(-1)!.scope_source, JSON.stringify(load().receipts.at(-1)).includes("first-private")]).toEqual([producer_id, first, "set", producer_id === "geva-runner" && first === "waiting"]);
+        rmSync(store);
+      }
+    });
+
+    test("is not replaced by a newer result that is given a revision its run already has", () => {
+      for (const how of ["read", "waiting"]) {
+        const { envelope, verdict_path } = (skillEval("run-one", "0"), load().pendingReferences[0]!), taken = "version.r3.aaaaaaaa", pass = { passed: true, verdict: "PASS", reasons: [] };
+        FeatureFindingStore.mutateFile(store, (s) => {
+          s.pendingReferences.pop();
+          const first = { ...envelope, authoritative_revision: taken };
+          if (how === "read") s.claimRun(first, two, now, 1);
+          else s.enqueuePendingReference({ ...first, producer_id: "someone-else" }, 1, now);
+          const source = { runner: "skill-eval", scope_source: "set", verdict_path } as const;
+          s.enqueuePendingReference({ ...envelope, authoritative_revision: "version" }, 2, now, { ...source, decision: { passed: false, verdict: "FAIL", reasons: [] } });
+          const res = s.recordRun({ ...envelope, authoritative_revision: "version", verdict_digest: "a".repeat(64) }, now, { ...source, decision: pass });
+          expect([how, res.ok && res.ref.envelope.authoritative_revision, res.ok && s.isReadable(res.ref)]).toEqual([how, "version.r4.aaaaaaaa", true]);
+        });
         rmSync(store);
       }
     });

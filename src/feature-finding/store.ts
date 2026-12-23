@@ -37,6 +37,7 @@ import {
   type SuiteId,
   type TriggerEnvelope,
 } from "./contract.ts";
+import { withEarlierFailure } from "./outcome.ts";
 
 export interface ClaimRunResult {
   status: "claimed" | "existing" | "quarantined" | "rejected" | "stale_rejected";
@@ -408,9 +409,10 @@ export class FeatureFindingStore {
 
   /** What was decided about a record's result. The same bytes with two decisions: a failure is never lifted by a pass, whichever listed producer recorded it. */
   decisionOf(ref: PendingReference, auth: AuthPolicy): PendingReference["decision"] {
-    const { scope, suite, run_id } = ref.envelope;
-    const failed = this.pendingReferences.find((r) => r.decision?.passed === false && r.envelope.scope === scope && r.envelope.suite === suite && r.envelope.run_id === run_id && sameResult(r.envelope, ref.envelope) && auth.allowedProducers.has(r.envelope.producer_id));
-    return ref.decision?.passed === false ? ref.decision : (failed?.decision ?? ref.decision);
+    const { scope, suite, run_id } = ref.envelope, own = ref.decision;
+    if (own?.passed !== true) return own;
+    const earlier = this.pendingReferences.find((r) => r.decision?.passed === false && r.envelope.scope === scope && r.envelope.suite === suite && r.envelope.run_id === run_id && sameResult(r.envelope, ref.envelope) && validateTriggerEnvelope(r.envelope, auth).ok);
+    return earlier ? withEarlierFailure(own, earlier.decision!) : own;
   }
 
   /** The newest of one run's records that still stands. */
@@ -452,9 +454,10 @@ export class FeatureFindingStore {
       }
       return { ok: true, ref: latest, duplicate: true };
     }
-    const order = Math.max(claimed?.authoritative_order ?? 0, ...records.map((r) => r.authoritative_order)) + 1;
-    // A dot at the cut would make two in a row, which no revision may hold
-    const revision = `${envelope.authoritative_revision.slice(0, 40).replace(/\.+$/, "")}.r${order}.${envelope.verdict_digest.slice(0, 8)}`;
+    let order = Math.max(claimed?.authoritative_order ?? 0, ...records.map((r) => r.authoritative_order)), revision: string;
+    // A dot at the cut would make two in a row, which no revision may hold. A revision its run already has would make this another result's
+    do revision = `${envelope.authoritative_revision.slice(0, 40).replace(/\.+$/, "")}.r${++order}.${envelope.verdict_digest.slice(0, 8)}`;
+    while (this.claims.has(buildClaimKey(envelope.scope, envelope.suite, envelope.run_id, revision)) || records.some((r) => r.envelope.authoritative_revision === revision));
     const res = this.enqueuePendingReference(
       { ...envelope, authoritative_revision: revision, trigger_kind: "correction" },
       order,
@@ -462,7 +465,7 @@ export class FeatureFindingStore {
       source,
     );
     // A withdrawal is not a result a newer one replaces: it still has to take the older result back. Nor does one nobody can read replace anything
-    const replaces = (r: PendingReference, by: PendingReference) => !r.processed && !theirs(r) && r.envelope.trigger_kind !== "invalidation" && (malformedEnvelope(by.envelope) === null || malformedEnvelope(r.envelope) !== null);
+    const replaces = (r: PendingReference, by: PendingReference) => !r.processed && !theirs(r) && r.envelope.trigger_kind !== "invalidation" && (this.isReadable(by) || malformedEnvelope(r.envelope) !== null);
     if (res.ok) for (const r of records) if (replaces(r, res.ref)) this.markReferenceProcessed(r.ref_id, nowUtc, "superseded");
     return res;
   }
