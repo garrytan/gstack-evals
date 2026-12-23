@@ -1682,18 +1682,19 @@ describe("a recorded run becomes one receipt", () => {
       const both = { ...two, allowedProducers: new Set(["geva-runner", "second"]) };
       const go = () => processPendingRuns({ storePath: store, scope: SCOPE, audiences: ["aud-a"], auth: both, skillPath: "stub", verifySkillPin });
       for (const by of ["geva-runner", "second"]) for (const how of ["by name", "by a new revision with other digests"]) for (const first of ["the withdrawal", "the retry"]) {
-        const say = `${by}, ${how}, ${first} is read first`, { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!;
+        const say = `${by}, ${how}, ${first} is read first`, { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!, kept = `${path}.first`;
+        writeFileSync(kept, readFileSync(path));
         go();
         (skillEval("run-one", "0", join(path, ".."), "2.0.0"), go());
         const over = how === "by name" ? { authoritative_revision: load().pendingReferences.at(-1)!.envelope.authoritative_revision } : { ...digests("e"), authoritative_revision: "d".repeat(40) };
         FeatureFindingStore.mutateFile(store, (s) => {
           s.enqueuePendingReference({ ...envelope, ...over, producer_id: by, trigger_kind: "invalidation" }, 9, now, { runner: "skill-eval" });
-          expect([say, s.recordRun(envelope, now, { runner: "skill-eval", scope_source: "set", verdict_path: path, decision: { passed: false, verdict: "FAIL", reasons: [] } })]).toMatchObject([say, { ok: true, duplicate: false }]);
+          expect([say, s.recordRun(envelope, now, { runner: "skill-eval", scope_source: "set", verdict_path: kept, decision: { passed: false, verdict: "FAIL", reasons: [] } })]).toMatchObject([say, { ok: true, duplicate: false }]);
           if (first === "the retry") s.pendingReferences.reverse();
         });
         const r = go(), s = load();
         expect([say, r.waiting, [...s.findings.values()].filter((f) => f.state === "active").length, [...s.claims.values()].every((c) => c.invalidated)]).toEqual([say, [], 0, true]);
-        expect([say, FeatureFindingStore.mutateFile(store, (s) => s.recordRun(envelope, now, { runner: "skill-eval", scope_source: "set", verdict_path: path }))]).toEqual([say, { ok: false, reason: "result_was_withdrawn" }]);
+        expect([say, FeatureFindingStore.mutateFile(store, (s) => s.recordRun(envelope, now, { runner: "skill-eval", scope_source: "set", verdict_path: kept }))]).toEqual([say, { ok: false, reason: "result_was_withdrawn" }]);
         rmSync(store);
       }
     });
