@@ -994,21 +994,26 @@ describe("a recorded run becomes one receipt", () => {
       expect(read("aud-b")).toEqual([["run-two"], 1, 1]);
     });
 
-    test("lets nobody else withdraw it, whatever revision the withdrawal names", () => {
-      const { path } = skillEval("run-one", "1");
-      read("aud-a", "aud-b");
-      const { path: second } = skillEval("run-two", "0");
-      read("aud-a");
-      writeFileSync(path, readFileSync(second));
-      same(path, "run-one");
-      read("aud-a");
-      expect(load().receipts.map((r) => [r.run_id, r.audience_scopes])).toEqual([["run-one", ["aud-a", "aud-b"]], ["run-two", ["aud-a"]], ["run-one", ["aud-a"]]]);
-      FeatureFindingStore.mutateFile(store, (s) => {
-        s.enqueuePendingReference({ ...s.pendingReferences[0]!.envelope, trigger_kind: "invalidation", verdict_digest: "e".repeat(64), authoritative_revision: "b".repeat(40) }, 9, now, { runner: "skill-eval", scope_source: "set" });
-      });
-      expect([read("aud-b")[1], [...load().claims.values()].filter((c) => c.invalidated).length]).toEqual([1, 0]);
-      expect([read("aud-a")[1], [...load().claims.values()].filter((c) => c.invalidated && c.run_id === "run-one").length]).toEqual([0, 3]);
-      expect(load().receipts.at(-1)!.audience_scopes).toEqual(["aud-a"]);
+    test("lets nobody else withdraw it, whatever revision the withdrawal names and whether it was read, expired or is waiting", () => {
+      for (const state of ["read", "expired", "waiting"]) {
+        const { path } = skillEval("run-one", "1");
+        read("aud-a", "aud-b");
+        const { path: second } = skillEval("run-two", "0");
+        read("aud-a");
+        writeFileSync(path, readFileSync(second));
+        same(path, "run-one");
+        if (state === "expired") FeatureFindingStore.mutateFile(store, (s) => void Object.assign(s.pendingReferences[2]!, { verdict_path: null, envelope: { ...s.pendingReferences[2]!.envelope, retention_expires_at_utc: "2020-01-01T00:00:00Z" } }));
+        if (state !== "waiting") read("aud-a");
+        expect([state, load().receipts.map((r) => [r.run_id, r.audience_scopes])]).toEqual([state, [["run-one", ["aud-a", "aud-b"]], ["run-two", ["aud-a"]], ...(state === "waiting" ? [] : [["run-one", ["aud-a"]]])]]);
+        FeatureFindingStore.mutateFile(store, (s) => {
+          s.enqueuePendingReference({ ...s.pendingReferences[0]!.envelope, trigger_kind: "invalidation", verdict_digest: "e".repeat(64), authoritative_revision: "b".repeat(40) }, 9, now, { runner: "skill-eval", scope_source: "set" });
+        });
+        const withdrawn = () => [...load().claims.values()].filter((c) => c.invalidated && c.run_id === "run-one").length;
+        expect([state, read("aud-b")[1], withdrawn()]).toEqual([state, state === "waiting" ? 2 : 1, 0]);
+        expect([state, read("aud-a")[1], withdrawn(), load().pendingReferences.filter((r) => !r.processed)]).toEqual([state, 0, state === "expired" ? 2 : 3, []]);
+        expect([state, load().receipts.at(-1)!.audience_scopes]).toEqual([state, ["aud-a"]]);
+        rmSync(store);
+      }
     });
 
     test("says who may see a gap line of its own run, and of no run whose key holds its name elsewhere", () => {

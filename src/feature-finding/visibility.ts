@@ -65,10 +65,12 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
       if (!runRead.has(e.run_id) && narrow(runReaders, e.run_id, resultReaders.get(e.verdict_digest))) changed = true;
     }
   }
-  // A withdrawal is about every result of its run that was read, whatever its own record names
+  // A withdrawal is about every result of its run, read, expired or waiting, whatever its own record names
   const resultsOf = (e: TriggerEnvelope) => {
     if (e.trigger_kind !== "invalidation") return [e.verdict_digest];
-    return [...store.claims.values()].filter((c) => c.scope === scope && c.suite === e.suite && c.run_id === e.run_id).flatMap((c) => madeFrom(c.claim_key));
+    const ofRun = (x: { scope: string; run_id: string }) => x.scope === scope && x.run_id === e.run_id;
+    const known = [...[...store.claims.values()].filter(ofRun).map((c) => madeFrom(c.claim_key)), ...store.receipts.filter(ofRun).map((r) => madeFrom(r.claim_key, r.ref_id))];
+    return [...known.flat(), ...records.filter((r) => ofRun(r.envelope)).map((r) => r.envelope.verdict_digest)];
   };
   const claimOf = new Map([...store.claims.values()].flatMap((c) => c.active_contribution_keys.map((k) => [k, c] as const)));
 
