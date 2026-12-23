@@ -1142,7 +1142,7 @@ describe("metered and budgeted live preflight probes in skill-eval", () => {
     expect(rigCalls100).toBe(0);
     expect(mockAt100.hits).toHaveLength(1);
     expect(existsSync(join(wsAt100.outDir, "preflight.json"))).toBe(true);
-    expect(DEFAULT_PROBE_MODELS.anthropic).toBe("claude-opus-5-5");
+    expect(DEFAULT_PROBE_MODELS.anthropic).toBe("claude-opus-5-6");
   });
 
   test("stage CAP_STOP during preflight blocks later stages and makeRig throw after preflight never leaks an open lease or drops spend", async () => {

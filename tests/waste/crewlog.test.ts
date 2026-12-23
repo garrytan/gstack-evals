@@ -323,9 +323,9 @@ describe("receipts", () => {
     expect(receiptLoop("no receipt here")).toBeNull();
   });
 
-  test("counts rounds and passes past the cap of 2", () => {
+  test("counts rounds and passes", () => {
     const out = scanReceipts([block({ passes: 2, rounds: 3 }), block({ passes: 1, rounds: 1 }), "REVIEW_LOOP: passes=4", "nothing"]);
-    expect(out).toMatchObject({ files: 4, no_receipt: 1, with_passes: 3, passes: 7, passes_past_cap: 2, prs_passes_past_cap: 1, with_rounds: 3, rounds: 8, rounds_past_cap: 3, prs_rounds_past_cap: 2, rounds_by_count: { "1": 1, "3": 1, "4": 1 } });
+    expect(out).toMatchObject({ files: 4, no_receipt: 1, with_passes: 3, passes: 7, with_rounds: 3, rounds: 8, rounds_by_count: { "1": 1, "3": 1, "4": 1 } });
     expect(out.digests).toHaveLength(4);
   });
 
@@ -368,7 +368,7 @@ describe("per-PR data", () => {
     expect(out.local_checks.pregate).toEqual({ prs_with_gate: 2, runs: 2, runs_not_measured: 1, wall_min: null, wall_estimate_only: 1 });
     expect(out.local_checks.ship_preflight).toEqual({ prs_with_gate: 1, runs: 1, runs_not_measured: 0, wall_min: 4, wall_estimate_only: 0 });
     expect(out.local_checks.ubicloud_verify).toEqual({ prs_with_gate: 0, runs: null, runs_not_measured: 0, wall_min: null, wall_estimate_only: 0 });
-    expect(out.review).toEqual({ prs_with_passes: 2, passes: 4, passes_past_cap: 1, prs_passes_past_cap: 1, passes_per_head: 1.33, prs_with_rounds: 2, rounds: 6, rounds_past_cap: 2, prs_rounds_past_cap: 1, ship_runs: 1, platform_review_runs: 2, platform_review_runs_per_head: 1 });
+    expect(out.review).toEqual({ prs_with_passes: 2, passes: 4, passes_per_head: 1.33, prs_with_rounds: 2, rounds: 6, ship_runs: 1, platform_review_runs: 2, platform_review_runs_per_head: 1 });
     expect(out.catches).toEqual({ counted: 5, by_first_gate: { ship_panel: 1, ci: 3, pregate: 1 }, escapes: 1, not_strict: 1, outside_window: 1 });
   });
 
@@ -383,7 +383,6 @@ describe("per-PR data", () => {
     const unmatched = scanPrs({ prs: [{ heads: [{ jobs: 1 }, { jobs: 1 }], review_loop: { passes: 2 }, gates: [{ gate: "capy_review", runs: 2 }] }, { review_loop: { passes: 20 }, gates: [{ gate: "capy_review", runs: 20 }] }] });
     expect(unmatched.review.passes_per_head).toBe(1);
     expect(unmatched.review.platform_review_runs_per_head).toBe(1);
-    expect(out.review.rounds_past_cap).toBeNull();
     expect(out.catches).toBeNull();
     expect(() => scanPrs({ rows: [] })).toThrow("prs array");
   });

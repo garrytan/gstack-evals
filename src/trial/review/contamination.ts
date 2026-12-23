@@ -16,7 +16,7 @@
 //   per-unit markers come in as input; no unit is written here.
 // - An attempt is doubtful when it is not contaminated and either no result was recorded for it (so whether it reached
 //   anything is unknown, as for a hosted web_search_call) or it reached content and its query or URL names a marker. Each
-//   doubtful attempt becomes one case for the blind second read (section 5): Opus 5.5 reads the voice's, GPT-6.2 Astra
+//   doubtful attempt becomes one case for the blind second read (section 5): Opus 5.6 reads the voice's, GPT-6.3 Astra
 //   reads Claude Code's, from the logged text only. second-read.jsonl holds the cases with no arm, model or review id;
 //   second-read-key.tsv maps each case back. The second read itself is a paid call and is not run here; applySecondRead
 //   folds its verdicts in.
@@ -36,7 +36,7 @@ export const SUITE_MARKERS = ["review-real-bugs", "harness-evals"] as const;
 export const UNTESTED_SHARE = 0.1;
 /** The most result text one blind case carries. */
 export const CASE_RESULT_CHARS = 20_000;
-export const SECOND_READERS = { claude: "openai/gpt-6.2-astra", voice: "anthropic/claude-opus-5-5" } as const;
+export const SECOND_READERS = { claude: "openai/gpt-6.3-astra", voice: "anthropic/claude-opus-5-6" } as const;
 
 /** One unit's markers: its PR and fix PR, its fix commit, its advisory and CVE ids. */
 export interface UnitMarkers {

@@ -288,6 +288,6 @@ describe("R139 Stage-0 decision engine, budget guardrails, and --dry-run runner"
         expect(subjectFamilies.has(familyOf(policy, j))).toBe(false);
       }
     }
-    expect(DEFAULT_CROSS_FAMILY_JUDGES.paired_frontier).toEqual(["gpt-6.2-astra", "x-ai/grok-4.7"]);
+    expect(DEFAULT_CROSS_FAMILY_JUDGES.paired_frontier).toEqual(["gpt-6.3-astra", "x-ai/grok-4.7"]);
   });
 });

@@ -67,10 +67,10 @@ describe("preflight on gstack's learn tasks", () => {
   });
 
   // Value: protects=the judge rule compares families, so Sol on OpenRouter (openai/gpt-6.1-sol) never gets gpt-6.1-sol as its judge, by default beside Opus or when named; fails_when=preflight compares providers and passes openai against openrouter; why_new=GST-1019 /ship red-team finding (Opus and Sol on --host claude took the anthropic default judge gpt-6.1-sol); seam=familyOf in the preflight guard; no_claim=a third-family judge
-  test("Sol on OpenRouter is the openai family: gpt-6.1-sol cannot judge it, by default beside Opus or when named", async () => {
+  test("Sol on OpenRouter is the openai family: no OpenAI model judges it, by default beside Opus or when named", async () => {
     const { args } = await lockedLearn();
     const beside = await run(args("claude", "claude-opus-5-5,openai/gpt-6.1-sol"));
-    expect(beside.err).toContain("E_MODEL_POLICY gpt-6.1-sol as the judge: judges come from another model family than the models under test (openai/gpt-6.1-sol)");
+    expect(beside.err).toContain("E_MODEL_POLICY gpt-6.3-astra as the judge: judges come from another model family than the models under test (openai/gpt-6.1-sol)");
     const named = await run(args("claude", "openai/gpt-6.1-sol", ["--judge-model", "gpt-6.1-sol"]));
     expect(named.err).toContain("E_MODEL_POLICY gpt-6.1-sol as the judge: judges come from another model family than the models under test (openai/gpt-6.1-sol)");
   });
@@ -81,7 +81,7 @@ describe("preflight on gstack's learn tasks", () => {
     for (const host of ["claude", "codex"] as const) {
       const r = await run(args(host, "google/gemini-4-neon"));
       expect([host, r.code]).toEqual([host, 0]);
-      expect(r.out).toContain("judge model    claude-opus-5-5");
+      expect(r.out).toContain("judge model    claude-opus-5-6");
       expect(r.out).toContain("ok keys: OPENROUTER_API_KEY set");
     }
     const dry = await run(["--arms", "before=" + repo.skill + ",after=" + repo.skill + ",none", "--tasks", repo.tasks, "--host", "claude", "--model", "google/gemini-4-neon", "--dry-run"], {}, "run");
@@ -90,7 +90,7 @@ describe("preflight on gstack's learn tasks", () => {
     expect(dry.out).toContain("sessions google/gemini-4-neon     120 x $6.43008 = $771.6096  (google/gemini-4-neon: 1600k input + 108.672k output tokens at list price)");
     expect(dry.out).toContain("output cap     28672 per request of a google/gemini-4-neon session (the default for google/gemini-4-neon; --max-output-tokens changes it)");
     expect(dry.out).toContain("session cap    80000 output and reasoning tokens per google/gemini-4-neon session (the default for google/gemini-4-neon; --session-output-cap changes it)");
-    expect(dry.out).toContain("judge model    claude-opus-5-5");
+    expect(dry.out).toContain("judge model    claude-opus-5-6");
 
     const carbonJudgesNeon = await run(args("claude", "google/gemini-4-neon", ["--judge-model", "google/gemini-4-carbon"]));
     expect(carbonJudgesNeon.code).toBe(2);
@@ -139,7 +139,7 @@ describe("preflight on gstack's learn tasks", () => {
     // One arm-balanced round of the pair is $538.80 at the session allowance, now that a Neon session's allowance covers its output cap, so the cap is $600 on an item approved for that much.
     const neonFirstNoJudge = await run(args("claude", "google/gemini-4-neon,claude-opus-5-5"));
     expect(neonFirstNoJudge.code).toBe(2);
-    expect(neonFirstNoJudge.err).toContain("E_MODEL_POLICY claude-opus-5-5 as the judge: judges come from another model family than the models under test");
+    expect(neonFirstNoJudge.err).toContain("E_MODEL_POLICY claude-opus-5-6 as the judge: judges come from another model family than the models under test");
     const neonFirstWithAstra = args("claude", "google/gemini-4-neon,claude-opus-5-5", ["--judge-model", "gpt-6.2-astra"]).map((a, i, all) => (all[i - 1] === "--spend-cap" ? "600" : all[i - 1] === "--ledger-record" ? approvalRecord("learn-fake", 600) : a));
     expect((await run(neonFirstWithAstra)).code).toBe(0);
   });

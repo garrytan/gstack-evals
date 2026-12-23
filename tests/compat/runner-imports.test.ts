@@ -132,9 +132,9 @@ describe("a call written before the caps, stages and structured judge", () => {
       "  sessions claude-opus-5-5     24 x $7.04 = $168.96  (claude-opus-5-5: 1600k input + 32k output tokens at list price)",
       "  rerun stage claude-opus-5-5  24 x $7.04 = $168.96  (up to every task in every arm once more, if a task goes red in round 1)",
       "  calibration claude-opus-5-5  8 x $7.04 = $56.32  (one per arm, plus shell, config, egress, base and user-simulator checks)",
-      "  judge gpt-6.1-sol            24 x $0.80 = $19.20  (gpt-6.1-sol: 200k input + 40k output tokens at list price, both rounds)",
+      "  judge gpt-6.3-astra          24 x $3.20 = $76.80  (gpt-6.3-astra: 200k input + 40k output tokens at list price, both rounds)",
       "  usersim gpt-6-luna           24 x $0.0105 = $0.252  (gpt-6-luna: 80k input + 5k output tokens at list price per interactive session, both rounds)",
-      "  total                        $413.692",
+      "  total                        $471.292",
     ]);
   });
 

@@ -28,7 +28,7 @@ describe("gstack-evals doctor", () => {
       "ok claude CLI: claude 2.1.0",
       "ok claude key: ANTHROPIC_API_KEY set (checked by name)",
       "ok claude key: OPENROUTER_API_KEY set (openrouter models under test)",
-      "ok claude key: OPENAI_API_KEY set (the default judge gpt-6.1-sol)",
+      "ok claude key: OPENAI_API_KEY set (the default judge gpt-6.3-astra)",
       "ok ledger: " + join(TMP, "doctor.sqlite") + " (--ledger)",
       "ok ledger record: " + record + " (--ledger-record), 1 line item",
       "ok gstack-approvals: " + join(gstack, "bin/gstack-approvals") + ", gstack 1.91.324.0",

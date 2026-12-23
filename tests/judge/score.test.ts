@@ -5,19 +5,19 @@ import { seatVoters, voterWeights, WEIGHTING_SCHEME } from "../../src/judge/rost
 import { belowAnchorBar, CANT_TELL, CANT_TELL_CAP, CANT_TELL_CAP_LEGACY, classify, cohenKappa, cohenKappaCi95, exceedsCantTellCap, familyWeightedMajority, judgeCheckBlock, meetsKappaBar, scorePanel, validateReceiptWeighting, type Reply } from "../../src/judge/score.ts";
 import type { ProviderStop } from "../../src/types.ts";
 
-const ASTRA_VOTERS = seatVoters("openai/gpt-6.3-astra");
-const OPUS_VOTERS = seatVoters("anthropic/claude-opus-5-5");
-const NEON_VOTERS = seatVoters("google/gemini-4-neon");
-const CARBON_VOTERS = seatVoters("google/gemini-4-carbon");
-const GROK_VOTERS = seatVoters("x-ai/grok-4.7");
-const SOL_VOTERS = seatVoters("openai/gpt-6.2-sol");
+const ASTRA_VOTERS = seatVoters("openai/gpt-6.3-astra", { rosterDate: "2026-12-11" });
+const OPUS_VOTERS = seatVoters("anthropic/claude-opus-5-5", { rosterDate: "2026-12-11" });
+const NEON_VOTERS = seatVoters("google/gemini-4-neon", { rosterDate: "2026-12-11" });
+const CARBON_VOTERS = seatVoters("google/gemini-4-carbon", { rosterDate: "2026-12-11" });
+const GROK_VOTERS = seatVoters("x-ai/grok-4.7", { rosterDate: "2026-12-11" });
+const SOL_VOTERS = seatVoters("openai/gpt-6.2-sol", { rosterDate: "2026-12-11" });
 
 const LABELS = ["pass", "fail"];
 const natural: ProviderStop = { class: "natural", signal: "stop", refusal_part: false };
 const D = "0".repeat(64);
 
 function receipt(items: ReceiptItem[], floor = 100, judge = "openai/gpt-6.3-astra", scores = ["anthropic/claude-opus-5-5"], excludeFamilies?: string[]): PanelReceipt {
-  const voters = seatVoters(judge, { excludeFamilies });
+  const voters = seatVoters(judge, { excludeFamilies, rosterDate: "2026-12-11" });
   return {
     schema: 1,
     judge,

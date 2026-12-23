@@ -58,9 +58,9 @@ export const DEFAULT_LOW_COST_SUBJECT = "particle-ai/particle-1" as const;
 
 /** Candidate judges drawn from policy/models.json for optional Phase 2 cross-family judging. */
 export const DEFAULT_JUDGE_CANDIDATES = [
-  "claude-opus-5-5",
+  "claude-opus-5-6",
   "google/gemini-4-neon",
-  "gpt-6.2-astra",
+  "gpt-6.3-astra",
   "x-ai/grok-4.7",
 ] as const;
 
@@ -78,7 +78,7 @@ function subjectFamily(modelId: string): string {
 
 /**
  * Selects cross-family judges excluding the provider family of every subject in the run
- * (for example, Opus 5.5 + Gemini 4 Neon excludes both anthropic and google, leaving GPT-6.2 Astra and Grok 4.7).
+ * (for example, Opus 5.5 + Gemini 4 Neon excludes both anthropic and google, leaving GPT-6.3 Astra and Grok 4.7).
  */
 export function selectCrossFamilyJudges(subjects: readonly string[]): string[] {
   const excluded = new Set(subjects.map(subjectFamily));

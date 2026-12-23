@@ -275,7 +275,7 @@ describe("Check B: 1-call live provider API key/quota preflight and fail-closed 
     expect(oaiBody.store).toBe(false);
 
     const anthropic = buildProviderProbeRequest("anthropic", sentinel);
-    expect(anthropic.model).toBe("claude-opus-5-5");
+    expect(anthropic.model).toBe("claude-opus-5-6");
     expect(anthropic.url).toBe("https://api.anthropic.com/v1/messages");
     const antBody = JSON.parse(String(anthropic.init.body));
     expect(antBody.max_tokens).toBe(16);
@@ -624,7 +624,7 @@ describe("Unforgeable PreflightGateProof, threshold policy, and CLI", () => {
 
     const passed = await runPreflightGate({
       providers: ["anthropic", "openrouter"],
-      models: { anthropic: "claude-opus-5-5", openrouter: "google/gemini-4-neon-20261118" },
+      models: { anthropic: "claude-opus-5-6", openrouter: "google/gemini-4-neon-20261118" },
       providerPins: { openrouter: "google-vertex/global" },
       env: stubEnv(),
       fetchImpl: mockOkPreflightFetch,
@@ -633,13 +633,13 @@ describe("Unforgeable PreflightGateProof, threshold policy, and CLI", () => {
     expect(passed.ok).toBe(true);
     expect(passed.proof).not.toBeNull();
     expect(
-      isValidPreflightGateProof(passed.proof, ["anthropic"], { anthropic: "claude-opus-5-5" }),
+      isValidPreflightGateProof(passed.proof, ["anthropic"], { anthropic: "claude-opus-5-6" }),
     ).toBe(true);
     expect(
       isValidPreflightGateProof(
         passed.proof,
         ["anthropic", "openrouter"],
-        { anthropic: "claude-opus-5-5", openrouter: "google/gemini-4-neon-20261118" },
+        { anthropic: "claude-opus-5-6", openrouter: "google/gemini-4-neon-20261118" },
         { openrouter: "google-vertex/global" },
       ),
     ).toBe(true);

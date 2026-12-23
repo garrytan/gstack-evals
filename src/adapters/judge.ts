@@ -89,6 +89,7 @@ export const PANEL_ROUTES: Record<string, { provider: Provider; api: string; pri
   "google/gemini-4-carbon": { provider: "openrouter", api: "google/gemini-4-carbon", price: "openrouter:google/gemini-4-carbon" },
   "openai/gpt-6.3-astra": { provider: "openai", api: "gpt-6.3-astra", price: "openai:gpt-6.3-astra" },
   "openai/gpt-6.2-astra": { provider: "openai", api: "gpt-6.2-astra", price: "openai:gpt-6.2-astra" },
+  "anthropic/claude-opus-5-6": { provider: "anthropic", api: "claude-opus-5-6", price: "anthropic:claude-opus-5-6" },
   "anthropic/claude-opus-5-5": { provider: "anthropic", api: "claude-opus-5-5", price: "anthropic:claude-opus-5-5" },
   "x-ai/grok-4.7": { provider: "openrouter", api: "x-ai/grok-4.7", price: "openrouter:x-ai/grok-4.7" },
   "deepseek/deepseek-v4-pro": { provider: "openrouter", api: "deepseek/deepseek-v4-pro", price: "openrouter:deepseek/deepseek-v4-pro" },
