@@ -22,7 +22,7 @@ export interface TerminalManifestEntry {
   authoritative_order: number;
   eligible: boolean;
   gap_reason?: string | null;
-  /** The only audiences this run or gap may reach. An eligible run without it is for whoever reads it first. */
+  /** The only audiences this run or gap may reach. A record cannot keep them yet, so an eligible run that names any leaves a gap line and is not recorded. */
   audience_scopes?: string[];
   /** The runner and its result file on this machine. Without them the run is recorded but cannot be read. */
   runner?: string;
@@ -74,16 +74,13 @@ export function reconcileMissingResults(opts: {
       continue;
     }
 
-    // Every way on from here can leave an earlier record of this run in place, or none, so its readers are limited first
-    if (entry.audience_scopes && !store.limitRun(env.scope, env.run_id, entry.audience_scopes, auth, nowUtc, env.verdict_digest)) {
-      skippedInvalid += 1;
-      continue;
-    }
-
     const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
-    if (!entry.eligible) {
-      const reason = sanitizeUntrustedText(entry.gap_reason ?? "ineligible_or_missing_permission", 240);
-      const clearedGapAudiences = entry.audience_scopes ? [...(store.runLimit(env.scope, env.run_id, [env.verdict_digest]) ?? [])] : [];
+    if (!entry.eligible || entry.audience_scopes) {
+      const reason = entry.eligible ? "audience_limit_not_supported" : sanitizeUntrustedText(entry.gap_reason ?? "ineligible_or_missing_permission", 240);
+      const scopeAcl = getScopeAcl(auth, env.scope);
+      const clearedGapAudiences = entry.audience_scopes && scopeAcl
+        ? [...new Set(entry.audience_scopes.filter((a) => scopeAcl.has(a)))].sort()
+        : [];
       const alreadyGap = store.localGaps.some((g) => g.claim_key === claimKey && g.reason === reason);
       if (!alreadyGap) {
         store.localGaps.push({

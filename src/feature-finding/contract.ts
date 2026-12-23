@@ -731,7 +731,7 @@ export function extractActionMechanismSignature(input: {
 }
 
 /** Claim keys join their parts with "::", so a part that holds or touches one would let two runs share a key. */
-const isKeyPart = (part: string | undefined): boolean => !!part && !part.includes("::") && !part.startsWith(":") && !part.endsWith(":");
+const isKeyPart = (part: unknown): boolean => typeof part === "string" && part !== "" && !part.includes("::") && !part.startsWith(":") && !part.endsWith(":");
 
 export function validateTriggerEnvelope(
   env: TriggerEnvelope,
@@ -743,11 +743,11 @@ export function validateTriggerEnvelope(
   if (!VALID_SUITES.has(env.suite)) return { ok: false, reason: "invalid_suite" };
   if (!isValidScope(env.scope)) return { ok: false, reason: "invalid_scope" };
   if (!getScopeAcl(auth, env.scope)) return { ok: false, reason: "scope_acl_unavailable" };
-  if (!SAFE_ID_RE.test(env.run_id) || !isKeyPart(env.run_id) || hasPathTraversalOrUnsafePointer(env.run_id)) {
+  if (!isKeyPart(env.run_id) || !SAFE_ID_RE.test(env.run_id) || hasPathTraversalOrUnsafePointer(env.run_id)) {
     return { ok: false, reason: "malformed_run_id" };
   }
   if (containsSealedOrSecretMaterial(env.run_id)) return { ok: false, reason: "sealed_or_secret_disclosure_blocked" };
-  if (!REV_RE.test(env.authoritative_revision) || !isKeyPart(env.authoritative_revision) || hasPathTraversalOrUnsafePointer(env.authoritative_revision)) {
+  if (!isKeyPart(env.authoritative_revision) || !REV_RE.test(env.authoritative_revision) || hasPathTraversalOrUnsafePointer(env.authoritative_revision)) {
     return { ok: false, reason: "malformed_revision" };
   }
   if (!VALID_TRIGGERS.has(env.trigger_kind)) return { ok: false, reason: "invalid_trigger_kind" };

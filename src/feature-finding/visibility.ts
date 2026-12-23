@@ -2,7 +2,7 @@
 // What one reader may see in a store, and how much of it. feature-finding:run and feature-finding:weekly print and save
 // nothing else.
 
-import { buildClaimKey, claimKeyRun, getScopeAcl, isNamedScope, type AuthPolicy, type CanonicalFindingState, type LocalGapRecord, type PendingReference, type RunReceipt, type RunStanding, type ScopeSource, type TriggerEnvelope } from "./contract.ts";
+import { claimKeyRun, getScopeAcl, isNamedScope, type AuthPolicy, type CanonicalFindingState, type LocalGapRecord, type PendingReference, type RunReceipt, type RunStanding, type ScopeSource, type TriggerEnvelope } from "./contract.ts";
 import type { ProcessRunResult } from "./adapter.ts";
 import { EVAL_STATES, RUNNERS } from "./outcome.ts";
 import type { FeatureFindingStore } from "./store.ts";
@@ -32,12 +32,12 @@ export const DETAILS_WITHHELD =
 
 export interface ReaderView {
   receipt(r: RunReceipt): Access;
-  /** A result nobody has read yet, so only the run's limits and an earlier receipt say who it is for. */
+  /** A result nobody has read yet, so only earlier receipts say who it is for. */
   unread(ref: Pick<PendingReference, "envelope" | "scope_source">): Access;
   gap(g: LocalGapRecord): Access;
   /** What a finding rests on: hidden if any part is, and details only from the parts whose scope was set. */
   finding(f: CanonicalFindingState): { access: Access; status: string; proposed_change: string; owner: string };
-  /** Who this result's receipt is for: whoever the policy and the run's limits still clear among its first readers, else this reader. */
+  /** Who this result's receipt is for: whoever the policy still clears among its first readers, else this reader. */
   receiptAudiences(envelope: TriggerEnvelope): string[];
 }
 
@@ -46,7 +46,7 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
   const refused = readerRefusal(reader) !== null;
   const covers = (written: readonly string[]) => audiences.every((a) => written.includes(a));
   const refs = new Map(store.pendingReferences.map((r) => [r.ref_id, r]));
-  const held = store.heldResults(scope, auth), { records, madeFrom, readBy } = held;
+  const { records, madeFrom, readBy } = store.heldResults(scope, auth);
   const runRead = new Map<string, readonly string[]>();
   for (const r of store.receipts) if (r.scope === scope && !runRead.has(r.run_id)) runRead.set(r.run_id, r.audience_scopes);
   // A result nobody has read is for those who may read every run that holds it, and a run nobody has read is for those
@@ -65,19 +65,22 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
       if (!runRead.has(e.run_id) && narrow(runReaders, e.run_id, resultReaders.get(e.verdict_digest))) changed = true;
     }
   }
-  // A withdrawal is about the result it takes back, whatever its own record names
-  const resultsOf = (e: TriggerEnvelope) => (e.trigger_kind === "invalidation" ? madeFrom(buildClaimKey(e.scope, e.suite, e.run_id, e.authoritative_revision)) : [e.verdict_digest]);
+  // A withdrawal is about every result of its run that was read, whatever its own record names
+  const resultsOf = (e: TriggerEnvelope) => {
+    if (e.trigger_kind !== "invalidation") return [e.verdict_digest];
+    return [...store.claims.values()].filter((c) => c.scope === scope && c.suite === e.suite && c.run_id === e.run_id).flatMap((c) => madeFrom(c.claim_key));
+  };
   const claimOf = new Map([...store.claims.values()].flatMap((c) => c.active_contribution_keys.map((k) => [k, c] as const)));
 
-  // The one rule: the policy lists the producer today, the run is not limited to other readers, and its first receipt, the
-  // results the item was made from and the item itself were written for this reader. Whoever recorded the run then
-  // decides, by naming a scope or not, whether its details are shown.
+  // The one rule: the policy lists the producer today, and the run's first receipt, the results the item was made from
+  // and the item itself were written for this reader. Whoever recorded the run then decides, by naming a scope or not,
+  // whether its details are shown.
   const access = (item: { scope: string; run_id: string | null }, results: readonly string[], producer: string | undefined, source: ScopeSource | undefined, writtenFor: readonly string[]): Access => {
     if (refused || item.scope !== scope) return "audience";
     if (producer === undefined || !auth.allowedProducers.has(producer)) return "producer";
     const run = item.run_id;
-    // A line whose run can't be told may belong to a limited one
-    if (run === null || !covers(store.runLimit(scope, run, results, held) ?? audiences) || ![runReaders.get(run), ...results.map((d) => resultReaders.get(d)), writtenFor].every((l) => covers(l ?? audiences))) return "audience";
+    // A line whose run can't be told may belong to one with other readers
+    if (run === null || ![runReaders.get(run), ...results.map((d) => resultReaders.get(d)), writtenFor].every((l) => covers(l ?? audiences))) return "audience";
     return source === "set" ? "details" : "outline";
   };
   return {
@@ -101,9 +104,8 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
       return { access: hidden ?? (open ? "details" : "outline"), status: from.status ?? f.summary_fields.status ?? "unknown", proposed_change: from.proposed_change ?? "", owner: from.owner ?? WITHHELD };
     },
     receiptAudiences(envelope) {
-      const acl = getScopeAcl(auth, scope), { run_id } = envelope, results = resultsOf(envelope);
-      const lists = [runReaders.get(run_id), ...results.map((d) => resultReaders.get(d)), store.runLimit(scope, run_id, results, held)];
-      return (lists[0] ?? audiences).filter((a) => acl?.has(a) && lists.every((l) => l?.includes(a) ?? true));
+      const acl = getScopeAcl(auth, scope), lists = resultsOf(envelope).flatMap((d) => [resultReaders.get(d) ?? []].filter(() => resultReaders.has(d)));
+      return (runRead.get(envelope.run_id) ?? audiences).filter((a) => acl?.has(a) && lists.every((l) => l.includes(a)));
     },
   };
 }
