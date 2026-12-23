@@ -7,6 +7,7 @@ import {
   getScopeAcl,
   sameResult,
   sanitizeUntrustedText,
+  malformedEnvelope,
   validateTriggerEnvelope,
   type AuthPolicy,
   type PendingReference,
@@ -122,6 +123,7 @@ export function reconcileMissingResults(opts: {
     const alreadyPending = store.pendingReferences.find(
       (r) =>
         !r.processed &&
+        malformedEnvelope(r.envelope) === null &&
         r.envelope.producer_id === env.producer_id &&
         r.envelope.scope === env.scope &&
         r.envelope.suite === env.suite &&
@@ -238,9 +240,10 @@ function listRuns(store: FeatureFindingStore, { scope, auth }: Reader, view: Rea
     byRun.set(run, [...(byRun.get(run) ?? []), r]);
   }
   for (const all of byRun.values()) {
-    // A waiting record the policy refuses is never read, so it can't stand in for a listed producer's
-    const read = store.currentRecord(all.filter((r) => r.processed || validateTriggerEnvelope(r.envelope, auth).ok));
-    const ref = read && auth.allowedProducers.has(read.envelope.producer_id) ? read : (store.currentRecord(all) ?? all.findLast((r) => !r.processed));
+    // What waits from a producer the policy does not list is never read, so it stands only for that producer's own result
+    const read = store.currentRecord(all.filter((r) => r.processed));
+    const counts = (r: PendingReference) => r.processed || auth.allowedProducers.has(r.envelope.producer_id) || r.envelope.producer_id === read?.envelope.producer_id;
+    const ref = store.currentRecord(all.filter(counts)) ?? store.currentRecord(all) ?? all.findLast((r) => !r.processed);
     if (!ref) continue;
     const runner = ref.runner ?? "unknown-runner", env = ref.envelope, { run_id } = env;
     const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);

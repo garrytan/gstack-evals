@@ -738,11 +738,17 @@ const isKeyPart = (part: unknown): boolean => typeof part === "string" && part !
 
 /** Why no policy could ever let this record be read, or null. */
 export function malformedEnvelope(env: TriggerEnvelope): string | null {
+  if (env.contract_version !== CONTRACT_VERSION) return "unsupported_contract_version";
+  if (env.is_discovery_output !== false) return "recursive_discovery_output_forbidden";
+  if (!VALID_SUITES.has(env.suite)) return "invalid_suite";
+  if (!isValidScope(env.scope)) return "invalid_scope";
   if (!isKeyPart(env.run_id) || !SAFE_ID_RE.test(env.run_id) || hasPathTraversalOrUnsafePointer(env.run_id)) return "malformed_run_id";
   if (containsSealedOrSecretMaterial(env.run_id)) return "sealed_or_secret_disclosure_blocked";
   if (!isKeyPart(env.authoritative_revision) || !REV_RE.test(env.authoritative_revision) || hasPathTraversalOrUnsafePointer(env.authoritative_revision)) return "malformed_revision";
   if (!VALID_TRIGGERS.has(env.trigger_kind)) return "invalid_trigger_kind";
-  return [env.manifest_digest, env.evidence_digest, env.verdict_digest].every((d) => SHA256_RE.test(d)) ? null : "invalid_digest";
+  if (![env.manifest_digest, env.evidence_digest, env.verdict_digest].every((d) => SHA256_RE.test(d))) return "invalid_digest";
+  if (!env.producer_id || env.producer_id.length > 64) return "unauthorized_producer";
+  return ISO_UTC_RE.test(env.enqueued_at_utc) && ISO_UTC_RE.test(env.retention_expires_at_utc) ? null : "invalid_timestamp";
 }
 
 export function validateTriggerEnvelope(
@@ -750,20 +756,10 @@ export function validateTriggerEnvelope(
   auth: AuthPolicy,
 ): { ok: true } | { ok: false; reason: string } {
   if (!auth.available) return { ok: false, reason: "auth_unavailable_fail_closed" };
-  if (env.contract_version !== CONTRACT_VERSION) return { ok: false, reason: "unsupported_contract_version" };
-  if (env.is_discovery_output !== false) return { ok: false, reason: "recursive_discovery_output_forbidden" };
-  if (!VALID_SUITES.has(env.suite)) return { ok: false, reason: "invalid_suite" };
-  if (!isValidScope(env.scope)) return { ok: false, reason: "invalid_scope" };
-  if (!getScopeAcl(auth, env.scope)) return { ok: false, reason: "scope_acl_unavailable" };
   const malformed = malformedEnvelope(env);
   if (malformed) return { ok: false, reason: malformed };
-  if (!env.producer_id || env.producer_id.length > 64 || !auth.allowedProducers.has(env.producer_id)) {
-    return { ok: false, reason: "unauthorized_producer" };
-  }
-  if (!ISO_UTC_RE.test(env.enqueued_at_utc) || !ISO_UTC_RE.test(env.retention_expires_at_utc)) {
-    return { ok: false, reason: "invalid_timestamp" };
-  }
-  return { ok: true };
+  if (!getScopeAcl(auth, env.scope)) return { ok: false, reason: "scope_acl_unavailable" };
+  return auth.allowedProducers.has(env.producer_id) ? { ok: true } : { ok: false, reason: "unauthorized_producer" };
 }
 
 export function validateFindingContribution(c: FindingContribution): { ok: true } | { ok: false; reason: string } {

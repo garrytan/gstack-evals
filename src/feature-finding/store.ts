@@ -360,7 +360,8 @@ export class FeatureFindingStore {
         r.envelope.run_id === envelope.run_id &&
         r.envelope.authoritative_revision === envelope.authoritative_revision &&
         sameResult(r.envelope, envelope) &&
-        r.envelope.trigger_kind === envelope.trigger_kind,
+        r.envelope.trigger_kind === envelope.trigger_kind &&
+        malformedEnvelope(r.envelope) === malformedEnvelope(envelope),
     );
     if (existing) {
       if (!existing.runner && source.runner) {
@@ -442,8 +443,9 @@ export class FeatureFindingStore {
       nowUtc,
       source,
     );
-    // A withdrawal is not a result a newer one replaces: it still has to take the older result back
-    if (res.ok) for (const r of records) if (!r.processed && !theirs(r) && r.envelope.trigger_kind !== "invalidation") this.markReferenceProcessed(r.ref_id, nowUtc, "superseded");
+    // A withdrawal is not a result a newer one replaces: it still has to take the older result back. Nor does one nobody can read replace anything
+    const replaces = (r: PendingReference) => !r.processed && !theirs(r) && r.envelope.trigger_kind !== "invalidation" && (malformedEnvelope(envelope) === null || malformedEnvelope(r.envelope) !== null);
+    if (res.ok) for (const r of records) if (replaces(r)) this.markReferenceProcessed(r.ref_id, nowUtc, "superseded");
     return res;
   }
 
@@ -996,6 +998,8 @@ export class FeatureFindingStore {
       t.invalidated = true;
       t.invalidation_reason = reason;
     }
+
+    claim.read ??= true;
 
     const locks = canonicalLockOrder([...affected]);
     this.lockHistory.push(locks);
