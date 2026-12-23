@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { COMMANDS, REPO_ROOT, run } from "../src/cli.ts";
@@ -112,5 +112,19 @@ describe("gstack-evals dispatcher", () => {
     const unknown = Bun.spawnSync([join(REPO_ROOT, "bin", "gstack-evals"), "no-such-command"]);
     expect(unknown.exitCode).toBe(2);
     expect(unknown.stderr.toString()).toStartWith("E_USAGE ");
+  });
+
+  test("bin/gstack-evals starts the same way in any folder", () => {
+    const bin = join(REPO_ROOT, "bin", "gstack-evals");
+    const paths = JSON.stringify({ compilerOptions: { baseUrl: ".", paths: { "*": ["./other.js"] } } });
+    const settings = { "bunfig.toml": 'preload = ["./other.js"]\n', "tsconfig.json": paths, "jsconfig.json": paths };
+    for (const [name, text] of Object.entries(settings)) {
+      const cwd = fakeRoot({ [name]: text, "other.js": 'console.log("other"); exports.run = async () => 0;\n' });
+      symlinkSync(bin, join(cwd, "linked"));
+      for (const command of [bin, join(cwd, "linked")]) {
+        const r = Bun.spawnSync([command, "--version"], { cwd });
+        expect({ name, code: r.exitCode, out: r.stdout.toString() }).toEqual({ name, code: 0, out: readFileSync(join(REPO_ROOT, "VERSION"), "utf8").trim() + "\n" });
+      }
+    }
   });
 });
