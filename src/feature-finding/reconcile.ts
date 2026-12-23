@@ -252,7 +252,7 @@ function listRuns(store: FeatureFindingStore, { scope, auth }: Reader, view: Rea
     const receiptOf = (r: PendingReference) => (r.processed ? store.receipts.findLast((x) => x.claim_key === keyOf(r)) : undefined), receipt = receiptOf(ref);
     // A run that failed counts as failed until a newer result is read
     const failed = (r: PendingReference) => !store.claims.get(keyOf(r))?.invalidated && (receiptOf(r)?.outcome ?? (recordedFailure(r.runner ?? "unknown-runner", store.decisionOf(r, auth)) && "evaluation_failed")) === "evaluation_failed";
-    if (receipt) list(receipt, { run_id, runner }, receipt.ref_id, view.receipt(receipt));
+    if (receipt) list(receipt, { run_id, runner: receipt.runner }, receipt.ref_id, view.receipt(receipt));
     else count(unread, ![ref, ...(read ? [read] : []), ...all.filter((r) => !r.processed && counts(r) && store.stands(r))].some(failed));
   }
   const failedFirst = (r: ListedRun) => (r.outcome === "evaluation_failed" ? 0 : 1);
