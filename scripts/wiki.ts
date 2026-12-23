@@ -509,7 +509,9 @@ const LABELS_BY_FROM = "2026-11-26";
 const FAMILY_WEIGHTED_FROM = "2026-11-30";
 const AMENDED_R138_FROM = "2026-12-01";
 export const ASTRA_63_FROM = "2026-12-11";
-const PANEL = ["gemini-4-neon", "gemini-4-carbon", "gpt-6.3-astra", "claude-opus-5-5"];
+export const OPUS_56_FROM = "2026-12-24";
+const PANEL = ["gemini-4-neon", "gemini-4-carbon", "gpt-6.3-astra", "claude-opus-5-6"];
+const ASTRA_63_PANEL = ["gemini-4-neon", "gemini-4-carbon", "gpt-6.3-astra", "claude-opus-5-5"];
 const LEGACY_PANEL = ["gemini-4-neon", "gemini-4-carbon", "gpt-6.2-astra", "claude-opus-5-5"];
 const PANEL_FAMILIES: Record<string, string> = {
   "gemini-4-neon": "google",
@@ -517,6 +519,7 @@ const PANEL_FAMILIES: Record<string, string> = {
   "gpt-6-3-astra": "openai",
   "gpt-6-2-astra": "openai",
   "claude-opus-5-5": "anthropic",
+  "claude-opus-5-6": "anthropic",
 };
 const PANEL_BACKUPS: { id: string; family: string }[] = [
   { id: "grok-4.7", family: "x-ai" },
@@ -549,7 +552,7 @@ function checkPrereg(lines: string[], date: string, block: (message: string) => 
   if (judges.some(emptyJudge)) block('practice 5: "Judge:" line is empty; write "Judge: none" or "<lab>/<model> scores <lab>/<model>"' + HOW);
   if (judge && hasJudge) {
     const knownPanelModels: { id: string; family: string }[] = [
-      ...[...new Set([...PANEL, ...LEGACY_PANEL])].map((id) => ({ id, family: PANEL_FAMILIES[id.replaceAll(".", "-")]! })),
+      ...[...new Set([...PANEL, ...ASTRA_63_PANEL, ...LEGACY_PANEL])].map((id) => ({ id, family: PANEL_FAMILIES[id.replaceAll(".", "-")]! })),
       ...PANEL_BACKUPS,
     ];
     for (const j of judges.filter((j) => !emptyJudge(j))) {
@@ -633,7 +636,7 @@ function checkPrereg(lines: string[], date: string, block: (message: string) => 
             excludedLabs.add(fam);
           }
         }
-        const activePanel = date >= ASTRA_63_FROM ? PANEL : LEGACY_PANEL;
+        const activePanel = date >= OPUS_56_FROM ? PANEL : date >= ASTRA_63_FROM ? ASTRA_63_PANEL : LEGACY_PANEL;
         const coreWant = activePanel.filter((m) => !excludedLabs.has(PANEL_FAMILIES[same(m)]!));
         const coreFamilies = new Set(coreWant.map((m) => PANEL_FAMILIES[same(m)]!));
         const backupsNeeded = Math.max(0, 3 - coreFamilies.size);

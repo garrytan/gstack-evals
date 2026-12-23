@@ -31,7 +31,7 @@ describe("effective defaults", () => {
     expect(c.isolation).toBe("docker");
     expect(c.timeoutS).toBe(600);
     expect(c.policy.path).toBe(DEFAULT_POLICY);
-    expect(c.judgeModel).toBe("gpt-6.1-sol");
+    expect(c.judgeModel).toBe("gpt-6.3-astra");
     expect(c.usersimModel).toBe("gpt-6-luna");
     expect(c.spendCap).toBeNull();
     const by = Object.fromEntries(c.effective.map((s) => [s.name, s]));
@@ -40,7 +40,7 @@ describe("effective defaults", () => {
     expect(by["judge model"]!.source).toBe("policy default for anthropic subjects");
     expect(by.out!.source).toStartWith("default: ");
     const codex = ok([...BASE.slice(0, 4), "--host", "codex", "--model", "gpt-6.1-sol", "--no-noise-floor", "--runs", "5", "--spend-cap", "2.5"]);
-    expect(codex.judgeModel).toBe("claude-opus-5-5");
+    expect(codex.judgeModel).toBe("claude-opus-5-6");
     expect(codex.arms.arms.map((a) => a.name)).toEqual(["before", "after", "none"]);
     expect(codex.trials).toBe(5);
     expect(codex.spendCap).toBe(2_500_000);

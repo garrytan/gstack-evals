@@ -1,7 +1,7 @@
 // Per-cell settings for a stack arm (plan 2026-10-30-geva-59-stacks-round-1-plan, section 5): what an arm's install
 // holds or runs differently with the cell's model, so arms.json and the session key can record a tree per arm and cell.
 //
-// - A cell is the session's model and the cross-family voice it admits: gpt-6.1-sol in the Opus cells, none in a cheap
+// - A cell is the session's model and the cross-family voice it admits: gpt-6.3-astra in the Opus 5.6 cells, none in a cheap
 //   cell, where every role and reader runs on the cell's model.
 // - pstack: ~/.claude/rules/pstack-models.md, the rule pstack's setup-pstack writes. It is derived at build time from the
 //   rule shape in the pinned tree's setup-pstack SKILL.md (its step 5) and mapped as pstack's Claude Code adapter says:
@@ -55,8 +55,8 @@ const SLUG = /^claude-([a-z]+)-(?:\d+-)*\d+-(max|xhigh|high|medium|low)(?:-fast)
 /** A Grok slug as pstack's rule writes one. Its seats run on the session model under Claude Code. */
 const GROK = /^grok-\d+(?:\.\d+)*-(?:max|xhigh|high|medium|low)(?:-fast)?$/;
 
-/** The cross-family voice each model's cell keeps (plan section 5): gpt-6.1-sol in the Opus 5.5 cells. Every other model's cell runs every role on the model. */
-export const VOICES: Readonly<Record<string, string>> = { "claude-opus-5-5": "gpt-6.1-sol" };
+/** The cross-family voice each model's cell keeps (plan section 5): gpt-6.3-astra in the Opus 5.6 cells and gpt-6.1-sol in the Opus 5.5 cells of older runs. Every other model's cell runs every role on the model. */
+export const VOICES: Readonly<Record<string, string>> = { "claude-opus-5-6": "gpt-6.3-astra", "claude-opus-5-5": "gpt-6.1-sol" };
 
 /** The cell for a model: VOICES' voice, or the voice given (null for none), and the voice's CLI when one is named. */
 export const cellFor = (model: string, voice?: string | null, cli?: VoiceCli): Cell => {

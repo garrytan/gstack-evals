@@ -5,16 +5,21 @@
 // hold 1/2 when Google is seated).
 import { PANEL_ROUTES } from "../adapters/judge.ts";
 
-export const PANEL_ROSTER = ["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.3-astra", "anthropic/claude-opus-5-5"] as const;
+export const PANEL_ROSTER = ["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.3-astra", "anthropic/claude-opus-5-6"] as const;
 export const LEGACY_PANEL_ROSTER = ["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.2-astra", "anthropic/claude-opus-5-5"] as const;
+/** The core roster from 2026-12-11 to 2026-12-23, kept so those plans and receipts still read with the panel they had. */
+export const ASTRA_63_PANEL_ROSTER = ["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.3-astra", "anthropic/claude-opus-5-5"] as const;
 export const PANEL_BACKUPS = ["x-ai/grok-4.7", "deepseek/deepseek-v4-pro", "meta/muse-spark-1.3"] as const;
 export const PANEL_ALL_MODELS = [...PANEL_ROSTER, ...PANEL_BACKUPS] as const;
+/** Every model that sits on a panel now or sat on one before. */
+export const PANEL_KNOWN_MODELS = [...new Set<string>([...PANEL_ALL_MODELS, ...ASTRA_63_PANEL_ROSTER, ...LEGACY_PANEL_ROSTER])];
 export const PANEL_MODEL_ALIASES: Readonly<Record<string, string>> = {
   astra: "openai/gpt-6.3-astra",
 };
 export const MIN_PANEL_FAMILIES = 3;
 export const AMENDED_R138_FROM = "2026-12-01";
 export const ASTRA_63_FROM = "2026-12-11";
+export const OPUS_56_FROM = "2026-12-24";
 export const WEIGHTING_SCHEME = "family-1.0" as const;
 
 /** Resolves a short panel alias (such as "astra") to its active canonical <lab>/<model> id, leaving other ids unchanged. */
@@ -121,8 +126,7 @@ export function validateJudgeId(judge: string): string {
   if (!/^[a-z0-9][a-z0-9-]*$/.test(judgeLab) || judgeLab === "openrouter")
     throw new Error("the judge must name its provider lab as <lab>/<model> (or openrouter/<lab>/<model>), not " + JSON.stringify(judge));
   const jb = bareModel(judge);
-  const knownModels = new Set<string>([...PANEL_ALL_MODELS, ...LEGACY_PANEL_ROSTER]);
-  for (const member of knownModels) {
+  for (const member of PANEL_KNOWN_MODELS) {
     const expectedLab = labOf(member);
     if ((sameModel(judge, member) || jb.startsWith(bareModel(member) + "-")) && expectedLab !== judgeLab) {
       throw new Error("judge " + JSON.stringify(judge) + " names panel model " + member + ", whose provider lab is " + expectedLab + ", not " + judgeLab);
@@ -134,9 +138,9 @@ export function validateJudgeId(judge: string): string {
 export interface SeatOptions {
   /** Extra panel provider families to exclude from voting (for example, a tested or builder model's panel family). */
   excludeFamilies?: readonly string[];
-  /** Plan freeze date (YYYY-MM-DD). Before 2026-12-01 (with no excludeFamilies) keeps the pre-amendment core roster; before 2026-12-11 retains openai/gpt-6.2-astra. */
+  /** Plan freeze date (YYYY-MM-DD). Before 2026-12-01 (with no excludeFamilies) keeps the pre-amendment core roster; before 2026-12-11 retains openai/gpt-6.2-astra, and before 2026-12-24 anthropic/claude-opus-5-5. */
   frozen?: string | null;
-  /** Effective roster date (YYYY-MM-DD), e.g. a stored receipt's created_at day when frozen is null. Dates before 2026-12-11 retain openai/gpt-6.2-astra. */
+  /** Effective roster date (YYYY-MM-DD), e.g. a stored receipt's created_at day when frozen is null. Dates before 2026-12-11 retain openai/gpt-6.2-astra, and dates before 2026-12-24 anthropic/claude-opus-5-5. */
   rosterDate?: string | null;
 }
 
@@ -144,7 +148,8 @@ export interface SeatOptions {
  * The voters seated for a judge under amended R138: the core roster less the judge's entire provider family and any
  * excluded families, then automatically backfilled from PANEL_BACKUPS in order until at least MIN_PANEL_FAMILIES (3)
  * distinct provider families are seated. Plans frozen before 2026-12-01 with no excludeFamilies keep the pre-amendment
- * core roster less the judge's own model, and plans/receipts dated before 2026-12-11 retain openai/gpt-6.2-astra.
+ * core roster less the judge's own model, and plans/receipts dated before 2026-12-11 retain openai/gpt-6.2-astra
+ * and those dated before 2026-12-24 anthropic/claude-opus-5-5.
  * Refuses if fewer than 3 distinct provider families remain available under amended R138.
  */
 export function seatVoters(judge: string, options?: SeatOptions): string[] {
@@ -155,7 +160,7 @@ export function seatVoters(judge: string, options?: SeatOptions): string[] {
   if (options?.rosterDate != null && !isCalendarDay(options.rosterDate))
     throw new Error("rosterDate must be null or a real YYYY-MM-DD date, not " + JSON.stringify(options.rosterDate));
   const effectiveDate = options?.frozen ?? options?.rosterDate ?? null;
-  const activeRoster = effectiveDate !== null && effectiveDate < ASTRA_63_FROM ? LEGACY_PANEL_ROSTER : PANEL_ROSTER;
+  const activeRoster = effectiveDate === null || effectiveDate >= OPUS_56_FROM ? PANEL_ROSTER : effectiveDate >= ASTRA_63_FROM ? ASTRA_63_PANEL_ROSTER : LEGACY_PANEL_ROSTER;
   if (options?.frozen != null && options.frozen < AMENDED_R138_FROM && excludedExtras.length === 0) {
     const jb = bareModel(judge);
     for (const member of activeRoster) {

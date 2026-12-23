@@ -1,4 +1,4 @@
-// Gate 3, the visibility read (plan 2026-11-24-geva-590-review-models-prereg, section 2): Claude Opus 5.5 and GPT-6.2
+// Gate 3, the visibility read (plan 2026-11-24-geva-590-review-models-prereg, section 2): Claude Opus 5.6 and GPT-6.3
 // Astra each read the advisory, the fix and the BIC diff and answer whether the BIC introduces the advisory's defect in
 // lines it adds. A unit stays only when both say yes. This file builds the requests, sends them through a transport the
 // caller supplies (the metering proxy in a run, a stub in tests) and reads the replies; it holds no key. Both models run
@@ -11,8 +11,8 @@ import { passed, type Gate } from "./gates.ts";
 import { supplyFail } from "./git.ts";
 
 export const VIS_MODELS = {
-  opus: { provider: "anthropic", api: "claude-opus-5-5", route: "/v1/messages" },
-  astra: { provider: "openai", api: "gpt-6.2-astra", route: "/v1/responses" },
+  opus: { provider: "anthropic", api: "claude-opus-5-6", route: "/v1/messages" },
+  astra: { provider: "openai", api: "gpt-6.3-astra", route: "/v1/responses" },
 } as const satisfies Record<string, { provider: Provider; api: string; route: string }>;
 export type VisModel = keyof typeof VIS_MODELS;
 export const VIS_MAX_OUTPUT = 16_000;

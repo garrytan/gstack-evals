@@ -6,7 +6,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { AMENDED_R138_FROM, bareModel, isCalendarDay, labOf, LEGACY_PANEL_ROSTER, normalizeFamily, PANEL_ALL_MODELS, seatVoters, voterWeights, WEIGHTING_SCHEME, type RationalWeight } from "./roster.ts";
+import { AMENDED_R138_FROM, bareModel, isCalendarDay, labOf, normalizeFamily, PANEL_KNOWN_MODELS, seatVoters, voterWeights, WEIGHTING_SCHEME, type RationalWeight } from "./roster.ts";
 import { CANT_TELL } from "./score.ts";
 
 export class PanelError extends Error {
@@ -260,7 +260,7 @@ export function buildPackets(o: { judge: string; excludeFamilies?: readonly stri
     throw new PanelError("E_PANEL_ITEMS", (e as Error).message);
   }
   for (const s of o.manifest.scores) if (labOf(s) === labOf(o.judge)) throw new PanelError("E_PANEL_ITEMS", "the judge " + o.judge + " is from the same lab as " + s + ", which it scores; use a judge from another lab");
-  const terms = [...o.manifest.items.flatMap((it) => (it.arm && /[^A-Za-z]/.test(it.arm) ? [it.arm] : [])), ...o.manifest.scores, ...PANEL_ALL_MODELS, ...PANEL_ALL_MODELS.map(bareModel), ...LEGACY_PANEL_ROSTER, ...LEGACY_PANEL_ROSTER.map(bareModel), o.judge, ...o.manifest.blind_terms];
+  const terms = [...o.manifest.items.flatMap((it) => (it.arm && /[^A-Za-z]/.test(it.arm) ? [it.arm] : [])), ...o.manifest.scores, ...PANEL_KNOWN_MODELS, ...PANEL_KNOWN_MODELS.map(bareModel), o.judge, ...o.manifest.blind_terms];
   const prefix = promptPrefix(o.rubric, o.manifest.labels);
   const used = new Set<string>();
   const items: ReceiptItem[] = [];

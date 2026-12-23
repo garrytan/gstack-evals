@@ -76,8 +76,8 @@ describe("the default model policy", () => {
 
   // Value: protects=active frontier subjects Opus 5.5 + Gemini 4 Neon (+ particle-1) have cross-family judges in policy/models.json while keeping backward-compatible policy defaults and file digest intact for existing locks and caches; fails_when=Neon or Opus loses cross-family judging, a Google judge is default for Neon, or policy defaults change unexpectedly; why_new=replacing GPT-6.2 Sol with Gemini 4 Neon across active eval defaults without breaking policy-hash locks; seam=policy/models.json, modelProblem and familyOf; no_claim=live provider routing
   test("supports Opus 5.5 and Gemini 4 Neon as primary frontier subjects with cross-family judging and backward-compatible defaults", () => {
-    expect(def.policy.defaults.judge).toEqual({ anthropic: "gpt-6.1-sol", openai: "claude-opus-5-5", openrouter: "claude-opus-5-5" });
-    expect(def.policy.defaults.adjudicator).toEqual({ anthropic: "gpt-6.1-sol", openai: "claude-opus-5-5", openrouter: "claude-opus-5-5" });
+    expect(def.policy.defaults.judge).toEqual({ anthropic: "gpt-6.3-astra", openai: "claude-opus-5-6", openrouter: "claude-opus-5-6" });
+    expect(def.policy.defaults.adjudicator).toEqual({ anthropic: "gpt-6.3-astra", openai: "claude-opus-5-6", openrouter: "claude-opus-5-6" });
     expect(subject(def, "particle-ai/particle-1")).toBeNull();
 
     // Gemini 4 Neon as primary subject judged by non-Google frontier judges (Opus 5.5 default, GPT-6.3 Astra, retained GPT-6.2 Astra, or Grok 4.7).

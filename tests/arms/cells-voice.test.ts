@@ -19,7 +19,7 @@ const dir = () => mkdtempSync(join(tmpdir(), "gse-cells-"));
 // Value: protects=a run that names no voice keeps today's cells byte for byte: VOICES' Opus voice, no voice on any other model, and the same cell tree, so no frozen run's session key moves; fails_when=cellFor without a voice adds a field, or a cell with no voice CLI changes its tree or codex setting; why_new=GEVA-590 item 1 (per-cell voices); seam=cellFor and cellSettings; no_claim=the Docker install
 describe("cells without a chosen voice (keyless)", () => {
   test("cellFor(model) and its settings are what they were", () => {
-    expect(VOICES).toEqual({ [OPUS]: "gpt-6.1-sol" });
+    expect(VOICES).toEqual({ "claude-opus-5-6": "gpt-6.3-astra", [OPUS]: "gpt-6.1-sol" });
     expect(cellFor(OPUS)).toEqual({ model: OPUS, voice: "gpt-6.1-sol" });
     expect(Object.keys(cellFor(FABLE))).toEqual(["model", "voice"]);
     expect(cellFor(FABLE)).toEqual({ model: FABLE, voice: null });

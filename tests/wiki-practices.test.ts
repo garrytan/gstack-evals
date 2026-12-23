@@ -2,8 +2,8 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { ASTRA_63_FROM as WIKI_ASTRA_63_FROM, checkWiki, gitBaseFiles } from "../scripts/wiki.ts";
-import { ASTRA_63_FROM as ROSTER_ASTRA_63_FROM } from "../src/judge/roster.ts";
+import { ASTRA_63_FROM as WIKI_ASTRA_63_FROM, OPUS_56_FROM as WIKI_OPUS_56_FROM, checkWiki, gitBaseFiles } from "../scripts/wiki.ts";
+import { ASTRA_63_FROM as ROSTER_ASTRA_63_FROM, OPUS_56_FROM as ROSTER_OPUS_56_FROM } from "../src/judge/roster.ts";
 
 const repoRoot = join(import.meta.dir, "..");
 const roots: string[] = [];
@@ -413,6 +413,16 @@ describe("practice 5: the judge check", () => {
     expect(has(run(opus, panel("gemini-4-neon, gemini-4-carbon, gpt-6.2-astra, grok-4.7")), "naming exactly gemini-4-neon, gemini-4-carbon, gpt-6.3-astra, grok-4.7")).toBe(true);
     expect(has(run(neon, panel("gpt-6.2-astra, claude-opus-5-5, grok-4.7")), "naming exactly gpt-6.3-astra, claude-opus-5-5, grok-4.7")).toBe(true);
     expect(has(run("Judge: google/gpt-6.3-astra scores anthropic/claude-opus-5-5", panel("gpt-6.3-astra, claude-opus-5-5, grok-4.7")), "whose provider lab is openai, not google")).toBe(true);
+  });
+
+  test("plans dated 2026-12-24 or later seat claude-opus-5-6, and earlier ones keep claude-opus-5-5", () => {
+    expect(WIKI_OPUS_56_FROM).toBe(ROSTER_OPUS_56_FROM);
+    const run = (day: string, opus: string) =>
+      check(prereg(PASSING_PREREG.replace("Judge: openai/gpt-6-astra scores anthropic/claude-opus-5-5", "Judge: google/gemini-4-neon scores anthropic/claude-opus-5-6").replace("Labels by: people\n", "Labels by: panel\nPanel: gpt-6.3-astra, " + opus + ", grok-4.7\nPanel vote: family-weighted majority\n").replace("Labelled outputs: 40", "Labelled outputs: 100"), day + "-geva-9-hook-prereg"));
+    expect(run("2026-12-23", "claude-opus-5-5")).toEqual([]);
+    expect(has(run("2026-12-23", "claude-opus-5-6"), "naming exactly gpt-6.3-astra, claude-opus-5-5, grok-4.7")).toBe(true);
+    expect(run("2026-12-24", "claude-opus-5-6")).toEqual([]);
+    expect(has(run("2026-12-24", "claude-opus-5-5"), "naming exactly gpt-6.3-astra, claude-opus-5-6, grok-4.7")).toBe(true);
   });
 
   test("ad-hoc or same-family model agreement is still not a label set", () => {

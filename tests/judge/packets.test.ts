@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { judgeCacheKey, judgeRequest, panelRequest, PANEL_ROUTES } from "../../src/adapters/judge.ts";
 import { blindText, buildPackets, loadJudgeLabels, loadManifest, mintLabel, PanelError, REDACTED, shuffle, type PanelManifest } from "../../src/judge/packets.ts";
-import { ASTRA_63_FROM, capySubagentModel, LEGACY_PANEL_ROSTER, MIN_PANEL_FAMILIES, normalizeFamily, PANEL_ALL_MODELS, PANEL_BACKUPS, PANEL_MODEL_ALIASES, PANEL_ROSTER, resolvePanelModelAlias, seatVoters, voterWeights, WEIGHTING_SCHEME } from "../../src/judge/roster.ts";
+import { ASTRA_63_FROM, ASTRA_63_PANEL_ROSTER, capySubagentModel, LEGACY_PANEL_ROSTER, MIN_PANEL_FAMILIES, normalizeFamily, OPUS_56_FROM, PANEL_ALL_MODELS, PANEL_BACKUPS, PANEL_KNOWN_MODELS, PANEL_MODEL_ALIASES, PANEL_ROSTER, resolvePanelModelAlias, seatVoters, voterWeights, WEIGHTING_SCHEME } from "../../src/judge/roster.ts";
 
 const dirs: string[] = [];
 afterAll(() => dirs.forEach((d) => rmSync(d, { recursive: true, force: true })));
@@ -18,9 +18,11 @@ const tmp = () => {
 
 describe("roster (amended R138)", () => {
   test("family-level judge exclusion plus automatic 4th-family backup seating guarantees >=3 distinct provider families", () => {
-    expect([...PANEL_ROSTER]).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.3-astra", "anthropic/claude-opus-5-5"]);
+    expect([...PANEL_ROSTER]).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.3-astra", "anthropic/claude-opus-5-6"]);
+    expect([...ASTRA_63_PANEL_ROSTER]).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.3-astra", "anthropic/claude-opus-5-5"]);
     expect([...LEGACY_PANEL_ROSTER]).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.2-astra", "anthropic/claude-opus-5-5"]);
     expect(ASTRA_63_FROM).toBe("2026-12-11");
+    expect(OPUS_56_FROM).toBe("2026-12-24");
     expect(PANEL_MODEL_ALIASES.astra).toBe("openai/gpt-6.3-astra");
     expect(resolvePanelModelAlias("astra")).toBe("openai/gpt-6.3-astra");
     expect(resolvePanelModelAlias("ASTRA")).toBe("openai/gpt-6.3-astra");
@@ -32,25 +34,26 @@ describe("roster (amended R138)", () => {
     expect(PANEL_ALL_MODELS.some((m) => /fable/.test(m))).toBe(false);
 
     // Astra / Sol (openai): excludes OpenAI entirely, backfills x-ai/grok-4.7 -> 3 families (google 0.5+0.5, anthropic 1.0, x-ai 1.0).
-    expect(seatVoters("openai/gpt-6.3-astra")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
-    expect(seatVoters("openai/gpt-6.3-astra:high")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
-    expect(seatVoters("openai/gpt-6.2-astra")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
-    expect(seatVoters("openai/gpt-6.2-astra:high")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
-    expect(seatVoters("openai/gpt-6.2-sol")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
+    expect(seatVoters("openai/gpt-6.3-astra")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-6", "x-ai/grok-4.7"]);
+    expect(seatVoters("openai/gpt-6.3-astra:high")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-6", "x-ai/grok-4.7"]);
+    expect(seatVoters("openai/gpt-6.2-astra")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-6", "x-ai/grok-4.7"]);
+    expect(seatVoters("openai/gpt-6.2-astra:high")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-6", "x-ai/grok-4.7"]);
+    expect(seatVoters("openai/gpt-6.2-sol")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "anthropic/claude-opus-5-6", "x-ai/grok-4.7"]);
 
     // Opus / Fable (anthropic): excludes Anthropic entirely, seats active openai/gpt-6.3-astra and backfills x-ai/grok-4.7 -> 3 families (google 0.5+0.5, openai 1.0, x-ai 1.0).
+    expect(seatVoters("anthropic/claude-opus-5-6")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.3-astra", "x-ai/grok-4.7"]);
     expect(seatVoters("anthropic/claude-opus-5-5")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.3-astra", "x-ai/grok-4.7"]);
     expect(seatVoters("anthropic/claude-opus-5.5")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.3-astra", "x-ai/grok-4.7"]);
     expect(seatVoters("openrouter/anthropic/claude-opus-5-5-20261101")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.3-astra", "x-ai/grok-4.7"]);
 
     // Neon and Carbon (google): excludes Google ENTIRELY (never seats sibling Google model), seats active openai/gpt-6.3-astra + Opus + Grok -> 3 families.
-    expect(seatVoters("google/gemini-4-neon")).toEqual(["openai/gpt-6.3-astra", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
-    expect(seatVoters("google/gemini-4-carbon")).toEqual(["openai/gpt-6.3-astra", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
-    expect(seatVoters("openrouter/google/gemini-4-neon-preview")).toEqual(["openai/gpt-6.3-astra", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
+    expect(seatVoters("google/gemini-4-neon")).toEqual(["openai/gpt-6.3-astra", "anthropic/claude-opus-5-6", "x-ai/grok-4.7"]);
+    expect(seatVoters("google/gemini-4-carbon")).toEqual(["openai/gpt-6.3-astra", "anthropic/claude-opus-5-6", "x-ai/grok-4.7"]);
+    expect(seatVoters("openrouter/google/gemini-4-neon-preview")).toEqual(["openai/gpt-6.3-astra", "anthropic/claude-opus-5-6", "x-ai/grok-4.7"]);
 
     // Grok (x-ai): core 4 already span 3 families (google, openai, anthropic), preserving Carbon and seating GPT-6.3 Astra.
-    expect(seatVoters("x-ai/grok-4.7")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.3-astra", "anthropic/claude-opus-5-5"]);
-    expect(seatVoters("xai/grok-4.7")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.3-astra", "anthropic/claude-opus-5-5"]);
+    expect(seatVoters("x-ai/grok-4.7")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.3-astra", "anthropic/claude-opus-5-6"]);
+    expect(seatVoters("xai/grok-4.7")).toEqual(["google/gemini-4-neon", "google/gemini-4-carbon", "openai/gpt-6.3-astra", "anthropic/claude-opus-5-6"]);
 
     expect(() => seatVoters("gpt-6.3-astra")).toThrow("<lab>/<model>");
     expect(() => seatVoters("gpt-6.2-astra")).toThrow("<lab>/<model>");
@@ -58,6 +61,7 @@ describe("roster (amended R138)", () => {
     // Price-table ids and mistyped provider labs for known panel models must never seat the judge's own family.
     expect(() => seatVoters("openrouter:google/gemini-4-neon")).toThrow("openrouter/<lab>/<model>");
     expect(() => seatVoters("gooogle/gemini-4-neon")).toThrow("whose provider lab is google, not gooogle");
+    expect(() => seatVoters("antropic/claude-opus-5-6")).toThrow("whose provider lab is anthropic, not antropic");
     expect(() => seatVoters("antropic/claude-opus-5-5")).toThrow("whose provider lab is anthropic, not antropic");
     expect(() => seatVoters("google/gpt-6.3-astra")).toThrow("whose provider lab is openai, not google");
     expect(() => seatVoters("google/gpt-6.2-astra")).toThrow("whose provider lab is openai, not google");
@@ -76,6 +80,9 @@ describe("roster (amended R138)", () => {
     expect(seatVoters("google/gemini-4-neon", { frozen: "2026-12-01" })).toEqual(["openai/gpt-6.2-astra", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
     expect(seatVoters("google/gemini-4-neon", { rosterDate: "2026-12-10" })).toEqual(["openai/gpt-6.2-astra", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
     expect(seatVoters("google/gemini-4-neon", { frozen: "2026-12-11" })).toEqual(["openai/gpt-6.3-astra", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
+    // Plans and receipts dated before 2026-12-24 retain claude-opus-5-5; from that day claude-opus-5-6 sits.
+    expect(seatVoters("google/gemini-4-neon", { rosterDate: "2026-12-23" })).toEqual(["openai/gpt-6.3-astra", "anthropic/claude-opus-5-5", "x-ai/grok-4.7"]);
+    expect(seatVoters("google/gemini-4-neon", { frozen: "2026-12-24" })).toEqual(["openai/gpt-6.3-astra", "anthropic/claude-opus-5-6", "x-ai/grok-4.7"]);
     expect(capySubagentModel("x-ai/grok-4.7")).toBe("xai/grok-4.7");
     expect(capySubagentModel("google/gemini-4-neon")).toBe("google/gemini-4-neon");
     expect(capySubagentModel("deepseek/deepseek-v4-pro")).toBe("deepseek/deepseek-v4-pro");
@@ -126,13 +133,13 @@ describe("roster (amended R138)", () => {
     expect(voterWeights(seatVoters("openai/gpt-6.3-astra"))).toEqual({
       "google/gemini-4-neon": { num: 1, den: 2, value: 0.5, family: "google" },
       "google/gemini-4-carbon": { num: 1, den: 2, value: 0.5, family: "google" },
-      "anthropic/claude-opus-5-5": { num: 1, den: 1, value: 1, family: "anthropic" },
+      "anthropic/claude-opus-5-6": { num: 1, den: 1, value: 1, family: "anthropic" },
       "x-ai/grok-4.7": { num: 1, den: 1, value: 1, family: "x-ai" },
     });
     for (const gJudge of ["google/gemini-4-neon", "google/gemini-4-carbon"]) {
       expect(voterWeights(seatVoters(gJudge))).toEqual({
         "openai/gpt-6.3-astra": { num: 1, den: 1, value: 1, family: "openai" },
-        "anthropic/claude-opus-5-5": { num: 1, den: 1, value: 1, family: "anthropic" },
+        "anthropic/claude-opus-5-6": { num: 1, den: 1, value: 1, family: "anthropic" },
         "x-ai/grok-4.7": { num: 1, den: 1, value: 1, family: "x-ai" },
       });
     }
@@ -140,7 +147,7 @@ describe("roster (amended R138)", () => {
       "google/gemini-4-neon": { num: 1, den: 2, value: 0.5, family: "google" },
       "google/gemini-4-carbon": { num: 1, den: 2, value: 0.5, family: "google" },
       "openai/gpt-6.3-astra": { num: 1, den: 1, value: 1, family: "openai" },
-      "anthropic/claude-opus-5-5": { num: 1, den: 1, value: 1, family: "anthropic" },
+      "anthropic/claude-opus-5-6": { num: 1, den: 1, value: 1, family: "anthropic" },
     });
     expect(() => voterWeights(["google/gemini-4-neon", "google/gemini-4-neon"])).toThrow("duplicate panel voter");
     expect(() => voterWeights(["gemini-4-neon"])).toThrow("<lab>/<model>");
@@ -174,7 +181,7 @@ describe("adapter routes", () => {
     expect(panelRequest("openai/gpt-6.2-astra", "p", 100, "medium")).toMatchObject({ provider: "openai", route: "/v1/responses", body: { model: "gpt-6.2-astra", reasoning: { effort: "medium" }, max_output_tokens: 100, store: false } });
     expect(panelRequest("anthropic/claude-opus-5-5", "p", 100, "medium")).toMatchObject({ provider: "anthropic", route: "/v1/messages", body: { model: "claude-opus-5-5", max_tokens: 100, output_config: { effort: "medium" } } });
     expect(() => panelRequest("anthropic/claude-fable-5-2", "p", 100, "low")).toThrow("not an R131/R138 panel model");
-    expect(Object.keys(PANEL_ROUTES).sort()).toEqual([...new Set([...PANEL_ALL_MODELS, ...LEGACY_PANEL_ROSTER])].sort());
+    expect(Object.keys(PANEL_ROUTES).sort()).toEqual([...PANEL_KNOWN_MODELS].sort());
   });
 
   test("judgeRequest leaves OpenRouter and Anthropic request bytes unchanged while panelRequest forwards OpenRouter effort", () => {

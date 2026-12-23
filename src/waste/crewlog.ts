@@ -9,12 +9,9 @@ import { codeLines, consoleIo } from "../skill-eval/contract/cli-io.ts";
 
 const HELP = [
   "gstack-evals waste threads [--label <label>] <export>...   Capy thread exports: R1, R4 and check time per session",
-  "gstack-evals waste receipts [--label <label>] <file>...    /ship receipts (PR bodies): R5, review rounds past the cap",
+  "gstack-evals waste receipts [--label <label>] <file>...    /ship receipts (PR bodies): review passes and rounds",
   "gstack-evals waste prs [--label <label>] <per-pr.json>     per-PR replay data: heads, CI reruns, local checks, rounds, first gates",
 ].join("\n");
-
-/** R51: no change gets more than 2 review rounds. */
-export const ROUND_CAP = 2;
 
 class InputError extends Error {}
 
@@ -648,12 +645,8 @@ export function scanReceipts(texts: string[]) {
     no_receipt: 0,
     with_passes: 0,
     passes: 0,
-    passes_past_cap: 0,
-    prs_passes_past_cap: 0,
     with_rounds: 0,
     rounds: 0,
-    rounds_past_cap: 0,
-    prs_rounds_past_cap: 0,
     rounds_by_count: {} as Record<string, number>,
     digests: texts.map(sha256),
   };
@@ -665,14 +658,10 @@ export function scanReceipts(texts: string[]) {
     if (loop.passes !== null) {
       out.with_passes++;
       out.passes += loop.passes;
-      out.passes_past_cap += Math.max(0, loop.passes - ROUND_CAP);
-      if (loop.passes > ROUND_CAP) out.prs_passes_past_cap++;
     }
     if (loop.rounds !== null) {
       out.with_rounds++;
       out.rounds += loop.rounds;
-      out.rounds_past_cap += Math.max(0, loop.rounds - ROUND_CAP);
-      if (loop.rounds > ROUND_CAP) out.prs_rounds_past_cap++;
       out.rounds_by_count[String(loop.rounds)] = (out.rounds_by_count[String(loop.rounds)] ?? 0) + 1;
     }
   }
@@ -794,13 +783,9 @@ export function scanPrs(data: unknown) {
     review: {
       prs_with_passes: withPasses.length,
       passes: withPasses.length === 0 ? null : withPasses.reduce((a, l) => a + l.passes!, 0),
-      passes_past_cap: withPasses.length === 0 ? null : withPasses.reduce((a, l) => a + Math.max(0, l.passes! - ROUND_CAP), 0),
-      prs_passes_past_cap: withPasses.length === 0 ? null : withPasses.filter((l) => l.passes! > ROUND_CAP).length,
       passes_per_head: passHeads === 0 ? null : Math.round((passPerHead.reduce((a, l) => a + l.passes!, 0) / passHeads) * 100) / 100,
       prs_with_rounds: withRounds.length,
       rounds: withRounds.length === 0 ? null : withRounds.reduce((a, l) => a + l.rounds!, 0),
-      rounds_past_cap: withRounds.length === 0 ? null : withRounds.reduce((a, l) => a + Math.max(0, l.rounds! - ROUND_CAP), 0),
-      prs_rounds_past_cap: withRounds.length === 0 ? null : withRounds.filter((l) => l.rounds! > ROUND_CAP).length,
       ship_runs: total(loops.map((l) => l.shipRuns)),
       platform_review_runs: platform.length === 0 ? null : platform.reduce((a, l) => a + l.platform!, 0),
       platform_review_runs_per_head: platformHeads === 0 ? null : Math.round((platformPerHead.reduce((a, l) => a + l.platform!, 0) / platformHeads) * 100) / 100,
