@@ -13,8 +13,8 @@ const oai = (text: string, extra: Record<string, unknown> = {}) => ({ output: [{
 describe("requests", () => {
   test("one per model with the same prompt", () => {
     const [opus, astra] = visRequests("o/r#0@abc", material);
-    expect(opus).toMatchObject({ ghsa: material.ghsa, unit: "o/r#0@abc", model: "opus", provider: "anthropic", route: "/v1/messages", body: { model: "claude-opus-5-6", max_tokens: 16000 } });
-    expect(astra).toMatchObject({ model: "astra", provider: "openai", route: "/v1/responses", body: { model: "gpt-6.3-astra", store: false, max_output_tokens: 16000 } });
+    expect(opus).toMatchObject({ ghsa: material.ghsa, unit: "o/r#0@abc", model: "opus", provider: "anthropic", route: "/v1/messages", body: { model: "claude-opus-5-5", max_tokens: 16000 } });
+    expect(astra).toMatchObject({ model: "astra", provider: "openai", route: "/v1/responses", body: { model: "gpt-6.2-astra", store: false, max_output_tokens: 16000 } });
     expect(opus!.prompt_sha256).toBe(astra!.prompt_sha256);
     const prompt = (opus!.body.messages as any)[0].content as string;
     for (const s of ["read-only correctness review", material.ghsa, "Path traversal in upload", "-bad", "+bad", "ANSWER: YES or ANSWER: NO"]) expect(prompt).toContain(s);

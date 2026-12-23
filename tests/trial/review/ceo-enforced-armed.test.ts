@@ -90,11 +90,11 @@ describe.skipIf(!HAS_PIN || !HAS_CLAUDE_CLI)("the armed-and-blocked test through
 });
 
 describe.skipIf(!HAS_PIN || !HAS_CLAUDE_CLI)("section 5's 200k check: the pinned CLI's context window on every model (ruling D1)", () => {
-  // Value: protects=section 5's trip rule, which holds one call at a 200,000-token prompt: with CLAUDE_CODE_DISABLE_1M_CONTEXT=1 on every ceo-outcome session, the pinned CLI's own getContextUsage() reads a 200,000-token window that compacts at 167,000 on Opus 5.5, GPT-6.1 Sol and particle-1; without it Opus reads 1,000,000, compacting at 967,000; fails_when=the env line drops off an arm or model, or the pinned CLI moves its window or compaction point; why_new=GEVA-351 section 5 and D1; seam=runReviewUnits, hostDriver, the pinned Agent SDK's getContextUsage and CLI; no_claim=a live model's prompt sizes (the smoke rerun reports each cell's largest prompt)
-  test("200,000 tokens, compacting at 167,000, on all three models; Opus without the env line reads 1,000,000", () => {
+  // Value: protects=section 5's trip rule, which holds one call at a 200,000-token prompt: with CLAUDE_CODE_DISABLE_1M_CONTEXT=1 on every ceo-outcome session, the pinned CLI's own getContextUsage() reads a 200,000-token window that compacts at 167,000 on Opus 5.5, GPT-6.1 Sol and particle-1; without it Opus reads 400,000, compacting at 367,000 (1,000,000 and 967,000 on 2.1.314); fails_when=the env line drops off an arm or model, or the pinned CLI moves its window or compaction point; why_new=GEVA-351 section 5 and D1; seam=runReviewUnits, hostDriver, the pinned Agent SDK's getContextUsage and CLI; no_claim=a live model's prompt sizes (the smoke rerun reports each cell's largest prompt)
+  test("200,000 tokens, compacting at 167,000, on all three models; Opus without the env line reads 400,000", () => {
     const { built, without } = run().context;
     const at200k = { env: true, maxTokens: 200_000, rawMaxTokens: 200_000, autoCompactThreshold: 167_000, isAutoCompactEnabled: true };
     expect(built).toEqual(Object.fromEntries(MODELS.map((m) => [m, at200k])));
-    expect(without).toEqual({ [OPUS]: { env: false, maxTokens: 1_000_000, rawMaxTokens: 1_000_000, autoCompactThreshold: 967_000, isAutoCompactEnabled: true } });
+    expect(without).toEqual({ [OPUS]: { env: false, maxTokens: 400_000, rawMaxTokens: 400_000, autoCompactThreshold: 367_000, isAutoCompactEnabled: true } });
   }, 900_000);
 });

@@ -17,9 +17,11 @@
 //   not allow) stays a missing cell either way.
 //   sessionKind unattended or interactive adds GSTACK_SESSION_KIND with that value to the agent env; unset, the adapter
 //   sets no session kind.
-//   disable1mContext adds CLAUDE_CODE_DISABLE_1M_CONTEXT=1, so every model gets a 200,000-token window. Claude Code
-//   2.1.354 gives every model 1,000,000 otherwise, models it does not know included, so one that has less gets its real
-//   window from CONTEXT_WINDOWS. (2.1.314 gave 1,000,000 only to models it knew, such as Opus 5.5, and 200,000 to the rest.)
+//   disable1mContext adds CLAUDE_CODE_DISABLE_1M_CONTEXT=1, so every model gets a 200,000-token window and compacts at
+//   167,000. Otherwise Claude Code 2.1.354 works in 400,000 tokens on the Claude models it knows, compacting at 367,000,
+//   though its result still names their full 1,000,000; and in 1,000,000 on a model it does not know, compacting at
+//   967,000, so one that takes less gets its real size from CONTEXT_WINDOWS. (2.1.314 gave 1,000,000 to the models it knew,
+//   Opus 5.5 and Haiku 5.5 among them, and 200,000 to the rest.)
 //   skillGateDeadlineMs adds GSTACK_SKILL_GATE_DEADLINE_MS to the agent env. settings runs its command in the session's
 //   sandbox at session start, so paths it prints are the ones the session sees, and passes what make returns as the Agent
 //   SDK's settings option, written to settings.json; a command that fails, or printed text make refuses, is a missing
@@ -217,8 +219,8 @@ type SdkMessage = Record<string, any>;
 export const assistantText = (m: SdkMessage): string => (m.message?.content ?? []).filter((b: SdkMessage) => b.type === "text").map((b: SdkMessage) => b.text ?? "").join("");
 type QueryFn = (args: { prompt: AsyncIterable<SdkMessage>; options: Record<string, unknown> }) => AsyncIterable<SdkMessage>;
 
-/** Real context windows below the 1,000,000 tokens Claude Code 2.1.354 assumes, so a long session compacts before the provider refuses it. */
-const CONTEXT_WINDOWS: Readonly<Record<string, number>> = { "x-ai/grok-4.7": 500_000 };
+/** The largest prompt a provider takes, for models under the 1,000,000 tokens Claude Code 2.1.354 assumes, so a long session compacts before the provider refuses it. */
+const CONTEXT_WINDOWS: Readonly<Record<string, number>> = { "x-ai/grok-4.7": 500_000, "openai/gpt-6.1-sol": 922_000 };
 
 /** The agent env the adapter adds: proxy, bearer, model purity and host settings. Every name is on U9's agent allowlist. */
 export function claudeCodeEnv(o: Pick<ClaudeCodeOptions, "model" | "provider" | "proxy" | "codex" | "sessionKind" | "skillGateDeadlineMs" | "disable1mContext" | "codexNoSandbox" | "offering">): Record<string, string> {
