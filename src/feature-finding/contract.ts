@@ -736,8 +736,12 @@ type ResultDigests = Pick<TriggerEnvelope, "verdict_digest" | "evidence_digest" 
 /** Claim keys join their parts with "::", so a part that holds or touches one would let two runs share a key. */
 const isKeyPart = (part: unknown): boolean => typeof part === "string" && part !== "" && !part.includes("::") && !part.startsWith(":") && !part.endsWith(":");
 
+/** The shared contract has withdrawals. This repository takes none, so none is recorded and one that an older version queued is never read. */
+export const WITHDRAWAL_REFUSED = "withdrawals_refused: this store takes no withdrawals; record the corrected result and it replaces the wrong one";
+
 /** Why no policy could ever let this record be read, or null. */
 export function malformedEnvelope(env: TriggerEnvelope): string | null {
+  if (env.trigger_kind === "invalidation") return WITHDRAWAL_REFUSED;
   if (env.contract_version !== CONTRACT_VERSION) return "unsupported_contract_version";
   if (env.is_discovery_output !== false) return "recursive_discovery_output_forbidden";
   if (!VALID_SUITES.has(env.suite)) return "invalid_suite";
@@ -753,7 +757,7 @@ export function malformedEnvelope(env: TriggerEnvelope): string | null {
 
 /** Whether the reader for this runner's results can take a record: skill-eval's reads only its own suite and makes all three digests from the one file. */
 export function readerAccepts(runner: string | undefined, env: TriggerEnvelope): boolean {
-  return runner !== "skill-eval" || env.trigger_kind === "invalidation" || (env.suite === GSTACK_EVALS_SUITE_ID && env.manifest_digest === env.verdict_digest && env.evidence_digest === env.verdict_digest);
+  return runner !== "skill-eval" || (env.suite === GSTACK_EVALS_SUITE_ID && env.manifest_digest === env.verdict_digest && env.evidence_digest === env.verdict_digest);
 }
 
 export function validateTriggerEnvelope(

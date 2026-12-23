@@ -14,6 +14,7 @@ import {
   FeatureFindingStore,
   GSTACK_EVALS_ADAPTER_VERSION,
   GSTACK_EVALS_SUITE_INVENTORY,
+  WITHDRAWAL_REFUSED,
   analyzeRunSnapshot,
   buildScopeNamespacedFindingId,
   canonicalLockOrder,
@@ -1219,7 +1220,40 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     }
   });
 
-  test("review-hardening: array data.models parsing, audience-narrowing revocation, missing-ACL fail-closed, superseding invalidation, pre-commit validation, empty-trials no_evidence, and CLI isolation", async () => {
+  test("a corrected result that finds nothing takes back the finding it replaces, also when an optional integration is missing", () => {
+    const T = "2026-12-22T03:00:00Z", auth = makeAuth(), s = new FeatureFindingStore();
+    const read = (authoritative_revision: string, order: number, over: Partial<RunEvidenceSnapshot>) => {
+      const envelope = makeEnv({ run_id: "gap-clean-1", authoritative_revision, ...(order > 1 ? { trigger_kind: "correction" as const, evidence_digest: SHA_B } : {}) });
+      const snapshot = makeSnapshot({ run_id: "gap-clean-1", authoritative_revision, evidence_digest: envelope.evidence_digest, ...over });
+      return { envelope, res: processTriggerEnvelope({ store: s, envelope, auth, authoritativeOrder: order, skillPath: "mocked/SKILL.md", verifySkillPin: MOCK_VALID_PIN, loadAuthorizedSnapshot: () => snapshot, verifyVerdictDigestAfter: () => SHA_V1, nowUtc: T }) };
+    };
+    const missing = { integration_available: false, integration_gap_reason: "tracker_unconfigured" }, states = () => [...new Set([...s.findings.values()].map((f) => f.state))];
+    expect(read("r1.aaaa", 1, { trials: [makeTrial({ safety_violation: true })] }).res.record!.findings.length).toBeGreaterThan(0);
+    // One that was not read completely says nothing about the finding
+    expect(read("r2.bbbb", 2, { ...missing, trace_available: false }).res.ok).toBe(true);
+    expect(states()).toEqual(["active"]);
+    const { envelope, res } = read("r3.cccc", 3, { ...missing, trials: [makeTrial()] });
+    expect([res.ok, res.status, res.record!.findings]).toEqual([true, "gap_recorded_local", []]);
+    expect(states()).toEqual(["retracted"]);
+    expect(s.localGaps.filter((g) => g.reason === "tracker_unconfigured").map((g) => g.claim_key)).toEqual([res.claim_key!]);
+    // The run counts as read, so reconcile doesn't queue it again and again
+    const again = reconcileMissingResults({ store: s, manifests: [{ envelope, authoritative_order: 3, eligible: true }], auth, nowUtc: T });
+    expect([again.already_committed, again.enqueued_missing]).toEqual([1, 0]);
+  });
+
+  test("a newer analysis that finds nothing and reports a gap replaces the older one, and an older one can't undo it", () => {
+    const T = "2026-12-22T03:00:00Z", auth = makeAuth(["factory-evals"]), s = new FeatureFindingStore();
+    const { claim_key } = s.claimRun(makeEnv({ run_id: "gap-gen-1" }), auth, T), f = makeContrib({ run_id: "gap-gen-1", audience_scopes: ["factory-evals"] });
+    const commit = (analysis_generation: string, contributions: FindingContribution[], over: object = {}) =>
+      s.commitAnalysis({ ...claimRef(claim_key!), analysis_generation, skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions, auth, nowUtc: T, ...over }).status;
+    const state = () => [s.findings.get(f.canonical_finding_id)?.state, s.claims.get(claim_key!)?.active_generation];
+    expect([commit("g1", [f]), state()]).toEqual(["committed", ["active", "g1"]]);
+    expect([commit("g2", [], { budget_or_permission_gap: "no_tracker", trace_available: false }), state()]).toEqual(["unknown_trace_preserved_prior_support", ["active", "g1"]]);
+    expect([commit("g2", [], { budget_or_permission_gap: "no_tracker" }), state()]).toEqual(["gap_recorded_local", ["retracted", "g2"]]);
+    expect([commit("g1", [f]), state()]).toEqual(["ignored_stale_generation", ["retracted", "g2"]]);
+  });
+
+  test("review-hardening: array data.models parsing, audience-narrowing revocation, missing-ACL fail-closed, refused withdrawal, pre-commit validation, empty-trials no_evidence, and CLI isolation", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "ff-hardening-"));
     const T = "2026-12-22T03:00:00Z";
     const auth = makeAuth(["factory-evals", "eng-leads"]);
@@ -1279,20 +1313,14 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
         expect(s.revokeAudience("unlisted-scope", "factory-evals", auth, T).reason).toBe("scope_acl_unavailable");
       }
 
-      // 4. Superseding invalidation withdraws prior older-revision support cleanly
+      // 4. A withdrawal of a newer revision is refused, and the older revision keeps its support
       {
         const s = new FeatureFindingStore();
         const c1 = s.claimRun(makeEnv({ run_id: "inv-1", authoritative_revision: "r1.aaaa", evidence_digest: SHA_A }), auth, T, 1);
         const f1 = makeContrib({ run_id: "inv-1", authoritative_revision: "r1.aaaa", audience_scopes: ["factory-evals"] });
         expect(s.commitAnalysis({ ...claimRef(c1.claim_key!), analysis_generation: "g1", skill_sha256: CANONICAL_SKILL_SHA256, verdict_digest_after: SHA_V1, trace_available: true, contributions: [f1], auth, nowUtc: T }).ok).toBe(true);
-        expect(s.findings.get(f1.canonical_finding_id)?.support_count).toBe(1);
-        const c2 = s.claimRun(makeEnv({ run_id: "inv-1", authoritative_revision: "r2.bbbb", evidence_digest: SHA_B, trigger_kind: "invalidation" }), auth, T, 2);
-        expect(c2.status).toBe("claimed");
-        const inv = s.invalidateSource(c2.claim_key!, "contaminated_run", auth, T);
-        expect(inv.ok).toBe(true);
-        expect(s.claims.get(c1.claim_key!)?.invalidated).toBe(true);
-        expect(s.findings.get(f1.canonical_finding_id)?.support_count).toBe(0);
-        expect(s.findings.get(f1.canonical_finding_id)?.state).toBe("retracted");
+        expect(s.claimRun(makeEnv({ run_id: "inv-1", authoritative_revision: "r2.bbbb", evidence_digest: SHA_B, trigger_kind: "invalidation" }), auth, T, 2)).toEqual({ status: "rejected", reason: WITHDRAWAL_REFUSED });
+        expect([s.claims.size, s.findings.get(f1.canonical_finding_id)?.support_count, s.findings.get(f1.canonical_finding_id)?.state]).toEqual([1, 1, "active"]);
       }
 
       // 5. Empty trials snapshot reports no_evidence (never true_zero), and empty stage1 cells set trace_available=false
@@ -1432,7 +1460,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     }
   });
 
-  test("pass-2 security & integrity fixes: prototype-safe ACLs, colon scopes, retraction ACL cleanup, snapshot-envelope binding, missed invalidation reconcile, integration gap non-drop, and weekly auth fail-closed", () => {
+  test("pass-2 security & integrity fixes: prototype-safe ACLs, colon scopes, retraction ACL cleanup, snapshot-envelope binding, refused withdrawal in reconcile, integration gap non-drop, and weekly auth fail-closed", () => {
     const T = "2026-12-22T03:30:00Z";
     const auth = makeAuth(["factory-evals", "eng-leads"]);
 
@@ -1508,7 +1536,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       expect(s.findings.get(f1.canonical_finding_id)?.support_count).toBe(1);
     }
 
-    // 5. reconcileMissingResults enqueues missed invalidations even on already-committed or dead-lettered claims (targeted#1)
+    // 5. reconcileMissingResults counts a withdrawal as invalid and queues nothing, also for already-committed or dead-lettered claims (targeted#1)
     {
       const s = new FeatureFindingStore({ maxRetries: 1 });
       const env1 = makeEnv({ run_id: "rec-inv-1", authoritative_revision: "r1.aaaa" });
@@ -1519,8 +1547,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
       expect(s.isDeadLettered(c1.claim_key!)).toBe(true);
       const invEnv = makeEnv({ run_id: "rec-inv-1", authoritative_revision: "r1.aaaa", trigger_kind: "invalidation", explicit_invalidation_reason: "reconciled_contamination" });
       const rec = reconcileMissingResults({ store: s, manifests: [{ envelope: invEnv, authoritative_order: 1, eligible: true }], auth, nowUtc: T });
-      expect(rec.enqueued_missing).toBe(1);
-      expect(s.pendingReferences.some((r) => !r.processed && r.envelope.trigger_kind === "invalidation" && r.envelope.run_id === "rec-inv-1")).toBe(true);
+      expect([rec.enqueued_missing, rec.skipped_stale_or_invalid, s.pendingReferences]).toEqual([0, 1, []]);
     }
 
     // 6. Optional integration gap records localGap WITHOUT dropping analyzed findings/urgent flags, and enforces invalidated/ACL first (red-team#3)
@@ -1609,7 +1636,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
     }
   });
 
-  test("pass-3 blocking fixes: fail-closed localGaps ACL & ordering, invalidation over newer revision, tamper urgent_harm & non-true_zero, required weekly auth, fail-closed CLI auth-policy, and order-independent recomputeFinding", async () => {
+  test("pass-3 blocking fixes: fail-closed localGaps ACL & ordering, refused withdrawal under a newer revision, tamper urgent_harm & non-true_zero, required weekly auth, fail-closed CLI auth-policy, and order-independent recomputeFinding", async () => {
     const tmp = mkdtempSync(join(tmpdir(), "ff-pass3-"));
     const T = "2026-12-22T04:05:00Z";
     const auth = makeAuth(["factory-evals", "eng-leads"]);
@@ -1675,7 +1702,7 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
         expect(s.localGaps.every((g) => !(g.audience_scopes ?? []).includes("eng-leads"))).toBe(true);
       }
 
-      // 2. store.ts:472: explicit invalidation of older existing revision succeeds even after a newer uncommitted revision claimed latestForRun; equal-order superseding invalidation never quarantines
+      // 2. store.ts:472: a withdrawal of an older revision is refused after a newer uncommitted revision claimed latestForRun, and so is one of a fresh revision at the same order
       {
         const s = new FeatureFindingStore();
         const env1 = makeEnv({ run_id: "inv-race-1", authoritative_revision: "r1.aaaa", evidence_digest: SHA_A });
@@ -1685,25 +1712,21 @@ describe("eval-feature-finding: Crossfire & SKILL.md binding invariants", () => 
         // Newer uncommitted revision r2.bbbb becomes latestForRun at order 2
         const env2 = makeEnv({ run_id: "inv-race-1", authoritative_revision: "r2.bbbb", evidence_digest: SHA_B });
         expect(s.claimRun(env2, auth, T, 2).status).toBe("claimed");
-        // Explicit invalidation targeting existing r1.aaaa must NOT be stale_rejected
-        const invR1 = processTriggerEnvelope({
-          store: s,
-          envelope: makeEnv({ run_id: "inv-race-1", authoritative_revision: "r1.aaaa", evidence_digest: SHA_A, trigger_kind: "invalidation", explicit_invalidation_reason: "r1_contaminated" }),
-          auth,
-          skillPath: "mocked/SKILL.md",
-          verifySkillPin: MOCK_VALID_PIN,
-          loadAuthorizedSnapshot: () => makeSnapshot({ run_id: "inv-race-1", authoritative_revision: "r1.aaaa" }),
-          verifyVerdictDigestAfter: () => SHA_V1,
-          authoritativeOrder: 1,
-          nowUtc: T,
-        });
-        expect(invR1.ok).toBe(true);
-        expect(invR1.status).toBe("source_invalidated");
-        expect(s.findings.get(f1.canonical_finding_id)?.state).toBe("retracted");
-
-        // Equal-order superseding invalidation for a fresh revision r3.cccc never quarantines
-        const c3 = s.claimRun(makeEnv({ run_id: "inv-race-1", authoritative_revision: "r3.cccc", evidence_digest: SHA_B, trigger_kind: "invalidation", explicit_invalidation_reason: "equal_order_sweep" }), auth, T, 2);
-        expect(c3.status).toBe("claimed");
+        for (const [authoritative_revision, evidence_digest, authoritativeOrder] of [["r1.aaaa", SHA_A, 1], ["r3.cccc", SHA_B, 2]] as const) {
+          const res = processTriggerEnvelope({
+            store: s,
+            envelope: makeEnv({ run_id: "inv-race-1", authoritative_revision, evidence_digest, trigger_kind: "invalidation", explicit_invalidation_reason: "contaminated" }),
+            auth,
+            skillPath: "mocked/SKILL.md",
+            verifySkillPin: MOCK_VALID_PIN,
+            loadAuthorizedSnapshot: () => makeSnapshot({ run_id: "inv-race-1", authoritative_revision }),
+            verifyVerdictDigestAfter: () => SHA_V1,
+            authoritativeOrder,
+            nowUtc: T,
+          });
+          expect([res.ok, res.status, res.reason]).toEqual([false, "rejected", WITHDRAWAL_REFUSED]);
+        }
+        expect([s.claims.size, s.findings.get(f1.canonical_finding_id)?.state]).toEqual([2, "active"]);
       }
 
       // 3. analyst.ts:547: instruction_files_tampered emits urgent_harm FindingContribution and never reports true_zero

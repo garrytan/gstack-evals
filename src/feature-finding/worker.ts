@@ -5,6 +5,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
 import {
   CANONICAL_SKILL_SHA256,
+  WITHDRAWAL_REFUSED,
   formatAnalysisGeneration,
   buildClaimKey,
   readerAccepts,
@@ -45,6 +46,7 @@ const WAITING = {
   gone: "its result file is missing",
   changed: "its result file changed after the run was recorded",
   unreadable: "its result file, or the store, could not be read or written",
+  withdrawal: WITHDRAWAL_REFUSED,
 } as const;
 
 export interface PendingRunReport {
@@ -148,27 +150,23 @@ function processReference(
     scope_source: ref.scope_source ?? "defaulted",
   });
 
-  const needsEvidence = env.trigger_kind !== "invalidation";
   const id = receipt("", null, { outcome: "no_evidence", evidence: "insufficient", outcome_reason: null }).receipt_id;
   const claim = store.claims.get(claimKey);
   const sameAsClaim = claim !== undefined && sameResult(claim, env);
   if (
-    needsEvidence &&
     sameAsClaim &&
     store.receipts.some((r) => r.receipt_id === id && r.status !== "evidence_expired")
   ) {
     store.markReferenceProcessed(ref.ref_id, opts.nowUtc);
     return null;
   }
-  const missing = !needsEvidence
-    ? null
-    : !ref.verdict_path
-      ? WAITING.noFile
-      : !existsSync(ref.verdict_path)
-        ? WAITING.gone
-        : sha256File(ref.verdict_path) !== env.verdict_digest
-          ? WAITING.changed
-          : null;
+  const missing = !ref.verdict_path
+    ? WAITING.noFile
+    : !existsSync(ref.verdict_path)
+      ? WAITING.gone
+      : sha256File(ref.verdict_path) !== env.verdict_digest
+        ? WAITING.changed
+        : null;
   if (missing) {
     if (Date.parse(opts.nowUtc) <= Date.parse(env.retention_expires_at_utc)) return missing;
     // An expired receipt would hide the real one. The same result needs no second one, and a changed one must stay in sight.
@@ -192,7 +190,7 @@ function processReference(
     return null;
   }
 
-  if (needsEvidence && !ref.runner) return WAITING.noRunner;
+  if (!ref.runner) return WAITING.noRunner;
 
   // Each call of the command is one deliberate retry, so an earlier dead letter must not hide the real reason
   store.clearDeadLetter(claimKey, opts.nowUtc);

@@ -44,7 +44,7 @@ export interface ReaderView {
 /**
  * Who a run and its results are for: everyone each receipt about them so far was written for, or undefined while there is
  * none. Runs that hold the same result share one group, so it doesn't matter under which name or revision, or in which
- * order, anything is read, corrected or withdrawn. A reading without a receipt doesn't say who it was for, so it is for nobody.
+ * order, anything is read or corrected. A reading without a receipt doesn't say who it was for, so it is for nobody.
  */
 function readerGroups(store: FeatureFindingStore, scope: string, auth: AuthPolicy) {
   const above = new Map<string, string>(), groups = new Map<string, readonly string[]>();

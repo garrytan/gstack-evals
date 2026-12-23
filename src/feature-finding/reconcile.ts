@@ -101,24 +101,17 @@ export function reconcileMissingResults(opts: {
       continue;
     }
 
-    const isInvalidation = env.trigger_kind === "invalidation";
     const existing = store.claims.get(claimKey);
-    if (
-      existing &&
-      (isInvalidation
-        ? existing.invalidated
-        : existing.invalidated ||
-          (existing.active_generation !== null && sameResult(existing, env)))
-    ) {
+    if (existing && (existing.invalidated || (existing.active_generation !== null && sameResult(existing, env)))) {
       alreadyCommitted += 1;
       continue;
     }
-    if (!isInvalidation && store.isDeadLettered(claimKey)) {
+    if (store.isDeadLettered(claimKey)) {
       skippedInvalid += 1;
       continue;
     }
 
-    const preservedKind = env.trigger_kind === "correction" || env.trigger_kind === "invalidation" ? env.trigger_kind : "nightly_reconcile";
+    const preservedKind = env.trigger_kind === "correction" ? env.trigger_kind : "nightly_reconcile";
     const waiting = store.pendingReferences.filter(
       (r) =>
         !r.processed &&
@@ -251,7 +244,7 @@ function listRuns(store: FeatureFindingStore, { scope, auth }: Reader, view: Rea
     const runner = ref.runner ?? "unknown-runner", env = ref.envelope, { run_id } = env;
     const receiptOf = (r: PendingReference) => (r.processed ? store.receipts.findLast((x) => x.claim_key === keyOf(r)) : undefined), receipt = receiptOf(ref);
     // A run that failed counts as failed until a newer result is read
-    const failed = (r: PendingReference) => !store.tookBack(r) && (receiptOf(r)?.outcome ?? (recordedFailure(r.runner ?? "unknown-runner", store.decisionOf(r, auth)) && "evaluation_failed")) === "evaluation_failed";
+    const failed = (r: PendingReference) => (receiptOf(r)?.outcome ?? (recordedFailure(r.runner ?? "unknown-runner", store.decisionOf(r, auth)) && "evaluation_failed")) === "evaluation_failed";
     if (receipt) list(receipt, { run_id, runner: receipt.runner }, receipt.ref_id, view.receipt(receipt));
     else count(unread, ![ref, ...(read ? [read] : []), ...all.filter((r) => !r.processed && counts(r) && store.stands(r))].some(failed));
   }
