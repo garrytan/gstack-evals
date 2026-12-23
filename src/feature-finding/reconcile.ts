@@ -22,7 +22,7 @@ export interface TerminalManifestEntry {
   authoritative_order: number;
   eligible: boolean;
   gap_reason?: string | null;
-  /** The only audiences this run or gap may reach. A record cannot keep them yet, so an eligible run that names any leaves a gap line and is not recorded. One its runner already recorded keeps the readers it had. */
+  /** The only audiences this run or gap may reach. A record cannot keep them yet, so an eligible run that names any leaves a gap line and is not recorded. If the run was recorded too, what is not read yet is for them alone. */
   audience_scopes?: string[];
   /** The runner and its result file on this machine. Without them the run is recorded but cannot be read. */
   runner?: string;
@@ -81,8 +81,10 @@ export function reconcileMissingResults(opts: {
       const clearedGapAudiences = entry.audience_scopes && scopeAcl
         ? [...new Set(entry.audience_scopes.filter((a) => scopeAcl.has(a)))].sort()
         : [];
-      const alreadyGap = store.localGaps.some((g) => g.claim_key === claimKey && g.reason === reason && g.verdict_digest === env.verdict_digest);
-      if (!alreadyGap) {
+      const result = entry.audience_scopes ? env.verdict_digest : undefined;
+      const already = store.localGaps.find((g) => g.claim_key === claimKey && g.reason === reason && g.verdict_digest === result);
+      if (already && result) already.audience_scopes = already.audience_scopes?.filter((a) => clearedGapAudiences.includes(a));
+      if (!already) {
         store.localGaps.push({
           claim_key: claimKey,
           scope: env.scope,
@@ -91,7 +93,7 @@ export function reconcileMissingResults(opts: {
           audience_scopes: clearedGapAudiences,
           producer_id: env.producer_id,
           scope_source: entry.scope_source,
-          verdict_digest: env.verdict_digest,
+          ...(result ? { verdict_digest: result } : {}),
         });
         localGaps += 1;
       }

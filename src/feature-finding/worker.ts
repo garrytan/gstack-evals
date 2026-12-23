@@ -118,7 +118,7 @@ function processReference(
   if (!allowed.ok) return allowed.reason;
   const view = readerView(store, { scope: env.scope, audiences: opts.audiences, auth: opts.auth });
   if (isHidden(view.unread(ref))) return WAITING.otherReader;
-  // A correction stays with everyone its run was first read for, whoever reads it
+  // Everyone the run is for gets the receipt, whoever reads it
   const audiences = view.receiptAudiences(env);
   const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
   const generation = formatAnalysisGeneration();

@@ -796,13 +796,26 @@ describe("a recorded run becomes one receipt", () => {
       }
     }
     // Without a named group the run is recorded as before
+    rmSync(store);
     expect([reconcile().enqueued_missing, shown("factory-evals")]).toEqual([1, [1, 0, 1, 1, 0]]);
-    // A run its runner already recorded keeps the readers it had, read or not, and the line says the named group is not kept
+    // A run its runner already recorded is kept for them too, under every name, unless somebody else has read it
+    for (const recorded of ["run-a", "run-b"]) {
+      rmSync(store);
+      skillEval("run-a", "0", join(path, ".."));
+      if (recorded === "run-b") FeatureFindingStore.mutateFile(store, (s) => void (s.pendingReferences[0]!.envelope.run_id = "run-b"));
+      const was = load().pendingReferences;
+      expect([recorded, reconcile(["eng-leads"]).local_gaps_recorded, load().pendingReferences]).toEqual([recorded, 1, was]);
+      expect([recorded, shown("factory-evals"), shown("eng-leads")]).toEqual([recorded, [0, 1, 0, 0, 0], [1, 0, 1, 1, 1]]);
+    }
     rmSync(store);
     skillEval("run-a", "0", join(path, ".."));
-    const recorded = load().pendingReferences;
-    expect([reconcile(["eng-leads"]).local_gaps_recorded, load().pendingReferences]).toEqual([1, recorded]);
-    expect([shown("factory-evals"), shown("eng-leads")]).toEqual([[1, 0, 1, 1, 0], [0, 0, 1, 0, 0]]);
+    shown("factory-evals");
+    reconcile(["eng-leads"]);
+    expect([shown("factory-evals"), shown("eng-leads")]).toEqual([[0, 0, 1, 1, 0], [0, 0, 1, 0, 0]]);
+    // A second list can only take readers away
+    rmSync(store);
+    for (const listed of [["factory-evals", "eng-leads"], ["eng-leads"], ["factory-evals", "eng-leads"]]) reconcile(listed);
+    expect([load().localGaps.map((g) => g.audience_scopes), shown("factory-evals"), shown("eng-leads")]).toEqual([[["eng-leads"]], [0, 0, 0, 0, 0], [0, 0, 0, 0, 1]]);
   });
 
   test("a gap line whose key could stand for two runs is shown to nobody", () => {
@@ -1047,6 +1060,43 @@ describe("a recorded run becomes one receipt", () => {
         expect([tie, read("aud-a")[1], load().receipts.map((r) => r.audience_scopes)]).toEqual([tie, 0, [["aud-a"], ["aud-a"]]]);
         rmSync(store);
       }
+    });
+
+    test("is written for everyone its group has when one of them reads it under a new name", () => {
+      const { path } = skillEval("run-one", "0");
+      read("aud-a", "aud-b");
+      const { path: second } = skillEval("run-two", "1");
+      writeFileSync(path, readFileSync(second));
+      same(path, "run-one");
+      FeatureFindingStore.mutateFile(store, (s) => void s.pendingReferences.push(s.pendingReferences.splice(1, 1)[0]!));
+      expect(load().pendingReferences.map((r) => r.envelope.run_id)).toEqual(["run-one", "run-one", "run-two"]);
+      FeatureFindingStore.mutateFile(store, (s) => void s.pendingReferences.push(s.pendingReferences.splice(1, 1)[0]!));
+      expect(read("aud-b")[1]).toBe(0);
+      expect(load().receipts.map((r) => [r.run_id, r.audience_scopes])).toEqual(["run-one", "run-two", "run-one"].map((run) => [run, ["aud-a", "aud-b"]]));
+      skillEval("run-one", "0", join(dir, "third"), "3.0.0");
+      expect(read("aud-a")[1]).toBe(0);
+    });
+
+    test("keeps its readers when the policy no longer lists who recorded it", () => {
+      const { path } = skillEval("run-one", "0");
+      FeatureFindingStore.mutateFile(store, (s) => void Object.assign(s.pendingReferences[0]!, { verdict_path: null, envelope: { ...s.pendingReferences[0]!.envelope, retention_expires_at_utc: "2020-01-01T00:00:00Z" } }));
+      read("aud-a");
+      FeatureFindingStore.mutateFile(store, (s) => void (s.pendingReferences[0]!.envelope.producer_id = "former"));
+      same(path);
+      expect([read("aud-b")[1], read("aud-a")[1]]).toEqual([1, 0]);
+    });
+
+    test("committed without a receipt and with nothing found is still only for those its gap line names", () => {
+      skillEval("run-one", "0");
+      const { envelope } = load().pendingReferences[0]!;
+      FeatureFindingStore.mutateFile(store, (s) => {
+        s.pendingReferences = [];
+        const { claim_key } = s.claimRun(envelope, two, now);
+        s.noteEvalNotPassed(claim_key!, "eval_not_passed: FAIL", ["aud-a"], now);
+        for (const run_id of ["run-one", "run-two"]) s.enqueuePendingReference({ ...envelope, run_id, trigger_kind: run_id === "run-one" ? "invalidation" : "durable_completion" }, 1, now, { runner: "skill-eval", verdict_path: join(dir, "run-one", "verdict.json"), scope_source: "set" });
+      });
+      expect([read("aud-b"), load().localGaps.length]).toEqual([[[], 2, 0], 1]);
+      expect([read("aud-a")[1], new Set(load().receipts.flatMap((r) => r.audience_scopes))]).toEqual([0, new Set(["aud-a"])]);
     });
 
     test("nobody has read stays with the readers of a run that only claimed it or has only a gap line about it", () => {

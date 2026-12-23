@@ -97,14 +97,6 @@ function runIndexKey(scope: string, suite: SuiteId, runId: string): string {
   return `${scope}::run::${suite}::${runId}`;
 }
 
-export interface HeldResults {
-  records: PendingReference[];
-  /** The result a claim's receipts, findings and gap lines were made from. A claim nobody has read gives what waits under it. */
-  madeFrom(claimKey: string, refId?: string): string[];
-  /** Who each result was first read for. */
-  readBy: Map<string, readonly string[]>;
-}
-
 export class FeatureFindingStore {
   public claims = new Map<string, ClaimRecord>();
   public latestClaimByRun = new Map<string, { claim_key: string; authoritative_order: number }>();
@@ -961,24 +953,10 @@ export class FeatureFindingStore {
     return { ok: true, affected: locks };
   }
 
-  /** Which runs hold which results. A record that was refused, or replaced before anyone read it, holds none. */
-  heldResults(scope: string, auth: AuthPolicy): HeldResults {
-    const records = this.pendingReferences.filter(({ envelope: e, processed, outcome, authoritative_order }) =>
-      e.scope === scope && e.trigger_kind !== "invalidation" && validateTriggerEnvelope(e, auth).ok && (processed ? outcome !== "superseded" : this.claimRefusal(e, authoritative_order) === null));
-    const waiting = new Map<string, string[]>();
-    for (const { envelope: e } of records) {
-      const key = buildClaimKey(e.scope, e.suite, e.run_id, e.authoritative_revision);
-      waiting.set(key, [...(waiting.get(key) ?? []), e.verdict_digest]);
-    }
-    const refs = new Map(this.pendingReferences.map((r) => [r.ref_id, r.envelope]));
-    // A withdrawal's receipt replaces the one it takes back, so its claim says which result was read
-    const madeFrom = (key: string, refId?: string) => {
-      const from = [this.claims.get(key), refs.get(refId ?? "")].find((x) => x && x.trigger_kind !== "invalidation");
-      return from ? [from.verdict_digest] : (waiting.get(key) ?? []);
-    };
-    const readBy = new Map<string, readonly string[]>();
-    for (const r of this.receipts) if (r.scope === scope) for (const result of madeFrom(r.claim_key, r.ref_id)) if (!readBy.has(result)) readBy.set(result, r.audience_scopes);
-    return { records, madeFrom, readBy };
+  /** The records that say which run holds which result. One that was refused, or replaced before anyone read it, says nothing. */
+  standingRecords(scope: string, auth: AuthPolicy): PendingReference[] {
+    return this.pendingReferences.filter(({ envelope: e, processed, outcome, authoritative_order }) =>
+      e.scope === scope && e.trigger_kind !== "invalidation" && (processed ? outcome !== "superseded" : validateTriggerEnvelope(e, auth).ok && this.claimRefusal(e, authoritative_order) === null));
   }
 
   revokeAudience(

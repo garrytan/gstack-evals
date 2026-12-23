@@ -315,9 +315,10 @@ export interface LocalGapRecord {
   reason: string;
   at_utc: string;
   audience_scopes?: string[];
-  /** All three are set when the line has no claim to take them from. */
+  /** Both are set when the line has no claim to take them from. */
   producer_id?: string;
   scope_source?: ScopeSource;
+  /** Set when a manifest named who this result is for. */
   verdict_digest?: string;
 }
 
