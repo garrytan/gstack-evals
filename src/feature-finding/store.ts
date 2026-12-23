@@ -403,7 +403,7 @@ export class FeatureFindingStore {
     source: Pick<PendingReference, "runner" | "verdict_path" | "decision" | "scope_source">,
   ): { ok: true; ref: PendingReference; duplicate: boolean } | { ok: false; reason: string } {
     const latest = this.pendingReferences
-      .filter((r) => r.outcome !== "superseded" && r.envelope.scope === envelope.scope && r.envelope.suite === envelope.suite && r.envelope.run_id === envelope.run_id)
+      .filter((r) => r.envelope.scope === envelope.scope && r.envelope.suite === envelope.suite && r.envelope.run_id === envelope.run_id)
       .reduce<PendingReference | null>((a, b) => (a && a.authoritative_order > b.authoritative_order ? a : b), null);
     if (!latest) return this.enqueuePendingReference(envelope, 1, nowUtc, source);
     if (latest.envelope.evidence_digest === envelope.evidence_digest && latest.envelope.verdict_digest === envelope.verdict_digest) {

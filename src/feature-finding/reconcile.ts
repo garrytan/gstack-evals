@@ -234,7 +234,7 @@ function listRuns(store: FeatureFindingStore, scope: string, view: ReaderView): 
   };
   const latest = new Map<string, PendingReference>();
   for (const r of store.pendingReferences) {
-    if (r.envelope.scope !== scope || r.envelope.trigger_kind === "invalidation" || r.outcome === "superseded") continue;
+    if (r.envelope.scope !== scope || r.envelope.trigger_kind === "invalidation") continue;
     const run = `${r.envelope.suite}::${r.envelope.run_id}`;
     if (r.authoritative_order >= (latest.get(run)?.authoritative_order ?? r.authoritative_order)) latest.set(run, r);
   }
