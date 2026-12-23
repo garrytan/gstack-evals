@@ -1008,7 +1008,7 @@ describe("a recorded run becomes one receipt", () => {
         });
         const withdrawn = () => [...load().claims.values()].filter((c) => c.invalidated && c.run_id === "run-one").length;
         expect([state, read("aud-b")[1], withdrawn()]).toEqual([state, state === "waiting" ? 2 : 1, 0]);
-        expect([state, read("aud-a")[1], withdrawn(), load().pendingReferences.filter((r) => !r.processed)]).toEqual([state, 0, state === "expired" ? 2 : 3, []]);
+        expect([state, read("aud-a")[1], withdrawn(), load().pendingReferences.filter((r) => !r.processed)]).toEqual([state, 0, 3, []]);
         expect([state, load().receipts.at(-1)!.audience_scopes]).toEqual([state, ["aud-a"]]);
         rmSync(store);
       }
@@ -1217,6 +1217,17 @@ describe("a recorded run becomes one receipt", () => {
       }
     });
 
+    test("keeps a manifest's own line apart from the same words the eval left first", () => {
+      const { envelope } = (skillEval("run-one", "1"), load().pendingReferences[0]!);
+      FeatureFindingStore.mutateFile(store, (s) => {
+        const { claim_key } = s.claimRun(envelope, two, now);
+        s.noteEvalNotPassed(claim_key!, "eval_not_passed: FAIL", ["aud-a"], now);
+        for (const added of [1, 0]) expect(reconcileMissingResults({ store: s, manifests: [{ envelope, authoritative_order: 1, eligible: false, gap_reason: "eval_not_passed: FAIL" }], auth: two, nowUtc: now }).local_gaps_recorded).toBe(added);
+        s.noteEvalNotPassed(claim_key!, null, [], now, true);
+        expect(s.localGaps.map((g) => g.producer_id)).toEqual(["geva-runner"]);
+      });
+    });
+
     test("is held back by no record of another run that its run had moved past, or that contradicts it, once that expired unread", () => {
       for (const [order, outcome] of [[0, "superseded"], [1, null]] as const) {
         skillEval("run-one", "0");
@@ -1288,6 +1299,84 @@ describe("a recorded run becomes one receipt", () => {
       }
     });
 
+    test("keeps an expired receipt from every other result recorded under its revision", () => {
+      for (const gone of [true, false]) {
+        const { path } = skillEval("run-one", "0"), other = join(dir, "run-two");
+        FeatureFindingStore.mutateFile(store, (s) => void Object.assign(s.pendingReferences[0]!, { verdict_path: null, envelope: { ...s.pendingReferences[0]!.envelope, retention_expires_at_utc: "2020-01-01T00:00:00Z" } }));
+        read("aud-a", "aud-b");
+        const { path: second } = skillEval("run-two", "1", other);
+        read("aud-b");
+        const before = load().receipts;
+        FeatureFindingStore.mutateFile(store, (s) => {
+          const [one, { verdict_digest, evidence_digest, manifest_digest }] = s.pendingReferences.map((r) => r.envelope) as [contract.TriggerEnvelope, contract.TriggerEnvelope];
+          for (const [i, authoritative_revision] of [one.authoritative_revision, "b".repeat(40)].entries()) s.enqueuePendingReference({ ...one, authoritative_revision, verdict_digest, evidence_digest, manifest_digest, retention_expires_at_utc: `20${gone ? 20 : 99}-01-01T00:00:0${i}Z` }, 1, now, { runner: "skill-eval", scope_source: "set", decision: { passed: true, verdict: "PASS", reasons: [] }, ...(gone ? {} : { verdict_path: second }) });
+        });
+        const r = processPendingRuns({ storePath: store, scope: SCOPE, audiences: ["aud-b"], auth: two, skillPath: "stub", verifySkillPin });
+        expect([gone, r.waiting.map((w) => w.reason)]).toEqual([gone, ["conflicting_evidence_digest", "ambiguous_equal_order_revision_conflict"]]);
+        expect([gone, load().receipts]).toEqual([gone, before]);
+        // Nor does either take the other run's readers away
+        skillEval("run-two", "0", other, "3.0.0");
+        expect([gone, read("aud-b")[0]]).toEqual([gone, ["run-one", "run-two", "run-two"]]);
+        // The run's own bytes are read once they are back
+        same(path, "run-one");
+        read("aud-b");
+        expect([gone, load().receipts.filter((x) => x.run_id === "run-one").map((x) => x.status === "evidence_expired")]).toEqual([gone, [true, false]]);
+        rmSync(store);
+      }
+    });
+
+    test("stays with the readers of an expired receipt whose record is gone, and a receipt without its claim is refused", () => {
+      const { path } = skillEval("run-one", "0"), raw = () => JSON.parse(readFileSync(store, "utf8"));
+      FeatureFindingStore.mutateFile(store, (s) => void Object.assign(s.pendingReferences[0]!, { verdict_path: null, envelope: { ...s.pendingReferences[0]!.envelope, retention_expires_at_utc: "2020-01-01T00:00:00Z" } }));
+      read("aud-a");
+      same(path);
+      const good = raw();
+      for (const damage of [(x: typeof good) => delete x.pendingReferences[0].ref_id, (x: typeof good) => x.pendingReferences.shift()]) {
+        const x = structuredClone(good);
+        damage(x);
+        writeFileSync(store, JSON.stringify(x));
+        expect([read("aud-b")[1], load().receipts.length]).toEqual([1, 1]);
+      }
+      writeFileSync(store, JSON.stringify({ ...good, claims: [] }));
+      expect(() => read("aud-b")).toThrow("E_USAGE the store file is damaged");
+    });
+
+    test("keeps its place in the weekly list and in its run when a correction and a late record name the same order", () => {
+      const { path } = skillEval("run-one", "0"), late = join(dir, "late");
+      read("aud-a");
+      skillEval("run-two", "1", join(dir, "second"));
+      skillEval("run-late", "1", late, "4.0.0");
+      FeatureFindingStore.mutateFile(store, (s) => {
+        const [one, two, three] = s.pendingReferences.splice(0) as [contract.PendingReference, contract.PendingReference, contract.PendingReference];
+        s.pendingReferences.push(one);
+        const as = (r: contract.PendingReference, authoritative_revision: string, over: object) => ({ ...r.envelope, run_id: "run-one", authoritative_revision, ...over });
+        s.enqueuePendingReference(as(two, "b".repeat(40), { trigger_kind: "correction" }), 1, now, { runner: "skill-eval", scope_source: "set", verdict_path: two.verdict_path });
+        s.enqueuePendingReference(as(three, "c".repeat(40), { retention_expires_at_utc: "2020-01-01T00:00:00Z" }), 1, now, { runner: "skill-eval", scope_source: "set" });
+      });
+      read("aud-a");
+      expect(load().pendingReferences.map((r) => [r.authoritative_order, r.outcome])).toEqual([[1, "receipt"], [2, "receipt"], [1, "superseded"]]);
+      const w = runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: "aud-a", nowUtc: now, auth: two });
+      expect([w.runs.map((r) => r.run_id), w.unread_runs.runs]).toEqual([["run-one"], 0]);
+      // The late bytes recorded again are the run's newest result
+      same(join(late, "verdict.json"), "run-one");
+      expect(load().pendingReferences.at(-1)!.authoritative_order).toBe(3);
+      expect([read("aud-a")[1], load().pendingReferences.at(-1)!.outcome]).toEqual([0, "receipt"]);
+      expect(existsSync(path)).toBe(true);
+    });
+
+    test("is not mistaken for a record that was closed because a reading outranks it", () => {
+      const { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!;
+      FeatureFindingStore.mutateFile(store, (s) => {
+        s.claimRun({ ...envelope, authoritative_revision: "c".repeat(40), verdict_digest: "e".repeat(64) }, two, now, 3);
+        Object.assign(s.pendingReferences[0]!, { verdict_path: null, envelope: { ...envelope, retention_expires_at_utc: "2020-01-01T00:00:00Z" } });
+      });
+      read("aud-a");
+      expect(load().pendingReferences.map((r) => r.outcome)).toEqual(["superseded"]);
+      expect(runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: "aud-a", nowUtc: now, auth: two }).unread_runs.runs).toBe(0);
+      same(path, "run-one");
+      expect(load().pendingReferences.filter((r) => !r.processed).length).toBe(1);
+    });
+
     test("is recorded above whatever its run was read as, also by a reading no record holds", () => {
       skillEval("run-one", "0");
       const { envelope } = load().pendingReferences[0]!, s = new FeatureFindingStore(), source = { runner: "skill-eval", scope_source: "set" as const };
@@ -1312,6 +1401,17 @@ describe("a recorded run becomes one receipt", () => {
         const lines = (audience: string) => runWeeklyCrossSuiteSynthesis({ store: s, scope: SCOPE, requiredCommonAudience: audience, nowUtc: now, auth: two }).evidence_gaps.filter((g) => g.includes("private_gap")).length;
         expect([revision, first, lines("aud-a"), lines("aud-b")]).toEqual([revision, first, 1, 0]);
         rmSync(store);
+      }
+    });
+
+    test("is not told to others by a manifest line about it under another run name", () => {
+      const { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!, s = new FeatureFindingStore();
+      expect(direct(s, envelope, path, "aud-a").ok).toBe(true);
+      s.recordReceipt({ ref_id: "none", claim_key: [...s.claims.keys()][0]!, receipt_id: "ffr_1", scope: SCOPE, audience_scopes: ["aud-a"], status: "committed", processed_at_utc: now } as contract.RunReceipt);
+      reconcileMissingResults({ store: s, manifests: [{ envelope: { ...envelope, run_id: "run-two" }, authoritative_order: 1, eligible: false, gap_reason: "private_gap", audience_scopes: ["aud-a", "aud-b"], scope_source: "set" }], auth: two, nowUtc: now });
+      for (const [audience, lines] of [["aud-a", 1], ["aud-b", 0]] as const) {
+        const w = runWeeklyCrossSuiteSynthesis({ store: s, scope: SCOPE, requiredCommonAudience: audience, nowUtc: now, auth: two });
+        expect([audience, w.evidence_gaps.filter((g) => g.includes("private_gap")).length]).toEqual([audience, lines]);
       }
     });
 
@@ -1381,6 +1481,9 @@ describe("a recorded run becomes one receipt", () => {
       const { pendingReferences: refs } = FeatureFindingStore.loadFromFile(store);
       expect([over, refs.map((r) => r.runner ?? null)]).toEqual([over, [null, "weekly-stable"]]);
       expect(refs[0]!.verdict_path).toBe(path);
+      // Nor when the runner records it the ordinary way
+      record(path, { run_id: "run-a", scope: SCOPE, suite_id: "weekly-stable", trigger_kind: "durable_completion", [over]: "d".repeat(64) });
+      expect(FeatureFindingStore.loadFromFile(store).pendingReferences[0]!.runner).toBeUndefined();
       rmSync(store);
     }
   });

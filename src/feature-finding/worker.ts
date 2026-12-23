@@ -7,6 +7,7 @@ import {
   CANONICAL_SKILL_SHA256,
   formatAnalysisGeneration,
   buildClaimKey,
+  sameResult,
   sha256File,
   sha256Hex,
   validateTriggerEnvelope,
@@ -148,10 +149,10 @@ function processReference(
   const needsEvidence = env.trigger_kind !== "invalidation";
   const id = receipt("", null, { outcome: "no_evidence", evidence: "insufficient", outcome_reason: null }).receipt_id;
   const claim = store.claims.get(claimKey);
-  const sameResult = claim?.verdict_digest === env.verdict_digest && claim.evidence_digest === env.evidence_digest && claim.manifest_digest === env.manifest_digest;
+  const sameAsClaim = claim !== undefined && sameResult(claim, env);
   if (
     needsEvidence &&
-    sameResult &&
+    sameAsClaim &&
     store.receipts.some((r) => r.receipt_id === id && r.status !== "evidence_expired")
   ) {
     store.markReferenceProcessed(ref.ref_id, opts.nowUtc);
@@ -170,7 +171,7 @@ function processReference(
     if (Date.parse(opts.nowUtc) <= Date.parse(env.retention_expires_at_utc)) return missing;
     // An expired receipt would hide the real one. The same result needs no second one, and a changed one must stay in sight.
     if (store.receipts.some((r) => r.claim_key === claimKey && r.status !== "evidence_expired")) {
-      if (!sameResult) return "conflicting_evidence_digest";
+      if (!sameAsClaim) return "conflicting_evidence_digest";
       store.markReferenceProcessed(ref.ref_id, opts.nowUtc);
       return null;
     }
@@ -181,6 +182,8 @@ function processReference(
       return null;
     }
     if (refusal) return refusal;
+    // The claim keeps this result's place in its run, so nothing older or different can take it later
+    store.claimRun(env, opts.auth, opts.nowUtc, ref.authoritative_order, ref.scope_source, true);
     const failure = recordedFailure(ref.runner ?? "unknown-runner", ref.decision);
     store.recordReceipt(receipt("evidence_expired", null, { outcome: receiptOutcome(failure === null, null), evidence: "expired", outcome_reason: failure ?? `nobody read the run in time: ${missing}` }));
     return null;

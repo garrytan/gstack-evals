@@ -320,6 +320,8 @@ export interface LocalGapRecord {
   /** Both are set when the line has no claim to take them from. */
   producer_id?: string;
   scope_source?: ScopeSource;
+  /** The result a manifest's line is about, because that may have been read under another run's name. */
+  verdict_digest?: string;
 }
 
 export type TrialTerminationClass =
@@ -725,6 +727,11 @@ export function extractActionMechanismSignature(input: {
   const mechanism_digest = sha256Hex(JSON.stringify({ scope: input.scope, normalized_actions }));
   return { mechanism_digest, normalized_actions };
 }
+
+/** Whether two records hold the same bytes, evidence included. Everything that joins, closes or refuses a record asks this. */
+export const sameResult = (a: ResultDigests, b: ResultDigests): boolean =>
+  a.verdict_digest === b.verdict_digest && a.evidence_digest === b.evidence_digest && a.manifest_digest === b.manifest_digest;
+type ResultDigests = Pick<TriggerEnvelope, "verdict_digest" | "evidence_digest" | "manifest_digest">;
 
 /** Claim keys join their parts with "::", so a part that holds or touches one would let two runs share a key. */
 const isKeyPart = (part: unknown): boolean => typeof part === "string" && part !== "" && !part.includes("::") && !part.startsWith(":") && !part.endsWith(":");

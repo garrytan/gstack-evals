@@ -5,6 +5,7 @@ import { resolve } from "node:path";
 import {
   buildClaimKey,
   getScopeAcl,
+  sameResult,
   sanitizeUntrustedText,
   validateTriggerEnvelope,
   type AuthPolicy,
@@ -83,7 +84,7 @@ export function reconcileMissingResults(opts: {
       const clearedGapAudiences = entry.audience_scopes && scopeAcl
         ? [...new Set(entry.audience_scopes.filter((a) => scopeAcl.has(a)))].sort()
         : [];
-      const alreadyGap = store.localGaps.some((g) => g.claim_key === claimKey && g.reason === reason);
+      const alreadyGap = store.localGaps.some((g) => g.producer_id !== undefined && g.claim_key === claimKey && g.reason === reason);
       if (!alreadyGap) {
         store.localGaps.push({
           claim_key: claimKey,
@@ -93,6 +94,7 @@ export function reconcileMissingResults(opts: {
           audience_scopes: clearedGapAudiences,
           producer_id: env.producer_id,
           scope_source: entry.scope_source,
+          verdict_digest: env.verdict_digest,
         });
         localGaps += 1;
       }
@@ -106,10 +108,7 @@ export function reconcileMissingResults(opts: {
       (isInvalidation
         ? existing.invalidated
         : existing.invalidated ||
-          (existing.active_generation !== null &&
-            existing.evidence_digest === env.evidence_digest &&
-            existing.verdict_digest === env.verdict_digest &&
-            existing.manifest_digest === env.manifest_digest))
+          (existing.active_generation !== null && sameResult(existing, env)))
     ) {
       alreadyCommitted += 1;
       continue;
@@ -130,9 +129,8 @@ export function reconcileMissingResults(opts: {
         (preservedKind === "nightly_reconcile" || r.envelope.trigger_kind === preservedKind),
     );
     if (alreadyPending) {
-      const { verdict_digest, evidence_digest, manifest_digest } = alreadyPending.envelope;
       // Another result's file or runner would have this one read as something it is not
-      if (verdict_digest !== env.verdict_digest || evidence_digest !== env.evidence_digest || manifest_digest !== env.manifest_digest) {
+      if (!sameResult(alreadyPending.envelope, env)) {
         skippedInvalid += 1;
         continue;
       }
@@ -234,7 +232,7 @@ function listRuns(store: FeatureFindingStore, scope: string, view: ReaderView): 
   };
   const latest = new Map<string, PendingReference>();
   for (const r of store.pendingReferences) {
-    if (r.envelope.scope !== scope || r.envelope.trigger_kind === "invalidation") continue;
+    if (r.envelope.scope !== scope || r.envelope.trigger_kind === "invalidation" || r.outcome === "superseded") continue;
     const run = `${r.envelope.suite}::${r.envelope.run_id}`;
     if (r.authoritative_order >= (latest.get(run)?.authoritative_order ?? r.authoritative_order)) latest.set(run, r);
   }

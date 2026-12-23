@@ -54,7 +54,6 @@ function readerGroups(store: FeatureFindingStore, scope: string, auth: AuthPolic
   };
   // Two suites may use one run ID, so a run is named by both
   const runKey = (r: { suite: string; run_id: string }) => top(`run ${r.suite}::${r.run_id}`);
-  const refs = new Map(store.pendingReferences.map((r) => [r.ref_id, r.envelope]));
   for (const r of [...store.standingRecords(scope, auth).map((r) => r.envelope), ...[...store.claims.values()].filter((c) => c.scope === scope)]) {
     const [a, b] = [runKey(r), top(`result ${r.verdict_digest}`)];
     if (a !== b) above.set(a, b);
@@ -62,7 +61,7 @@ function readerGroups(store: FeatureFindingStore, scope: string, auth: AuthPolic
   const written = (key: string, to: readonly string[]) => groups.set(key, groups.get(key)?.filter((a) => to.includes(a)) ?? to);
   const receipts = store.receipts.filter((r) => r.scope === scope), receipted = new Set(receipts.map((r) => r.claim_key));
   for (const r of receipts) {
-    const run = refs.get(r.ref_id) ?? store.claims.get(r.claim_key);
+    const run = store.claims.get(r.claim_key);
     if (run) written(runKey(run), r.audience_scopes);
   }
   for (const c of store.claims.values()) if (c.scope === scope && c.read && !receipted.has(c.claim_key)) written(runKey(c), []);
@@ -101,7 +100,7 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
       if (store.isSaved && g.producer_id !== undefined) return "audience";
       const [, , suite, run_id] = g.claim_key.split("::") as [string, string, SuiteId, string];
       // A manifest names readers without knowing who the run was read for
-      const readers = g.producer_id === undefined ? undefined : groupOf({ suite, run_id, verdict_digest: "" });
+      const readers = g.producer_id === undefined ? undefined : groupOf({ suite, run_id, verdict_digest: g.verdict_digest ?? "" });
       return access(g, g.producer_id ?? claim?.producer_id, g.scope_source ?? claim?.scope_source, (g.audience_scopes ?? []).filter((a) => readers?.includes(a) ?? true));
     },
     finding(f) {

@@ -14,6 +14,7 @@ import {
   canonicalLockOrder,
   compareAnalysisGeneration,
   getScopeAcl,
+  sameResult,
   sanitizeUntrustedText,
   sha256Hex,
   validateFindingContribution,
@@ -206,7 +207,8 @@ export class FeatureFindingStore {
     }
     if (!raw.consumerVersions && raw.claims.length + (raw.receipts ?? []).length > 0) throw new Error("E_USAGE an older gstack-evals read runs from this store file and did not keep who each result is for; move it and its .history.jsonl file away and a new one is started");
     const named = [...raw.pendingReferences.filter((r) => r.processed).map((r) => r.envelope), ...raw.claims.map(([, c]) => c)];
-    if (named.some((e) => !/^[0-9a-f]{64}$/.test(e.verdict_digest))) throw new Error("E_USAGE the store file is damaged: a run that was read names no result");
+    const claimed = new Set(raw.claims.map(([key]) => key));
+    if (named.some((e) => !/^[0-9a-f]{64}$/.test(e.verdict_digest)) || (raw.receipts ?? []).some((r) => !claimed.has(r.claim_key))) throw new Error("E_USAGE the store file is damaged: a run that was read names no result");
     store.consumerEnabled = raw.consumerEnabled;
     store.outboxSeq = raw.outboxSeq;
     store.historySeq = raw.historySeq;
@@ -355,9 +357,7 @@ export class FeatureFindingStore {
         r.envelope.suite === envelope.suite &&
         r.envelope.run_id === envelope.run_id &&
         r.envelope.authoritative_revision === envelope.authoritative_revision &&
-        r.envelope.evidence_digest === envelope.evidence_digest &&
-        r.envelope.verdict_digest === envelope.verdict_digest &&
-        r.envelope.manifest_digest === envelope.manifest_digest &&
+        sameResult(r.envelope, envelope) &&
         r.envelope.trigger_kind === envelope.trigger_kind,
     );
     if (existing) {
@@ -403,10 +403,10 @@ export class FeatureFindingStore {
     source: Pick<PendingReference, "runner" | "verdict_path" | "decision" | "scope_source">,
   ): { ok: true; ref: PendingReference; duplicate: boolean } | { ok: false; reason: string } {
     const latest = this.pendingReferences
-      .filter((r) => r.envelope.scope === envelope.scope && r.envelope.suite === envelope.suite && r.envelope.run_id === envelope.run_id)
+      .filter((r) => r.outcome !== "superseded" && r.envelope.scope === envelope.scope && r.envelope.suite === envelope.suite && r.envelope.run_id === envelope.run_id)
       .reduce<PendingReference | null>((a, b) => (a && a.authoritative_order > b.authoritative_order ? a : b), null);
     if (!latest) return this.enqueuePendingReference(envelope, 1, nowUtc, source);
-    if (latest.envelope.evidence_digest === envelope.evidence_digest && latest.envelope.verdict_digest === envelope.verdict_digest) {
+    if (sameResult(latest.envelope, envelope)) {
       if (latest.outcome === "evidence_expired") {
         const { authoritative_revision, trigger_kind } = latest.envelope;
         return this.enqueuePendingReference({ ...envelope, authoritative_revision, trigger_kind }, latest.authoritative_order, nowUtc, source);
@@ -443,6 +443,8 @@ export class FeatureFindingStore {
     ref.processed = true;
     ref.processed_at_utc = nowUtc;
     ref.outcome = outcome;
+    // Its claim may rank it above the order it was queued with
+    if (outcome !== "superseded") ref.authoritative_order = this.claims.get(buildClaimKey(ref.envelope.scope, ref.envelope.suite, ref.envelope.run_id, ref.envelope.authoritative_revision))?.authoritative_order ?? ref.authoritative_order;
     this.save();
   }
 
@@ -600,7 +602,7 @@ export class FeatureFindingStore {
     }
 
     const refusal = this.claimRefusal(env, authoritativeOrder);
-    if (refusal === "stale_authoritative_revision") {
+    if (latestForRun && refusal === "stale_authoritative_revision") {
       this.appendHistory({
         at_utc: nowUtc,
         event: "stale_revision_rejected",
@@ -608,8 +610,8 @@ export class FeatureFindingStore {
         claim_key: claimKey,
         detail: {
           incoming_order: authoritativeOrder,
-          latest_order: latestForRun?.authoritative_order ?? null,
-          latest_claim_key: latestForRun?.claim_key ?? null,
+          latest_order: latestForRun.authoritative_order,
+          latest_claim_key: latestForRun.claim_key,
         },
       });
       this.save();
@@ -702,28 +704,25 @@ export class FeatureFindingStore {
     return { status: "existing", claim_key: claimKey, superseded_claim_key: null };
   }
 
-  /** Each run's newest result that expired unread. It has no claim, yet its run has moved past anything older. */
-  private expiredOrders(): Map<string, number> {
-    const orders = new Map<string, number>();
-    for (const { envelope: e, authoritative_order, outcome } of this.pendingReferences) {
-      const run = runIndexKey(e.scope, e.suite, e.run_id);
-      if (outcome === "evidence_expired") orders.set(run, Math.max(orders.get(run) ?? authoritative_order, authoritative_order));
-    }
-    return orders;
+  /** The run's newest claim. A withdrawal looks past results that expired unread, because it takes back what was read. */
+  private newestClaim(env: TriggerEnvelope): { claim_key: string; authoritative_order: number } | undefined {
+    if (env.trigger_kind !== "invalidation") return this.latestClaimByRun.get(runIndexKey(env.scope, env.suite, env.run_id));
+    const expired = new Set(this.receipts.filter((r) => r.status === "evidence_expired").map((r) => r.claim_key));
+    return [...this.claims.values()]
+      .filter((c) => c.scope === env.scope && c.suite === env.suite && c.run_id === env.run_id && (c.read || !expired.has(c.claim_key)))
+      .reduce<ClaimRecord | undefined>((a, b) => (a && a.authoritative_order > b.authoritative_order ? a : b), undefined);
   }
 
-  /** Why a claim or a newer expired result turns this record away, or null when it can be read. */
-  claimRefusal(env: TriggerEnvelope, order: number, expired = this.expiredOrders()): "stale_authoritative_revision" | "ambiguous_equal_order_revision_conflict" | "conflicting_evidence_digest" | null {
+  /** Why a claim turns this record away, or null when it can be read. */
+  claimRefusal(env: TriggerEnvelope, order: number): "stale_authoritative_revision" | "ambiguous_equal_order_revision_conflict" | "conflicting_evidence_digest" | null {
     const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
-    const existing = this.claims.get(claimKey), latest = this.latestClaimByRun.get(runIndexKey(env.scope, env.suite, env.run_id));
+    const existing = this.claims.get(claimKey), latest = this.newestClaim(env);
     if (env.trigger_kind === "invalidation" && existing) return null;
-    if (env.trigger_kind !== "invalidation" && order < (expired.get(runIndexKey(env.scope, env.suite, env.run_id)) ?? order)) return "stale_authoritative_revision";
     if (latest && latest.claim_key !== claimKey) {
       if (order < latest.authoritative_order) return "stale_authoritative_revision";
       if (order === latest.authoritative_order && env.trigger_kind !== "correction" && env.trigger_kind !== "invalidation") return "ambiguous_equal_order_revision_conflict";
     }
-    const same = !existing || (existing.evidence_digest === env.evidence_digest && existing.verdict_digest === env.verdict_digest && existing.manifest_digest === env.manifest_digest);
-    return same ? null : "conflicting_evidence_digest";
+    return !existing || sameResult(existing, env) ? null : "conflicting_evidence_digest";
   }
 
   commitAnalysis(params: CommitAnalysisParams): CommitAnalysisResult {
@@ -1009,9 +1008,8 @@ export class FeatureFindingStore {
 
   /** The records that say which run holds which result. One that was refused, or replaced before anyone read it, says nothing. */
   standingRecords(scope: string, auth: AuthPolicy): PendingReference[] {
-    const expired = this.expiredOrders();
     return this.pendingReferences.filter(({ envelope: e, processed, outcome, authoritative_order }) =>
-      e.scope === scope && e.trigger_kind !== "invalidation" && (processed ? outcome !== "superseded" : validateTriggerEnvelope(e, auth).ok && this.claimRefusal(e, authoritative_order, expired) === null));
+      e.scope === scope && e.trigger_kind !== "invalidation" && (processed ? outcome !== "superseded" : validateTriggerEnvelope(e, auth).ok && this.claimRefusal(e, authoritative_order) === null));
   }
 
   revokeAudience(
