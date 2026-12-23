@@ -18,7 +18,8 @@
 # head and tree, every test file in bun test's JUnit report, and a check:<command> entry that each check step appends only
 # after its command passed with no warning. .gstack/pregate.json's run_profiles and ship_lanes_from say which runs and lanes it covers.
 # gstack is fetched from its stable branch, as sealed.yml does, because tests/ci/sealed-workflow.test.ts runs sealed.yml's steps
-# with gstack's real sealed checker on scratch repositories. So a new gstack release that stops refusing what it should fails here.
+# with gstack's real sealed checker on scratch repositories. So a gstack release that stops refusing one of the kinds of content
+# .gstack/pregate.json's sealed policy names fails here.
 # Docs-only pull requests: when every path a pull request into the default branch changes is human-facing docs, typecheck
 # and the tests skip, and so does the tested-tree record, so no lane carries from that run. errors:check, wiki:check and
 # sealed.yml still run, and the checks job still reports success. The default branch's scripts/docs-only.ts decides, on the

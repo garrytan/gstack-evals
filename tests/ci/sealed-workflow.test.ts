@@ -15,7 +15,7 @@ const body = text
   .join("\n");
 const job = (Bun.YAML.parse(text) as { jobs: { sealed: Job } }).jobs.sealed;
 const SHA = /^[0-9a-f]{40}$/;
-const SCAN = 'bun --no-env-file --config=/dev/null "$RUNNER_TEMP/gstack/bin/gstack-pregate" sealed --range "$BASE_SHA..$HEAD_SHA" --base "$POLICY_BRANCH"';
+const SCAN = 'bun --no-env-file --config=/dev/null --no-install "$RUNNER_TEMP/gstack/bin/gstack-pregate" sealed --range "$BASE_SHA..$HEAD_SHA" --base "$POLICY_BRANCH"';
 const fetchesGstack = (s: Step) => (s.run ?? "").includes("https://github.com/garrytan/gstack.git");
 const step = (needle: string) => job.steps.findIndex((s) => (s.uses ?? s.run ?? "").includes(needle));
 const bash = (script: string, cwd: string, env: Record<string, string> = {}) =>
@@ -101,7 +101,7 @@ describe("sealed.yml", () => {
   });
 
   test("runs only known commands, so nothing from the pull request executes", () => {
-    const known = /^(git |test |mkdir -p |printf |attributes=|policy=|find \. |grep -Eq |curl -fsSL |unzip -q |bun --no-env-file --config=\/dev\/null "\$RUNNER_TEMP\/(gstack\/bin\/gstack-pregate|blind-answers\.ts)" )/;
+    const known = /^(git |test |mkdir -p |printf |attributes=|policy=|find \. |grep -Eq |curl -fsSL |unzip -q |bun --no-env-file --config=\/dev\/null (--no-install "\$RUNNER_TEMP\/gstack\/bin\/gstack-pregate"|"\$RUNNER_TEMP\/blind-answers\.ts") )/;
     // The Bun install's retry loop and npm fallback (tests/ci/bun-install.test.ts runs them), matched line for line.
     const bunInstall = /^(for delay in 15 30 60 end; do|rm -f "\$RUNNER_TEMP\/bun\.zip"|\[ "\$delay" = end \] && break|echo "::warning::The Bun release download failed[^"$]*(\$\{delay\}s|\$BUN_VERSION from registry\.npmjs\.org)"|sleep "\$delay"|done|if \[ -f "\$RUNNER_TEMP\/bun\.zip" \]; then|else|fi|tar -xzf "\$RUNNER_TEMP\/bun\.tgz" -C "\$RUNNER_TEMP\/bun-linux-x64" --strip-components=2 package\/bin\/bun)$/;
     const lines = job.steps.flatMap((s) => (s.run ?? "").split("\n").map((l) => l.trim()).filter(Boolean));
@@ -148,17 +148,17 @@ function commit(repo: string, files: Record<string, string>, message: string): s
 }
 
 /** A remote whose main carries the strict policy, and a clone of it to build pull requests and pushes in. */
-function fixture() {
+function fixture(sealed: object = STRICT) {
   const dir = mkdtempSync(join(tmpdir(), "sealed-policy-"));
   const remote = join(dir, "remote.git");
   const src = join(dir, "src");
   git(dir, `git init -q --bare -b main remote.git && git init -q -b main src && git -C src remote add origin "${remote}"`);
-  const main = commit(src, { ".gstack/pregate.json": JSON.stringify({ sealed: STRICT }), "a.txt": "a\n", "scripts/blind-answers.ts": BLIND_RULE }, "strict policy");
+  const main = commit(src, { ".gstack/pregate.json": JSON.stringify({ sealed }), "a.txt": "a\n", "scripts/blind-answers.ts": BLIND_RULE }, "strict policy");
   git(src, "git push -q origin main");
   return { dir, remote, src, main };
 }
 
-function runSealed(f: ReturnType<typeof fixture>, event: Event): { status: number | null; out: string } {
+function runSealed(f: ReturnType<typeof fixture>, event: Event): { status: number | null; out: string; err: string } {
   if (!CHECKER) throw new Error("gstack-pregate not found: ci.yml fetches it into $RUNNER_TEMP/gstack");
   const work = mkdtempSync(join(f.dir, "checkout-"));
   git(work, `git init -q . && git remote add origin "${f.remote}" && git fetch -q origin "+refs/heads/*:refs/remotes/origin/*" && git checkout -q --detach ${event.head}`);
@@ -166,14 +166,16 @@ function runSealed(f: ReturnType<typeof fixture>, event: Event): { status: numbe
   symlinkSync(CHECKER, join(temp, "gstack"));
   const env: Record<string, string> = { RUNNER_TEMP: temp, HOME, EVENT: event.name, BEFORE: event.before, BASE_SHA: event.base, HEAD_SHA: event.head, POLICY_BRANCH: "main", WORKFLOW_SHA: event.name === "push" ? event.head : f.main };
   let out = "";
+  let err = "";
   for (const s of job.steps) {
     if (!s.run || s.run.includes("releases/download/") || fetchesGstack(s)) continue;
     for (const key of Object.keys(s.env ?? {})) expect(Object.keys(env)).toContain(key);
     const r = bash(s.run, work, env);
     out += r.stdout.toString();
-    if (r.status !== 0) return { status: r.status, out };
+    err += r.stderr.toString();
+    if (r.status !== 0) return { status: r.status, out, err };
   }
-  return { status: 0, out };
+  return { status: 0, out, err };
 }
 
 describe("sealed.yml on a fixture repository", () => {
@@ -209,6 +211,28 @@ describe("sealed.yml on a fixture repository", () => {
       const pr = runSealed(f, { name: "pull_request_target", before: "", base: f.main, head });
       expect(pr.status).toBe(2);
       expect(pr.out).not.toContain("ZZ-BLIND");
+    },
+    60_000,
+  );
+
+  test.skipIf(!LIVE)(
+    "gstack's checker refuses one made-up example of each kind of content this repository's own sealed policy names",
+    () => {
+      const f = fixture(JSON.parse(readFileSync(join(import.meta.dir, "..", "..", ".gstack", "pregate.json"), "utf8")).sealed);
+      git(f.src, "git checkout -qb leak");
+      const planted: Record<string, [string, string]> = {
+        "sealed.path": ["tasks/heldout/zz.json", "{}\n"],
+        "sealed.transcript": ["out/runs/zz.txt", "made up\n"],
+        "sealed.answer": ["notes/answer.txt", "SEALED" + " ANSWER: made up\n"],
+        "sealed.seed": ["notes/seed.txt", "holdout" + "_seed = 0000zz\n"],
+        "sealed.local_path": ["notes/path.txt", "see /ho" + "me/zz/notes\n"],
+      };
+      const head = commit(f.src, Object.fromEntries(Object.values(planted)), "one of each kind");
+      git(f.src, "git push -q origin leak");
+      const pr = runSealed(f, { name: "pull_request_target", before: "", base: f.main, head });
+      expect(pr.status).not.toBe(0);
+      expect(pr.out).toMatch(/^SEALED[:] refused findings=5 .*policy=origin\/main( |$)/m);
+      expect([...pr.err.matchAll(/^ +(sealed\.\w+) +([^\s:]+)/gm)].map((m) => [m[1]!, m[2]!]).sort()).toEqual(Object.entries(planted).map(([rule, [path]]) => [rule, path]).sort());
     },
     60_000,
   );

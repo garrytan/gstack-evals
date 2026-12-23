@@ -3,7 +3,7 @@
 # conflict its way out of its own check. It also runs on every push to main and scans the pushed range (before..after), so
 # content that reached main without a clear pull request scan, such as a merge while the check was red, still fails a run. The pull request is only read as data: its head is checked out without credentials,
 # the token can only read, and the job runs gstack's checker, fetched from gstack's stable branch (the run prints its version and full commit), with Bun's
-# env-file and bunfig loading off. The checker reads the pull request through git objects alone, so the job deletes the checked-out files first:
+# env-file and bunfig loading and its automatic package download off. The checker reads the pull request through git objects alone, so the job deletes the checked-out files first:
 # no tsconfig.json, package.json or other file from the pull request sits where Bun looks. No code from the pull request runs,
 # which is why allow-unsafe-pr-checkout can let fork pull requests past checkout's guard. Bun is downloaded at a pinned
 # version, from the release or, when GitHub's release download fails four times, from npm, and checked against a pinned
@@ -128,5 +128,5 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           POLICY_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
-          bun --no-env-file --config=/dev/null "$RUNNER_TEMP/gstack/bin/gstack-pregate" sealed --range "$BASE_SHA..$HEAD_SHA" --base "$POLICY_BRANCH" | tee "$RUNNER_TEMP/sealed.txt"
+          bun --no-env-file --config=/dev/null --no-install "$RUNNER_TEMP/gstack/bin/gstack-pregate" sealed --range "$BASE_SHA..$HEAD_SHA" --base "$POLICY_BRANCH" | tee "$RUNNER_TEMP/sealed.txt"
           grep -Eq "^SEALED[:] clear .*policy=origin/$POLICY_BRANCH( |\$)" "$RUNNER_TEMP/sealed.txt" || { echo "sealed: no clear verdict under origin/$POLICY_BRANCH's policy" >&2; exit 1; }
