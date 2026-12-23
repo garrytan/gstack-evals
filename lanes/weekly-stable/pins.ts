@@ -90,6 +90,9 @@ export const MODEL_KEYS = Object.keys(MODELS) as ModelKey[];
  *  first ISO week it covers and move the old ids into PAST_SERIES. Numbers from two series are never compared or put in one table. */
 export const SERIES = 2;
 export const SERIES_FIRST_WEEK = "2026-W52";
+/** Why no paid part runs yet: the preregistration's pilot after a rig change (its line on pilots) hasn't run on this series. The
+ *  dated change that records the pilot's result deletes this and the line in cli.ts that reads it. */
+export const PILOT_DUE: string | null = "the nine-session pilot on Claude Opus 5.6 and Claude Code 2.1.354 has no recorded result yet; run weekly-pilot, and record it in a dated pre-run change";
 /** The two checks gstack asks of a plan this size that pre-run change 12 skipped. The record and the release notes name them. gstack
  *  only warns when they are missing, so on their own they never make a week INCOMPLETE. */
 export const NOT_DONE: readonly string[] = ["a smoke run with a no-gstack baseline before the plan was frozen", "a comparison of stable with itself to measure noise"];
@@ -105,7 +108,7 @@ const PAST_SERIES: Record<number, Record<ModelKey, { id: string; name: string }>
 /** A week's series: the one resolve recorded, or 1 for a week.json from before the field. No week means the current one. */
 export function seriesOf(w: { series?: number } | null | undefined): number {
   const n = w ? (w.series ?? 1) : SERIES;
-  if (n !== SERIES && !Object.hasOwn(PAST_SERIES, n)) throw new Error("E_WEEKLY_PIN week.json's series " + JSON.stringify(n) + " is not one this lane has run (1 to " + SERIES + ")");
+  if (typeof n !== "number" || (n !== SERIES && !Object.hasOwn(PAST_SERIES, n))) throw new Error("E_WEEKLY_PIN week.json's series " + JSON.stringify(n) + " is not one this lane has run (1 to " + SERIES + ")");
   return n;
 }
 /** The series an ISO week label (YYYY-Www) falls in. */
