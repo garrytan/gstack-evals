@@ -23,7 +23,7 @@ const HELP = [
   "  b-gates --frame <b2-frame.json> --work <dir> --out <jsonl> [--limit <n>] [--shard <i>/<n>] [--only <ghsa,...>]",
   "          (deletes each clone whose unit does not await the visibility read)",
   "  vis-requests --b <jsonl> --frame <b2-frame.json> --work <dir> --out <jsonl>",
-  "  vis-send --requests <jsonl> --out <dir> --run-id <id> --item <ledger item>     (paid: Opus 5.6 and GPT-6.3 Astra)",
+  "  vis-send --requests <jsonl> --out <dir> --run-id <id> --item <ledger item>     (paid: Opus 5.5 and GPT-6.2 Astra)",
   "  vis-read --requests <jsonl> --replies <jsonl> --out <json>",
   "  draw --p <jsonl> --b <jsonl> --visibility <json> --out <json>",
   "  counts --p <jsonl> --b <jsonl> [--visibility <json>] [--draw <json>] --out <json>",

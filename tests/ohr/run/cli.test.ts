@@ -1,10 +1,10 @@
 // Value: protects=the run command's refusals before anything is built or spent: the upstream override, briefs and out dirs inside the repo, a model the launch does not run, caps past the launch's frozen ledger line, and a launch with no fresh receipts sink.
 import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { planRun } from "../../../lanes/office-hours-rewrite/run/cli.ts";
+import { imageProblem, planRun, runCommand } from "../../../lanes/office-hours-rewrite/run/cli.ts";
 import { LEDGER_LINES } from "../../../lanes/office-hours-rewrite/run/manifest.ts";
 
 const briefs = mkdtempSync(join(tmpdir(), "ohr-cli-briefs-"));
@@ -32,6 +32,12 @@ test("a model the launch does not run is refused", () => expect(why(() => planRu
 test("caps one micro-dollar past the launch's frozen line are refused", () => {
   expect(why(() => planRun(argv({ "--spend-cap": String(LEDGER_LINES.stage1.cap - 30), "--sim-spend-cap": "30" }), env()))).toBe("");
   expect(why(() => planRun(argv({ "--spend-cap": String(LEDGER_LINES.stage1.cap - 30), "--sim-spend-cap": "30.000001" }), env()))).toStartWith("E_OHR_CAP_LINE");
+});
+test("a checkout whose trial image runs another Claude Code refuses before anything is built or spent", async () => {
+  const dir = out(), err: string[] = [];
+  expect(await runCommand(argv({ "--out": dir }), { out: () => {}, err: (l) => err.push(l) }, env())).toBe(2);
+  expect([err.join("\n"), existsSync(dir)]).toEqual([expect.stringContaining("the study is frozen on 2.1.314"), false]);
+  expect([imageProblem(["sol"], "2.1.354"), imageProblem(["opus", "sol"], "2.1.314")]).toEqual([null, null]);
 });
 test("a launch with no receipts sink is refused", () => expect(why(() => planRun(argv(), {}))).toContain("GSTACK_EVALS_EPHEMERAL=1"));
 
