@@ -1465,6 +1465,9 @@ describe("a recorded run becomes one receipt", () => {
       // The older failure is replaced now, so another unread pass counts as one
       FeatureFindingStore.mutateFile(store, (s) => void s.recordRun({ ...s.pendingReferences[0]!.envelope, verdict_digest: "e".repeat(64) }, now, { runner: "skill-eval", scope_source: "set", decision: pass }));
       expect(counts()).toEqual([[], { runs: 1, not_passed: 0 }]);
+      // The bytes that failed are back, called a pass
+      record(join(dir, "run-one", "verdict.json"), { run_id: "run-one", scope: SCOPE, decision: pass });
+      expect(counts()).toEqual([[], { runs: 1, not_passed: 1 }]);
       // A failure that was withdrawn counts for nothing, whichever revision the withdrawal names
       for (const over of [{}, { authoritative_revision: "d".repeat(40) }]) {
         rmSync(store);
@@ -1653,6 +1656,16 @@ describe("a recorded run becomes one receipt", () => {
         expect([over, read("aud-a")[0], load().pendingReferences.map((r) => r.outcome ?? null)]).toEqual([over, ["run-one", "run-one"], ["receipt", kept ? null : "superseded", "receipt"]]);
         rmSync(store);
       }
+    });
+
+    test("closes no other producer's waiting result", () => {
+      const { path } = skillEval("run-one", "0"), both = { ...two, allowedProducers: new Set(["geva-runner", "second"]) };
+      const { path: other } = skillEval("run-two", "1", join(dir, "other"));
+      FeatureFindingStore.mutateFile(store, (s) => void s.pendingReferences.pop());
+      record(other, { run_id: "run-one", scope: SCOPE, producer_id: "second", decision: { passed: false, verdict: "FAIL", reasons: [] } });
+      expect(load().pendingReferences.map((r) => r.outcome ?? null)).toEqual([null, null]);
+      processPendingRuns({ storePath: store, scope: SCOPE, audiences: ["aud-a"], auth: both, skillPath: "stub", verifySkillPin });
+      expect(load().pendingReferences.map((r) => [r.verdict_path, r.outcome])).toEqual([[path, "receipt"], [other, "receipt"]]);
     });
 
     test("waits beside the same result from another producer, whichever way it is queued", () => {
