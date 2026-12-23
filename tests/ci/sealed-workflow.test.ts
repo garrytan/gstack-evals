@@ -16,6 +16,7 @@ const body = text
 const job = (Bun.YAML.parse(text) as { jobs: { sealed: Job } }).jobs.sealed;
 const SHA = /^[0-9a-f]{40}$/;
 const SCAN = 'bun --no-env-file --config=/dev/null "$RUNNER_TEMP/gstack/bin/gstack-pregate" sealed --range "$BASE_SHA..$HEAD_SHA" --base "$POLICY_BRANCH"';
+const fetchesGstack = (s: Step) => (s.run ?? "").includes("https://github.com/garrytan/gstack.git");
 const step = (needle: string) => job.steps.findIndex((s) => (s.uses ?? s.run ?? "").includes(needle));
 const bash = (script: string, cwd: string, env: Record<string, string> = {}) =>
   spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", script], { cwd, env: { PATH: process.env.PATH ?? "", ...env } });
@@ -34,13 +35,18 @@ describe("sealed.yml", () => {
     expect(body).toContain("HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}");
   });
 
-  test("pins every action and the gstack fetch to a full commit sha", () => {
+  test("pins every action to a full commit sha, and fetches gstack only from its stable branch and prints the version and commit", () => {
     const uses = [...body.matchAll(/uses:\s*(\S+)/g)].map((m) => m[1]!);
     expect(uses.length).toBeGreaterThan(0);
     for (const ref of uses) expect(ref.split("@")[1] ?? "").toMatch(SHA);
-    const pin = body.match(/GSTACK_SHA:\s*([0-9a-f]+)\s*# gstack v\d+\.\d+\.\d+\.\d+/);
-    expect(pin?.[1] ?? "").toMatch(SHA);
-    expect(body).toContain('test "$(git -C "$RUNNER_TEMP/gstack" rev-parse HEAD)" = "$GSTACK_SHA"');
+    expect(job.steps.filter(fetchesGstack).map((s) => s.run!.trim().split("\n"))).toEqual([
+      [
+        'git init -q "$RUNNER_TEMP/gstack"',
+        'git -C "$RUNNER_TEMP/gstack" fetch -q --depth 1 https://github.com/garrytan/gstack.git refs/heads/stable',
+        'git -C "$RUNNER_TEMP/gstack" checkout -q --detach FETCH_HEAD',
+        `printf 'gstack stable: v%s %s\\n' "$(cat "$RUNNER_TEMP/gstack/VERSION")" "$(git -C "$RUNNER_TEMP/gstack" rev-parse HEAD)"`,
+      ],
+    ]);
   });
 
   test("reads the pull request as data: head sha, full history, no persisted token, read-only, no secrets", () => {
@@ -112,7 +118,7 @@ describe("sealed.yml", () => {
 });
 
 // The fixture runs: sealed.yml's own steps, minus the Bun and gstack downloads, after a checkout like actions/checkout's, with
-// gstack's real checker. ci.yml fetches it at sealed.yml's pin into $RUNNER_TEMP/gstack; elsewhere a local
+// gstack's real checker. ci.yml fetches it from the branch sealed.yml uses into $RUNNER_TEMP/gstack; elsewhere a local
 // install serves, and without one these tests skip.
 const CHECKER = [process.env.RUNNER_TEMP ? join(process.env.RUNNER_TEMP, "gstack") : "", join(homedir(), ".local", "share", "gstack")].find(
   (d) => d && existsSync(join(d, "bin", "gstack-pregate")),
@@ -161,7 +167,7 @@ function runSealed(f: ReturnType<typeof fixture>, event: Event): { status: numbe
   const env: Record<string, string> = { RUNNER_TEMP: temp, HOME, EVENT: event.name, BEFORE: event.before, BASE_SHA: event.base, HEAD_SHA: event.head, POLICY_BRANCH: "main", WORKFLOW_SHA: event.name === "push" ? event.head : f.main };
   let out = "";
   for (const s of job.steps) {
-    if (!s.run || s.run.includes("releases/download/") || s.env?.GSTACK_SHA) continue;
+    if (!s.run || s.run.includes("releases/download/") || fetchesGstack(s)) continue;
     for (const key of Object.keys(s.env ?? {})) expect(Object.keys(env)).toContain(key);
     const r = bash(s.run, work, env);
     out += r.stdout.toString();

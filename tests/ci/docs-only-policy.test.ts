@@ -10,7 +10,7 @@ import { compareVersions } from "../../src/trial/review/plan.ts";
 // .gstack/ship-policy.json's docs_only block names the human docs gstack's own docs-only classifier may admit beyond its
 // built-in README.md, docs/**.md and changelog.d/*.md (pregate's lanes, CI carry and land use it; gstack 1.99.0.0 and later
 // read it). ci.yml decides with scripts/docs-only.ts, so the block must never admit a change that rule refuses. These checks
-// run gstack's classifier, from the commit ci.yml fetches, beside scripts/docs-only.ts: on the block, on single paths, and on
+// run gstack's classifier, from the stable branch ci.yml fetches, beside scripts/docs-only.ts: on the block, on single paths, and on
 // the same sample diffs in both directions. ci.yml fetches gstack into $RUNNER_TEMP/gstack; elsewhere a local install at
 // ~/.local/share/gstack serves, and without one the checks that need it skip. On GitHub Actions a missing gstack fails.
 //
@@ -71,11 +71,12 @@ describe("the docs_only block in .gstack/ship-policy.json", () => {
     expect(readFileSync(join(ROOT, "tests", "wiki.test.ts"), "utf8")).toContain("possible secret");
   });
 
-  test("ci.yml and sealed.yml fetch a gstack that reads it", () => {
+  test("ci.yml and sealed.yml fetch gstack's stable branch, and in CI these checks run that gstack", () => {
     for (const f of ["ci.yml", "sealed.yml"]) {
-      const pin = readFileSync(join(ROOT, ".github", "workflows", f), "utf8").match(/GSTACK_SHA:\s*[0-9a-f]{40}\s*# gstack v(\d+\.\d+\.\d+\.\d+)/);
-      expect([f, compareVersions(pin?.[1] ?? "0", POLICY.min_gstack_version) >= 0]).toEqual([f, true]);
+      const refs = [...readFileSync(join(ROOT, ".github", "workflows", f), "utf8").matchAll(/fetch .*https:\/\/github\.com\/garrytan\/gstack\.git (.+)$/gm)].map((m) => m[1]);
+      expect([f, refs]).toEqual([f, ["refs/heads/stable"]]);
     }
+    if (process.env.GITHUB_ACTIONS === "true") expect(GSTACK).toBe(join(process.env.RUNNER_TEMP!, "gstack"));
   });
 });
 

@@ -2,8 +2,8 @@
 # It runs on pull_request_target, so the default branch's copy of this file runs and a pull request cannot edit, skip or
 # conflict its way out of its own check. It also runs on every push to main and scans the pushed range (before..after), so
 # content that reached main without a clear pull request scan, such as a merge while the check was red, still fails a run. The pull request is only read as data: its head is checked out without credentials,
-# the token can only read, and the job runs gstack's checker, fetched at a pinned commit, with Bun's env-file and bunfig
-# loading off. The checker reads the pull request through git objects alone, so the job deletes the checked-out files first:
+# the token can only read, and the job runs gstack's checker, fetched from gstack's stable branch (the run prints its version and full commit), with Bun's
+# env-file and bunfig loading off. The checker reads the pull request through git objects alone, so the job deletes the checked-out files first:
 # no tsconfig.json, package.json or other file from the pull request sits where Bun looks. No code from the pull request runs,
 # which is why allow-unsafe-pr-checkout can let fork pull requests past checkout's guard. Bun is downloaded at a pinned
 # version, from the release or, when GitHub's release download fails four times, from npm, and checked against a pinned
@@ -89,14 +89,12 @@ jobs:
           test -x "$RUNNER_TEMP/bun-linux-x64/bun"
           test "$("$RUNNER_TEMP/bun-linux-x64/bun" --version)" = "$BUN_VERSION"
           printf '%s\n' "$RUNNER_TEMP/bun-linux-x64" >> "$GITHUB_PATH"
-      - name: Fetch gstack at the pinned commit
-        env:
-          GSTACK_SHA: a0534ce6db39a8da1f3c23ec070aac2479e44be9 # gstack v1.102.0.0
+      - name: Fetch gstack's stable branch and print its version and commit
         run: |
           git init -q "$RUNNER_TEMP/gstack"
-          git -C "$RUNNER_TEMP/gstack" fetch -q --depth 1 https://github.com/garrytan/gstack.git "$GSTACK_SHA"
+          git -C "$RUNNER_TEMP/gstack" fetch -q --depth 1 https://github.com/garrytan/gstack.git refs/heads/stable
           git -C "$RUNNER_TEMP/gstack" checkout -q --detach FETCH_HEAD
-          test "$(git -C "$RUNNER_TEMP/gstack" rev-parse HEAD)" = "$GSTACK_SHA"
+          printf 'gstack stable: v%s %s\n' "$(cat "$RUNNER_TEMP/gstack/VERSION")" "$(git -C "$RUNNER_TEMP/gstack" rev-parse HEAD)"
       - name: Diff every added line as text
         run: |
           attributes="$(git rev-parse --git-path info/attributes)"

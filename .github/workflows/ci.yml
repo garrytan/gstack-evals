@@ -17,8 +17,8 @@
 # gstack's /ship and pregate reuse this run at the same clean tree instead of running the lanes again. It names the run, its
 # head and tree, every test file in bun test's JUnit report, and a check:<command> entry that each check step appends only
 # after its command passed with no warning. .gstack/pregate.json's run_profiles and ship_lanes_from say which runs and lanes it covers.
-# gstack is fetched at the commit sealed.yml pins, because tests/ci/sealed-workflow.test.ts runs sealed.yml's steps with
-# gstack's real sealed checker on scratch repositories.
+# gstack is fetched from its stable branch, as sealed.yml does, because tests/ci/sealed-workflow.test.ts runs sealed.yml's steps
+# with gstack's real sealed checker on scratch repositories. So a new gstack release that stops refusing what it should fails here.
 # Docs-only pull requests: when every path a pull request into the default branch changes is human-facing docs, typecheck
 # and the tests skip, and so does the tested-tree record, so no lane carries from that run. errors:check, wiki:check and
 # sealed.yml still run, and the checks job still reports success. The default branch's scripts/docs-only.ts decides, on the
@@ -108,15 +108,13 @@ jobs:
       - name: Install (frozen lockfile)
         # Blocks: a build step. The lockfile stops a package version nobody chose from running here.
         run: bun install --frozen-lockfile
-      - name: Fetch gstack at the pinned commit
-        # Blocks: a build step for the tests. The pin stops gstack code nobody chose from running here.
-        env:
-          GSTACK_SHA: a0534ce6db39a8da1f3c23ec070aac2479e44be9 # gstack v1.102.0.0
+      - name: Fetch gstack's stable branch and print its version and commit
+        # Blocks: a build step for the tests. They run the gstack release sealed.yml uses, and the line it prints says which one.
         run: |
           git init -q "$RUNNER_TEMP/gstack"
-          git -C "$RUNNER_TEMP/gstack" fetch -q --depth 1 https://github.com/garrytan/gstack.git "$GSTACK_SHA"
+          git -C "$RUNNER_TEMP/gstack" fetch -q --depth 1 https://github.com/garrytan/gstack.git refs/heads/stable
           git -C "$RUNNER_TEMP/gstack" checkout -q --detach FETCH_HEAD
-          test "$(git -C "$RUNNER_TEMP/gstack" rev-parse HEAD)" = "$GSTACK_SHA"
+          printf 'gstack stable: v%s %s\n' "$(cat "$RUNNER_TEMP/gstack/VERSION")" "$(git -C "$RUNNER_TEMP/gstack" rev-parse HEAD)"
       - name: Tests, shard ${{ matrix.shard }} of 6
         # Blocks: a test.
         if: steps.scope.outputs.docs_only != 'true'
