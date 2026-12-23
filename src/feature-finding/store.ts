@@ -393,6 +393,13 @@ export class FeatureFindingStore {
     return { ok: true, ref, duplicate: false };
   }
 
+  /** The newest of one run's records, or undefined. One a claim turns away, or whose producer is not listed, counts only while there is no other. */
+  currentRecord(records: readonly PendingReference[], auth?: AuthPolicy): PendingReference | undefined {
+    const refused = (r: PendingReference) => !r.processed && (this.claimRefusal(r.envelope, r.authoritative_order) !== null || (auth !== undefined && !validateTriggerEnvelope(r.envelope, auth).ok));
+    const open = records.filter((r) => r.outcome !== "superseded"), standing = open.filter((r) => !refused(r));
+    return (standing.length ? standing : open).reduce<PendingReference | undefined>((a, b) => (a && a.authoritative_order > b.authoritative_order ? a : b), undefined);
+  }
+
   /**
    * Records a finished run from its result file. The same bytes again are a duplicate. New bytes for a run already
    * recorded are a correction that outranks the earlier result, which is closed as superseded if nothing has read it yet.
@@ -402,11 +409,10 @@ export class FeatureFindingStore {
     nowUtc: string,
     source: Pick<PendingReference, "runner" | "verdict_path" | "decision" | "scope_source">,
   ): { ok: true; ref: PendingReference; duplicate: boolean } | { ok: false; reason: string } {
-    const latest = this.pendingReferences
-      .filter((r) => r.outcome !== "superseded" && r.envelope.scope === envelope.scope && r.envelope.suite === envelope.suite && r.envelope.run_id === envelope.run_id)
-      .reduce<PendingReference | null>((a, b) => (a && a.authoritative_order > b.authoritative_order ? a : b), null);
-    if (!latest) return this.enqueuePendingReference(envelope, 1, nowUtc, source);
-    if (sameResult(latest.envelope, envelope)) {
+    const records = this.pendingReferences.filter((r) => r.envelope.scope === envelope.scope && r.envelope.suite === envelope.suite && r.envelope.run_id === envelope.run_id);
+    const latest = this.currentRecord(records), claimed = this.latestClaimByRun.get(runIndexKey(envelope.scope, envelope.suite, envelope.run_id));
+    if (!claimed && !latest) return this.enqueuePendingReference(envelope, 1, nowUtc, source);
+    if (latest && sameResult(latest.envelope, envelope) && (latest.processed || this.claimRefusal(latest.envelope, latest.authoritative_order) === null)) {
       if (latest.outcome === "evidence_expired") {
         const { authoritative_revision, trigger_kind } = latest.envelope;
         return this.enqueuePendingReference({ ...envelope, authoritative_revision, trigger_kind }, latest.authoritative_order, nowUtc, source);
@@ -424,7 +430,7 @@ export class FeatureFindingStore {
       }
       return { ok: true, ref: latest, duplicate: true };
     }
-    const order = Math.max(latest.authoritative_order, this.latestClaimByRun.get(runIndexKey(envelope.scope, envelope.suite, envelope.run_id))?.authoritative_order ?? 0) + 1;
+    const order = Math.max(claimed?.authoritative_order ?? 0, ...records.map((r) => r.authoritative_order)) + 1;
     const revision = `${envelope.authoritative_revision.slice(0, 40)}.r${order}.${envelope.verdict_digest.slice(0, 8)}`;
     const res = this.enqueuePendingReference(
       { ...envelope, authoritative_revision: revision, trigger_kind: "correction" },
@@ -433,7 +439,7 @@ export class FeatureFindingStore {
       source,
     );
     // A withdrawal is not a result a newer one replaces: it still has to take the older result back
-    if (res.ok && !latest.processed && latest.envelope.trigger_kind !== "invalidation") this.markReferenceProcessed(latest.ref_id, nowUtc, "superseded");
+    if (res.ok) for (const r of records) if (!r.processed && r.envelope.trigger_kind !== "invalidation") this.markReferenceProcessed(r.ref_id, nowUtc, "superseded");
     return res;
   }
 

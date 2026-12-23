@@ -1320,7 +1320,7 @@ describe("a recorded run becomes one receipt", () => {
         // The run's own bytes are read once they are back
         same(path, "run-one");
         read("aud-b");
-        expect([gone, load().receipts.filter((x) => x.run_id === "run-one").map((x) => x.status === "evidence_expired")]).toEqual([gone, [true, false]]);
+        expect([gone, load().receipts.filter((x) => x.run_id === "run-one").map((x) => x.status === "evidence_expired")]).toEqual([gone, [false]]);
         rmSync(store);
       }
     });
@@ -1374,7 +1374,41 @@ describe("a recorded run becomes one receipt", () => {
       expect(load().pendingReferences.map((r) => r.outcome)).toEqual(["superseded"]);
       expect(runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: "aud-a", nowUtc: now, auth: two }).unread_runs.runs).toBe(0);
       same(path, "run-one");
-      expect(load().pendingReferences.filter((r) => !r.processed).length).toBe(1);
+      expect(load().pendingReferences.filter((r) => !r.processed).map((r) => r.authoritative_order)).toEqual([4]);
+      expect([read("aud-a")[1], load().pendingReferences.at(-1)!.outcome]).toEqual([0, "receipt"]);
+    });
+
+    test("is neither hidden nor swallowed by a record that is refused", () => {
+      for (const how of ["same revision", "another revision", "older", "unlisted"]) for (const expired of [true, false]) {
+        const { path } = skillEval("run-one", "0"), { path: second } = skillEval("run-two", "1", join(dir, "other"));
+        FeatureFindingStore.mutateFile(store, (s) => {
+          const [one, two] = s.pendingReferences.splice(0) as [contract.PendingReference, contract.PendingReference];
+          s.pendingReferences.push(one);
+          one.authoritative_order = 2;
+          if (expired) Object.assign(one, { verdict_path: null, envelope: { ...one.envelope, retention_expires_at_utc: "2020-01-01T00:00:00Z" } });
+          s.pendingReferences.push({ ...two, authoritative_order: 9, processed: true, outcome: "superseded" });
+        });
+        read("aud-a");
+        FeatureFindingStore.mutateFile(store, (s) => {
+          const [one, two] = s.pendingReferences.splice(0, 2) as [contract.PendingReference, contract.PendingReference];
+          s.pendingReferences.push(one);
+          const over = how === "same revision" ? {} : { authoritative_revision: "b".repeat(40), ...(how === "unlisted" ? { producer_id: "someone-else" } : {}) };
+          s.enqueuePendingReference({ ...two.envelope, run_id: "run-one", authoritative_revision: one.envelope.authoritative_revision, ...over }, how === "older" ? 1 : how === "unlisted" ? 3 : 2, now, { runner: "skill-eval", scope_source: "set", verdict_path: second, decision: { passed: true, verdict: "PASS", reasons: [] } });
+        });
+        const at = [how, expired], list = () => {
+          read("aud-a");
+          const w = runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: "aud-a", nowUtc: now, auth: two });
+          return [w.runs.map((r) => [r.run_id, r.outcome]), w.unread_runs.runs, load().pendingReferences.filter((r) => !r.processed).length];
+        };
+        expect([...at, list()]).toEqual([...at, [[["run-one", "evaluation_failed"]], 0, 1]]);
+        // Nobody read those bytes, so the runner recording them makes them the run's newest result
+        if (how !== "unlisted") {
+          expect([...at, record(second, { run_id: "run-one", decision: { passed: true, verdict: "PASS", reasons: [] } }).duplicate ?? false]).toEqual([...at, false]);
+          expect([...at, list(), load().pendingReferences.map((r) => r.outcome)]).toEqual([...at, [[["run-one", expect.any(String)]], 0, 0], [expired ? "evidence_expired" : "receipt", "superseded", "receipt"]]);
+        }
+        expect(existsSync(path)).toBe(true);
+        rmSync(store);
+      }
     });
 
     test("is recorded above whatever its run was read as, also by a reading no record holds", () => {
