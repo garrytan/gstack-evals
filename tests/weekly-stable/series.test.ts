@@ -11,7 +11,7 @@ import { addPageRow, costLines, evalPlanOf, main, publishArgs, publishMismatch, 
 import { gradeAnswer } from "../../lanes/weekly-stable/grader-selftest.ts";
 import { armNamesOf, CHANGE11, CHANGE12, CLAUDE_CODE, labelOf, modelOf, MODELS, NOT_DONE, OPUS_RUNTIME_STAGES, PILOT_DUE, REPO, SERIES, SERIES_FIRST_WEEK, seriesOf, seriesOfLabel, sessionsPerTaskOf, SOL_LINE, V2_TASKS, type ModelKey, type WeeklyArm } from "../../lanes/weekly-stable/pins.ts";
 import { profileFor, taskLists } from "../../lanes/weekly-stable/plan.ts";
-import { bareSkills, claudeWeeklyRow, resultsMarkdown, smokeCheck, weekRecord, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
+import { bareSkills, claudeWeeklyRow, reading, resultsMarkdown, smokeCheck, weekRecord, type WeeklyRow } from "../../lanes/weekly-stable/read.ts";
 import { frontMatterDigests, sha256 } from "../../lanes/delivery-route/pins.ts";
 import { CHAT_PRICES } from "../../src/runner/pricing/prices.ts";
 
@@ -82,10 +82,19 @@ export const gateVerdict = () => ({ green: true, via: "test" });
     expect([late.r.status, late.r.stderr, existsSync(join(late.work, "week.json"))]).toEqual([2, expect.stringContaining("the run date 2026-12-18 is 2026-W51, from series 1"), false]);
     expect([v1.r.status, v1.r.stderr, existsSync(join(v1.work, "week.json"))]).toEqual([2, expect.stringContaining("Opus's 130 tasks are not the 120 the eval plan describes"), false]);
   });
-  test("no paid part starts until the pilot on the new model is recorded", async () => {
-    const dir = scratch();
-    writeFileSync(join(dir, "week.json"), JSON.stringify(week("2026-12-25", { series: 2 })));
-    expect(await quietly(["prepare", join(dir, "p1"), "--item", "ws-2026-12-25-1"])).toEqual({ code: 2, err: expect.stringContaining(PILOT_DUE!) });
+  test("no model's paid part starts until its own pilot is recorded, and one model's pilot never holds up the other", async () => {
+    const dir = scratch(), prepare = (m: "opus" | "neon") => quietly(["prepare", join(dir, m === "opus" ? "p1" : "n1"), "--item", m === "opus" ? "ws-2026-12-25-1" : "ws-2026-12-25-neon-1"]);
+    writeFileSync(join(dir, "week.json"), JSON.stringify(week("2026-12-25", { series: 2, models: ["opus", "neon"], arms: null })));
+    const due = { ...PILOT_DUE };
+    for (const m of ["opus", "neon"] as const) expect(await prepare(m)).toEqual({ code: 2, err: expect.stringContaining(due[m]!) });
+    try {
+      for (const [done, waiting] of [["opus", "neon"], ["neon", "opus"]] as const) {
+        delete PILOT_DUE[done];
+        expect(await prepare(waiting)).toEqual({ code: 2, err: expect.stringContaining(due[waiting]!) });
+        expect(await prepare(done)).toEqual({ code: 2, err: expect.stringContaining("the arms check has not passed") });
+        PILOT_DUE[done] = due[done];
+      }
+    } finally { Object.assign(PILOT_DUE, due); }
   });
   test("only the Opus wing installs the newer Claude Code, from a tarball checked by its digest", () => {
     const stages = runtimeStagesText({ RUNTIME_STAGES: OPUS_RUNTIME_STAGES.file, RUNTIME_STAGES_SHA256: OPUS_RUNTIME_STAGES.sha256 }), lane = runtimeStagesText({});
@@ -160,16 +169,30 @@ describe("two series never share a table", () => {
     expect(gate({ ran_model: OLD })).toEqual(["1 session reported running " + OLD + ", not " + NEW]);
     expect(gate({ claude_code: "2.1.312" })).toEqual(["1 session reported Claude Code 2.1.312, not 2.1.354"]);
   });
+  test("2026-W50's Neon sessions, on the same model id, tars and Claude Code, never enter a series 2 table, prepared or not, nor new ones an old table", async () => {
+    const dir = scratch(), old = (o: Partial<WeeklyRow> = {}) => ({ ...row(MODELS.neon.id, "a__b-1", "stable", "neon"), ran_model: MODELS.neon.id, claude_code: CLAUDE_CODE.neon, ...o }) as WeeklyRow, refused = (run: string) => ["1 session came from run " + run + ", which no part of this week prepared"];
+    writeFileSync(join(dir, "week.json"), JSON.stringify(week("2026-12-25", { series: 2, models: ["opus", "neon"], look: null, neon: { smoke: null, arms: { pass: true, tars: TARS }, look: null } })));
+    expect([tableGate(readWeek(dir), [old({ run_id: "w50" })]), tableGate(readWeek(dir), [old()])]).toEqual([refused("w50"), refused("none")]);
+    mkdirSync(join(dir, "n1")); writeFileSync(join(dir, "n1/plan.json"), JSON.stringify({ run_id: "w52" }));
+    const gate = (o: Partial<WeeklyRow>) => tableGate(readWeek(dir), [old({ run_id: "w52", trial: "new" }), old(o)]);
+    expect([gate({ run_id: "w52" }), gate({ run_id: "w50" }), gate({})]).toEqual([[], refused("w50"), refused("none")]);
+    const past = scratch(), then = () => tableGate(readWeek(past), [old({ run_id: "w50" }), old({ trial: "fill", arm: "none", tar_sha256: "tn", run_id: "w52" })]);
+    writeFileSync(join(past, "week.json"), JSON.stringify(week("2026-12-11", { models: ["opus", "neon"], neon: { smoke: null, arms: { pass: true, tars: TARS }, look: null } })));
+    mkdirSync(join(past, "n1")); writeFileSync(join(past, "n1/plan.json"), JSON.stringify({ run_id: "w50" }));
+    expect([then(), tableGate(readWeek(past), [old()])]).toEqual([refused("w52"), []]);
+    const table = join(dir, "table.jsonl"); writeFileSync(table, JSON.stringify(old({ run_id: "w50" })) + "\n");
+    for (const argv of [["look", table, dir, "--model", "neon"], ["report", table, dir, "--out", join(dir, "out")]]) expect(await quietly(argv)).toEqual({ code: 2, err: expect.stringContaining("came from run w50") });
+  });
   test("a session's row carries the model and Claude Code its init record names", () => {
     const d = join(scratch(), "t__1");
     mkdirSync(join(d, "evaluator"), { recursive: true });
     writeFileSync(join(d, "config.json"), JSON.stringify({ agent: { name: "laneb-claude-code", kwargs: { arm: "candidate", upstream_model: NEW } }, task: { path: "x/a__b-1" } }));
     writeFileSync(join(d, "evaluator/sdk-messages.jsonl"), JSON.stringify({ type: "SystemMessage", init: { skills: [], model: OLD, claude_code_version: "2.1.312" } }) + "\n");
-    expect(claudeWeeklyRow(d, { part: "p", sessions: new Map(), home: "/root" } as unknown as Parameters<typeof claudeWeeklyRow>[1])).toMatchObject({ model: NEW, ran_model: OLD, claude_code: "2.1.312" });
+    expect(claudeWeeklyRow(d, { part: "p", sessions: new Map(), home: "/root" } as unknown as Parameters<typeof claudeWeeklyRow>[1])).toMatchObject({ model: NEW, ran_model: OLD, claude_code: "2.1.312", bare_skills: null });
   });
   test("skills listed by name only are flagged, though their names all arrived", () => {
     const pilot = taskLists().pilot, listed = (content: string | null) => bareSkills(JSON.stringify({ type: "user" }) + "\n" + (content === null ? "" : JSON.stringify({ type: "attachment", attachment: { type: "skill_listing", content, skillCount: 3 } }) + "\n"));
-    expect([listed("- gstack: Picks the right gstack skill: planning. (gstack)\n- a:qa: Test it"), listed("- gstack: Picks the right gstack skill\n- qa\n- a:review"), listed(null)]).toEqual([0, 2, null]);
+    expect([listed("- gstack: Picks the right gstack skill: planning. (gstack)\n- a:qa: Test it"), listed("- gstack: Picks the right gstack skill\n- qa\n- a:review\n- folder (name)"), listed(null)]).toEqual([0, 3, null]);
     const flag = (bare_skills: number | null) => smokeCheck(pilot.map((t) => ({ ...row(NEW, t, "candidate"), bare_skills })), TARS, pilot, "opus", { candidate: "off" }).flag;
     expect([flag(0), flag(2), flag(null)]).toEqual([null, "exposure changed: skills were listed without their descriptions in 3 of 3 smoke sessions", "exposure changed: the skill listing's descriptions could not be checked in 3 of 3 smoke sessions"]);
   });
@@ -214,6 +237,17 @@ describe("two series never share a table", () => {
     expect(notes(now)).toContain("can't be compared with earlier weeks");
     expect(notes(then)).toContain("Claude Opus 5.5 in Claude Code");
     expect(notes(then)).not.toContain("compared");
+  });
+});
+
+describe("a model that didn't run", () => {
+  test("a week whose Neon part never started still gives Opus its verdict, and marks Neon INCOMPLETE", () => {
+    const o = { week: "2026-W52", candidate: "c", stable: { tag: "v1", sha: "s" }, window: { start: "2026-12-25T22:00:00Z", end: "2026-12-26T05:00:00Z" }, results_check: "pass", results: "r", run: "u" };
+    const run = taskLists().run, r = (m: ModelKey, rows: WeeklyRow[]) => { const x = reading({ rows, run, dropped: [], seed: 1, model: m, incomplete: rows.length ? [] : ["no session ran"], flags: [], stoppedAt: null }); return { model: m, r: x }; };
+    const rec = weekRecord([r("opus", rowsFor(2, run)), r("neon", [])], o), alone = weekRecord([r("opus", rowsFor(2, run))], o);
+    expect(rec.model_verdicts[MODELS.neon.id]!.verdict).toBe("INCOMPLETE");
+    expect([rec.verdict, rec.model_verdicts[NEW]!.verdict]).toEqual([alone.verdict, alone.model_verdicts[NEW]!.verdict]);
+    expect(rec.verdict).not.toBe("INCOMPLETE");
   });
 });
 

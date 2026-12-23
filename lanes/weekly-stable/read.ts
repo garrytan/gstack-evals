@@ -628,7 +628,7 @@ export function codexWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | null
  *  outgrows a share of the context window, so the init record's names can't show it. */
 export function bareSkills(transcript: string): number | null {
   const at = (parseLog(transcript) as any[]).find((r) => r?.attachment?.type === "skill_listing")?.attachment;
-  return typeof at?.content === "string" ? at.content.split("\n").filter((l: string) => /^- \S+\s*$/.test(l)).length : null;
+  return typeof at?.content === "string" ? at.content.split("\n").filter((l: string) => /^- \S+( \([^)]*\))?\s*$/.test(l)).length : null;
 }
 /** A Claude Code session's row (Opus on Anthropic or Neon on OpenRouter) from either laneb-weekly-claude or legacy
  *  laneb-claude-code, reusing B1's outcome, safety-stop, read-audit and detector logic without mutating frozen delivery-route. */
@@ -677,7 +677,7 @@ export function claudeWeeklyRow(dir: string, ctx: WeeklyRowCtx): WeeklyRow | nul
     responded: outcome !== "cap_stop" && ((last ? (last.ok_responses ?? 0) > 0 : b.length > 0 || (summary?.session?.ok_responses ?? 0) > 0) || exc === "WeeklyPatchExportError"), opened_at: sessions[0]?.opened_at ?? null, tar_sha256: armEvent(dir),
     ...(typeof init?.model === "string" ? { ran_model: init.model } : {}), ...(typeof init?.claude_code_version === "string" ? { claude_code: init.claude_code_version } : {}),
     listing: init ? init.skills.includes("gstack") : null, listed: init ? init.skills.length : null,
-    ...(transcript === null ? {} : { bare_skills: bareSkills(transcript) }),
+    bare_skills: transcript === null ? null : bareSkills(transcript),
     hook_events: log === null ? null : log.split("\n").filter((l) => /\bevent=/.test(l)).length, routed: namedOf(log),
     skill_calls: b.filter((x) => x?.name === "Skill" && x.input).map((x) => String(x.input?.skill ?? "").replace(/^\//, "")),
     skill_reads: b.filter((x) => x?.name === "Read" && x.input && /\/\.claude\/skills\/.+\/SKILL\.md$/.test(String(x.input?.file_path ?? ""))).length,
