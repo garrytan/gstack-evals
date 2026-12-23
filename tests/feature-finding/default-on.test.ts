@@ -989,16 +989,32 @@ describe("a recorded run becomes one receipt", () => {
     });
 
     test("lets nobody else withdraw it, whatever revision the withdrawal names", () => {
-      const { path } = skillEval("run-one", "0");
+      const { path } = skillEval("run-one", "1");
+      read("aud-a", "aud-b");
+      const { path: second } = skillEval("run-two", "0");
       read("aud-a");
-      same(path);
+      writeFileSync(path, readFileSync(second));
+      same(path, "run-one");
       read("aud-a");
+      expect(load().receipts.map((r) => [r.run_id, r.audience_scopes])).toEqual([["run-one", ["aud-a", "aud-b"]], ["run-two", ["aud-a"]], ["run-one", ["aud-a"]]]);
       FeatureFindingStore.mutateFile(store, (s) => {
-        s.receipts = s.receipts.filter((r) => r.run_id === "run-one");
-        s.enqueuePendingReference({ ...s.pendingReferences[1]!.envelope, trigger_kind: "invalidation", verdict_digest: "e".repeat(64), authoritative_revision: "b".repeat(40) }, 2, now, { runner: "skill-eval", scope_source: "set" });
+        s.enqueuePendingReference({ ...s.pendingReferences[0]!.envelope, trigger_kind: "invalidation", verdict_digest: "e".repeat(64), authoritative_revision: "b".repeat(40) }, 9, now, { runner: "skill-eval", scope_source: "set" });
       });
-      expect([read("aud-b"), support().map(([state]) => state)]).toEqual([[[], 1, 1], ["active", "active"]]);
-      expect(read("aud-a")[1]).toBe(0);
+      expect([read("aud-b")[1], [...load().claims.values()].filter((c) => c.invalidated).length]).toEqual([1, 0]);
+      expect([read("aud-a")[1], [...load().claims.values()].filter((c) => c.invalidated && c.run_id === "run-one").length]).toEqual([0, 3]);
+      expect(load().receipts.at(-1)!.audience_scopes).toEqual(["aud-a"]);
+    });
+
+    test("says who may see a gap line of its own run, and of no run whose key holds its name elsewhere", () => {
+      for (const [run, shown] of [["run-one", false], ["claim", true], ["skill-eval", true]] as const) {
+        skillEval(run, "0");
+        read("aud-a");
+        const { envelope } = load().pendingReferences[0]!;
+        FeatureFindingStore.mutateFile(store, (s) => reconcileMissingResults({ store: s, manifests: [{ envelope: { ...envelope, run_id: "run-one", authoritative_revision: "b".repeat(40) }, authoritative_order: 1, eligible: false, gap_reason: "no_budget", scope_source: "set", audience_scopes: ["aud-a", "aud-b"] }], auth: two, nowUtc: now }));
+        const seen = (audience: string) => runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: audience, nowUtc: now, auth: two }).evidence_gaps.some((g) => g.includes("no_budget"));
+        expect([run, seen("aud-a"), seen("aud-b")]).toEqual([run, true, shown]);
+        rmSync(store);
+      }
     });
 
     test("counts until it is withdrawn under every name", () => {
