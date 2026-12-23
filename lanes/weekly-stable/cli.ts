@@ -245,18 +245,18 @@ export function multiLangPinGate(w: WeekFile, rows: WeeklyRow[]): string[] {
   }
   return why;
 }
-/** Why some of a model's rows aren't this week's sessions: another model, and from series 2 another run than this week's prepared
- *  parts, or a session whose own init record names another model or Claude Code than the week pins. Neon's id is the same in both
- *  series though its context window changed, so a Neon session that names no run is refused even when no part was prepared. */
+/** Why some of a model's rows aren't this week's sessions: another model, another run than this week's prepared parts, and from
+ *  series 2 one that names no run, or one whose own init record names another model or Claude Code than the week pins. Neon's id is
+ *  the same in both series though its context window changed, so only the run tells its sessions apart, in either direction. */
 export function sessionGate(w: WeekFile, rows: WeeklyRow[], m: ModelKey): string[] {
   const why: string[] = [], mine = ofModel(rows, m), series = seriesOf(w), want = modelOf(m, series).id, count = (xs: unknown[]) => xs.length + " session" + (xs.length === 1 ? "" : "s");
   const names = (xs: (string | undefined)[]) => [...new Set(xs.map((x) => x ?? "none"))].join("/");
   const other = mine.filter((r) => r.model !== want);
   if (other.length) why.push(count(other) + " ran " + [...new Set(other.map((r) => r.model ?? "an unnamed model"))].join("/") + ", not this week's " + want + "; two models never share a table");
-  if (series === 1) return why;
   const dir = (w as { [WEEK_DIR_SYM]?: string })[WEEK_DIR_SYM], runs = new Set(dir ? partDirs(m).map((p) => join(dir, p, "plan.json")).filter((f) => existsSync(f)).map((f) => readJson(f).run_id).filter((x): x is string => typeof x === "string") : []);
-  const stray = mine.filter((r) => (runs.size || r.run_id || (dir && m === "neon")) && !runs.has(r.run_id ?? ""));
+  const stray = mine.filter((r) => (r.run_id || (series > 1 && (runs.size || (dir && m === "neon")))) && !runs.has(r.run_id ?? ""));
   if (stray.length) why.push(count(stray) + " came from run " + names(stray.map((r) => r.run_id)) + ", which no part of this week prepared");
+  if (series === 1) return why;
   const ran = mine.filter((r) => r.ran_model && r.ran_model !== want);
   if (ran.length) why.push(count(ran) + " reported running " + names(ran.map((r) => r.ran_model)) + ", not " + want);
   const pin = m === "opus" || m === "neon" ? CLAUDE_CODE[m] : null, old = pin ? mine.filter((r) => r.claude_code && r.claude_code !== pin) : [];

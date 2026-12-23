@@ -69,7 +69,7 @@ The smoke and the pilot now read each session's own skill list and flag any skil
 
 - `weekly resolve` writes `series: 2` in week.json, and weekly.json carries it. A week.json with no `series` is series 1 and still opens under its own models and its own eval plan.
 - `smoke`, `look` and `report` refuse a session on a model that isn't the week's, one from a run this week didn't prepare, or one whose own record names another model or Claude Code version. So two series can't be pooled.
-- Neon's numbers start again too. Its model id is the same in both series, so the id can't keep 2026-W50's sessions, which had the 200K window, out of a new table. The run id does: a session from any run this week didn't prepare is refused, and so is one that names no run.
+- Neon's numbers start again too. Its model id is the same in both series, so the id can't keep 2026-W50's sessions, which had the 200K window, out of a new table. The run id does: a session from any run this week didn't prepare is refused, and so is one that names no run. An older week refuses a newer week's sessions the same way.
 - `weekly resolve` refuses a run date before 2026-W52, and tasks other than the ones this post's eval plans describe.
 - A series 1 week can be read and torn down but can't run paid work, and `--remeasure` refuses a week before 2026-W52. A re-measure on the new model would otherwise replace the old model's record.
 - `weekly page <out> <page.md>` adds a week's row to its own series' table on the running page, and refuses a table that mixes them.

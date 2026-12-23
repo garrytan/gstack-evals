@@ -169,13 +169,17 @@ describe("two series never share a table", () => {
     expect(gate({ ran_model: OLD })).toEqual(["1 session reported running " + OLD + ", not " + NEW]);
     expect(gate({ claude_code: "2.1.312" })).toEqual(["1 session reported Claude Code 2.1.312, not 2.1.354"]);
   });
-  test("2026-W50's Neon sessions, on the same model id, tars and Claude Code, never enter a series 2 table, prepared or not", async () => {
+  test("2026-W50's Neon sessions, on the same model id, tars and Claude Code, never enter a series 2 table, prepared or not, nor new ones an old table", async () => {
     const dir = scratch(), old = (o: Partial<WeeklyRow> = {}) => ({ ...row(MODELS.neon.id, "a__b-1", "stable", "neon"), ran_model: MODELS.neon.id, claude_code: CLAUDE_CODE.neon, ...o }) as WeeklyRow, refused = (run: string) => ["1 session came from run " + run + ", which no part of this week prepared"];
     writeFileSync(join(dir, "week.json"), JSON.stringify(week("2026-12-25", { series: 2, models: ["opus", "neon"], look: null, neon: { smoke: null, arms: { pass: true, tars: TARS }, look: null } })));
     expect([tableGate(readWeek(dir), [old({ run_id: "w50" })]), tableGate(readWeek(dir), [old()])]).toEqual([refused("w50"), refused("none")]);
     mkdirSync(join(dir, "n1")); writeFileSync(join(dir, "n1/plan.json"), JSON.stringify({ run_id: "w52" }));
     const gate = (o: Partial<WeeklyRow>) => tableGate(readWeek(dir), [old({ run_id: "w52", trial: "new" }), old(o)]);
     expect([gate({ run_id: "w52" }), gate({ run_id: "w50" }), gate({})]).toEqual([[], refused("w50"), refused("none")]);
+    const past = scratch(), then = () => tableGate(readWeek(past), [old({ run_id: "w50" }), old({ trial: "fill", arm: "none", tar_sha256: "tn", run_id: "w52" })]);
+    writeFileSync(join(past, "week.json"), JSON.stringify(week("2026-12-11", { models: ["opus", "neon"], neon: { smoke: null, arms: { pass: true, tars: TARS }, look: null } })));
+    mkdirSync(join(past, "n1")); writeFileSync(join(past, "n1/plan.json"), JSON.stringify({ run_id: "w50" }));
+    expect([then(), tableGate(readWeek(past), [old()])]).toEqual([refused("w52"), []]);
     const table = join(dir, "table.jsonl"); writeFileSync(table, JSON.stringify(old({ run_id: "w50" })) + "\n");
     for (const argv of [["look", table, dir, "--model", "neon"], ["report", table, dir, "--out", join(dir, "out")]]) expect(await quietly(argv)).toEqual({ code: 2, err: expect.stringContaining("came from run w50") });
   });
@@ -184,11 +188,11 @@ describe("two series never share a table", () => {
     mkdirSync(join(d, "evaluator"), { recursive: true });
     writeFileSync(join(d, "config.json"), JSON.stringify({ agent: { name: "laneb-claude-code", kwargs: { arm: "candidate", upstream_model: NEW } }, task: { path: "x/a__b-1" } }));
     writeFileSync(join(d, "evaluator/sdk-messages.jsonl"), JSON.stringify({ type: "SystemMessage", init: { skills: [], model: OLD, claude_code_version: "2.1.312" } }) + "\n");
-    expect(claudeWeeklyRow(d, { part: "p", sessions: new Map(), home: "/root" } as unknown as Parameters<typeof claudeWeeklyRow>[1])).toMatchObject({ model: NEW, ran_model: OLD, claude_code: "2.1.312" });
+    expect(claudeWeeklyRow(d, { part: "p", sessions: new Map(), home: "/root" } as unknown as Parameters<typeof claudeWeeklyRow>[1])).toMatchObject({ model: NEW, ran_model: OLD, claude_code: "2.1.312", bare_skills: null });
   });
   test("skills listed by name only are flagged, though their names all arrived", () => {
     const pilot = taskLists().pilot, listed = (content: string | null) => bareSkills(JSON.stringify({ type: "user" }) + "\n" + (content === null ? "" : JSON.stringify({ type: "attachment", attachment: { type: "skill_listing", content, skillCount: 3 } }) + "\n"));
-    expect([listed("- gstack: Picks the right gstack skill: planning. (gstack)\n- a:qa: Test it"), listed("- gstack: Picks the right gstack skill\n- qa\n- a:review"), listed(null)]).toEqual([0, 2, null]);
+    expect([listed("- gstack: Picks the right gstack skill: planning. (gstack)\n- a:qa: Test it"), listed("- gstack: Picks the right gstack skill\n- qa\n- a:review\n- folder (name)"), listed(null)]).toEqual([0, 3, null]);
     const flag = (bare_skills: number | null) => smokeCheck(pilot.map((t) => ({ ...row(NEW, t, "candidate"), bare_skills })), TARS, pilot, "opus", { candidate: "off" }).flag;
     expect([flag(0), flag(2), flag(null)]).toEqual([null, "exposure changed: skills were listed without their descriptions in 3 of 3 smoke sessions", "exposure changed: the skill listing's descriptions could not be checked in 3 of 3 smoke sessions"]);
   });

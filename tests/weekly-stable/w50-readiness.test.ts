@@ -2616,6 +2616,7 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
           writeFileSync(join(td, "result.json"), JSON.stringify({ trial_name: tn, task_name: tid, verifier_result: { rewards: { reward: 1 } } }));
           writeFileSync(join(td, "evaluator/usersim-events.jsonl"), JSON.stringify({ event: "arm", tar_sha256: shaByArm[arm] }) + "\n");
           writeFileSync(join(td, "evaluator/sdk-messages.jsonl"), JSON.stringify({ type: "SystemMessage", init: { skills: arm === "none" ? [] : ["gstack", "ship"] } }) + "\n");
+          mkdirSync(join(td, "evaluator/claude-projects/w"), { recursive: true }); writeFileSync(join(td, "evaluator/claude-projects/w/s.jsonl"), JSON.stringify({ type: "attachment", attachment: { type: "skill_listing", content: "- gstack: Routes to the right skill" } }) + "\n");
           if (arm !== "none") writeFileSync(join(td, "evaluator/gstack-hooks/hooks/skill-route.log"), "event=route skill=ship\n");
           proxySessLines.push(JSON.stringify({ id: "s-" + tn, trial: tn, ok_responses: 2, spent_micros: 100000, opened_at: "2026-12-05T12:00:00Z" }));
         }
