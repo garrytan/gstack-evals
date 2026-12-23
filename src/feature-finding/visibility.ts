@@ -2,7 +2,7 @@
 // What one reader may see in a store, and how much of it. feature-finding:run and feature-finding:weekly print and save
 // nothing else.
 
-import { getScopeAcl, isNamedScope, type AuthPolicy, type CanonicalFindingState, type LocalGapRecord, type PendingReference, type RunReceipt, type RunStanding, type ScopeSource, type TriggerEnvelope } from "./contract.ts";
+import { getScopeAcl, isNamedScope, type AuthPolicy, type CanonicalFindingState, type LocalGapRecord, type PendingReference, type RunReceipt, type RunStanding, type ScopeSource, type SuiteId, type TriggerEnvelope } from "./contract.ts";
 import type { ProcessRunResult } from "./adapter.ts";
 import { EVAL_STATES, RUNNERS } from "./outcome.ts";
 import type { FeatureFindingStore } from "./store.ts";
@@ -67,7 +67,7 @@ function readerGroups(store: FeatureFindingStore, scope: string, auth: AuthPolic
   }
   for (const c of store.claims.values()) if (c.scope === scope && c.read && !receipted.has(c.claim_key)) written(runKey(c), []);
 
-  return (e: TriggerEnvelope): readonly string[] | undefined => {
+  return (e: Pick<TriggerEnvelope, "suite" | "run_id" | "verdict_digest">): readonly string[] | undefined => {
     const [run, result] = [groups.get(runKey(e)), groups.get(top(`result ${e.verdict_digest}`))];
     return run && result ? run.filter((a) => result.includes(a)) : (run ?? result);
   };
@@ -99,7 +99,10 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
       const claim = store.claims.get(g.claim_key);
       // A saved store takes no manifest that names readers, so if one of its lines does, nobody knows if that still holds
       if (store.isSaved && g.producer_id !== undefined) return "audience";
-      return access(g, g.producer_id ?? claim?.producer_id, g.scope_source ?? claim?.scope_source, g.audience_scopes ?? []);
+      const [, , suite, run_id] = g.claim_key.split("::") as [string, string, SuiteId, string];
+      // A manifest names readers without knowing who the run was read for
+      const readers = g.producer_id === undefined ? undefined : groupOf({ suite, run_id, verdict_digest: "" });
+      return access(g, g.producer_id ?? claim?.producer_id, g.scope_source ?? claim?.scope_source, (g.audience_scopes ?? []).filter((a) => readers?.includes(a) ?? true));
     },
     finding(f) {
       const parts = f.supporting_keys.map((k) => {

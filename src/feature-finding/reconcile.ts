@@ -8,6 +8,7 @@ import {
   sanitizeUntrustedText,
   validateTriggerEnvelope,
   type AuthPolicy,
+  type PendingReference,
   type RunStanding,
   type ScopeSource,
   type SuiteId,
@@ -231,9 +232,14 @@ function listRuns(store: FeatureFindingStore, scope: string, view: ReaderView): 
     into.runs += 1;
     if (!passed) into.not_passed += 1;
   };
-  const latest = new Map(store.pendingReferences.filter((r) => r.envelope.scope === scope && r.envelope.trigger_kind !== "invalidation" && r.outcome !== "superseded").map((r) => [r.envelope.run_id, r]));
-  for (const [run_id, ref] of latest) {
-    const runner = ref.runner ?? "unknown-runner", env = ref.envelope;
+  const latest = new Map<string, PendingReference>();
+  for (const r of store.pendingReferences) {
+    if (r.envelope.scope !== scope || r.envelope.trigger_kind === "invalidation" || r.outcome === "superseded") continue;
+    const run = `${r.envelope.suite}::${r.envelope.run_id}`;
+    if (r.authoritative_order >= (latest.get(run)?.authoritative_order ?? r.authoritative_order)) latest.set(run, r);
+  }
+  for (const ref of latest.values()) {
+    const runner = ref.runner ?? "unknown-runner", env = ref.envelope, { run_id } = env;
     const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
     const receipt = ref.processed ? store.receipts.findLast((r) => r.claim_key === claimKey) : undefined;
     if (receipt) list(receipt, { run_id, runner }, receipt.ref_id, view.receipt(receipt));
