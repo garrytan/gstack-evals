@@ -1776,6 +1776,44 @@ describe("a recorded run becomes one receipt", () => {
       }
     });
 
+    test("is withdrawn or kept whatever a record nobody can read says about the revision a withdrawal names", () => {
+      const both = { ...two, allowedProducers: new Set(["geva-runner", "second"]) };
+      const go = () => processPendingRuns({ storePath: store, scope: SCOPE, audiences: ["aud-a"], auth: both, skillPath: "stub", verifySkillPin });
+      for (const junk of [{ producer_id: "someone-else" }, { contract_version: "0" as "1.0.0" }, { manifest_digest: "f".repeat(64) }]) for (const at of ["the replaced one", "a new one"]) {
+        const { path } = skillEval("run-one", "0"), { envelope } = load().pendingReferences[0]!;
+        (skillEval("run-one", "0", join(path, ".."), "2.0.0"), go());
+        const { verdict_digest, manifest_digest, evidence_digest } = load().pendingReferences[1]!.envelope, y = { verdict_digest, manifest_digest, evidence_digest };
+        const authoritative_revision = at === "a new one" ? "d".repeat(40) : envelope.authoritative_revision;
+        FeatureFindingStore.mutateFile(store, (s) => {
+          s.enqueuePendingReference({ ...envelope, ...(at === "a new one" ? digests("e") : y), authoritative_revision, ...junk }, 1, now, { runner: "skill-eval" });
+          s.enqueuePendingReference({ ...envelope, ...y, authoritative_revision, producer_id: "second", trigger_kind: "invalidation" }, 1, now, { runner: "skill-eval", scope_source: "set" });
+        });
+        go();
+        expect([junk, at, [...load().claims.values()][0]!.invalidated]).toEqual([junk, at, at === "a new one"]);
+        rmSync(store);
+      }
+    });
+
+    test("that was approved again after it was withdrawn stays when another result of its run is withdrawn, and its runner may record it", () => {
+      const { path } = skillEval("run-one", "0"), { envelope, decision } = load().pendingReferences[0]!, source = { runner: "skill-eval", scope_source: "set", verdict_path: path, decision } as const;
+      const enqueue = (over: Partial<contract.TriggerEnvelope>, order: number) => {
+        FeatureFindingStore.mutateFile(store, (s) => void s.enqueuePendingReference({ ...envelope, ...over }, order, now, source));
+        read("aud-a");
+      };
+      read("aud-a");
+      enqueue({ trigger_kind: "invalidation" }, 1);
+      enqueue({ trigger_kind: "correction", authoritative_revision: "c".repeat(40) }, 3);
+      const before = JSON.stringify([load().receipts.at(-1), load().localGaps, [...load().findings.values()].map((f) => f.state)]);
+      expect(JSON.parse(before)).toMatchObject([{ outcome: "evaluation_failed" }, [{ claim_key: expect.stringContaining("cccc") }], ["active", "active"]]);
+      enqueue({ trigger_kind: "invalidation", authoritative_revision: "d".repeat(40), ...digests("e") }, 1);
+      const s = load();
+      expect(JSON.stringify([s.receipts.find((r) => r.authoritative_revision[0] === "c"), s.localGaps, [...s.findings.values()].map((f) => f.state)])).toBe(before);
+      expect(record(path, { run_id: "run-one", scope: SCOPE })).toMatchObject({ enqueued: true, duplicate: true });
+      // Its own withdrawal still takes it back
+      enqueue({ trigger_kind: "invalidation" }, 1);
+      expect([[...load().claims.values()].every((c) => c.invalidated), record(path, { run_id: "run-one", scope: SCOPE }).skipped_reason]).toEqual([true, "result_was_withdrawn"]);
+    });
+
     test("is not refused because another producer's withdrawal, which may never be read, is waiting", () => {
       const { envelope } = (skillEval("run-one", "0"), load().pendingReferences[0]!);
       FeatureFindingStore.mutateFile(store, (s) => {
