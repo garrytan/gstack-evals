@@ -1084,7 +1084,7 @@ describe("a recorded run becomes one receipt", () => {
         skillEval("run-one", "0");
         const { envelope } = load().pendingReferences.at(-1)!;
         const list = (over: object = {}) => FeatureFindingStore.mutateFile(store, (s) => reconcileMissingResults({ store: s, manifests: [{ envelope: { ...envelope, run_id: "run-two", ...over }, authoritative_order: 1, eligible, gap_reason: "no_budget", scope_source: "set", audience_scopes: ["aud-a", "aud-b"] }], auth: two, nowUtc: now }));
-        const lines = (audience: string) => runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: audience, nowUtc: now, auth: two }).evidence_gaps.filter((g) => g.includes("::run-two::")).length;
+        const lines = (audience: string) => runWeeklyCrossSuiteSynthesis({ store: load(), scope: SCOPE, requiredCommonAudience: audience, nowUtc: now, auth: two }).evidence_gaps.filter((g) => g.includes("::run-two::bbbb")).length;
         if (order !== "listed first") read("aud-a");
         list({ authoritative_revision: "b".repeat(40) });
         if (order === "listed first") {
