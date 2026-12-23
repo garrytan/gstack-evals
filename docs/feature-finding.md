@@ -65,7 +65,7 @@ A record from a producer the policy does not list stays waiting. It never gets a
 
 A new record keeps the audiences that every earlier receipt about its run was written for, less anyone the policy no longer lists. So does the same result file recorded under another run name. Another audience cannot read it and leaves it waiting. If no audience is on every one of those receipts, it waits until a newer result replaces it.
 
-Once a run has a receipt, an older gstack-evals cannot open the store, because it would not follow this rule. Update every machine that uses the store.
+Once a run has a receipt, an older gstack-evals cannot open the store, because it would not follow this rule. Update every machine that uses the store. The other way round, a store that an older version already read runs from is refused with `E_USAGE`, and left as it is, because that version did not keep who each result is for. Move that file away and the next run starts a new one. The runs' own result files stay where they are.
 
 `--verdict` and `--stage1-dir` print what one result shows and save nothing to a store. Name `--scope` there, or the result leaves its details out. With `--store` they are refused with `E_USAGE`: only `--pending` reads runs into the store.
 
