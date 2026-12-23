@@ -797,6 +797,12 @@ describe("a recorded run becomes one receipt", () => {
     }
     // Without a named group the run is recorded as before
     expect([reconcile().enqueued_missing, shown("factory-evals")]).toEqual([1, [1, 0, 1, 1, 0]]);
+    // A run its runner already recorded keeps the readers it had, read or not, and the line says the named group is not kept
+    rmSync(store);
+    skillEval("run-a", "0", join(path, ".."));
+    const recorded = load().pendingReferences;
+    expect([reconcile(["eng-leads"]).local_gaps_recorded, load().pendingReferences]).toEqual([1, recorded]);
+    expect([shown("factory-evals"), shown("eng-leads")]).toEqual([[1, 0, 1, 1, 0], [0, 0, 1, 0, 0]]);
   });
 
   test("a gap line whose key could stand for two runs is shown to nobody", () => {

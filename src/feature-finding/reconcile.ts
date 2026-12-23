@@ -22,7 +22,7 @@ export interface TerminalManifestEntry {
   authoritative_order: number;
   eligible: boolean;
   gap_reason?: string | null;
-  /** The only audiences this run or gap may reach. A record cannot keep them yet, so an eligible run that names any leaves a gap line and is not recorded. */
+  /** The only audiences this run or gap may reach. A record cannot keep them yet, so an eligible run that names any leaves a gap line and is not recorded. One its runner already recorded keeps the readers it had. */
   audience_scopes?: string[];
   /** The runner and its result file on this machine. Without them the run is recorded but cannot be read. */
   runner?: string;
