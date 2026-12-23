@@ -346,7 +346,7 @@ describe("a recorded run becomes one receipt", () => {
     }, 60_000);
 
     test("weekly-stable: every verdict for the release model with every verdict for an advisory one", () => {
-      const passes: Record<WeeklyVerdict, boolean> = { GAIN: true, NO_CHANGE: true, HOLD: false, INCOMPLETE: false };
+      const passes: Record<WeeklyVerdict, boolean> = { GAIN: true, NO_CHANGE: true, HOLD: false, REGRESSION: false, INCOMPLETE: false };
       const verdicts = Object.keys(passes) as WeeklyVerdict[], cases = new Map<string, { passed: boolean; says?: string[]; state?: string }>();
       for (const opus of verdicts) for (const neon of [null, ...verdicts]) {
         const run_id = `weekly-${opus}-${neon}`, path = join(dir, run_id + ".json");

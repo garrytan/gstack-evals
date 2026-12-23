@@ -35,7 +35,7 @@ import { codexTranscript, detectB2 } from "../test-first/scorer.ts";
 import { codexGstackLoads, codexListed, meteredEfforts, SKILL_LINES } from "../test-first/table.ts";
 import type { SkillSwitch } from "./arms.ts";
 import { setOwedReruns, type TaskSetSpec } from "./plan.ts";
-import { armNamesOf, armOfLabel, baselineArmOf, CODEX, GSTACK_ARMS, isCodexModel, labelOf, modelOf, MODELS, NOT_DONE, PILOTS, RECORD, S390, SERIES, SERIES_FIRST_WEEK, seriesOfLabel, sessionsPerTaskOf, SOL_LINE, TASK_SET, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, WEEKLY_CLAUDE_AGENT, WEEKLY_CODEX_AGENT, type GstackArm, type ModelKey, type WeeklyArm } from "./pins.ts";
+import { armNamesOf, armOfLabel, baselineArmOf, CODEX, GSTACK_ARMS, isCodexModel, labelOf, modelOf, MODELS, NOT_DONE, PILOTS, RECORD, releasedNote, S390, SERIES, SERIES_FIRST_WEEK, seriesOfLabel, sessionsPerTaskOf, SOL_LINE, TASK_SET, WEEKLY, WEEKLY_ARM_NAMES, WEEKLY_ARMS, WEEKLY_CLAUDE_AGENT, WEEKLY_CODEX_AGENT, type GstackArm, type ModelKey, type WeeklyArm } from "./pins.ts";
 
 // ---- Session rows: B1's row shape, plus when the session opened, the arm tar it ran, and exposure.
 export type WeeklyRow = Omit<B1Row, "arm"> & {
@@ -892,7 +892,8 @@ export function look(all: WeeklyRow[], run: string[], dropped: string[], model: 
 }
 
 // ---- The week's verdict and record.
-export type Verdict = "HOLD" | "GAIN" | "NO_CHANGE" | "INCOMPLETE";
+/** A verdict as published. A released comparison (pre-run change 13) says REGRESSION where a candidate week says HOLD. */
+export type Verdict = "HOLD" | "REGRESSION" | "GAIN" | "NO_CHANGE" | "INCOMPLETE";
 export type ReadingTaskSet = Pick<TaskSetSpec, "record" | "area" | "strata" | "lookTasks" | "maxDropped" | "maxUngraded"> & { mddPoints?: number };
 export type WeekInput = {
   rows: WeeklyRow[]; run: string[]; dropped: string[]; seed: number;
@@ -1209,11 +1210,12 @@ export function formatWeeklyReliabilityLines(r: Reading): string[] {
 export type RecordInput = { week: string; candidate: string; stable: { tag: string; sha: string }; window: { start: string; end: string }; results_check: string; results: string; run: string; supersedes?: string | null; task_set?: string; area?: string; mdd_points?: number; sol_effort?: string | null; series?: number };
 /** One model's part of a week's record: its reading, or null when nothing was read (its verdict and reason given). */
 export type ModelReading = { model: ModelKey; r: Reading | null; verdict?: Verdict; reason?: string | null; effort?: string | null };
-/** The week's verdict from its models' (GStack Minder's Q4 and section 3): HOLD when any model is HOLD; otherwise read only
+/** The week's verdict from its models' (GStack Minder's Q4 and section 3): HOLD, or a released comparison's REGRESSION, when any model is; otherwise read only
  *  the models that are not INCOMPLETE, GAIN when one of them is GAIN and NO CHANGE when none is; INCOMPLETE only when every
  *  model is. One model's INCOMPLETE never makes another's INCOMPLETE. */
 export function combinedVerdict(vs: Verdict[]): Verdict {
-  if (vs.includes("HOLD")) return "HOLD";
+  const lost = vs.find((v) => v === "HOLD" || v === "REGRESSION");
+  if (lost) return lost;
   const read = vs.filter((v) => v !== "INCOMPLETE");
   return !read.length ? "INCOMPLETE" : read.includes("GAIN") ? "GAIN" : "NO_CHANGE";
 }
@@ -1289,6 +1291,15 @@ export function weekRecord(input: Reading | null | ModelReading[], o: RecordInpu
     ...(o.supersedes ? { supersedes: o.supersedes } : {}),
   };
 }
+/** A released comparison's record (pre-run change 13): the same numbers, which commits they compare, and words that hold nothing. */
+export function releasedRecord(rec: ReturnType<typeof weekRecord>, candidateTag: string) {
+  const word = (v: Verdict): Verdict => (v === "HOLD" ? "REGRESSION" : v), words = <T extends { verdict: Verdict }>(ms: Record<string, T>) => Object.fromEntries(Object.entries(ms).map(([k, m]) => [k, { ...m, verdict: word(m.verdict) }]));
+  return {
+    ...rec, comparison: "released" as const, comparison_note: releasedNote(candidateTag, rec.stable.tag), candidate: { ...rec.candidate, tag: candidateTag }, verdict: word(rec.verdict),
+    model_verdicts: words(rec.model_verdicts), ...(rec.advisory_models ? { advisory_models: words(rec.advisory_models) } : {}), stale_after: { verdict: rec.stale_after.flags, flags: rec.stale_after.flags },
+  };
+}
+export type PublishedRecord = ReturnType<typeof weekRecord> | ReturnType<typeof releasedRecord>;
 /** gstack's own recomputation of HOLD (Q17): any model row whose interval lies wholly below 0. */
 export const recomputedHold = (rec: ReturnType<typeof weekRecord>) => Object.values(rec.models).some((m) => m.hi < 0);
 
@@ -1311,6 +1322,8 @@ export interface ResultsMarkdownOptions {
   seed?: number;
   /** The week's series, whose model ids the rows carry; defaults to the current one. */
   series?: number;
+  /** A line under the title saying what the week compares, when that isn't a candidate against Stable. */
+  note?: string;
 }
 
 export function resultsMarkdown(
@@ -1327,7 +1340,7 @@ export function resultsMarkdown(
     const costCell = missingCost ? "n/a (unsettled)" : m === "astra" && !armRows.length ? "n/a (no counted sessions)" : "$" + armRows.reduce((x, r) => x + (verifiedCost(r.cost_usd) ? r.cost_usd : 0), 0).toFixed(2);
     return "| `" + armIds(m, options?.series)[a] + "` | " + g.length + " of " + planned + " | " + g.filter((r) => r.pass).length + " of " + g.length + " | " + costCell + " |";
   };
-  let out = "# " + title + "\n\n| Arm | Sessions graded | Passes | Metered cost |\n|---|---|---|---|\n" + models.flatMap((m) => armNamesOf(m).map((a) => line(m, a))).join("\n") + "\n";
+  let out = "# " + title + "\n\n" + (options?.note ? options.note + "\n\n" : "") + "| Arm | Sessions graded | Passes | Metered cost |\n|---|---|---|---|\n" + models.flatMap((m) => armNamesOf(m).map((a) => line(m, a))).join("\n") + "\n";
   if (!options?.includeReliability) return out;
 
   const area = options.area ?? TASK_SET.area;
