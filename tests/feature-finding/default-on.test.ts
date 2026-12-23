@@ -1388,6 +1388,13 @@ describe("a recorded run becomes one receipt", () => {
       expect([read("aud-a")[1], unread().runs]).toEqual([0, 0]);
     });
 
+    test("stays in the weekly list when a producer the policy does not list records its run again", () => {
+      const { path } = skillEval("run-one", "0");
+      read("aud-a");
+      record(path, { run_id: "run-one", producer_id: "someone-else", trigger_kind: "correction", authoritative_order: 5, authoritative_revision: "b".repeat(40) });
+      expect([read("aud-a")[1], weekly("aud-a")[0]]).toEqual([1, ["run-one"]]);
+    });
+
     test("stands for its run though an older record is queued after it", () => {
       const { path } = skillEval("run-one", "0");
       FeatureFindingStore.mutateFile(store, (s) => {
