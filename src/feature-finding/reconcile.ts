@@ -244,11 +244,9 @@ function listRuns(store: FeatureFindingStore, { scope, auth }: Reader, view: Rea
   const keyOf = ({ envelope: e }: PendingReference) => buildClaimKey(e.scope, e.suite, e.run_id, e.authoritative_revision);
   for (const all of byRun.values()) {
     // What waits from a producer the policy does not list is never read, so it stands only for that producer's own result
-    // A result that was taken back stands for its run only while no other does
-    const newest = (of: PendingReference[]) => store.currentRecord(of.filter((r) => !store.tookBack(r))) ?? store.currentRecord(of);
-    const read = newest(all.filter((r) => r.processed));
+    const read = store.currentRecord(all.filter((r) => r.processed));
     const counts = (r: PendingReference) => r.processed || auth.allowedProducers.has(r.envelope.producer_id) || r.envelope.producer_id === read?.envelope.producer_id;
-    const ref = newest(all.filter(counts)) ?? newest(all) ?? all.findLast((r) => !r.processed);
+    const ref = store.currentRecord(all.filter(counts)) ?? store.currentRecord(all) ?? all.findLast((r) => !r.processed);
     if (!ref) continue;
     const runner = ref.runner ?? "unknown-runner", env = ref.envelope, { run_id } = env;
     const receiptOf = (r: PendingReference) => (r.processed ? store.receipts.findLast((x) => x.claim_key === keyOf(r)) : undefined), receipt = receiptOf(ref);
