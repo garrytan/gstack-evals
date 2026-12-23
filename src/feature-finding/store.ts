@@ -457,7 +457,7 @@ export class FeatureFindingStore {
     // Another producer's waiting record may never be read, so it neither answers for this one nor is closed by it
     const theirs = (r: PendingReference) => !r.processed && r.envelope.producer_id !== envelope.producer_id;
     // Its runner recording it once more doesn't bring back what somebody took back
-    if (this.isWithdrawn(envelope)) return { ok: false, reason: "result_was_withdrawn" };
+    if (this.isWithdrawn(envelope, records)) return { ok: false, reason: "result_was_withdrawn" };
     const latest = this.currentRecord(records.filter((r) => !theirs(r) && r.envelope.trigger_kind !== "invalidation")), claimed = this.latestClaimByRun.get(runIndexKey(envelope.scope, envelope.suite, envelope.run_id));
     if (!claimed && records.length === 0) return this.enqueuePendingReference(envelope, 1, nowUtc, source);
     if (latest && malformedEnvelope(envelope) === null && readerAccepts(source.runner, envelope) && latest.envelope.producer_id === envelope.producer_id && sameResult(latest.envelope, envelope)) {
@@ -500,9 +500,14 @@ export class FeatureFindingStore {
   }
 
   /** Whether somebody took this result back, and nobody has recorded it by name since. */
-  private isWithdrawn(result: RunResult): boolean {
-    const held = [...this.claims.values()].filter((c) => sameRun(c, result) && sameResult(c, result));
-    return held.length > 0 && held.every((c) => c.invalidated);
+  private isWithdrawn(result: RunResult, records: readonly PendingReference[]): boolean {
+    const held = [...this.claims.values()].filter((c) => c.trigger_kind !== "invalidation" && sameRun(c, result) && sameResult(c, result));
+    if (held.length > 0) return held.every((c) => c.invalidated);
+    // Nobody had read it. The run's last record answers: a withdrawal of a revision nobody recorded, or this result under one taken back
+    const last = records.at(-1);
+    if (!last || !sameResult(last.envelope, result)) return false;
+    if (last.envelope.trigger_kind !== "invalidation") return this.tookBack(last);
+    return !records.some((r) => r.envelope.trigger_kind !== "invalidation" && r.envelope.authoritative_revision === last.envelope.authoritative_revision);
   }
 
   /** Whether somebody took back what this record's revision holds. */
