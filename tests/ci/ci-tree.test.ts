@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { allTrackedTests, CHECK, frozenTestPrefixes, mergeShards, readFrozenLanes, selectTests, treeRecord } from "../../scripts/ci-tree.ts";
+import { allTrackedTests, CHECK, frozenTestPrefixes, mergeShards, readFrozenLanes, selectTests, TEST_TIMEOUT_MS, treeRecord } from "../../scripts/ci-tree.ts";
 
 // CI carry (GST-1182): scripts/ci-tree.ts writes ci.yml's tree.json, and .gstack/pregate.json's run_profiles and
 // ship_lanes_from must name exactly what ci.yml runs and records. gstack's /ship and pregate carry a lane only when every
@@ -414,6 +414,22 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
     expect(pkg.private).toBeUndefined();
     expect(pkg.scripts?.["test:core"]).toBe("bun scripts/ci-tree.ts test --core");
   });
+
+  test("a test that takes over 5 seconds passes, one that hangs fails at the default limit, and a test's or file's own limit wins", () => {
+    const own = 'import { setDefaultTimeout, test } from "bun:test";\n';
+    const dir = tempRepo({
+      "scripts/frozen-lanes.txt": "",
+      "tests/default.test.ts": own + 'test.concurrent("slow", () => Bun.sleep(5_500));\ntest.concurrent("hangs", () => new Promise(() => {}));\ntest.concurrent("own limit", () => new Promise(() => {}), 200);\n',
+      "tests/file.test.ts": own + 'setDefaultTimeout(300);\ntest("file limit", () => new Promise(() => {}));\n',
+    });
+    const r = spawnSync(process.execPath, ["--no-env-file", "--config=/dev/null", SCRIPT, "test", "--core"], { cwd: dir, encoding: "utf8" });
+    const out = r.stdout + r.stderr;
+    expect(r.status).toBe(1);
+    expect(out).toContain("(pass) slow");
+    for (const name of ["hangs", "own limit", "file limit"]) expect(out).toContain("(fail) " + name);
+    for (const ms of [TEST_TIMEOUT_MS, 200, 300]) expect(out).toContain("timed out after " + ms + "ms");
+    expect(TEST_TIMEOUT_MS).toBeLessThanOrEqual(60_000);
+  }, 90_000);
 
   test("ci-tree.ts list and merge --scope frozen work end-to-end on a scratch repo", () => {
     const body = 'import { test } from "bun:test";\ntest("t", () => {});\n';

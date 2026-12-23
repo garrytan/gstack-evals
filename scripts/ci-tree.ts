@@ -23,6 +23,10 @@ export const CHECK = "check:";
 const SHA = /^[0-9a-f]{40}$/;
 const OSES = ["Linux", "macOS", "Windows"];
 const TEST_FILE = /(?:^|\/)[^/]+[._](?:test|spec)\.(?:[cm]?[jt]s|[jt]sx)$/i;
+/** The limit for a test that sets none, in place of bun's 5 seconds. On 2026-12-22 a slow runner took 7.1 s over a healthy test
+ * that usually takes 0.4 s. 30 s is four times that, and a test that hangs still fails far inside the job's 45 minutes.
+ * It is a flag because bun 1.4.4 ignores a timeout in bunfig.toml and keeps a preload's setDefaultTimeout for one file only. */
+export const TEST_TIMEOUT_MS = 30_000;
 const IGNORED_DIR = /(?:^|\/)(?:\.[^/]*|node_modules)\//;
 
 /** Test directories owned by each frozen lane in scripts/frozen-lanes.txt. */
@@ -303,7 +307,7 @@ function runTests(args: string[]) {
   const bunArgs = rest.filter((a) => a !== "--tracked");
   const files = selectTests(scope, ".", tracked ? allTrackedTests(".") : allWorkspaceTests("."));
   if (!files.length) throw new Error("no test files matched scope " + scope);
-  const r = spawnSync(process.execPath, ["test", ...bunArgs, ...files.map((f) => "./" + f)], { stdio: "inherit" });
+  const r = spawnSync(process.execPath, ["test", "--timeout=" + TEST_TIMEOUT_MS, ...bunArgs, ...files.map((f) => "./" + f)], { stdio: "inherit" });
   process.exitCode = r.status ?? 1;
 }
 
