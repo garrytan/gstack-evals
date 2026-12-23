@@ -22,7 +22,8 @@ export type ShimOut = {
   hold?: string | null;
   walked?: { sha: string; green: boolean; via?: string; why?: string; pending?: boolean }[];
   candidate?: { sha: string; date: string; version: string | null; contains_stable: boolean | null; first_parent_commits_since_stable: number | null } | null;
-  /** Only when the candidate is stable itself: the Stable release before it, null when there is none. */
+  /** Only when the candidate is stable itself: stable's own release, and the one before it, null when there is none. */
+  stable_release?: { sha: string; tag: string } | { error: string };
   previous_stable?: { sha: string; tag: string; commits: number } | { error: string } | null;
 };
 /** A published record's two commits, and whether it gave a result. */
@@ -50,8 +51,8 @@ export function stableTag(tags: string[]): string | null {
 
 /** What the week does, from the shim's output and the latest published HOLD (pre-run change 2, section 1). When the newest green
  *  commit is Stable itself, the week compares Stable with the Stable release before it, once per pair (pre-run change 13);
- *  measured is every published record, or null on a re-measure, which never starts that comparison. */
-export function decide(o: ShimOut, held: Held | null = null, measured: readonly Measured[] | null = null): Decision {
+ *  measured is every published record, an error when one could not be read, or null on a re-measure, which never starts that comparison. */
+export function decide(o: ShimOut, held: Held | null = null, measured: readonly Measured[] | { error: string } | null = null): Decision {
   const hold = o.hold ?? null;
   const stop = (kind: "no-candidate" | "held" | "incomplete", reason: string, stable: { sha: string; tag: string } | null = null, candidate: string | null = null): Decision => ({ kind, reason, candidate: candidate ? { sha: candidate } : null, stable, hold });
   const heldWhy = (sha: string, week: string) => "the candidate " + sha.slice(0, 12) + " is the commit " + week + " held: a held commit is never measured again, so the week runs nothing and the HOLD stands";
@@ -66,15 +67,21 @@ export function decide(o: ShimOut, held: Held | null = null, measured: readonly 
   if (!c) return stop("no-candidate", "no candidate: no commit on gstack main in the last " + (o.window?.days ?? 7) + " days newer than stable is gated green", stable);
   if (!SHA.test(c.sha)) return stop("incomplete", "resolver: the candidate is not a sha", stable);
   if (c.sha === o.stable) {
-    const itself = "no candidate: the newest gated green commit is stable itself (" + tag + ")", prev = o.previous_stable;
-    if (measured === null || prev === undefined) return stop("no-candidate", itself, stable, c.sha);
+    const itself = "no candidate: the newest gated green commit is stable itself (" + tag + ")", prev = o.previous_stable, now = o.stable_release;
+    if (measured === null || prev === undefined || now === undefined) return stop("no-candidate", itself, stable, c.sha);
+    const unread = o.walked?.find((w) => !w.green && /cannot read/i.test(w.why ?? ""));
+    if (unread) return stop("incomplete", "resolver: gstack's release gate could not read " + unread.sha.slice(0, 12) + ", which is newer than stable (" + unread.why + "), so stable may not be the newest green commit", stable, c.sha);
+    if ("error" in now) return stop("incomplete", "resolver: " + now.error, stable, c.sha);
     if (prev === null) return stop("no-candidate", itself + ", and there is no Stable release before it to compare it with", stable, c.sha);
     if ("error" in prev) return stop("incomplete", "resolver: " + prev.error, stable, c.sha);
     if (!SHA.test(prev.sha) || prev.sha === o.stable) return stop("incomplete", "resolver: the Stable release before " + tag + " is not another commit", stable, c.sha);
     if (held?.sha === c.sha) return stop("held", heldWhy(c.sha, held.week), stable, c.sha);
+    if ("error" in measured) return stop("incomplete", "resolver: an earlier released comparison could not be read (" + measured.error + "), so this pair may already have a result", stable, c.sha);
+    const lost = measured.find((r) => r.verdict === "HOLD" && r.candidate === c.sha);
+    if (lost) return stop("no-candidate", itself + ", and " + lost.tag + " held that commit: a held commit is never measured again", stable, c.sha);
     const done = measured.find((r) => r.verdict !== "INCOMPLETE" && r.candidate === c.sha && r.stable === prev.sha);
     if (done) return stop("no-candidate", itself + ", and " + done.tag + " already published a result for it against " + prev.tag, stable, c.sha);
-    return { kind: "run", comparison: "released", candidate: { sha: c.sha, version: c.version, date: c.date, via: viaOf(c.sha), tag }, stable: { sha: prev.sha, tag: prev.tag }, commits: prev.commits, hold };
+    return { kind: "run", comparison: "released", candidate: { sha: c.sha, version: c.version, date: c.date, via: viaOf(c.sha), tag: now.tag }, stable: { sha: prev.sha, tag: prev.tag }, commits: prev.commits, hold };
   }
   if (c.contains_stable !== true) return stop("incomplete", "the candidate " + c.sha.slice(0, 12) + " does not contain stable " + o.stable.slice(0, 12), stable, c.sha);
   if (held && held.sha === c.sha) return stop("held", heldWhy(c.sha, held.week), stable, c.sha);

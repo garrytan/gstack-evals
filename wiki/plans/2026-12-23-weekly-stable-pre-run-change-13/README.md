@@ -35,11 +35,15 @@ From this change, such a week compares Stable with the Stable release before it,
 | Stable itself, with no Stable release before it | Runs nothing, as today |
 | None in the window | Runs nothing, as today |
 
-**The Stable before.** It is the nearest annotated v-tag behind Stable on its own first-parent line, and its GitHub release must be published. That is how gstack's own release code tells an earlier Stable. If the release can't be read, the week is INCOMPLETE and doesn't guess.
+**The two releases.** Stable's own release is the annotated tag its VERSION file names, and its GitHub release must be published. The Stable before is the nearest such release behind it on Stable's first-parent line. A release that a rollback withdrew (gstack marks it a prerelease) is skipped, because people moved past it. Release-candidate tags are skipped too.
 
-**A pair is measured once.** Any published weekly record that compared the same two commits and gave a result counts, a usual week's included. So a candidate that was measured and then released isn't measured again against the same Stable. An INCOMPLETE record gave no result, so its pair can still run.
+**When something can't be read, the week is INCOMPLETE and doesn't guess.** That covers either release, an earlier released comparison's record, and gstack's gate on any commit newer than Stable, since that commit might have been green.
 
-**A commit a HOLD named is never measured again,** here too. A re-measure (`--remeasure`) never starts a released comparison.
+**A pair is measured once.** Any published weekly record that compared the same two commits and gave a result counts, a usual week's included. So a candidate that was measured and then released isn't measured again against the same Stable. An INCOMPLETE record gave no result, so its pair can run in a later week.
+
+**A commit any HOLD named is never measured again** as a released comparison, even after a later result cleared that HOLD.
+
+**One record a week, and no re-measure.** `resolve` refuses to start a second released comparison in a week that already published one, because it could never publish. `--remeasure` never starts one, and refuses a week that ran as one. A wrong published result is corrected by a new post here.
 
 ## 2. What the result says
 
@@ -64,7 +68,7 @@ Everything a reader sees names the comparison:
 
 gstack's release cut reads every record tagged `weekly-<year>-w<week>`, and the newest one with a result decides whether a HOLD stands. A released comparison under that tag would clear a HOLD on a commit it never measured, and a word the gate doesn't know would make every record unreadable.
 
-So its record goes under `weekly-<year>-w<week>-released`. gstack's gate doesn't read that tag, and this lane's own HOLD lookup skips it. `publish` refuses a released comparison under the usual tag, and the reverse.
+So its record goes under `weekly-<year>-w<week>-released`. gstack's gate doesn't read that tag, and this lane's own HOLD lookup skips it. A week still publishes one record either way, so gstack's gate, which lists the newest 200 releases, sees no fewer of its own. `publish` refuses a released comparison under the usual tag, and the reverse.
 
 ## 4. Eval plans
 
