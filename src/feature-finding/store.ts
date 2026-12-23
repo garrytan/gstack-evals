@@ -97,6 +97,12 @@ function runIndexKey(scope: string, suite: SuiteId, runId: string): string {
   return `${scope}::run::${suite}::${runId}`;
 }
 
+/**
+ * First line of a store that names readers no receipt names. A version from before those lists would show and record such
+ * a run for anyone, and this makes it refuse the file as invalid JSON, so it changes nothing. Any other store is plain JSON.
+ */
+const READERS_LINE = "// This store limits who may see some runs. Update gstack-evals to open it.\n";
+
 export class FeatureFindingStore {
   public claims = new Map<string, ClaimRecord>();
   public latestClaimByRun = new Map<string, { claim_key: string; authoritative_order: number }>();
@@ -182,7 +188,7 @@ export class FeatureFindingStore {
     store.savedDigest = sha256Hex(text);
     let raw: SerializedStoreState;
     try {
-      raw = JSON.parse(text) as SerializedStoreState;
+      raw = JSON.parse(text.startsWith(READERS_LINE) ? text.slice(READERS_LINE.length) : text) as SerializedStoreState;
     } catch {
       // The parser's own message repeats a word of the store
       throw new Error("E_USAGE the store file is not valid JSON");
@@ -242,7 +248,9 @@ export class FeatureFindingStore {
 
   private writeState(): void {
     if (!this.filePath) return;
-    const tmp = this.filePath + ".tmp", text = JSON.stringify(this.serialize(), null, 2) + "\n";
+    const receipted = new Set(this.receipts.map((r) => r.claim_key));
+    const limited = this.localGaps.some((g) => g.verdict_digest) || [...this.claims.values()].some((c) => c.audience_scopes && !receipted.has(c.claim_key));
+    const tmp = this.filePath + ".tmp", text = (limited ? READERS_LINE : "") + JSON.stringify(this.serialize(), null, 2) + "\n";
     const fd = openSync(tmp, "w", 0o600);
     try {
       writeFileSync(fd, text, "utf8");
@@ -669,7 +677,7 @@ export class FeatureFindingStore {
   }
 
   /** Why a claim turns this record away, or null when it can be read. */
-  private claimRefusal(env: TriggerEnvelope, order: number): "stale_authoritative_revision" | "ambiguous_equal_order_revision_conflict" | "conflicting_evidence_digest" | null {
+  claimRefusal(env: TriggerEnvelope, order: number): "stale_authoritative_revision" | "ambiguous_equal_order_revision_conflict" | "conflicting_evidence_digest" | null {
     const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);
     const existing = this.claims.get(claimKey), latest = this.latestClaimByRun.get(runIndexKey(env.scope, env.suite, env.run_id));
     if (env.trigger_kind === "invalidation" && existing) return null;
@@ -749,7 +757,13 @@ export class FeatureFindingStore {
       }
     }
 
+    const readers = gap_audiences ?? (contributions.length > 0 ? contributions[0]!.audience_scopes.filter((a) => contributions.every((c) => c.audience_scopes.includes(a))) : undefined);
+    const noteReaders = () => {
+      if (readers) claim.audience_scopes = [...new Set((claim.audience_scopes ?? readers).filter((a) => readers.includes(a) && allowedAudiences.has(a)))].sort();
+    };
+
     if (!trace_available) {
+      noteReaders();
       claim.unknown_generations.push(analysis_generation);
       this.appendHistory({
         at_utc: nowUtc,
@@ -776,6 +790,7 @@ export class FeatureFindingStore {
         return { ok: false, status: "rejected", reason: "unauthorized_audience_scope" };
       }
     }
+    noteReaders();
 
     if (budget_or_permission_gap) {
       const cleanGap = sanitizeUntrustedText(budget_or_permission_gap, 240);
@@ -888,13 +903,17 @@ export class FeatureFindingStore {
     const claim = this.claims.get(claimKey);
     if (!claim) return;
     const held = this.localGaps.filter((g) => {
-      const c = g.reason.startsWith("eval_not_passed: ") ? this.claims.get(g.claim_key) : undefined;
+      // A line with its own producer came from a manifest, whatever it says
+      const c = g.producer_id === undefined && g.reason.startsWith("eval_not_passed: ") ? this.claims.get(g.claim_key) : undefined;
       return c !== undefined && c.scope === claim.scope && c.suite === claim.suite && c.run_id === claim.run_id;
     });
     if (held.length === 0 && line === null) return;
     const readers = held.filter((g) => g.claim_key === claimKey && g.reason === line).flatMap((g) => g.audience_scopes ?? []);
     this.localGaps = this.localGaps.filter((g) => !held.includes(g));
-    if (line !== null) this.localGaps.push({ claim_key: claimKey, scope: claim.scope, reason: line, at_utc: nowUtc, audience_scopes: [...new Set([...readers, ...audiences])].sort() });
+    if (line !== null) {
+      this.localGaps.push({ claim_key: claimKey, scope: claim.scope, reason: line, at_utc: nowUtc, audience_scopes: [...new Set([...readers, ...audiences])].sort() });
+      claim.audience_scopes ??= [...new Set(audiences)].sort();
+    }
     this.save();
   }
 
@@ -1010,7 +1029,7 @@ export class FeatureFindingStore {
     for (const r of this.receipts) {
       if (r.scope === scope) for (const item of [r, ...(r.record?.findings ?? [])]) item.audience_scopes = item.audience_scopes.filter((a) => a !== removedAudience);
     }
-    for (const g of this.localGaps) {
+    for (const g of [...this.localGaps, ...this.claims.values()]) {
       if (g.scope === scope && Array.isArray(g.audience_scopes)) {
         g.audience_scopes = g.audience_scopes.filter((a) => a !== removedAudience);
       }

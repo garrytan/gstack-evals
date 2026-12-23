@@ -202,6 +202,8 @@ export interface ClaimRecord {
   invalidation_reason: string | null;
   superseded_by: string | null;
   unknown_generations: string[];
+  /** Everyone each reading of this result was for. Taking the last one off leaves it empty, and closed. */
+  audience_scopes?: string[];
 }
 
 export interface AuthPolicy {
@@ -634,10 +636,10 @@ export function buildClaimKey(scope: string, suite: SuiteId, runId: string, rev:
   return `${scope}::claim::${suite}::${runId}::${rev}`;
 }
 
-/** The run a claim key was built for, or null when the key could stand for more than one. */
-export function claimKeyRun(claimKey: string): string | null {
+/** The suite and run a claim key was built for, or null when the key could stand for more than one. */
+export function claimKeyRun(claimKey: string): { suite: string; run_id: string } | null {
   const parts = claimKey.split("::");
-  return parts.length === 5 && parts.every(isKeyPart) ? parts[3]! : null;
+  return parts.length === 5 && parts.every(isKeyPart) ? { suite: parts[2]!, run_id: parts[3]! } : null;
 }
 
 export function buildContributionKey(claimKey: string, generation: string, findingId: string): string {

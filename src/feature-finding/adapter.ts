@@ -37,6 +37,7 @@ import {
 import { stateRoot } from "../trial/image.ts";
 import { readEvalOutcome, receiptOutcome, verdictFields } from "./outcome.ts";
 import { FeatureFindingStore } from "./store.ts";
+import { isHidden, readerView } from "./visibility.ts";
 
 export interface SuiteLineageEntry {
   suite_id: string;
@@ -584,6 +585,18 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
         ok: false,
         status: "rejected",
         reason,
+        claim_key: claimKey,
+        skill_pin: pin,
+        analysis_generation: analysisGeneration,
+      };
+    }
+
+    // The result is sound and only these readers are not, so nothing is counted against it
+    if (isHidden(readerView(opts.store, { scope: snapshot.scope, audiences: snapshot.audience_scopes, auth: opts.auth }).unread({ envelope: opts.envelope, scope_source: opts.scopeSource }))) {
+      return {
+        ok: false,
+        status: "rejected",
+        reason: "result_is_for_another_audience",
         claim_key: claimKey,
         skill_pin: pin,
         analysis_generation: analysisGeneration,

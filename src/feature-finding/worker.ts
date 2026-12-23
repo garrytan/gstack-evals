@@ -174,6 +174,13 @@ function processReference(
       store.markReferenceProcessed(ref.ref_id, opts.nowUtc);
       return null;
     }
+    // A record its run has moved past, or that contradicts it, never held this run's result, so no receipt may say it did
+    const refusal = store.claimRefusal(env, ref.authoritative_order);
+    if (refusal === "stale_authoritative_revision") {
+      store.markReferenceProcessed(ref.ref_id, opts.nowUtc, "superseded");
+      return null;
+    }
+    if (refusal) return refusal;
     const failure = recordedFailure(ref.runner ?? "unknown-runner", ref.decision);
     store.recordReceipt(receipt("evidence_expired", null, { outcome: receiptOutcome(failure === null, null), evidence: "expired", outcome_reason: failure ?? `nobody read the run in time: ${missing}` }));
     return null;
