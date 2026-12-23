@@ -4,7 +4,7 @@ This guide covers local setup, keyless verification, CLI usage, repository layou
 
 ## Prerequisites
 
-- [Bun](https://bun.sh) (tested on `1.4.4`) for the CLI, keyless checks, and offline reproduction commands.
+- [Bun](https://bun.sh) 1.3.0 or newer (tested on `1.4.4`) for the CLI, keyless checks, and offline reproduction commands.
 - [age](https://github.com/FiloSottile/age) (optional) if you run archive-encryption tests in the test suite.
 - No provider API keys and no Docker daemon are required for keyless checks, fake-host examples, or offline verification of committed results.
 

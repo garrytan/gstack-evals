@@ -6,7 +6,7 @@ import { ENFORCED_GSTACK_SHA } from "../../src/trial/review/skill-gates.ts";
 
 // Workflow hygiene (U19), also run by the gate as its junit case: every workflow is pinned, read-only in every job and free of
 // secrets, installs Bun only by the checksummed download in jobs whose time limit covers that step's worst case, fetches gstack
-// at one commit, and ci.yml runs the gate's command cases, so CI and `bun run gate` check the same things. The sealed case is left
+// from its stable branch, and ci.yml runs the gate's command cases, so CI and `bun run gate` check the same things. The sealed case is left
 // out of ci.yml because sealed.yml runs it on every pull request and every push to main. No job may write: train-gate.yml,
 // whose publish job posted a check, is removed until a train dispatches the base's workflow instead of the head's (GST-254).
 type Step = { uses?: string; run?: string; env?: Record<string, string>; with?: Record<string, unknown>; "timeout-minutes"?: unknown };
@@ -178,13 +178,11 @@ describe("workflow hygiene", () => {
     expect([copy(10).jobs.sealed!["timeout-minutes"], shortLimits(copy(10))]).toEqual([10, []]);
   });
 
-  test("fetches gstack at one pinned commit", () => {
-    const pins = files.flatMap((f) => steps(f).flatMap((s) => (s.env?.GSTACK_SHA ? [f + " " + s.env.GSTACK_SHA] : [])));
-    expect(pins.some((p) => p.startsWith("sealed.yml "))).toBe(true);
-    expect(pins.some((p) => p.startsWith("ci.yml "))).toBe(true);
-    const shas = new Set(pins.map((p) => p.split(" ")[1]));
-    expect(shas.size).toBe(1);
-    expect([...shas][0]).toMatch(/^[0-9a-f]{40}$/);
+  test("fetches gstack's stable branch with one identical step in ci.yml and sealed.yml", () => {
+    const fetches = ["ci.yml", "sealed.yml"].map((f) => steps(f).flatMap((s) => (s.run?.includes("https://github.com/garrytan/gstack.git") ? [s.run] : [])));
+    expect(fetches.map((runs) => runs.length)).toEqual([1, 1]);
+    expect(fetches[0]).toEqual(fetches[1]!);
+    expect(fetches[0]![0]).toContain("https://github.com/garrytan/gstack.git refs/heads/stable\n");
   });
 
   test("fetches the enforced CEO arm's gstack only for rig.yml's tier, at skill-gates.ts's pin, checks its tree, and hands it to the tier step", () => {
