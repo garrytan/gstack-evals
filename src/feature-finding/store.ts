@@ -1006,10 +1006,10 @@ export class FeatureFindingStore {
     return { ok: true, affected: locks };
   }
 
-  /** The records that say which run holds which result. One that was refused, or replaced before anyone read it, says nothing. */
-  standingRecords(scope: string, auth: AuthPolicy): PendingReference[] {
-    return this.pendingReferences.filter(({ envelope: e, processed, outcome, authoritative_order }) =>
-      e.scope === scope && e.trigger_kind !== "invalidation" && (processed ? outcome !== "superseded" : validateTriggerEnvelope(e, auth).ok && this.claimRefusal(e, authoritative_order) === null));
+  /** The waiting records that say which run holds which result. What was read or expired has a claim, and one that is refused says nothing. */
+  waitingRecords(scope: string, auth: AuthPolicy): PendingReference[] {
+    return this.pendingReferences.filter(({ envelope: e, processed, authoritative_order }) =>
+      !processed && e.scope === scope && e.trigger_kind !== "invalidation" && validateTriggerEnvelope(e, auth).ok && this.claimRefusal(e, authoritative_order) === null);
   }
 
   revokeAudience(

@@ -54,7 +54,7 @@ function readerGroups(store: FeatureFindingStore, scope: string, auth: AuthPolic
   };
   // Two suites may use one run ID, so a run is named by both
   const runKey = (r: { suite: string; run_id: string }) => top(`run ${r.suite}::${r.run_id}`);
-  for (const r of [...store.standingRecords(scope, auth).map((r) => r.envelope), ...[...store.claims.values()].filter((c) => c.scope === scope)]) {
+  for (const r of [...store.waitingRecords(scope, auth).map((r) => r.envelope), ...[...store.claims.values()].filter((c) => c.scope === scope)]) {
     const [a, b] = [runKey(r), top(`result ${r.verdict_digest}`)];
     if (a !== b) above.set(a, b);
   }

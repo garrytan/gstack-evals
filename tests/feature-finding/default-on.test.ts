@@ -1481,11 +1481,13 @@ describe("a recorded run becomes one receipt", () => {
       const { pendingReferences: refs } = FeatureFindingStore.loadFromFile(store);
       expect([over, refs.map((r) => r.runner ?? null)]).toEqual([over, [null, "weekly-stable"]]);
       expect(refs[0]!.verdict_path).toBe(path);
-      // Nor when the runner records it the ordinary way
-      record(path, { run_id: "run-a", scope: SCOPE, suite_id: "weekly-stable", trigger_kind: "durable_completion", [over]: "d".repeat(64) });
-      expect(FeatureFindingStore.loadFromFile(store).pendingReferences[0]!.runner).toBeUndefined();
       rmSync(store);
     }
+    // Nor when the runner records it the ordinary way
+    const { path } = skillEval("run-a", "0");
+    FeatureFindingStore.mutateFile(store, (s) => void delete s.pendingReferences[0]!.runner);
+    record(path, { run_id: "run-a", suite_id: "weekly-stable", manifest_digest: "e".repeat(64) });
+    expect(FeatureFindingStore.loadFromFile(store).pendingReferences.map((r) => r.runner ?? null)).toEqual([null, "weekly-stable"]);
   });
 
   test("an audience taken off a scope is also taken off the findings inside a receipt", () => {
