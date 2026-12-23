@@ -5693,7 +5693,7 @@ export const CODES = {
   E_FF_RECURSIVE_TRIGGER: {
     exit: 2,
     meaning: "The eval-feature-finding adapter rejected a trigger marked as discovery output to prevent recursive self-wakes.",
-    fix: "Emit triggers only from terminal eval runner completions, early stops, invalidations, corrections, or authorized retrospectives.",
+    fix: "Emit triggers only from terminal eval runner completions, early stops, corrections, or authorized retrospectives.",
     side_effects: NO_SPEND,
     retry_safe: true,
     resumable: false,

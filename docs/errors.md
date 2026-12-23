@@ -5293,7 +5293,7 @@ Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable
 
 The eval-feature-finding adapter rejected a trigger marked as discovery output to prevent recursive self-wakes.
 
-Fix: Emit triggers only from terminal eval runner completions, early stops, invalidations, corrections, or authorized retrospectives.
+Fix: Emit triggers only from terminal eval runner completions, early stops, corrections, or authorized retrospectives.
 
 Exit 2. Side effects: None: refused before any spend. Retry safe: yes. Resumable: no. Owner: U20.
 

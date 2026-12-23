@@ -28,6 +28,12 @@ The same result recorded twice counts once. A changed result for the same run is
 
 simplify-eval's Stage 0 runs share one program id by default, so each is recorded under the program id, the candidate revision and the start of its report's sha256. A program id with characters a run id cannot hold, such as `/`, or with more than 100 characters, is rewritten and gets the start of its own sha256. A resumed run that writes a different report is a new run, not a correction.
 
+### Correct a wrong result
+
+Record the corrected result for the same run. It replaces the old one. Once every trial in it has been read, findings that rested only on the old result are taken back, also when the new one finds nothing.
+
+**A result can't be withdrawn.** The shared `eval-feature-finding` skill describes withdrawals (`trigger_kind: "invalidation"`), but this repository refuses them. Recording one saves nothing and gives the reason `withdrawals_refused`. One that an older gstack-evals left in the queue gets no receipt and stays there with the same reason, so `--pending` keeps exiting 2. It changes nothing else: every other record is read as if it were not there.
+
 ### Name the scope
 
 Set `GSTACK_EVALS_FEATURE_FINDING_SCOPE` to say who a run is for. A run recorded without it goes to `org-internal`, and because nobody said who may read it, everything others see leaves its details out:

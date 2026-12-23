@@ -380,7 +380,7 @@ export function enqueuePostResultHook(input: PostResultHookInput): PostResultHoo
       store.applyConsumerSwitch(env.GSTACK_EVALS_FEATURE_FINDING_CONSUMER_DISABLED, nowUtc);
       const d = input.decision;
       const source = { runner: input.suite_id, verdict_path: resolve(input.verdict_path), scope_source: input.scope === undefined ? "defaulted" as const : "set" as const, ...(d ? { decision: { ...d, verdict: sanitizeUntrustedText(d.verdict), reasons: d.reasons.map((r) => sanitizeUntrustedText(r, 2_000)) } } : {}) };
-      const explicit = input.authoritative_order !== undefined || input.trigger_kind === "correction" || input.trigger_kind === "invalidation";
+      const explicit = input.authoritative_order !== undefined || input.trigger_kind === "correction";
       const res = explicit
         ? store.enqueuePendingReference(envelope, input.authoritative_order ?? 1, nowUtc, source)
         : store.recordRun(envelope, nowUtc, source);
@@ -502,24 +502,6 @@ export function processTriggerEnvelope(opts: ProcessRunOptions): ProcessRunResul
   }
 
   const claimKey = claimRes.claim_key!;
-
-  // Explicit invalidation trigger wins immediately
-  if (opts.envelope.trigger_kind === "invalidation") {
-    const inv = opts.store.invalidateSource(
-      claimKey,
-      opts.envelope.explicit_invalidation_reason ?? "explicit_source_invalidation",
-      opts.auth,
-      opts.nowUtc,
-      true,
-    );
-    return {
-      ok: inv.ok,
-      status: inv.ok ? "source_invalidated" : "failed_closed",
-      reason: inv.reason,
-      claim_key: claimKey,
-      skill_pin: pin,
-    };
-  }
 
   const leaseRes = opts.store.acquireLease(claimKey, workerId, opts.leaseTtlMs ?? 60_000, nowMs);
   if (!leaseRes.ok) {
