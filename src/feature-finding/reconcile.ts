@@ -129,6 +129,12 @@ export function reconcileMissingResults(opts: {
         (preservedKind === "nightly_reconcile" || r.envelope.trigger_kind === preservedKind),
     );
     if (alreadyPending) {
+      const { verdict_digest, evidence_digest, manifest_digest } = alreadyPending.envelope;
+      // Another result's file or runner would have this one read as something it is not
+      if (verdict_digest !== env.verdict_digest || evidence_digest !== env.evidence_digest || manifest_digest !== env.manifest_digest) {
+        skippedInvalid += 1;
+        continue;
+      }
       if (!alreadyPending.verdict_path && entry.verdict_path) {
         alreadyPending.verdict_path = resolve(entry.verdict_path);
         if (entry.runner) alreadyPending.runner = entry.runner;
@@ -225,7 +231,7 @@ function listRuns(store: FeatureFindingStore, scope: string, view: ReaderView): 
     into.runs += 1;
     if (!passed) into.not_passed += 1;
   };
-  const latest = new Map(store.pendingReferences.filter((r) => r.envelope.scope === scope && r.envelope.trigger_kind !== "invalidation").map((r) => [r.envelope.run_id, r]));
+  const latest = new Map(store.pendingReferences.filter((r) => r.envelope.scope === scope && r.envelope.trigger_kind !== "invalidation" && r.outcome !== "superseded").map((r) => [r.envelope.run_id, r]));
   for (const [run_id, ref] of latest) {
     const runner = ref.runner ?? "unknown-runner", env = ref.envelope;
     const claimKey = buildClaimKey(env.scope, env.suite, env.run_id, env.authoritative_revision);

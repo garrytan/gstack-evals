@@ -204,6 +204,9 @@ export class FeatureFindingStore {
       // The parser's own message repeats a word of the store
       throw new Error("E_USAGE the store file is not valid JSON");
     }
+    if (!raw.consumerVersions && raw.claims.length + (raw.receipts ?? []).length > 0) throw new Error("E_USAGE an older gstack-evals read runs from this store file and did not keep who each result is for; move the file away and a new one is started");
+    const named = [...raw.pendingReferences.filter((r) => r.processed).map((r) => r.envelope), ...raw.claims.map(([, c]) => c)];
+    if (named.some((e) => !/^[0-9a-f]{64}$/.test(e.verdict_digest))) throw new Error("E_USAGE the store file is damaged: a run that was read names no result");
     store.consumerEnabled = raw.consumerEnabled;
     store.outboxSeq = raw.outboxSeq;
     store.historySeq = raw.historySeq;
@@ -316,7 +319,7 @@ export class FeatureFindingStore {
 
   /** Whether somebody has read from this file. From then on only processPendingRuns may, because it asks who a result is for. */
   get pendingOnly(): boolean {
-    return this.isSaved && (this.receipts.length > 0 || this.readClaims().length > 0);
+    return this.isSaved && (this.receipts.length > 0 || [...this.claims.values()].some((c) => c.read));
   }
 
   setConsumerEnabled(enabled: boolean, nowUtc: string): void {
@@ -562,7 +565,9 @@ export class FeatureFindingStore {
     nowUtc: string,
     authoritativeOrder = 1,
     scopeSource?: ScopeSource,
+    pending = false,
   ): ClaimRunResult {
+    if (!pending && this.pendingOnly) return { status: "rejected", reason: PENDING_ONLY };
     const v = validateTriggerEnvelope(env, auth);
     if (!v.ok) {
       const rejectedKey = `${env.scope || "invalid"}::rejected`;
@@ -780,6 +785,7 @@ export class FeatureFindingStore {
     }
 
     if (!trace_available) {
+      claim.read = true;
       claim.unknown_generations.push(analysis_generation);
       this.appendHistory({
         at_utc: nowUtc,
@@ -806,12 +812,13 @@ export class FeatureFindingStore {
         return { ok: false, status: "rejected", reason: "unauthorized_audience_scope" };
       }
     }
+    claim.read = true;
 
     if (budget_or_permission_gap) {
       const cleanGap = sanitizeUntrustedText(budget_or_permission_gap, 240);
       const rawGapAudiences = gap_audiences ?? contributions.flatMap((c) => c.audience_scopes);
       const clearedGapAudiences = [...new Set(rawGapAudiences.filter((a) => allowedAudiences.has(a)))].sort();
-      const alreadyGap = this.localGaps.some((g) => g.claim_key === claim_key && g.reason === cleanGap);
+      const alreadyGap = this.localGaps.some((g) => g.producer_id === undefined && g.claim_key === claim_key && g.reason === cleanGap);
       if (!alreadyGap) {
         this.localGaps.push({
           claim_key,
@@ -914,17 +921,19 @@ export class FeatureFindingStore {
    * Keeps one eval_not_passed line per run, from its newest reading, so a summary over the store can name every eval that
    * did not pass. null means the run now passes or was withdrawn.
    */
-  noteEvalNotPassed(claimKey: string, line: string | null, audiences: string[], nowUtc: string): void {
+  noteEvalNotPassed(claimKey: string, line: string | null, audiences: string[], nowUtc: string, pending = false): void {
     const claim = this.claims.get(claimKey);
-    if (!claim) return;
+    if (!claim || (!pending && this.pendingOnly)) return;
     const held = this.localGaps.filter((g) => {
-      const c = g.reason.startsWith("eval_not_passed: ") ? this.claims.get(g.claim_key) : undefined;
+      // A line with its own producer is a manifest's, whatever it says
+      const c = g.producer_id === undefined && g.reason.startsWith("eval_not_passed: ") ? this.claims.get(g.claim_key) : undefined;
       return c !== undefined && c.scope === claim.scope && c.suite === claim.suite && c.run_id === claim.run_id;
     });
     if (held.length === 0 && line === null) return;
     const readers = held.filter((g) => g.claim_key === claimKey && g.reason === line).flatMap((g) => g.audience_scopes ?? []);
     this.localGaps = this.localGaps.filter((g) => !held.includes(g));
     if (line !== null) this.localGaps.push({ claim_key: claimKey, scope: claim.scope, reason: line, at_utc: nowUtc, audience_scopes: [...new Set([...readers, ...audiences])].sort() });
+    if (line !== null) claim.read = true;
     this.save();
   }
 
@@ -933,7 +942,9 @@ export class FeatureFindingStore {
     reason: string,
     auth: AuthPolicy,
     nowUtc: string,
+    pending = false,
   ): { ok: boolean; affected: string[]; reason?: string } {
+    if (!pending && this.pendingOnly) return { ok: false, affected: [], reason: PENDING_ONLY };
     if (!auth.available) return { ok: false, affected: [], reason: "auth_unavailable_fail_closed" };
     const claim = this.claims.get(claimKey);
     if (!claim) return { ok: false, affected: [], reason: "unknown_claim" };
@@ -978,15 +989,9 @@ export class FeatureFindingStore {
       claim_key: claimKey,
       detail: { reason, affected_findings: locks },
     });
-    this.noteEvalNotPassed(claimKey, null, [], nowUtc);
+    this.noteEvalNotPassed(claimKey, null, [], nowUtc, true);
     this.save();
     return { ok: true, affected: locks };
-  }
-
-  /** The claims somebody read, whatever the reading left behind. */
-  readClaims(): ClaimRecord[] {
-    const lines = new Set(this.localGaps.filter((g) => g.producer_id === undefined).map((g) => g.claim_key));
-    return [...this.claims.values()].filter((c) => c.active_generation !== null || c.unknown_generations.length > 0 || lines.has(c.claim_key));
   }
 
   /** The records that say which run holds which result. One that was refused, or replaced before anyone read it, says nothing. */

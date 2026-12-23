@@ -65,7 +65,7 @@ function readerGroups(store: FeatureFindingStore, scope: string, auth: AuthPolic
     const run = refs.get(r.ref_id) ?? store.claims.get(r.claim_key);
     if (run) written(runKey(run), r.audience_scopes);
   }
-  for (const c of store.readClaims()) if (c.scope === scope && !receipted.has(c.claim_key)) written(runKey(c), []);
+  for (const c of store.claims.values()) if (c.scope === scope && c.read && !receipted.has(c.claim_key)) written(runKey(c), []);
 
   return (e: TriggerEnvelope): readonly string[] | undefined => {
     const [run, result] = [groups.get(runKey(e)), groups.get(top(`result ${e.verdict_digest}`))];
@@ -97,6 +97,8 @@ export function readerView(store: FeatureFindingStore, reader: Reader): ReaderVi
     unread: ({ envelope: e, scope_source }) => access(e, e.producer_id, scope_source, groupOf(e) ?? audiences),
     gap(g) {
       const claim = store.claims.get(g.claim_key);
+      // A saved store takes no manifest that names readers, so if one of its lines does, nobody knows if that still holds
+      if (store.isSaved && g.producer_id !== undefined) return "audience";
       return access(g, g.producer_id ?? claim?.producer_id, g.scope_source ?? claim?.scope_source, g.audience_scopes ?? []);
     },
     finding(f) {

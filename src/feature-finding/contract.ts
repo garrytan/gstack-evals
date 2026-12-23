@@ -202,6 +202,8 @@ export interface ClaimRecord {
   invalidation_reason: string | null;
   superseded_by: string | null;
   unknown_generations: string[];
+  /** Somebody was given what this result holds. */
+  read?: boolean;
 }
 
 export interface AuthPolicy {
