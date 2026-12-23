@@ -15,6 +15,7 @@ import {
   compareAnalysisGeneration,
   getScopeAcl,
   malformedEnvelope,
+  readerAccepts,
   sameResult,
   sanitizeUntrustedText,
   sha256Hex,
@@ -363,9 +364,13 @@ export class FeatureFindingStore {
         r.envelope.authoritative_revision === envelope.authoritative_revision &&
         sameResult(r.envelope, envelope) &&
         r.envelope.trigger_kind === envelope.trigger_kind &&
-        this.isReadable(r) === this.isReadable({ envelope, authoritative_order: authoritativeOrder }),
+        this.isReadable(r) === this.isReadable({ envelope, authoritative_order: authoritativeOrder, runner: source.runner }),
     );
     if (existing) {
+      if (existing.decision?.passed === true && source.decision?.passed === false) {
+        existing.decision = source.decision;
+        this.save();
+      }
       if (!existing.runner && source.runner) {
         Object.assign(existing, { ...source, ...existing, runner: source.runner });
         this.save();
@@ -398,9 +403,9 @@ export class FeatureFindingStore {
     return { ok: true, ref, duplicate: false };
   }
 
-  /** Whether neither its own form nor a claim keeps a waiting record from ever being read. */
-  isReadable({ envelope, authoritative_order }: Pick<PendingReference, "envelope" | "authoritative_order">): boolean {
-    return malformedEnvelope(envelope) === null && this.claimRefusal(envelope, authoritative_order) === null;
+  /** Whether neither its own form, its runner's reader nor a claim keeps a waiting record from ever being read. */
+  isReadable({ envelope, authoritative_order, runner }: Pick<PendingReference, "envelope" | "authoritative_order" | "runner">): boolean {
+    return malformedEnvelope(envelope) === null && readerAccepts(runner, envelope) && this.claimRefusal(envelope, authoritative_order) === null;
   }
 
   /** Whether a record still says something about its run: it was read, or it waits and can be. One that was replaced doesn't. */
@@ -408,13 +413,14 @@ export class FeatureFindingStore {
     return r.processed ? r.outcome !== "superseded" : this.isReadable(r);
   }
 
-  /** What was decided about a record's result. The same bytes with two decisions: a failure is never lifted by a pass, whichever listed producer recorded it. */
+  /** What was decided about a record's result. The same verdict file with two decisions: a failure is never lifted by a pass, whichever listed producer recorded it. */
   decisionOf(ref: PendingReference, auth: AuthPolicy): PendingReference["decision"] {
     const { scope, suite, run_id } = ref.envelope, own = ref.decision;
     if (own?.passed !== true) return own;
     for (const r of this.pendingReferences) {
       if (r.envelope.scope !== scope || r.envelope.suite !== suite || r.envelope.run_id !== run_id || r.envelope.trigger_kind === "invalidation") continue;
-      if (!sameResult(r.envelope, ref.envelope) || !validateTriggerEnvelope(r.envelope, auth).ok || !this.stands(r)) continue;
+      if (r.envelope.verdict_digest !== ref.envelope.verdict_digest || !validateTriggerEnvelope(r.envelope, auth).ok || !this.stands(r)) continue;
+      if (this.claims.get(buildClaimKey(scope, suite, run_id, r.envelope.authoritative_revision))?.invalidated) continue;
       // Its receipt says so too when the failure came from a record that stood before it
       const read = this.receipts.find((x) => x.ref_id === r.ref_id && x.outcome === "evaluation_failed");
       if (r.decision?.passed === false || read) return withEarlierFailure(own, r.decision?.passed === false ? r.decision.verdict : read?.eval_verdict);
@@ -443,7 +449,7 @@ export class FeatureFindingStore {
     const theirs = (r: PendingReference) => !r.processed && r.envelope.producer_id !== envelope.producer_id;
     const latest = this.currentRecord(records.filter((r) => !theirs(r))), claimed = this.latestClaimByRun.get(runIndexKey(envelope.scope, envelope.suite, envelope.run_id));
     if (!claimed && records.length === 0) return this.enqueuePendingReference(envelope, 1, nowUtc, source);
-    if (latest && malformedEnvelope(envelope) === null && latest.envelope.producer_id === envelope.producer_id && sameResult(latest.envelope, envelope)) {
+    if (latest && malformedEnvelope(envelope) === null && readerAccepts(source.runner, envelope) && latest.envelope.producer_id === envelope.producer_id && sameResult(latest.envelope, envelope)) {
       if (latest.outcome === "evidence_expired") {
         const { authoritative_revision, trigger_kind } = latest.envelope;
         return this.enqueuePendingReference({ ...envelope, authoritative_revision, trigger_kind }, latest.authoritative_order, nowUtc, source);
@@ -474,9 +480,9 @@ export class FeatureFindingStore {
       source,
     );
     // A withdrawal is not a result a newer one replaces: it still has to take the older result back. Nor does a record
-    // nobody can read replace anything, or one whose only difference is a manifest its reader may refuse
-    const sameFiles = ({ envelope: e }: PendingReference) => e.verdict_digest === envelope.verdict_digest && e.evidence_digest === envelope.evidence_digest;
-    const replaces = (r: PendingReference, by: PendingReference) => !r.processed && !theirs(r) && r.envelope.trigger_kind !== "invalidation" && (this.isReadable(r) ? this.isReadable(by) && !sameFiles(r) : this.isReadable(by) || malformedEnvelope(r.envelope) !== null);
+    // nobody can read replace anything, or one about the same verdict file, whose failure still counts
+    const sameFile = (r: PendingReference) => r.envelope.verdict_digest === envelope.verdict_digest;
+    const replaces = (r: PendingReference, by: PendingReference) => !r.processed && !theirs(r) && r.envelope.trigger_kind !== "invalidation" && (!this.isReadable(r) || (this.isReadable(by) && !sameFile(r)));
     if (res.ok) for (const r of records) if (replaces(r, res.ref)) this.markReferenceProcessed(r.ref_id, nowUtc, "superseded");
     return res;
   }
@@ -744,6 +750,8 @@ export class FeatureFindingStore {
       return { status: "quarantined", claim_key: claimKey, reason: "conflicting_evidence_digest" };
     }
 
+    // Nobody has read this result yet, so its gaps and findings will be those of whoever recorded what is read now
+    if (existing.read !== true) Object.assign(existing, { producer_id: env.producer_id, scope_source: scopeSource ?? "defaulted" });
     if (scopeSource === "set") existing.scope_source = "set";
     return { status: "existing", claim_key: claimKey, superseded_claim_key: null };
   }
@@ -1053,8 +1061,8 @@ export class FeatureFindingStore {
 
   /** The waiting records that say which run holds which result. What was read or expired has a claim, and one that is refused says nothing. */
   waitingRecords(scope: string, auth: AuthPolicy): PendingReference[] {
-    return this.pendingReferences.filter(({ envelope: e, processed, authoritative_order }) =>
-      !processed && e.scope === scope && e.trigger_kind !== "invalidation" && validateTriggerEnvelope(e, auth).ok && this.claimRefusal(e, authoritative_order) === null);
+    return this.pendingReferences.filter((r) =>
+      !r.processed && r.envelope.scope === scope && r.envelope.trigger_kind !== "invalidation" && validateTriggerEnvelope(r.envelope, auth).ok && this.isReadable(r));
   }
 
   revokeAudience(

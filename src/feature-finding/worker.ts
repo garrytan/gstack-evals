@@ -7,6 +7,7 @@ import {
   CANONICAL_SKILL_SHA256,
   formatAnalysisGeneration,
   buildClaimKey,
+  readerAccepts,
   sameResult,
   sha256File,
   sha256Hex,
@@ -117,6 +118,7 @@ function processReference(
   // Every path below can close the record or publish its reasons, so a record the policy refuses goes no further
   const allowed = validateTriggerEnvelope(env, opts.auth);
   if (!allowed.ok) return allowed.reason;
+  if (!readerAccepts(ref.runner, env)) return "snapshot_envelope_mismatch";
   const view = readerView(store, { scope: env.scope, audiences: opts.audiences, auth: opts.auth });
   if (isHidden(view.unread(ref))) return WAITING.otherReader;
   // Everyone the run is for gets the receipt, whoever reads it

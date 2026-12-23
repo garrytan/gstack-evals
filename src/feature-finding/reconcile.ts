@@ -137,6 +137,10 @@ export function reconcileMissingResults(opts: {
       continue;
     }
     if (alreadyPending) {
+      if (!store.isReadable({ envelope: env, authoritative_order: entry.authoritative_order, runner: entry.runner })) {
+        skippedInvalid += 1;
+        continue;
+      }
       if (!alreadyPending.verdict_path && entry.verdict_path) {
         alreadyPending.verdict_path = resolve(entry.verdict_path);
         if (entry.runner) alreadyPending.runner = entry.runner;
