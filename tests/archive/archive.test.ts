@@ -565,9 +565,10 @@ describe("credentials never leave by name or value", () => {
     expect((await run(["put", dir, "--run", "cli-term", "--loop", "review", "--sealed", "--recipients", recFile, "--out", pointerFile])).code).toBe(0);
     const target = shmDir();
     const custody = join(work, "CUSTODY-term.md");
-    const proc = Bun.spawn(["bun", join(REPO, "src/archive/cli.ts"), "get", pointerFile, target, "--custody", custody, "--", "sleep", "30"], { env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...env, EVAL_ARCHIVE_AGE_IDENTITY: sealedId }, cwd: work, stdout: "pipe", stderr: "pipe" });
+    const running = join(work, "cli-term-running");
+    const proc = Bun.spawn(["bun", join(REPO, "src/archive/cli.ts"), "get", pointerFile, target, "--custody", custody, "--", "sh", "-c", 'touch "$1" && exec sleep 30', "sh", running], { env: { PATH: process.env.PATH!, HOME: process.env.HOME!, ...env, EVAL_ARCHIVE_AGE_IDENTITY: sealedId }, cwd: work, stdout: "pipe", stderr: "pipe" });
     const started = Date.now();
-    while (!existsSync(join(target, "held.txt")) && Date.now() - started < 10_000) await Bun.sleep(50);
+    while (!existsSync(running) && Date.now() - started < 10_000) await Bun.sleep(50);
     expect(existsSync(join(target, "held.txt"))).toBe(true);
     proc.kill("SIGTERM");
     expect(await proc.exited).toBe(130);
