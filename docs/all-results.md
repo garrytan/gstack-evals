@@ -219,9 +219,9 @@ Each week gstack's release candidate runs against its stable release and against
 
 A change of model starts a new series, and numbers from two series are never compared.
 
-### Series 2, from 2026-W52: Claude Opus 5.6 and Gemini 4 Neon
+### Series 2, from 2026-W52: Claude Opus 5.6
 
-120 real bug fixes in eight languages on Claude Opus 5.6, and 20 of them on Gemini 4 Neon, both in Claude Code. No week has been published yet. [Plan](../wiki/plans/2026-12-23-weekly-stable-pre-run-change-12/README.md)
+120 real bug fixes in eight languages on Claude Opus 5.6 in Claude Code. No week has been published yet. [Plan](../wiki/plans/2026-12-23-weekly-stable-pre-run-change-12/README.md), and [why it runs one model](../wiki/plans/2026-12-24-weekly-stable-pre-run-change-15/README.md)
 
 ### Series 1, 2026-W48 to W51 (history): Claude Opus 5.5
 

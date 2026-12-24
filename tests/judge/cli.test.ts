@@ -88,14 +88,14 @@ describe("panel check through the metering proxy", () => {
     expect(receipt.regime).toBe("amended");
     expect(receipt.weighting).toBe("family-1.0");
     expect(receipt.voter_weights["google/gemini-4-neon"]).toEqual({ num: 1, den: 2, value: 0.5, family: "google" });
-    expect(receipt.voter_weights["anthropic/claude-opus-5-5"]).toEqual({ num: 1, den: 1, value: 1, family: "anthropic" });
+    expect(receipt.voter_weights["anthropic/claude-opus-5-6"]).toEqual({ num: 1, den: 1, value: 1, family: "anthropic" });
     expect(receipt.voter_weights["x-ai/grok-4.7"]).toEqual({ num: 1, den: 1, value: 1, family: "x-ai" });
     expect(Object.values(receipt.orders).every((o: any) => /^[0-9a-f]{64}$/.test(o.seed))).toBe(true);
-    expect(readdirSync(join(w.d, "run1", "packets")).sort()).toEqual(["claude-opus-5-5", "gemini-4-carbon", "gemini-4-neon", "grok-4-7"]);
+    expect(readdirSync(join(w.d, "run1", "packets")).sort()).toEqual(["claude-opus-5-6", "gemini-4-carbon", "gemini-4-neon", "grok-4-7"]);
 
     const block = readFileSync(join(w.d, "run1", "judge-check.md"), "utf8");
     expect(block).toContain("Label notes: checked by a model panel, not people");
-    expect(block).toContain("Panel: gemini-4-neon, gemini-4-carbon, claude-opus-5-5, grok-4-7");
+    expect(block).toContain("Panel: gemini-4-neon, gemini-4-carbon, claude-opus-5-6, grok-4-7");
     expect(block).toContain("Panel vote: family-weighted majority");
     expect(block).toContain("Panel weighting: family-1.0 (1.0 per provider family; total weight 3)");
     expect(block).toContain("Kappa 1.000 (95% CI [1.000, 1.000])");
@@ -103,7 +103,7 @@ describe("panel check through the metering proxy", () => {
     expect(block).toContain("| Voter | Family | Weight | Votes | Failures | Anchors | Kappa vs judge |");
     expect(block).toContain("span 3 provider families");
     expect(block).toContain("Panel check: pass\nPanel floor: 100 majority items\n");
-    expect(wikiProblems(block, "2026-12-01")).toEqual([]);
+    expect(wikiProblems(block, "2026-12-24")).toEqual([]);
     expect(wikiProblems(block, "2026-11-30").length).toBeGreaterThan(0);
     expect(wikiProblems(block, "2026-11-29").length).toBeGreaterThan(0);
 
@@ -250,7 +250,7 @@ describe("panel check through the metering proxy", () => {
     expect(result.spend.spent_micros).toBeGreaterThan(0);
     const block = readFileSync(join(out, "judge-check.md"), "utf8");
     expect(block).toContain("answered through Capy subagents, so that spend is not on the ledger");
-    expect(wikiProblems(block)).toEqual([]);
+    expect(wikiProblems(block, "2026-12-24")).toEqual([]);
   });
 
   test("panel packets writes the blind set and spends nothing", async () => {
@@ -300,7 +300,7 @@ const opusAnswers = (reply: () => Response) => {
   return (async (url: string | URL | Request, init?: RequestInit) => (String(url).includes("api.anthropic.com") ? reply() : base(url, init))) as never;
 };
 const fiveHundred = () => new Response(JSON.stringify({ type: "error", error: { type: "api_error", message: "boom" } }), { status: 500, headers: { "content-type": "application/json", "retry-after-ms": "1" } });
-const VOTERS = ["gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5", "grok-4-7"];
+const VOTERS = ["gemini-4-neon", "gemini-4-carbon", "claude-opus-5-6", "grok-4-7"];
 
 describe("pre-live-panel hardening", () => {
   test("a live check writes run.json as running before it spends, so a check killed mid-spend is never scored from replies planted later", async () => {
@@ -335,7 +335,7 @@ describe("pre-live-panel hardening", () => {
     const args = w.args("pk").filter((_, i, a) => !["--item", "--ledger", "--record"].includes(a[i]!) && !["--item", "--ledger", "--record"].includes(a[i - 1]!));
     expect(await panelCli(["packets", ...args.slice(1)], { env: {}, io: io().io })).toBe(0);
     capyReplies(join(w.d, "pk"), VOTERS);
-    writeFileSync(join(w.d, "pk", "replies", "claude-opus-5-5.jsonl"), "");
+    writeFileSync(join(w.d, "pk", "replies", "claude-opus-5-6.jsonl"), "");
     const p = io();
     expect(await panelCli(["score", "--out", join(w.d, "pk")], { env: KEYS, io: p.io })).toBe(2);
     expect(p.err[0]).toContain("is in a panel packets run, which made no API calls");
@@ -381,9 +381,9 @@ describe("pre-live-panel hardening", () => {
     const c = io();
     const bad = opusAnswers(() => Response.json({ id: "msg_1", type: "message", content: "not a list", stop_reason: "end_turn", usage: { input_tokens: 200, output_tokens: 10 } }));
     expect(await panelCli(w.args("run1"), { env: KEYS, io: c.io, requireAdmission: () => null, fetch: bad })).toBe(2);
-    expect(c.err.join("\n")).toContain("E_PANEL_ROUTE_FALLBACK anthropic/claude-opus-5-5 answered no call");
+    expect(c.err.join("\n")).toContain("E_PANEL_ROUTE_FALLBACK anthropic/claude-opus-5-6 answered no call");
     expect(ledgerStatus(w.record, "panel-proof")[0]!.open_lease).toBeFalsy();
-    const failed = readFileSync(join(w.d, "run1", "replies", "claude-opus-5-5.api-failed.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const failed = readFileSync(join(w.d, "run1", "replies", "claude-opus-5-6.api-failed.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
     expect(failed).toHaveLength(102);
     expect(failed.every((r) => r.status === 200 && r.error.startsWith("the 200 reply is not the provider's reply shape"))).toBe(true);
   });
@@ -418,7 +418,7 @@ describe("pre-live-panel hardening", () => {
     const c = io();
     expect(await panelCli(w.args("run1"), { env: KEYS, io: c.io, requireAdmission: () => null, fetch: opusAnswers(fiveHundred) })).toBe(2);
     expect(c.err.some((l) => l.startsWith("CAP_STOP"))).toBe(false);
-    expect(c.err.join("\n")).toContain("E_PANEL_ROUTE_FALLBACK anthropic/claude-opus-5-5 answered no call");
+    expect(c.err.join("\n")).toContain("E_PANEL_ROUTE_FALLBACK anthropic/claude-opus-5-6 answered no call");
     const spend = JSON.parse(readFileSync(join(w.d, "run1", "result.json"), "utf8")).spend;
     expect(spend.spent_micros).toBeLessThanOrEqual(spend.reserved_micros);
   });
@@ -428,7 +428,7 @@ describe("pre-live-panel hardening", () => {
     const c = io();
     const wrapped = opusAnswers(() => Response.json({ type: "error", error: { type: "overloaded_error", message: "Overloaded" } }));
     expect(await panelCli(w.args("run1"), { env: KEYS, io: c.io, requireAdmission: () => null, fetch: wrapped })).toBe(2);
-    expect(c.err.join("\n")).toContain("E_PANEL_ROUTE_FALLBACK anthropic/claude-opus-5-5 answered no call");
+    expect(c.err.join("\n")).toContain("E_PANEL_ROUTE_FALLBACK anthropic/claude-opus-5-6 answered no call");
   });
 
   test("cache hits do not count as a live route answering: a voter whose only live call failed is a failed route", async () => {
@@ -441,7 +441,7 @@ describe("pre-live-panel hardening", () => {
     recordApproval(w.record, { action: "init", item: "panel-proof-2", cap_micros: 50 * DOLLAR, quotes: [{ words: "(test) approve a second panel run", by: "Captain", source: "test" }], admission: "warn" });
     const c = io();
     expect(await panelCli([...w.args("run2").map((a) => (a === "panel-proof" ? "panel-proof-2" : a)), "--cache", cache], { env: KEYS, io: c.io, requireAdmission: () => null, fetch: opusAnswers(fiveHundred) })).toBe(2);
-    expect(c.err.join("\n")).toContain("E_PANEL_ROUTE_FALLBACK anthropic/claude-opus-5-5 answered no call");
+    expect(c.err.join("\n")).toContain("E_PANEL_ROUTE_FALLBACK anthropic/claude-opus-5-6 answered no call");
   });
 
   test("--frozen takes only a real calendar day", async () => {
@@ -566,8 +566,8 @@ describe("pre-live-panel hardening", () => {
     const neonSeen: Array<{ url: string; body: any }> = [];
     const neonArgs = w.args("neon1").map((a) => (a === "openai/gpt-6.2-astra" ? "google/gemini-4-neon" : a === "panel-proof" ? "panel-proof-neon" : a));
     expect(await panelCli(neonArgs, { env: KEYS, io: io().io, requireAdmission: () => null, fetch: upstream({ seen: neonSeen }) as never })).toBe(0);
-    expect(new Set(neonSeen.map((s) => s.body.model))).toEqual(new Set(["gpt-6.3-astra", "claude-opus-5-5", "x-ai/grok-4.7"]));
-    expect(wikiProblems(readFileSync(join(w.d, "neon1", "judge-check.md"), "utf8"), "2026-12-11")).toEqual([]);
+    expect(new Set(neonSeen.map((s) => s.body.model))).toEqual(new Set(["gpt-6.3-astra", "claude-opus-5-6", "x-ai/grok-4.7"]));
+    expect(wikiProblems(readFileSync(join(w.d, "neon1", "judge-check.md"), "utf8"), "2026-12-24")).toEqual([]);
 
     // Pre-2026-12-11 frozen plan retains GPT-6.2 Astra cleanly
     recordApproval(w.record, { action: "init", item: "panel-proof-neon-legacy", cap_micros: 50 * DOLLAR, quotes: [{ words: "(test) approve frozen neon judge panel", by: "Captain", source: "test" }], admission: "warn" });

@@ -17,12 +17,13 @@ const plans = Object.fromEntries([...OPUS, ...SOL].map((i) => [i, { parts: weekP
 const approval = (item: string, usd: number): Row => ({ ts: "t", item, kind: "approval", id: "approval", usd_micros: toMicros(usd) } as Row);
 const ledgers = Object.fromEntries([...OPUS.map((i, k) => [i, [approval(i, PART_CAPS.opus[k]!)]]), ...SOL.map((i, k) => [i, [approval(i, PART_CAPS.sol[k]!)]])]);
 
-describe("Sol opt-in and default wings (pre-run change 7, calibrated in change 10, switched to Opus+Neon in change 11)", () => {
-  test("SOL_ENABLED defaults false while NEON_ENABLED defaults true ($1145 Opus+Neon), and SOL_ENABLED=true resolves Opus+Sol under $1020", () => {
-    expect([SOL_ENABLED, NEON_ENABLED]).toEqual([false, true]);
+describe("Sol opt-in and default wings (pre-run change 7, calibrated in change 10, Opus alone by default from change 15)", () => {
+  test("SOL_ENABLED and NEON_ENABLED default false ($645 Opus alone), and SOL_ENABLED=true resolves Opus+Sol under $1020", () => {
+    expect([SOL_ENABLED, NEON_ENABLED]).toEqual([false, false]);
     expect(solEnabled({ SOL_ENABLED: "true" })).toBe(true); // pregate-literal: SOL_ENABLED=true env override test
-    expect(weekModels()).toEqual(["opus", "neon"]);
-    expect(weekStop(weekModels())).toBe(1145);
+    expect(weekModels()).toEqual(["opus"]);
+    expect(weekStop(weekModels())).toBe(645);
+    expect(weekStop(weekModels(false, true))).toBe(1145);
     expect(weekModels(true, false)).toEqual(["opus", "sol"]);
     expect(weekStop(weekModels(true, false))).toBe(1020);
     expect(partItems(BASE, weekModels(true, false))).toEqual([...OPUS, ...SOL]);

@@ -256,12 +256,13 @@ describe("pre-run change 9 bundle, oracle-verified MultiLang v2 manifest, and Ne
     expect(readFileSync(join(REPO, CHANGE8, "README.md"), "utf8")).toContain("status: superseded");
   });
 
-  test("NEON_ENABLED defaults to true in pre-run change 11 while Neon model and OpenRouter identity are pinned", () => {
-    expect(NEON_ENABLED).toBe(true);
-    expect(neonEnabled({})).toBe(true);
+  test("NEON_ENABLED defaults to false from pre-run change 15 while Neon model and OpenRouter identity are pinned", () => {
+    expect(NEON_ENABLED).toBe(false);
+    expect(neonEnabled({})).toBe(false);
     expect(neonEnabled({ NEON_ENABLED: "true" })).toBe(true); // pregate-literal: SOL_ENABLED=true env override test
     expect(neonEnabled({ NEON_ENABLED: "false" })).toBe(false); // pregate-literal: NEON_ENABLED=false env override test
-    expect(weekModels()).toEqual(["opus", "neon"]);
+    expect(weekModels()).toEqual(["opus"]);
+    expect(weekModels(false, true)).toEqual(["opus", "neon"]);
     expect(weekModels(true, false)).toEqual(["opus", "sol"]);
     expect(weekModels(true, true)).toEqual(["opus", "sol", "neon"]);
 
@@ -4105,9 +4106,9 @@ describe("PR #529 Pass-2 deferred guards and v2 end-to-end pipeline", () => {
     }
   });
 
-  test("pre-run change 10 calibrates Sol high rates/caps and enforces estimate-route proxy bounds (NEON_ENABLED enabled in change 11)", () => {
+  test("pre-run change 10 calibrates Sol high rates/caps and enforces estimate-route proxy bounds (NEON_ENABLED off by default from change 15)", () => {
     expect(existsSync(join(REPO, CHANGE10, "README.md"))).toBe(true);
-    expect(NEON_ENABLED).toBe(true);
+    expect(NEON_ENABLED).toBe(false);
     expect(MODELS.sol.effort).toBe("high");
     expect(MODELS.sol.rates).toEqual({ candidate: 0.27, stable: 0.27, none: 0.24 });
     expect(WEEK_CAPS.sol).toEqual({ model: 320, ubicloud: 35, meter: 20 });
