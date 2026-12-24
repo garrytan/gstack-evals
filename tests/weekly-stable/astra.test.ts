@@ -72,7 +72,7 @@ afterEach(() => {
 });
 
 describe("opt-in GPT-6.3 Astra weekly-stable wing (ASTRA_ENABLED=false default)", () => {
-  test("ASTRA_ENABLED defaults false so live Friday weekly-stable stays Opus+Neon ($1,145/wk)", () => {
+  test("ASTRA_ENABLED defaults false so live Friday weekly-stable stays Opus alone ($645/wk)", () => {
     expect(ASTRA_ENABLED).toBe(false);
     expect(astraEnabled({})).toBe(false);
     expect(astraEnabled({ ASTRA_ENABLED: "false" })).toBe(false);
@@ -80,8 +80,8 @@ describe("opt-in GPT-6.3 Astra weekly-stable wing (ASTRA_ENABLED=false default)"
     expect(astraEnabled({ ASTRA_ENABLED: "true" })).toBe(true);
     expect(astraEnabled({ ASTRA_ENABLED: "1" })).toBe(true);
 
-    expect(weekModels()).toEqual(["opus", "neon"]);
-    expect(weekStop(weekModels())).toBe(1145);
+    expect(weekModels()).toEqual(["opus"]);
+    expect(weekStop(weekModels())).toBe(645);
     expect(weekStop(["astra"])).toBe(386);
     expect(weekStop(["astra"]) + ASTRA_PILOT.capUsd).toBe(406);
     expect(weekStop(["astra"]) + ASTRA_PILOT.capUsd + 250).toBe(656);

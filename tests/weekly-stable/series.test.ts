@@ -66,12 +66,41 @@ export const gateVerdict = () => ({ green: true, via: "test" });
     const r = spawnSync(process.execPath, [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", work, "--now", now, ...(tasks ?? ["--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--multilang-payload-pins", pins])], { encoding: "utf8", env: { PATH: bin + ":" + process.env.PATH, HOME: dir, GSTACK_CLONE_URL: repo, ...env } });
     return { r, work };
   };
-  test("a new week resolves as series 2 on the new models, and its launcher profile runs them", () => {
-    const { r, work } = resolveWith("process.exit(0);\n");
-    expect(r.stderr + r.stdout).toContain("WEEK RUN ws-2026-12-25 (opus and neon");
-    const w = JSON.parse(readFileSync(join(work, "week.json"), "utf8"));
-    expect([w.series, w.models]).toEqual([2, ["opus", "neon"]]);
-    expect(["ws-2026-12-25-1", "ws-2026-12-25-neon-1"].map((i) => profileFor(i, w, REPO, work).items[i]!.model)).toEqual([NEW, MODELS.neon.id]);
+  test("a new week resolves as series 2 on Opus alone, or on Opus and Neon when Neon is switched on, and its launcher profile runs them", () => {
+    for (const [env, models, said] of [[{}, ["opus"], "(opus, task_set v2)"], [{ NEON_ENABLED: "true" }, ["opus", "neon"], "(opus and neon"]] as [Record<string, string>, ModelKey[], string][]) { // pregate-literal: NEON_ENABLED=true env override test
+      const { r, work } = resolveWith("process.exit(0);\n", undefined, null, env);
+      expect(r.stderr + r.stdout).toContain("WEEK RUN ws-2026-12-25 " + said);
+      const w = JSON.parse(readFileSync(join(work, "week.json"), "utf8"));
+      expect([w.series, w.models, existsSync(join(work, "task-set-neon.json"))]).toEqual([2, models, models.length > 1]);
+      const items = models.map((m) => (m === "opus" ? "ws-2026-12-25-1" : "ws-2026-12-25-neon-1"));
+      expect(items.map((i) => profileFor(i, w, REPO, work).items[i]!.model)).toEqual(models.map((m) => MODELS[m].id));
+    }
+  });
+  test("a week with nothing switched on plans three Opus parts, then goes through its look, report and dry-run publish without Neon", async () => {
+    const { work } = resolveWith("process.exit(0);\n"), table = join(work, "table.jsonl"), out = join(work, "out"), run = JSON.parse(readFileSync(join(REPO, V2_TASKS.file), "utf8")).run as string[];
+    const said = async (...argv: string[]) => {
+      const lines: string[] = [], log = spyOn(console, "log").mockImplementation((...x) => { lines.push(x.join(" ")); }), err = spyOn(console, "error").mockImplementation((...x) => { lines.push(x.join(" ")); });
+      try { return { code: await main(argv), text: lines.join("\n") }; } finally { log.mockRestore(); err.mockRestore(); }
+    };
+    const plan = await said("plan", work);
+    expect(plan.code).toBe(0);
+    expect([...plan.text.matchAll(/^(ws-\S+): .* cap \$(\d+)$/gm)].map((x) => [x[1], x[2]])).toEqual([["ws-2026-12-25-1", "200"], ["ws-2026-12-25-2", "203"], ["ws-2026-12-25-3", "203"]]);
+    const resolved = JSON.parse(readFileSync(join(work, "week.json"), "utf8"));
+    writeFileSync(join(work, "week.json"), JSON.stringify({ ...resolved, contamination: {}, smoke: { rig: [], flag: null, detail: [] }, arms: { pass: true, tars: TARS } }));
+    for (const k of [1, 2, 3]) {
+      const parts = [...(k === 1 ? ["smoke"] : []), "s390-" + k];
+      mkdirSync(join(work, "p" + k));
+      writeFileSync(join(work, "p" + k, "plan.json"), JSON.stringify({ item: "ws-2026-12-25-" + k, run_id: "r" + k, parts: parts.map((name) => ({ name })) }));
+      for (const name of parts) writeFileSync(join(work, "p" + k, name + ".result.json"), JSON.stringify({ cap_stop: [], pulled: true }));
+    }
+    writeFileSync(table, rowsFor(2, run).map((r) => JSON.stringify({ ...r, pass: true, reward: 1, run_id: "r" + (1 + (run.indexOf(r.task) % 3)), ran_model: NEW, claude_code: CLAUDE_CODE.opus, payload_pins_sha256: resolved.multilang_payload_pins_sha256 })).join("\n") + "\n");
+    expect(await said("look", table, work)).toEqual({ code: 0, text: expect.stringContaining("WEEKLY LOOK CONTINUE") });
+    const report = await said("report", table, work, "--out", out), rec = JSON.parse(readFileSync(join(out, "weekly.json"), "utf8"));
+    expect([report.code, rec.series, rec.week, rec.verdict, Object.keys(rec.model_verdicts), rec.results_check]).toEqual([0, 2, "2026-W52", "NO_CHANGE", [NEW], "pass"]);
+    for (const text of [report.text, JSON.stringify(rec), readFileSync(join(out, "results.md"), "utf8")]) expect(text).not.toMatch(/neon/i);
+    const bin = join(work, "../bin"), path = process.env.PATH;
+    process.env.PATH = bin + ":" + path;
+    try { expect(await said("publish", out, "--dry-run")).toEqual({ code: 0, text: expect.stringMatching(/^gh release create weekly-2026-w52 /) }); } finally { process.env.PATH = path; }
   });
   test("a week gstack's check would refuse stops at resolve, before anything is spent", () => {
     const { r, work } = resolveWith("console.error('refused'); process.exit(1);\n");

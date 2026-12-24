@@ -295,9 +295,9 @@ describe("Sol effort high and Gemini 4 Neon wing on OpenRouter", () => {
     expect(tbl.find((r) => r.trial === "t_good")!.outcome).toBe("graded");
   });
 
-  test("Neon wing is enabled by default in pre-run change 11, routes via OpenRouter google-vertex/global ZDR, and shares Claude Code tars", () => {
-    expect(NEON_ENABLED).toBe(true);
-    expect(neonEnabled({})).toBe(true);
+  test("Neon wing turns on with NEON_ENABLED=true (off by default from pre-run change 15), routes via OpenRouter google-vertex/global ZDR, and shares Claude Code tars", () => {
+    expect(NEON_ENABLED).toBe(false);
+    expect(neonEnabled({})).toBe(false);
     expect(neonEnabled({ NEON_ENABLED: "true" })).toBe(true); // pregate-literal: SOL_ENABLED=true env override test
     expect(neonEnabled({ NEON_ENABLED: "1" })).toBe(true);
     expect(neonEnabled({ NEON_ENABLED: "false" })).toBe(false); // pregate-literal: NEON_ENABLED=false env override test

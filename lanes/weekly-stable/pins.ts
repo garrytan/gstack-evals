@@ -75,9 +75,9 @@ export const CX_NONE_TAR_SHA256 = "f62c63eb30ec31a2b49dab82c7f65e7e59d8bc2b7f8b7
 
 // The weekly models. Each runs the same three arms and gets its own verdict, never pooled.
 // Opus runs 8 sessions at once across 3 part VMs (120 tasks on v2, $3 allowance); Sol runs 6 in Codex CLI 0.170.0 at
-// reasoning effort high across 3 part VMs (off by default in pre-run change 11); Neon runs 4 at once on 1 host VM in Claude
+// reasoning effort high across 3 part VMs (off by default); Neon runs 4 at once on 1 host VM in Claude
 // Code routed through OpenRouter (google/gemini-4-neon-20261118 on google-vertex/global ZDR, 20-task stratified v2 slice,
-// $5 allowance, pre-run change 11). Arm labels: Opus takes bare arm names, Sol takes cx-, Neon takes neon-; part work dirs
+// $5 allowance, pre-run change 11; off by default from pre-run change 15). Arm labels: Opus takes bare arm names, Sol takes cx-, Neon takes neon-; part work dirs
 // are p1-p3, s1-s3, and n1.
 export const MODELS = {
   opus: { id: "claude-opus-5-6", host: "claude-code", route: "anthropic", providerPin: null, name: "Claude Opus 5.6 in Claude Code", cells: "cells.weekly.json", allowanceUsd: 3, effort: null, concurrent: 8, dir: "p", vmHoursPerSession: 0.05, rates: { candidate: 0.48, stable: 0.48, none: 0.31 } },
@@ -122,7 +122,7 @@ export const OPUS_RUNTIME_STAGES_REL = "lanes/weekly-stable/opus-runtime-stages.
 export const OPUS_RUNTIME_STAGES = { file: join(REPO, OPUS_RUNTIME_STAGES_REL), sha256: "895c6c2b40e67aa9f02e71ccc0750a0778ac161678d5190004b9734c06026fe2" } as const;
 export const isModelKey = (x: string): x is ModelKey => Object.hasOwn(MODELS, x);
 export const isCodexModel = (m: ModelKey): m is "sol" | "astra" => MODELS[m].host === "codex-cli";
-/** Sol wing toggle: turned off by default in pre-run change 11 in favor of OpenRouter Gemini 4 Neon; set SOL_ENABLED=true in
+/** Sol wing toggle: off by default since pre-run change 11; set SOL_ENABLED=true in
  *  the environment (or pass sol=true to weekModels) to include Sol explicitly. Historical resolved weeks keep their own models. */
 export const SOL_ENABLED = false;
 export function solEnabled(env: Record<string, string | undefined> = process.env): boolean {
@@ -131,16 +131,16 @@ export function solEnabled(env: Record<string, string | undefined> = process.env
   if (v === "false" || v === "0") return false;
   return SOL_ENABLED;
 }
-/** Gemini 4 Neon wing toggle: enabled by default in pre-run change 11 (20-task stratified MultiLang v2 slice at $500/wk);
- *  set NEON_ENABLED=false in the environment (or pass neon=false to weekModels) to turn it off. */
-export const NEON_ENABLED = true;
+/** Gemini 4 Neon wing toggle: off by default since pre-run change 15, which runs Opus alone; set NEON_ENABLED=true in the
+ *  environment (or pass neon=true to weekModels) to add its 20-task slice at $500/wk. Resolved weeks keep their own models. */
+export const NEON_ENABLED = false;
 export function neonEnabled(env: Record<string, string | undefined> = process.env): boolean {
   const v = env.NEON_ENABLED?.trim().toLowerCase();
   if (v === "true" || v === "1") return true;
   if (v === "false" || v === "0") return false;
   return NEON_ENABLED;
 }
-/** Opt-in GPT-6.3 Astra wing toggle: strictly off by default so live weekly-stable runs stay Opus+Neon ($1,145/wk);
+/** Opt-in GPT-6.3 Astra wing toggle: strictly off by default so live weekly-stable runs stay Opus alone ($645/wk);
  *  set ASTRA_ENABLED=true (or pass astra=true to weekModels) to enable Astra explicitly. */
 export const ASTRA_ENABLED = false;
 export function astraEnabled(env: Record<string, string | undefined> = process.env): boolean {
@@ -149,7 +149,7 @@ export function astraEnabled(env: Record<string, string | undefined> = process.e
   if (v === "false" || v === "0") return false;
   return ASTRA_ENABLED;
 }
-/** The models resolve writes into a new week: Opus, Sol when SOL_ENABLED=true, Neon while NEON_ENABLED is on, and Astra when ASTRA_ENABLED=true (default ["opus", "neon"]). */
+/** The models resolve writes into a new week: Opus, Sol when SOL_ENABLED=true, Neon when NEON_ENABLED=true, and Astra when ASTRA_ENABLED=true (default ["opus"]). */
 export const weekModels = (sol: boolean = solEnabled(), neon: boolean = neonEnabled(), astra: boolean = astraEnabled()): ModelKey[] => [
   "opus",
   ...(sol ? (["sol"] as const) : []),

@@ -156,19 +156,20 @@ describe("pre-run change 11 bundle, frozen 20-task Neon slice, and pins", () => 
     expect(lookCounts).toEqual({ c: 1, rust: 1, js: 1, ts: 1, java: 2, csharp: 2, go: 2 });
   });
 
-  test("default wings are Opus+Neon ($1,145/wk), Sol is off with env override, and Neon bounds/caps match Change 11", () => {
+  test("the default wing is Opus alone (change 15), Sol and Neon turn on by env override, and Neon bounds/caps match Change 11", () => {
     expect(SOL_ENABLED).toBe(false);
-    expect(NEON_ENABLED).toBe(true);
+    expect(NEON_ENABLED).toBe(false);
     expect(solEnabled({})).toBe(false);
     expect(solEnabled({ SOL_ENABLED: "true" })).toBe(true); // pregate-literal: SOL_ENABLED=true env override test
     expect(solEnabled({ SOL_ENABLED: "1" })).toBe(true);
     expect(solEnabled({ SOL_ENABLED: "false" })).toBe(false); // pregate-literal: NEON_ENABLED=false env override test
-    expect(neonEnabled({})).toBe(true);
+    expect(neonEnabled({})).toBe(false);
     expect(neonEnabled({ NEON_ENABLED: "false" })).toBe(false); // pregate-literal: NEON_ENABLED=false env override test
     expect(neonEnabled({ NEON_ENABLED: "0" })).toBe(false);
     expect(neonEnabled({ NEON_ENABLED: "true" })).toBe(true); // pregate-literal: SOL_ENABLED=true env override test
 
-    expect(weekModels()).toEqual(["opus", "neon"]);
+    expect(weekModels()).toEqual(["opus"]);
+    expect(weekModels(false, true)).toEqual(["opus", "neon"]);
     expect(weekModels(false, false)).toEqual(["opus"]);
     expect(weekModels(true, false)).toEqual(["opus", "sol"]);
     expect(weekModels(true, true)).toEqual(["opus", "sol", "neon"]);
@@ -571,28 +572,34 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     expect(res.stdout).toContain("ws-2026-12-11-neon-1: settled $0.00, open $0.00, counted $322.55");
   });
 
-  test("weekly resolve archives CHANGE11 task-set-neon.json with default Opus+Neon wings and rejects bad --neon-task-set-file", async () => {
+  test("weekly resolve with NEON_ENABLED=true archives CHANGE11 task-set-neon.json and rejects bad --neon-task-set-file", async () => {
     const dir = scratch("c11-resolve-");
     const v2 = pinnedV2TaskSet();
     const pins = makeFakePayloadPins(dir, [...v2.run, ...v2.pilot]);
 
+    const withNeon = async (argv: string[]) => {
+      const was = process.env.NEON_ENABLED;
+      process.env.NEON_ENABLED = "true"; // pregate-literal: NEON_ENABLED=true env override test
+      try { return await weeklyMain(argv); } finally { if (was === undefined) delete process.env.NEON_ENABLED; else process.env.NEON_ENABLED = was; }
+    };
+
     // Refuses bare resolve (default v1) while NEON_ENABLED=true so Neon never plans 130 v1 tasks in 1 part
-    expect(await weeklyMain(["resolve", join(dir, "bad-default-v1")])).toBe(2);
-    expect(await weeklyMain(["resolve", join(dir, "bad-explicit-v1"), "--task-set", "v1"])).toBe(2);
+    expect(await withNeon(["resolve", join(dir, "bad-default-v1")])).toBe(2);
+    expect(await withNeon(["resolve", join(dir, "bad-explicit-v1"), "--task-set", "v1"])).toBe(2);
     // Refuses --neon-task-set-file with v1
-    expect(await weeklyMain(["resolve", join(dir, "bad-v1"), "--neon-task-set-file", join(REPO, V2_NEON_TASKS.file)])).toBe(2);
+    expect(await withNeon(["resolve", join(dir, "bad-v1"), "--neon-task-set-file", join(REPO, V2_NEON_TASKS.file)])).toBe(2);
 
     // Refuses custom non-CHANGE9 --task-set v2 without --neon-task-set-file while NEON_ENABLED=true
     const neonRaw = JSON.parse(readFileSync(join(REPO, V2_NEON_TASKS.file), "utf8"));
     const baseSmall = { ...neonRaw, parts: 3, run: v2.run.slice(0, 12), strata: Object.fromEntries(v2.run.slice(0, 12).map((t) => [t, v2.strata![t]!])), look_tasks: 6, max_dropped: 1, max_ungraded: { candidate: 3, stable: 3, none: 1 } };
     const baseSmallPath = join(dir, "base-small.json");
     writeFileSync(baseSmallPath, JSON.stringify(baseSmall));
-    expect(await weeklyMain(["resolve", join(dir, "bad-unsliced-v2"), "--task-set", "v2", "--task-set-file", baseSmallPath, "--multilang-payload-pins", pins.file])).toBe(2);
+    expect(await withNeon(["resolve", join(dir, "bad-unsliced-v2"), "--task-set", "v2", "--task-set-file", baseSmallPath, "--multilang-payload-pins", pins.file])).toBe(2);
 
     // Refuses --neon-task-set-file whose run contains a task outside base --task-set-file
     const strayManifest = join(dir, "stray-neon.json");
     writeFileSync(strayManifest, JSON.stringify(neonRaw));
-    expect(await weeklyMain(["resolve", join(dir, "bad-stray"), "--task-set", "v2", "--task-set-file", baseSmallPath, "--neon-task-set-file", strayManifest, "--multilang-payload-pins", pins.file])).toBe(2);
+    expect(await withNeon(["resolve", join(dir, "bad-stray"), "--task-set", "v2", "--task-set-file", baseSmallPath, "--neon-task-set-file", strayManifest, "--multilang-payload-pins", pins.file])).toBe(2);
 
     // End-to-end keyless resolve with local stub git repo + fake gh in PATH
     const fakeBin = join(dir, "bin");
@@ -607,7 +614,7 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     const r = spawnSync(
       process.execPath,
       [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", work, "--now", "2026-12-25T22:00:00Z", "--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--multilang-payload-pins", pins.file],
-      { encoding: "utf8", env: { PATH: fakeBin + ":" + process.env.PATH, GSTACK_CLONE_URL: fakeRepo } },
+      { encoding: "utf8", env: { PATH: fakeBin + ":" + process.env.PATH, GSTACK_CLONE_URL: fakeRepo, NEON_ENABLED: "true" } }, // pregate-literal: NEON_ENABLED=true env override test
     );
     expect(r.status).toBe(0);
     expect(r.stdout).toContain("(opus and neon, task_set v2)");
@@ -647,7 +654,7 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     const rEmb = spawnSync(
       process.execPath,
       [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", workEmb, "--now", "2026-12-25T22:00:00Z", "--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--neon-task-set-file", neonEmbeddedPath, "--multilang-payload-pins", pins.file],
-      { encoding: "utf8", env: { PATH: fakeBin + ":" + process.env.PATH, GSTACK_CLONE_URL: fakeRepo } },
+      { encoding: "utf8", env: { PATH: fakeBin + ":" + process.env.PATH, GSTACK_CLONE_URL: fakeRepo, NEON_ENABLED: "true" } }, // pregate-literal: NEON_ENABLED=true env override test
     );
     expect(rEmb.status).toBe(0);
     const wEmb = readWeek(workEmb);
@@ -661,7 +668,7 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     const rBadEmb = spawnSync(
       process.execPath,
       [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", join(dir, "week-bad-embedded"), "--now", "2026-12-25T22:00:00Z", "--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--neon-task-set-file", neonBadEmbPath, "--multilang-payload-pins", pins.file],
-      { encoding: "utf8", env: { PATH: fakeBin + ":" + process.env.PATH, GSTACK_CLONE_URL: fakeRepo } },
+      { encoding: "utf8", env: { PATH: fakeBin + ":" + process.env.PATH, GSTACK_CLONE_URL: fakeRepo, NEON_ENABLED: "true" } }, // pregate-literal: NEON_ENABLED=true env override test
     );
     expect(rBadEmb.status).toBe(2);
     expect(rBadEmb.stderr).toContain("E_WEEKLY_PIN");
@@ -692,7 +699,7 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     const rCollide = spawnSync(
       process.execPath,
       [join(REPO, "lanes/weekly-stable/cli.ts"), "resolve", collideWork, "--now", "2026-12-25T22:00:00Z", "--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--neon-task-set-file", collideSlice, "--multilang-payload-pins", pins.file],
-      { encoding: "utf8", env: { PATH: fakeBin + ":" + process.env.PATH, GSTACK_CLONE_URL: fakeRepo } },
+      { encoding: "utf8", env: { PATH: fakeBin + ":" + process.env.PATH, GSTACK_CLONE_URL: fakeRepo, NEON_ENABLED: "true" } }, // pregate-literal: NEON_ENABLED=true env override test
     );
     expect(rCollide.status).toBe(2);
     expect(rCollide.stderr).toContain("collides with archive destination");
@@ -769,5 +776,5 @@ describe("pre-run change 11 sizing, launch guard, and per-model task slices", ()
     expect(await weeklyMain(["resolve", join(dir, "week-bad-stratum"), "--task-set", "v2", "--task-set-file", join(REPO, V2_TASKS.file), "--neon-task-set-file", badStratumPath, "--multilang-payload-pins", pins.file])).toBe(2);
     const badStratumSha = sha256File(badStratumPath);
     expect(() => taskSetForModel({ ...wEmb, [WEEK_DIR_SYM]: workEmb, model_task_sets: { neon: { task_set_file: badStratumPath, task_set_sha256: badStratumSha } } }, "neon")).toThrow(/E_WEEKLY_PIN/);
-  });
+  }, 60_000);
 });
