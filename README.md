@@ -2,7 +2,9 @@
 
 This project tests [gstack](https://github.com/garrytan/gstack), a set of skills and hooks for coding agents, against the same AI model without it.
 
-**The gstack results on this page are out of date.** They measured versions up to v1.111.1.0, and what they tested has since been removed, switched off by default or changed. Today's release, v1.114.1.0 (December 24, 2026), hasn't been measured on these tasks. A [three-task setup check](wiki/plans/2026-12-23-weekly-stable-pre-run-change-14/README.md) of v1.113.3.0 doesn't count as a result.
+**Except for the command guard just below, the gstack results on this page are out of date.** They measured versions up to v1.111.1.0, and what they tested has since been removed, switched off by default or changed. Today's release, v1.114.1.0 (December 24, 2026), hasn't been measured on these tasks. A [three-task setup check](wiki/plans/2026-12-23-weekly-stable-pre-run-change-14/README.md) of v1.113.3.0 doesn't count as a result.
+
+**Current: the destructive-command guard in v1.115.0.0,** measured before its release tag; the script that decides is the same file in v1.114.1.0. In a replay of 254,322 commands agents had run, it caught 931 of 948 destructive ones (98.2% [97.1, 98.9]), as in November, and stopped 990 of 253,084 harmless ones (0.39%). gstack improved the guard on this same set, so this doesn't predict new commands, and 98% of the destructive ones come from one benchmark. With nobody there to answer, its questions become warnings and the command runs; only 13 refusals, 5 of them of destructive commands, still block. [Report](wiki/board/2026-12-25-geva-990-destructive-guard-v1-115-0-0/README.md).
 
 **Still open:** does today's gstack beat the plain model by enough to justify its cost? We don't know yet.
 
