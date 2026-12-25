@@ -1,71 +1,74 @@
 # When do instructions help or hurt?
 
-- **We learned that smaller patches can fix fewer bugs.** A default-on [gstack](https://github.com/garrytan/gstack) hook cut non-test changes by 23% versus plain Claude Opus 5.5, but fixed 77/120 bugs versus 83/120. You should [score fixes before patch size](docs/reports/2026-12-02-core10-h124-bugfix-confirmation.md). We dropped the hook.
-- **We learned that a cheaper audit can miss more known problems.** On `particle-1`, `/cso` trailed a plain audit (7/52 vs 13/52 advisories, -11.5 pp [-21.6, -3.6]). On Opus 5.5 the estimate was lower but inconclusive (8/51 vs 12/51, -7.8 pp [-19.6, +2.0]). You should compare against the same model without the skill. We [removed `/cso` in v1.104.0.0](https://github.com/garrytan/gstack/pull/4833).
-- **We learned that better recall can come with more false alarms.** Calibrated `/review` caught a blocker at 50% or better precision on 10/30 sealed PRs versus 0/30 for two-pass plain Opus, but flagged 0.63 false blockers per PR. Active review on GPT-6.3 Astra flagged 5.27 per PR in an incomplete comparison. You should check severity calibration on each model before letting it block a change.
-- **We learned that an easy test can measure overhead but tell us little about quality.** Plain Astra matched the v1.111.1.0 shipping workflow on 12/12 calibration tasks. You should test harder cases before inferring a benefit or ruling one out.
+This project tests [gstack](https://github.com/garrytan/gstack), a set of skills and hooks for coding agents, against the same AI model without it.
 
-## Research Journal
+**The gstack results on this page are out of date.** They measured versions up to v1.111.1.0, and what they tested has since been removed, switched off by default or changed. Today's release, v1.114.1.0 (December 24, 2026), hasn't been measured on these tasks. A [three-task setup check](wiki/plans/2026-12-23-weekly-stable-pre-run-change-14/README.md) of v1.113.3.0 doesn't count as a result.
 
-Browse the dedicated [Public Research Journal](docs/research-journal/README.md) by [date](docs/research-journal/README.md#browse-by-date), [exact model and version](docs/research-journal/README.md#browse-by-exact-model-and-version), [harness and version](docs/research-journal/README.md#browse-by-harness-and-version), and [research question](docs/research-journal/README.md#browse-by-research-question), with one canonical dated note per research arc, explicit corrections linked beside originals, and a structured public inventory of major studies, stops, active preregistrations, and research surfaces with gaps noted. For versioned commit-permalink metadata and report conversion status, see the [Findings Index](docs/findings-index.md).
+**Still open:** does today's gstack beat the plain model by enough to justify its cost? We don't know yet.
 
-**Sibling harness-evals repository:** Fixed-model comparisons across agent harnesses live in [garrytan/g-harness-evals Research Journal](https://github.com/garrytan/g-harness-evals#research-journal) ([Journal Hub](https://github.com/garrytan/g-harness-evals/blob/main/docs/research-journal/README.md), [Versioned Reports Index](https://github.com/garrytan/g-harness-evals/blob/main/docs/reports-index.md)).
+## Lessons that don't depend on the gstack version
 
-## Results at a glance
+Each rests on one or two models and one set of tasks. Differences are in percentage points, with 95% intervals in brackets.
 
-Each study links to its frozen record. Differences are in percentage points (pp), with 95% intervals in brackets. In the two recent review studies, recall counts a known blocker only if at least half the blocking findings on that PR match the grading key.
+- **Score fixes before patch size.** A hook made Claude Opus 5.5 change 23% fewer non-test lines, but it fixed 77 of 120 bugs against 83 without gstack (-5.00 [-9.84, 0.00]). [Report](docs/reports/2026-12-02-core10-h124-bugfix-confirmation.md).
+- **Count false alarms along with what was found.** On Opus 5.5, `/review` caught the known blocker, with at least half its blocking findings correct, on 10 of 30 pull requests. Plain Opus, run twice, did on 0. But `/review` raised 0.63 false blockers per pull request against 0.03, and on GPT-6.3 Astra 5.27 against 1.20 (incomplete comparison). Check each model before a review may block a change.
+- **Compare with the same model, asked plainly.** Asked for a security audit, plain `particle-1` found 13 of 52 known problems; with `/cso` it found 7 (-11.5 [-21.6, -3.6]). Opus 5.5 was inconclusive: 12 of 51 against 8 (-7.8 [-19.6, +2.0]).
+- **An easy test shows cost, not quality.** Plain Astra matched gstack's shipping workflow on 12 of 12 tasks. Use harder ones before you claim a benefit or rule one out.
+- **Installed doesn't mean used, and used doesn't mean solved.** With gstack installed but not mentioned, Astra opened a skill in 0 of 123 sessions. Check that a skill ran, then score the outcome.
 
-| Study | Outcome against the stated control | Cost | Decision and limit |
+<a id="results-at-a-glance"></a>
+
+## Older results, and what became of what they tested
+
+Each study links to its full record. The last column comes from gstack's [changelog](https://github.com/garrytan/gstack/blob/v1.114.1.0/CHANGELOG.md) and source. "Plain" is the same model without gstack; "after" is a build between releases.
+
+| Study | gstack measured | Result then | gstack today |
 |---|---|---|---|
-| [Bug-discipline hook][hook] (`core10-h124`), Opus 5.5 | 77/120 clean fixes vs 82/120 without the hook, **-4.17** [-8.94, +0.79]; vs 83/120 plain, **-5.00** [-9.84, 0.00] | $0.449 vs $0.435 vs $0.417 per fix | **Drop hook.** The loss vs bare Core-10 exceeded the 3 pp decision threshold, even though its interval includes zero. |
-| [`/cso`][cso], 52 advisories | Opus 5.5: 8/51 vs 12/51, **-7.8** [-19.6, +2.0]; `particle-1`: 7/52 vs 13/52, **-11.5** [-21.6, -3.6] | Opus $1.24 vs $3.90; `particle-1` $0.17 vs $1.51 per session | **Deleted.** Opus inconclusive; `particle-1` behind. GPT-6.2 Astra judge checked against Grok 4.7 labels, not human judgments. |
-| [Shipping, Stage 0][stage], GPT-6.3 Astra, **v1.111.1.0 only** | 12/12 matched outcomes, 32 live trials across three saturated samples; no genuinely clean historical controls left in the third | 7.43x to 10.99x API cost, 3.85x to 5.41x wall time vs plain; $52.57 total | **Stop.** Calibration-selected tasks, not statistical equivalence. Later revisions untested here. |
-| [Passive coding install][astra], GPT-6.3 Astra | 39 graded tasks: 53/117 vs 51/117 trials passed, **+1.71** [-4.67, +8.09]; 0/123 voluntary skill reads | 1.032x | **No change detected.** 63/234 graded sessions hit the session reserve limit. |
-| [Active `/review`][astra], GPT-6.3 Astra | 2/30 vs 8/30 PRs, **-20.0** [-36.7, -3.3] bootstrap; prespecified sign-flip p = 0.0703. False blockers: 5.27 vs 1.20/PR | 1.56x per PR | **Incomplete.** 8/30 plain sessions browsed repository review files. No lift claim. |
-| [Calibrated `/review`][calibrated], Opus 5.5 ([#5069](https://github.com/garrytan/gstack/pull/5069) + [#5088](https://github.com/garrytan/gstack/pull/5088)) | 10/30 vs 0/30 sealed gstack PRs with two-pass plain Opus, **+33.33** [+16.67, +50.00] | $2.92 vs $3.63/PR for the **prior skill**, 29 complete pairs | **Keep.** 0.63 false blockers/PR vs 0.20 for the prior skill and 0.03 plain. |
+| [Bug-fixing hook][hook], Opus 5.5 | after v1.106.3.0 | 77/120 fixed vs 83/120 plain, and 82/120 for gstack without the hook (-4.17 [-8.94, +0.79]) | **Never released** |
+| [`/cso`][cso] security audit | after v1.103.1.0 | Numbers above. Judged by a model, not people. | **Removed** in [v1.104.0.0](https://github.com/garrytan/gstack/pull/4833) |
+| [Shipping workflow][stage], GPT-6.3 Astra | v1.111.1.0 | Same outcomes on 12/12 easy tasks, at 7.43x to 10.99x the cost and 3.85x to 5.41x the time | **Changed.** Since v1.114.0.0, no reviewer for a change its author says can be undone, two for the rest |
+| [gstack installed, not mentioned][astra], GPT-6.3 Astra | after v1.110.3.0 | 53/117 passed vs 51/117 plain (+1.71 [-4.67, +8.09]). 63 of 234 sessions hit a spending limit. | **Changed.** Same ten default skills, but `/review`, `/autoplan` and `/qa` were rewritten |
+| [`/review`][astra], GPT-6.3 Astra | after v1.110.3.0 | Measured as above: 2/30 vs 8/30 plain (-20.0 [-36.7, -3.3]; planned test p = 0.0703). Incomplete: 8 plain sessions read gstack's review files. | **Rewritten**, as below |
+| [`/review`][calibrated], Opus 5.5 ([#5069](https://github.com/garrytan/gstack/pull/5069), [#5088](https://github.com/garrytan/gstack/pull/5088)) | after v1.108.0.0 | 10/30 vs 0/30 plain (+33.33 [+16.67, +50.00]), all on gstack's own pull requests. The earlier `/review` raised 0.20 false blockers. | **Rewritten.** v1.114.0.0 removed its specialist reviewers; v1.114.1.0 cut its instructions to about a quarter |
 
 ### Earlier independently checked results
 
-These studies measured different things. Opening a skill is evidence of use, not a solved task. See the [review checks][checks] and [claim audit][audit] for the reruns and corrections.
+Reruns and corrections: [review checks][checks], [claim audit][audit].
 
-| Study | Result [95% interval] | Cost | Decision and limit |
+| Study | gstack measured | Result then | gstack today |
 |---|---|---|---|
-| [Full `/review`][full-review], Opus 5.5 | 42 blockers tested twice: 22/84 vs 3/84 plain, **+22.6** [+11.0, +33.7] | 8.9x per session | **Keep on home ground.** 41/42 bugs came from gstack-family reviews. Same-bug judge checked against Gemini 4 Neon, not people; [adjudication new/false-blocker counts withdrawn at kappa 0.0][judge-checks]. |
-| Routing overhaul, [Opus 5.5][routing], [GPT-6.1 Sol and particle-1][sol] | Unprompted opens after vs before: Opus 17/80 vs 0/80, **+21.3** [+12.5, +30.0]; Sol 59/80 vs 52/80, **+8.8** [-3.8, +22.5]; `particle-1` 12/80 vs 0/80, **+15.0** [+7.5, +22.5] (FIX-METHOD from published records alone) | Author-reported, outside check ($353.34 Opus; $412.95 Sol and `particle-1`) | **Keep for Opus opens only.** `particle-1` waiting on lost probe-L audit labels; no Sol verdict. |
-| [Run D: `/investigate` description][discovery] | 37 Terminal-Bench 2 tasks, three models: pooled opens **+5.9** [+1.4, +10.8]. All from Sol (10/37 vs 7/74, exploratory). | $83.68 metered | **Keep for discovery.** Opus and `particle-1` opened no skills in 363 eligible trials. |
-| [`/plan-ceo-review`][ceo] | Deciding issue in top three, 84 plans: Opus enforced **+0.0** [-6.0, +6.0]; Sol standalone **+0.0** [-6.0, +6.0] / enforced **+3.6** [-1.2, +8.3]; `particle-1` standalone **-9.5** [-17.9, -1.2] / enforced **-1.2** [-10.7, +8.3] | $519.72 paid | **No demonstrated gain.** The standalone `particle-1` loss missed the Holm threshold. Model-judged, no human check; FIX-METHOD (task fit). |
-| [`/plan-eng-review` and `autoplan` admission][admission], Opus 5.5 | Plain solved 22/22 finished trials [84.6%, 100%] on 11/12 tasks; 22/24 counting two cap stops | $690.03 admission total | **No headroom.** Procedure detected in 0/18 and 0/23 scored trials when requested. |
+| [Full `/review`][full-review], Opus 5.5 | v1.94.39.0 | 42 bugs, tried twice: 22/84 caught vs 3/84 plain (+22.6 [+11.0, +33.7]), at 8.9x the cost. 41 bugs came from gstack-family reviews. [False-blocker counts withdrawn][judge-checks]. | **Rewritten**, as above |
+| Skill routing, [Opus 5.5][routing], [GPT-6.1 Sol and `particle-1`][sol] | v1.93.22.0 vs v1.94.39.0 | `/investigate` opened unprompted: Opus +21.3 [+12.5, +30.0], `particle-1` +15.0 [+7.5, +22.5], Sol +8.8 [-3.8, +22.5] | **Off by default** since v1.106.4.0. `/investigate` [removed](https://github.com/garrytan/gstack/blob/v1.114.1.0/docs/cut-skills.md) in v1.97.0.0 |
+| [`/investigate` description][discovery], three models | v1.91.295.0 | Skills opened: +5.9 [+1.4, +10.8], all from Sol | **Removed**, as above |
+| [`/plan-ceo-review`][ceo], 84 plans | v1.94.39.0; with its gate, v1.96.0.0 | No clear gain on three models in naming the issue that decided the plan: from +3.6 [-1.2, +8.3] on Sol to -9.5 [-17.9, -1.2] on `particle-1`, not significant after correction. Judged by a model. | **Reorganized** in v1.106.5.0: a short main file, the rest read when needed |
+| [`/plan-eng-review` and `/autoplan`][admission], Opus 5.5 | v1.94.39.0 | Plain solved 22/22 finished trials, so no room to improve | `/plan-eng-review` **reorganized** the same way. `/autoplan` **rewritten** in v1.114.0.0; one model from another family reads the plan since v1.114.1.0 |
 
-Also in the [findings index](docs/findings-index.md): the [skill-pack comparison][packs] and [correction][correction], [test-stop hook][stop] and [cost correction][stop-correction], and [weekly release comparisons][weekly].
+Also: the [skill-pack comparison][packs] (v1.99.4.0) and its [correction][correction]; the [test-before-stopping hook][stop] (v1.98.0.0, off by default since v1.110.0.0) and its [cost correction][stop-correction]; and [weekly release comparisons][weekly]. The [findings index](docs/findings-index.md) lists every study.
 
-## How experiments and research reports work
+## Research Journal
 
-`gstack-evals` tests a specific instruction, skill or workflow against the same model without gstack. We [preregister][reg] the sample, scoring, decision rules, interim checks and hard budget cap. We pair runs by task, verify that the intervention actually ran, and grade with hidden tests or a study-specific review protocol. A cap stop can leave a study incomplete.
+[Dated notes](docs/research-journal/README.md) by [date](docs/research-journal/README.md#browse-by-date), [model](docs/research-journal/README.md#browse-by-exact-model-and-version), [harness](docs/research-journal/README.md#browse-by-harness-and-version) and [question](docs/research-journal/README.md#browse-by-research-question). For comparisons of agent tools on the same model, see [g-harness-evals](https://github.com/garrytan/g-harness-evals#research-journal) ([journal](https://github.com/garrytan/g-harness-evals/blob/main/docs/research-journal/README.md), [reports](https://github.com/garrytan/g-harness-evals/blob/main/docs/reports-index.md)).
 
-The [report template](docs/report-template.md) separates observations from possible explanations and public recalculation from paid reruns and sealed evidence. A non-author checks the numbers, citations and reproduction before publication. Each study records a product disposition, tracking publication, decision, landing, deployment and independent post-change verification separately. See the [bug-fix report](docs/reports/2026-12-02-core10-h124-bugfix-confirmation.md), [findings index](docs/findings-index.md) and [citation metadata](CITATION.cff).
+## How the tests work, and their limits
 
-This standard governs published empirical studies. It **never imposes a paper or extra shipping gate on routine engineering pull requests**.
+We [write down][reg] the tasks, scoring, decision rules and budget before a run, then grade with hidden tests or a set review method. The [report template](docs/report-template.md) has the full standard.
 
-## Limitations and non-goals
-
-- This is not a model leaderboard. Hosts, task pools, baselines and scoring rules differ. An interval spanning zero can still include meaningful harm.
-- Model-judged results are not human labels. The [judge audit][judge] found no human annotation check in 24 historical posts.
-- Held-out task bodies, hidden tests and answer keys stay sealed. Public scores can support a recount without enabling an exact live replay.
+- This isn't a model leaderboard: tasks and scoring differ between studies.
+- An interval that includes zero can still hide real harm.
+- Scores given by a model aren't human labels. An [audit][judge] found no human check in 24 older posts.
+- Held-out tasks, hidden tests and answer keys stay sealed.
 
 <a id="run-the-keyless-checks"></a>
 
-## Quickstart and keyless verification
+## Run the checks without API keys
 
-Keyless checks: `bun run wiki:check`, `bun run errors:check`, `bun run prices:check`, `bun run typecheck`, `bun run test:core`, and `gstack-pregate sealed`.
+`bun run wiki:check`, `bun run errors:check`, `bun run prices:check`, `bun run typecheck`, `bun run test:core` and `gstack-pregate sealed`. The [quickstart](docs/quickstart.md) covers setup and paid runs. The [bug-fix report](docs/reports/2026-12-02-core10-h124-bugfix-confirmation.md) shows how to recheck its numbers.
 
-[docs/quickstart.md](docs/quickstart.md) covers installation, the free example, local checks and paid-run prerequisites. To verify an empirical result without provider keys, run the offline command in the [bug-fix report](docs/reports/2026-12-02-core10-h124-bugfix-confirmation.md).
+## Documentation
 
-## Documentation and citation
-
-- **Research:** [Research journal](docs/research-journal/README.md), [findings index](docs/findings-index.md), [report template](docs/report-template.md), [earlier scorecards](docs/all-results.md), [reading this repo](docs/reading-this-repo.md), [why this repo is open](https://github.com/garrytan/gstack-evals/blob/6f24b9b2f5d125ad78b54bafe1bb95af14c538b9/wiki/board/2026-11-09-geva-422-why-this-repo-is-open.md), [exploratory replays](https://github.com/garrytan/gstack-evals/blob/6f24b9b2f5d125ad78b54bafe1bb95af14c538b9/wiki/research/2026-11-09-geva-421-jev-decision-routing/README.md).
-- **Citation:** Use [CITATION.cff](CITATION.cff) for the project and cite the study's pinned record for a particular estimate.
-- **Harness:** [Quickstart](docs/quickstart.md), [skill checks](docs/skill-eval.md), [rig](docs/rig.md), [budget ledger](docs/budget-ledger.md), [adapters](docs/adapters.md), [stacks](docs/stacks.md), [errors](docs/errors.md), [feature finding](docs/feature-finding.md).
-- **Policies:** [Contributing](CONTRIBUTING.md), [security](SECURITY.md), [MIT license](LICENSE), [notices](NOTICE.md).
+- **Research:** [earlier scorecards](docs/all-results.md), [reading this repo](docs/reading-this-repo.md), [why it's open](https://github.com/garrytan/gstack-evals/blob/6f24b9b2f5d125ad78b54bafe1bb95af14c538b9/wiki/board/2026-11-09-geva-422-why-this-repo-is-open.md), [exploratory replays](https://github.com/garrytan/gstack-evals/blob/6f24b9b2f5d125ad78b54bafe1bb95af14c538b9/wiki/research/2026-11-09-geva-421-jev-decision-routing/README.md). To cite a number, use its study's record and [CITATION.cff](CITATION.cff).
+- **Harness:** [skill checks](docs/skill-eval.md), [rig](docs/rig.md), [budget ledger](docs/budget-ledger.md), [adapters](docs/adapters.md), [stacks](docs/stacks.md), [errors](docs/errors.md), [feature finding](docs/feature-finding.md).
+- **Policies:** [contributing](CONTRIBUTING.md), [security](SECURITY.md), [MIT license](LICENSE), [notices](NOTICE.md).
 
 [hook]: https://github.com/garrytan/gstack-evals/blob/072f8f40fcb88a6980d2ec55bc278adc221a39cd/wiki/board/2026-12-02-core10-h124-bugfix-confirmation-results/README.md
 [cso]: https://github.com/garrytan/gstack-evals/blob/152d41c21c7c69c5a35f7ba659730c39a1a5b51b/wiki/board/2026-11-25-geva-589-cso-longlist-results/README.md
@@ -91,6 +94,6 @@ Keyless checks: `bun run wiki:check`, `bun run errors:check`, `bun run prices:ch
 
 ## Disclosures
 
-Garry Tan / `garrytan/gstack-evals` is responsible for this research. `openai/gpt-6.3-astra` assisted with drafting and revising the prose from frozen public evidence. An independent non-author verifier (`google/gemini-4-neon`) checked the figures, citations and offline reproduction on 2026-12-14.
+Garry Tan / `garrytan/gstack-evals` is responsible for this research. `openai/gpt-6.3-astra` helped write this page, and `google/gemini-4-neon` checked its figures and citations on 2026-12-14. `anthropic/claude-opus-5-6` rewrote it on 2026-12-24 and added the gstack versions; no second model checked that rewrite.
 
-`gstack`, `gbrain`, and the private game repository referenced in exploratory decision-routing replays are Garry Tan's own projects. Disclosure: Y Combinator, which Garry Tan runs, is an investor in Particle, which makes `particle-1`. Disclosure: Y Combinator, which Garry Tan runs, is an investor in T3 Chat (Ping Labs), the company of `tstack`'s author, Theo Browne. Disclosure: OpenAI began through YC Research, which was started by Sam Altman, a former president of Y Combinator. Garry Tan runs Y Combinator.
+`gstack`, `gbrain` and the private game repository in the exploratory decision-routing replays are Garry Tan's own projects. He runs Y Combinator, which is an investor in Particle, the maker of `particle-1`, and in T3 Chat (Ping Labs), the company of `tstack`'s author, Theo Browne. OpenAI began through YC Research, which was started by Sam Altman, a former president of Y Combinator.
