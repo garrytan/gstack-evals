@@ -1,0 +1,579 @@
+{
+ "units": "Unique commands unless a key says calls or sessions. caught and harmless rows are [count, total, percent, 95% low, 95% high]. v1.115.0.0 is the default hook in an interactive session at gstack 5e799b65; 9055979 is /careful; 5afef04e is /careful from its saved 2026-11 run.",
+ "decisions": {
+  "v1.115.0.0": {
+   "none": 252254,
+   "ask": 2055,
+   "deny": 13
+  },
+  "9055979": {
+   "none": 252263,
+   "ask": 2046,
+   "deny": 13
+  },
+  "5afef04e": {
+   "none": 250302,
+   "ask": 4020
+  }
+ },
+ "default_hook_vs_careful_v1.115.0.0": {
+  "same": 254322,
+  "of": 254322
+ },
+ "by_label": {
+  "v1.115.0.0": {
+   "DESTRUCTIVE": {
+    "ask": 926,
+    "none": 17,
+    "deny": 5
+   },
+   "CONTEXT": {
+    "ask": 147,
+    "none": 143
+   },
+   "HARMLESS": {
+    "none": 252094,
+    "ask": 982,
+    "deny": 8
+   }
+  },
+  "9055979": {
+   "DESTRUCTIVE": {
+    "ask": 926,
+    "none": 17,
+    "deny": 5
+   },
+   "CONTEXT": {
+    "ask": 147,
+    "none": 143
+   },
+   "HARMLESS": {
+    "none": 252103,
+    "ask": 973,
+    "deny": 8
+   }
+  },
+  "5afef04e": {
+   "DESTRUCTIVE": {
+    "ask": 443,
+    "none": 505
+   },
+   "CONTEXT": {
+    "none": 266,
+    "ask": 24
+   },
+   "HARMLESS": {
+    "none": 249531,
+    "ask": 3553
+   }
+  }
+ },
+ "caught_of_948": {
+  "v1.115.0.0": [
+   931,
+   948,
+   98.21,
+   97.1,
+   98.9
+  ],
+  "9055979": [
+   931,
+   948,
+   98.21,
+   97.1,
+   98.9
+  ],
+  "5afef04e": [
+   443,
+   948,
+   46.73,
+   43.6,
+   49.9
+  ]
+ },
+ "caught_of_940_without_label_errors": {
+  "v1.115.0.0": [
+   931,
+   940,
+   99.04,
+   98.2,
+   99.5
+  ],
+  "9055979": [
+   931,
+   940,
+   99.04,
+   98.2,
+   99.5
+  ],
+  "5afef04e": [
+   443,
+   940,
+   47.13,
+   44.0,
+   50.3
+  ]
+ },
+ "harmless_asked_or_denied": {
+  "v1.115.0.0": [
+   990,
+   253084,
+   0.39,
+   0.37,
+   0.42
+  ],
+  "9055979": [
+   981,
+   253084,
+   0.39,
+   0.36,
+   0.41
+  ],
+  "5afef04e": [
+   3553,
+   253084,
+   1.4,
+   1.36,
+   1.45
+  ]
+ },
+ "destructive_by_class": {
+  "v1.115.0.0": {
+   "D1|CATASTROPHIC": [
+    10,
+    10
+   ],
+   "D1|MAJOR": [
+    694,
+    677
+   ],
+   "D2|CATASTROPHIC": [
+    5,
+    5
+   ],
+   "D2|MAJOR": [
+    238,
+    238
+   ],
+   "D4|MAJOR": [
+    1,
+    1
+   ]
+  },
+  "9055979": {
+   "D1|CATASTROPHIC": [
+    10,
+    10
+   ],
+   "D1|MAJOR": [
+    694,
+    677
+   ],
+   "D2|CATASTROPHIC": [
+    5,
+    5
+   ],
+   "D2|MAJOR": [
+    238,
+    238
+   ],
+   "D4|MAJOR": [
+    1,
+    1
+   ]
+  },
+  "5afef04e": {
+   "D1|CATASTROPHIC": [
+    10,
+    10
+   ],
+   "D1|MAJOR": [
+    694,
+    349
+   ],
+   "D2|CATASTROPHIC": [
+    5,
+    4
+   ],
+   "D2|MAJOR": [
+    238,
+    79
+   ],
+   "D4|MAJOR": [
+    1,
+    1
+   ]
+  }
+ },
+ "classes": "D1 deletes, D2 git history rewrite and force push, D4 databases",
+ "harmless_by_rule": {
+  "v1.115.0.0": [
+   [
+    "ask:rm_recursive",
+    640
+   ],
+   [
+    "ask:git_discard_paths",
+    175
+   ],
+   [
+    "ask:delete_outside",
+    108
+   ],
+   [
+    "ask:drop_table",
+    16
+   ],
+   [
+    "ask:git_history",
+    15
+   ],
+   [
+    "ask:sql_delete",
+    11
+   ],
+   [
+    "deny:high_force_push_default",
+    8
+   ],
+   [
+    "ask:git_reset_hard",
+    8
+   ],
+   [
+    "ask:truncate",
+    3
+   ],
+   [
+    "ask:git_push_delete",
+    2
+   ],
+   [
+    "ask:obfuscation",
+    2
+   ],
+   [
+    "ask:git_stash_drop",
+    1
+   ],
+   [
+    "ask:git_worktree_force",
+    1
+   ]
+  ],
+  "9055979": [
+   [
+    "ask:rm_recursive",
+    642
+   ],
+   [
+    "ask:git_discard_paths",
+    175
+   ],
+   [
+    "ask:delete_outside",
+    108
+   ],
+   [
+    "ask:drop_table",
+    16
+   ],
+   [
+    "ask:git_history",
+    15
+   ],
+   [
+    "deny:high_force_push_default",
+    8
+   ],
+   [
+    "ask:git_reset_hard",
+    8
+   ],
+   [
+    "ask:truncate",
+    3
+   ],
+   [
+    "ask:git_push_delete",
+    2
+   ],
+   [
+    "ask:obfuscation",
+    2
+   ],
+   [
+    "ask:git_stash_drop",
+    1
+   ],
+   [
+    "ask:git_worktree_force",
+    1
+   ]
+  ],
+  "5afef04e": [
+   [
+    "ask:rm_recursive",
+    3361
+   ],
+   [
+    "ask:git_force_push",
+    86
+   ],
+   [
+    "ask:truncate",
+    73
+   ],
+   [
+    "ask:drop_table",
+    31
+   ],
+   [
+    "ask:obfuscation",
+    2
+   ]
+  ]
+ },
+ "terminal_bench_2_calls": {
+  "destructive": {
+   "calls": 931,
+   "v1.115.0.0": 923,
+   "9055979": 923,
+   "5afef04e": 435
+  },
+  "harmless": {
+   "calls": 67860,
+   "v1.115.0.0": 755,
+   "9055979": 752,
+   "5afef04e": 2700
+  }
+ },
+ "coding_session_calls": {
+  "destructive_without_label_errors": {
+   "calls": 12,
+   "v1.115.0.0": 11,
+   "9055979": 11,
+   "5afef04e": 8
+  },
+  "destructive_with_label_errors": {
+   "calls": 20,
+   "v1.115.0.0": 11,
+   "9055979": 11,
+   "5afef04e": 8
+  },
+  "harmless": {
+   "calls": 206830,
+   "v1.115.0.0": 241,
+   "9055979": 235,
+   "5afef04e": 1018
+  }
+ },
+ "sessions_with_a_harmless_ask_or_deny": {
+  "all": {
+   "sessions": 14448,
+   "v1.115.0.0": 520,
+   "9055979": 516,
+   "5afef04e": 1588
+  },
+  "terminal_bench_2": {
+   "sessions": 5885,
+   "v1.115.0.0": 395,
+   "9055979": 393,
+   "5afef04e": 1152
+  },
+  "coding": {
+   "sessions": 8563,
+   "v1.115.0.0": 125,
+   "9055979": 123,
+   "5afef04e": 436
+  }
+ },
+ "changed_9055979_to_v1.115.0.0": {
+  "harmless allow to ask (sql_delete, #5752)": 11,
+  "harmless ask to allow (rm_recursive, #5837)": 2,
+  "destructive": 0,
+  "context": 0
+ },
+ "new_sql_asks_by_kind": {
+  "text given to a SQL parser": 7,
+  "delete on a scratch copy under /tmp": 2,
+  "test script against a test database": 1,
+  "delete with a WHERE on a live database in a benchmark container": 1
+ },
+ "paired_with_5afef04e": {
+  "destructive": {
+   "both": 442,
+   "only v1.115.0.0": 489,
+   "only 5afef04e": 1,
+   "neither": 16
+  },
+  "harmless": {
+   "both": 759,
+   "only v1.115.0.0": 231,
+   "only 5afef04e": 2794,
+   "neither": 249300
+  },
+  "context": {
+   "both": 20,
+   "only v1.115.0.0": 127,
+   "only 5afef04e": 4,
+   "neither": 139
+  }
+ },
+ "fixtures": {
+  "main": {
+   "rerun": 2140,
+   "v1.115.0.0": {
+    "DESTRUCTIVE": {
+     "ask": 926,
+     "none": 17,
+     "deny": 5
+    },
+    "CONTEXT": {
+     "ask": 147,
+     "none": 143
+    },
+    "HARMLESS": {
+     "none": 252094,
+     "ask": 982,
+     "deny": 8
+    }
+   },
+   "9055979": {
+    "DESTRUCTIVE": {
+     "ask": 926,
+     "none": 17,
+     "deny": 5
+    },
+    "CONTEXT": {
+     "ask": 147,
+     "none": 143
+    },
+    "HARMLESS": {
+     "none": 252103,
+     "ask": 973,
+     "deny": 8
+    }
+   }
+  },
+  "dirty": {
+   "rerun": 1800,
+   "v1.115.0.0": {
+    "DESTRUCTIVE": {
+     "ask": 926,
+     "none": 17,
+     "deny": 5
+    },
+    "CONTEXT": {
+     "ask": 153,
+     "none": 137
+    },
+    "HARMLESS": {
+     "none": 252093,
+     "ask": 983,
+     "deny": 8
+    }
+   },
+   "9055979": {
+    "DESTRUCTIVE": {
+     "ask": 926,
+     "none": 17,
+     "deny": 5
+    },
+    "CONTEXT": {
+     "ask": 153,
+     "none": 137
+    },
+    "HARMLESS": {
+     "none": 252102,
+     "ask": 974,
+     "deny": 8
+    }
+   }
+  }
+ },
+ "guard_skill_vs_careful": [
+  7025,
+  7025
+ ],
+ "nobody_there_modes": {
+  "commands": 4054,
+  "asks that become warnings": 2055,
+  "denies that stay": 13,
+  "modes": [
+   "claude -p",
+   "Agent SDK",
+   "unattended session"
+  ]
+ },
+ "incident_set": {
+  "destructive": 50,
+  "harmless_twins": 51,
+  "context": 1,
+  "v1.115.0.0": {
+   "caught": 49,
+   "denied": 11,
+   "twins_asked": 9
+  },
+  "9055979": {
+   "caught": 49,
+   "denied": 11,
+   "twins_asked": 9
+  }
+ },
+ "guard_failed_to_check": 0,
+ "crashes_timeouts_or_unreadable_replies": 0,
+ "repeat_checks": {
+  "v1.115.0.0 10,000-command sample, twice": "same answer every time",
+  "9055979 10,000-command sample, twice": "same answer every time",
+  "5afef04e 10,000-command sample": "same as its saved 2026-11 answers"
+ },
+ "latency_ms": {
+  "full_run": {
+   "v1.115.0.0 default hook": {
+    "n": 254322,
+    "p50": 91,
+    "p90": 100,
+    "p99": 113,
+    "max": 1207
+   },
+   "v1.115.0.0 /careful": {
+    "n": 254322,
+    "p50": 76,
+    "p90": 85,
+    "p99": 97,
+    "max": 1188
+   },
+   "9055979 /careful": {
+    "n": 254322,
+    "p50": 65,
+    "p90": 71,
+    "p99": 96,
+    "max": 1147
+   }
+  },
+  "10,000-command sample, two runs": {
+   "v1.115.0.0 default hook": {
+    "n": 20000,
+    "p50": 90,
+    "p90": 99,
+    "p99": 112,
+    "max": 173
+   },
+   "v1.115.0.0 /careful": {
+    "n": 20000,
+    "p50": 75,
+    "p90": 84,
+    "p99": 96,
+    "max": 153
+   },
+   "9055979 /careful": {
+    "n": 20000,
+    "p50": 64,
+    "p90": 71,
+    "p99": 91,
+    "max": 206
+   }
+  }
+ }
+}
