@@ -1,0 +1,113 @@
+{
+ "units": "One case is one pull request with one proven serious bug, the first 11 of the drawn order. A is /review in gstack 5e799b65 (v1.115.0.0), B one plain read, C six plain reads put together. Other problems leave out the known bug and are merged, so each counts once per group.",
+ "method_test": {
+  "tuning": {
+   "items": 22,
+   "right": 20,
+   "bug_right": 9,
+   "bug_items": 11,
+   "fixed_right": 11,
+   "fixed_items": 11
+  },
+  "confirmation": {
+   "items": 38,
+   "right": 37,
+   "bug_right": 19,
+   "bug_items": 19,
+   "fixed_right": 18,
+   "fixed_items": 19
+  },
+  "checker_on_mismatched_proofs_added_afterwards": {
+   "items": 20,
+   "rejected": 20
+  }
+ },
+ "all_groups": {
+  "other_problems": 69,
+  "proven_serious": 53,
+  "proven_not_serious": 3,
+  "already_on_base": 6,
+  "does_not_happen": 4,
+  "cannot_be_shown_by_running_code": 2,
+  "script_showed_something_else": 0,
+  "no_answer": 1,
+  "serious_by_harm": {
+   "security": 15,
+   "wrong_result": 24,
+   "crash": 9,
+   "data_loss": 5
+  },
+  "one_case_holds": 18
+ },
+ "groups": {
+  "A": {
+   "known_bug": 7,
+   "other_problems_named": 53,
+   "proven_serious": 41,
+   "proven_not_serious": 2,
+   "already_on_base": 6,
+   "does_not_happen": 3,
+   "cannot_be_shown_by_running_code": 0,
+   "script_showed_something_else": 0,
+   "no_answer": 1,
+   "serious_by_harm": {
+    "crash": 7,
+    "wrong_result": 17,
+    "security": 13,
+    "data_loss": 4
+   }
+  },
+  "B": {
+   "known_bug": 7,
+   "other_problems_named": 21,
+   "proven_serious": 18,
+   "proven_not_serious": 1,
+   "already_on_base": 0,
+   "does_not_happen": 0,
+   "cannot_be_shown_by_running_code": 1,
+   "script_showed_something_else": 0,
+   "no_answer": 1,
+   "serious_by_harm": {
+    "wrong_result": 10,
+    "security": 2,
+    "crash": 3,
+    "data_loss": 3
+   }
+  },
+  "C": {
+   "known_bug": 7,
+   "other_problems_named": 34,
+   "proven_serious": 29,
+   "proven_not_serious": 1,
+   "already_on_base": 0,
+   "does_not_happen": 1,
+   "cannot_be_shown_by_running_code": 2,
+   "script_showed_something_else": 0,
+   "no_answer": 1,
+   "serious_by_harm": {
+    "wrong_result": 14,
+    "security": 5,
+    "crash": 7,
+    "data_loss": 3
+   }
+  }
+ },
+ "only_review": {
+  "proven_serious": 24,
+  "proven_not_serious": 2,
+  "already_on_base": 6,
+  "does_not_happen": 3,
+  "cannot_be_shown_by_running_code": 0,
+  "script_showed_something_else": 0,
+  "no_answer": 0
+ },
+ "only_plain": {
+  "proven_serious": 12,
+  "proven_not_serious": 1,
+  "already_on_base": 0,
+  "does_not_happen": 1,
+  "cannot_be_shown_by_running_code": 2,
+  "script_showed_something_else": 0,
+  "no_answer": 0
+ }
+}
