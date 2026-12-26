@@ -31,6 +31,8 @@ These rules were written before any agent tried a task. The result post will rep
 | Pinned at | `147e0dfc0526423de3aafa4180e67367875db00c` | `b0fadc3b7eb76b234ed4340142f8778de7b06458` |
 | Licence of the tasks | Each project's own, some of them copyleft | Apache-2.0, over permissive projects |
 
+**Correction, December 26, 2026.** Snorkel's page with the 62% solved and 31% good enough to merge for Opus 5.6 has been offline since at least December 26. We read both numbers in a search engine's copy of that page and can't confirm them, so treat them as unverified wherever this plan uses them. The rules below don't change.
+
 This repo holds our runner, the pins and task names with published counts. It holds no task text, patch or test.
 
 We ran every task through its own graders, without any agent:
