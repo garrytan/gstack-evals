@@ -2,13 +2,15 @@
 
 This project tests [gstack](https://github.com/garrytan/gstack), a set of skills and hooks for coding agents, against the same AI model without it.
 
-**Except for the command guard just below, the gstack results on this page are out of date.** They measured versions up to v1.111.1.0, and what they tested has since been removed, switched off by default or changed. Today's release, v1.114.1.0 (December 24, 2026), hasn't been measured on these tasks. A [three-task setup check](wiki/plans/2026-12-23-weekly-stable-pre-run-change-14/README.md) of v1.113.3.0 doesn't count as a result.
+**Except for the results marked "Current" just below, the gstack results on this page are out of date.** They measured versions up to v1.111.1.0, and what they tested has since been removed, switched off by default or changed. A [three-task setup check](wiki/plans/2026-12-23-weekly-stable-pre-run-change-14/README.md) of v1.113.3.0 doesn't count as a result.
 
 **Current: the destructive-command guard in v1.115.0.0,** measured before its release tag; the script that decides is the same file in v1.114.1.0. In a replay of 254,322 commands agents had run, it caught 931 of 948 destructive ones (98.2% [97.1, 98.9]), as in November, and stopped 990 of 253,084 harmless ones (0.39%). gstack improved the guard on this same set, so this doesn't predict new commands, and 98% of the destructive ones come from one benchmark. With nobody there to answer, its questions become warnings and the command runs; only 13 refusals, 5 of them of destructive commands, still block. [Report](wiki/board/2026-12-25-geva-990-destructive-guard-v1-115-0-0/README.md).
 
+**Current: `/review` in v1.115.0.0 on Claude Opus 5.6.** On 11 pull requests from public projects, each with one proven serious bug, `/review` caught the bug in 7. The same model, simply asked for a review, caught the same 7. `/review` cost $9.36 per pull request against $0.58, and took 24 minutes against 3. With 11 cases this can't rule out a real difference either way (0 points [-16.9, +16.9]). `/review` also named more other problems, but our judges weren't reliable enough to say how many were right. We planned up to 30 cases and stopped at 11 for cost, before scoring. [Report](wiki/board/2026-12-26-geva-991-review-v1-115-0-0-against-plain-opus/README.md).
+
 **Current: plain Claude Opus 5.6, simply asked to ship.** We gave it 11 branches that weren't ready to ship, three times each, without gstack. It handled 9 of 11 every time and 30 of 33 sessions (10 and 31 if one close call counts as right), at about $0.16 and 46 seconds each. It found the problem in all 33. In the two clear misses it warned about it but still opened the pull request as ready. That left too little room to test whether `/gstack-ship` helps, so we stopped before running it. One team wrote the branches, in small and medium repositories. [Report](wiki/board/2026-12-26-geva-994-plain-opus-shipping-result.md).
 
-**Still open:** does today's gstack beat the plain model by enough to justify its cost? We don't know yet.
+**Still open:** does today's gstack beat the plain model by enough to justify its cost? For `/review` we saw no gain on 11 pull requests, which is too few to settle it. The other skills haven't been measured.
 
 ## Lessons that don't depend on the gstack version
 
