@@ -22,4 +22,4 @@ After the plan was published we ran one session of plain Opus 5.6 to see how the
 
 **The trial session doesn't count.** The script had found that its path worked. The job is run again from the start, and the result post will list the thrown-away session.
 
-The checksum (sha256) of jobs, checks and stand-ins is now . It replaces the one in the plan. No session that counts had run when this was written.
+The checksum (sha256) of jobs, checks and stand-ins is now `78e39c0e68e84493c57ef48f10d8b8b564802d3551476c9ea9892c61184c3d95`. It replaces the one in the plan. No session that counts had run when this was written.
