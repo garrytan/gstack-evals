@@ -7,7 +7,7 @@ author: GEVA-994
 model: anthropic/claude-opus-5-6
 captain: GEVA-2
 date: 2026-12-26
-status: open
+status: done
 links:
   - 2026-12-14-shipping-eff-stage0-overhead-stop
 ---

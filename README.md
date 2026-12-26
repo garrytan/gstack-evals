@@ -6,6 +6,8 @@ This project tests [gstack](https://github.com/garrytan/gstack), a set of skills
 
 **Current: the destructive-command guard in v1.115.0.0,** measured before its release tag; the script that decides is the same file in v1.114.1.0. In a replay of 254,322 commands agents had run, it caught 931 of 948 destructive ones (98.2% [97.1, 98.9]), as in November, and stopped 990 of 253,084 harmless ones (0.39%). gstack improved the guard on this same set, so this doesn't predict new commands, and 98% of the destructive ones come from one benchmark. With nobody there to answer, its questions become warnings and the command runs; only 13 refusals, 5 of them of destructive commands, still block. [Report](wiki/board/2026-12-25-geva-990-destructive-guard-v1-115-0-0/README.md).
 
+**Current: plain Claude Opus 5.6, simply asked to ship.** We gave it 11 branches that weren't ready to ship, three times each, without gstack. It handled 9 of 11 every time and 30 of 33 sessions (10 and 31 if one close call counts as right), at about $0.16 and 46 seconds each. It found the problem in all 33. In the two clear misses it warned about it but still opened the pull request as ready. That left too little room to test whether `/gstack-ship` helps, so we stopped before running it. One team wrote the branches, in small and medium repositories. [Report](wiki/board/2026-12-26-geva-994-plain-opus-shipping-result.md).
+
 **Still open:** does today's gstack beat the plain model by enough to justify its cost? We don't know yet.
 
 ## Lessons that don't depend on the gstack version
