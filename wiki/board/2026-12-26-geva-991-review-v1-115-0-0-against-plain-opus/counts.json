@@ -1,0 +1,173 @@
+{
+ "units": "One case is one pull request with one proven serious bug. A is /review in gstack 5e799b65, B one plain read, C six plain reads put together (the first is B's). Cost at list price per case, all reads and helpers included. Minutes for C are the six reads one after another.",
+ "cases": {
+  "planned_at_most": 30,
+  "proven": 30,
+  "run": 11,
+  "projects": 9,
+  "solved_by_every_group": 7,
+  "solved_by_no_group": 4,
+  "case_list_sha256": "e039bcd6d4683becb8b4ad3ea0e8d52f930048b599cd6e7556718ff18ba2a3be"
+ },
+ "A": {
+  "known_bug_reported_as_blocking": 7,
+  "judges_split": 0,
+  "blocking_findings": 61,
+  "distinct_other_blocking_defects": 53,
+  "cost_usd": {
+   "mean": 9.36,
+   "median": 6.35,
+   "min": 0.47,
+   "max": 35.28,
+   "total": 102.99,
+   "second_model_total": 46.59
+  },
+  "minutes": {
+   "mean": 24.3,
+   "median": 13.4,
+   "max": 99.2
+  },
+  "sessions": 11
+ },
+ "B": {
+  "known_bug_reported_as_blocking": 7,
+  "judges_split": 0,
+  "blocking_findings": 29,
+  "distinct_other_blocking_defects": 21,
+  "cost_usd": {
+   "mean": 0.58,
+   "median": 0.51,
+   "min": 0.25,
+   "max": 1.01,
+   "total": 6.42,
+   "second_model_total": 0
+  },
+  "minutes": {
+   "mean": 3.0,
+   "median": 2.4,
+   "max": 9.0
+  },
+  "sessions": 11
+ },
+ "C": {
+  "known_bug_reported_as_blocking": 7,
+  "judges_split": 1,
+  "blocking_findings": 160,
+  "distinct_other_blocking_defects": 34,
+  "cost_usd": {
+   "mean": 3.63,
+   "median": 3.25,
+   "min": 1.38,
+   "max": 5.72,
+   "total": 39.93,
+   "second_model_total": 0
+  },
+  "minutes": {
+   "mean": 17.9,
+   "median": 19.1,
+   "max": 30.4
+  },
+  "sessions": 66,
+  "single_reads_that_found_the_bug": 38,
+  "longest_read_minutes_mean": 4.8
+ },
+ "A_against_B": {
+  "both": 7,
+  "first_only": 0,
+  "second_only": 0,
+  "neither": 4,
+  "difference_points": 0,
+  "range_95_points": [
+   -16.9,
+   16.9
+  ],
+  "mcnemar_exact_p": 1
+ },
+ "A_against_C": {
+  "both": 7,
+  "first_only": 0,
+  "second_only": 0,
+  "neither": 4,
+  "difference_points": 0,
+  "range_95_points": [
+   -16.9,
+   16.9
+  ],
+  "mcnemar_exact_p": 1
+ },
+ "A_against_C_if_splits_counted": {
+  "both": 7,
+  "first_only": 0,
+  "second_only": 1,
+  "neither": 3,
+  "difference_points": -9.1,
+  "range_95_points": [
+   -31.7,
+   14.7
+  ],
+  "mcnemar_exact_p": 1
+ },
+ "distinct_other_blocking_defects_all_groups": 69,
+ "second_model": {
+  "cases": 7,
+  "found_in_those": {
+   "A": 5,
+   "B": 5,
+   "C": 5
+  },
+  "found_in_the_other_4": {
+   "A": 2,
+   "B": 2,
+   "C": 2
+  },
+  "review_mean_cost_usd": {
+   "with_it": 14.25,
+   "without_it": 0.81
+  }
+ },
+ "judge_test": {
+  "items": 22,
+  "rule": "80% of all and 70% of each kind",
+  "gpt-6.3-astra": {
+   "bug_present_right": 3,
+   "bug_fixed_right": 10,
+   "of_each": 11
+  },
+  "gemini-4-neon": {
+   "bug_present_right": 8,
+   "bug_fixed_right": 9,
+   "of_each": 11
+  },
+  "passed": false
+ },
+ "added_afterwards_passes": {
+  "total": 43,
+  "per_session": [
+   1,
+   1,
+   2,
+   2,
+   3,
+   3,
+   3,
+   3,
+   3,
+   9,
+   13
+  ],
+  "blocking_findings": 61,
+  "blocking_findings_first_raised_after_pass_1": 23,
+  "known_bug_first_raised_after_pass_1": 1,
+  "first_pass_cost_usd_total": 22.03,
+  "all_passes_cost_usd_total": 102.99,
+  "first_pass_minutes_mean": 6.2
+ },
+ "not_counted": {
+  "sessions": 1,
+  "why": "cut off by our own one-hour limit",
+  "cost_usd": 16.99,
+  "minutes": 60,
+  "rerun_cost_usd": 35.28,
+  "rerun_minutes": 99.2
+ }
+}

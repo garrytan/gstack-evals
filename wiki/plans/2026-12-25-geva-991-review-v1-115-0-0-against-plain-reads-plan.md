@@ -7,7 +7,7 @@ author: GEVA-991
 model: anthropic/claude-opus-5-6
 captain: GEVA-2
 date: 2026-12-25
-status: open
+status: done
 links:
   - https://github.com/garrytan/gstack/commit/5e799b65190b66681baa41d6810e049fb21b4ea0
   - 2026-12-05-review-5088-heldout-confirmation-results
