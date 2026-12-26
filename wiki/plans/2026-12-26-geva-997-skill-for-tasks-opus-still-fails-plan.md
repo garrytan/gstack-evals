@@ -164,6 +164,7 @@ The row is chosen on price alone, before the check starts. On the sealed tasks, 
 
 - An attempt that dies for a technical reason runs again once and is listed. An attempt that runs out of the task's own time counts as it stands.
 - If the graders give no result, only the grading is repeated. No result is never counted as a failure.
+- **Note, December 26, 2026, after round 1 and before round 2: files an agent removes that the tests need.** Some images ship files that git ignores, such as a test's settings file. If an agent has deleted or overwritten such a file, and because of that no written test can start, we put the file back, grade the same change again and count that grade. We report both grades and how often this happened. The rule holds for both sides in every later step. If any written test could start, the first grade stands. We already did this for two attempts with the skill in round 1, before this note.
 - Once an attempt fails one of the written tests it can't be solved, so the paid graders stop there.
 - Every task's image is checked for later commits and for the solution's own lines before it is used.
 - The graders keep the models the tests were published with: Claude Sonnet 4.6 and Haiku 4.5 for Senior SWE-Bench, Claude Opus 5.5 for MergeReady-Bench.
