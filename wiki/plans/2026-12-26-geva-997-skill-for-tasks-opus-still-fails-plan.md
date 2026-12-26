@@ -68,6 +68,8 @@ The writer gets only its 14 tasks, in a folder that names no other. It may not o
 
 **With the skill:** Claude Code 2.1.358 with Claude Opus 5.6 at Claude Code's default effort (medium), the skill installed, and the task's own text as the prompt.
 
+**Note, December 26, 2026, before the first attempt with a skill.** On the skill side the prompt is now the skill's name in front of the task's own text: `/whole-job ` and then the text, unchanged. That is how a user starts this skill. So the result is about a skill the user calls. It says nothing about whether Opus would pick the skill up by itself. The plain side still gets only the task's own text, and no other rule changes.
+
 **Plain:** the same without the skill. Both load the project's own instruction files, as Claude Code does for every user. Neither has a route to the internet, because later versions of these packages contain the fixes.
 
 **The same money.** The set-aside check gives the mean cost per attempt on each side, without graders. If the skill costs more than 1.25 times as much, plain gets extra passes in the same session until the means are closest: "Review your change against the task and fix what you find." If the skill costs less, plain stays as it is, and we report the saving as its own result. The number of passes is fixed on cost alone, before the sealed tasks run.
