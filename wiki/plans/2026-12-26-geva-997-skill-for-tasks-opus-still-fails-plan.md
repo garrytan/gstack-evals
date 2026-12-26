@@ -136,7 +136,7 @@ The Senior tasks are from June 2026 or before, so Opus 5.6 may have seen the rea
 
 ## What it costs
 
-The limits are $350 for everything up to the end of learning, and $450 for the sealed proof. About $50 of the $350 went into this setup and about $40 is kept for writing the skill and for machines. That leaves **$260** for attempts.
+The limits are $350 for everything up to the end of learning, and $450 for the sealed proof. About $45 of the $350 went into this setup and about $45 is kept for writing the skill and for machines. That leaves **$260** for attempts.
 
 **What one attempt costs isn't known yet**, because no agent has tried a task. The published mean is $3.45 at high effort in another harness, and we expect less at medium effort. Our graders cost $0.28 to $0.48 on a fix task and, on a feature task, $0.23 to $3.80 for the model that writes tests (mean $1.30) plus about $0.70 for the reviewers. An attempt that fails a written test costs almost nothing to grade. We expect about $1.10 per attempt on average. The first 14 plain attempts settle the price, and we then pick the row:
 
