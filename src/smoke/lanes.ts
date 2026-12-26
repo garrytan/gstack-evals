@@ -437,6 +437,33 @@ async function epochalEval(): Promise<SmokeTarget> {
   };
 }
 
+async function publicCoding(): Promise<SmokeTarget> {
+  const { claudeArgs } = await import("../../lanes/public-coding/run.ts");
+  const { seniorGrade } = await import("../../lanes/public-coding/score.ts");
+  const arms = ["skill", "plain"];
+  const graded = (tests: { passed: number; total: number } | null) =>
+    JSON.stringify({ tests, details: tests && { reward: 1, rubric: { score: 1 }, taste: { patch_bloat: { bloat_ratio: 1 }, taste: { practice_alignment_score: 4, relative_taste_score: 4 } } } });
+  return {
+    id: "public-coding",
+    kind: "lane",
+    units: SMOKE_UNITS,
+    arms,
+    start: (arm, u) => ({ send: { provider: "anthropic", model: "claude-opus-5-6", prompt: u.statement }, spec: JSON.stringify({ args: claudeArgs(), home: arm === "skill" ? "skills.tar" : null }) }),
+    reply: () => "The change is made and the project's tests pass.",
+    exposure: markerExposure(arms, (arm) => (arm === "skill" ? [{ in: "spec", text: "skills.tar" }] : [])),
+    grader: {
+      good: () => graded({ passed: 3, total: 3 }),
+      bad: () => graded(null),
+      parse: (text) => {
+        const r = JSON.parse(text), g = seniorGrade(r.details, r.tests, false);
+        return g.mergeable === null ? { ok: false, reason: "the grading gave no result" } : { ok: true, label: g.mergeable ? "solved and good enough to merge" : "not good enough to merge" };
+      },
+    },
+    judge: null,
+    noJudge: "the public tests' own graders judge each attempt, inside its container",
+  };
+}
+
 export const LANE_TARGETS: Readonly<Record<string, () => Promise<SmokeTarget>>> = {
   "dtu-e2e": dtuE2e,
   "eng-build": engBuild,
@@ -444,6 +471,7 @@ export const LANE_TARGETS: Readonly<Record<string, () => Promise<SmokeTarget>>> 
   "eng-planted": engPlanted,
   "harness-mechanics": harnessMechanics,
   "outcome-skills": outcomeSkills,
+  "public-coding": publicCoding,
   tbv,
   "weekly-stable": weeklyStable,
 };
