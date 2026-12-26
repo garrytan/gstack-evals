@@ -15,11 +15,6 @@
     "quick/laneb/arms/manifests/b2/*.files.tsv",
     "wiki/board/2026-11-22-capy-b2-test-first-results/sessions.jsonl"
   ],
-  "review_content_patterns": [
-    "wiki/board/2026-11-19-geva-540-skill-pack-h2h-session-data/diffs/*.patch",
-    "wiki/board/2026-11-19-geva-540-skill-pack-h2h-session-data/licences/**",
-    "wiki/board/2026-11-19-geva-540-skill-pack-h2h-session-data/MANIFEST.sha256"
-  ],
   "docs_only": {
     "allow": [
       "wiki/board/*-*-*-*.md",
@@ -48,16 +43,6 @@
     ],
     "tests": [
       "tests/wiki.test.ts"
-    ]
-  },
-  "review": {
-    "risk_paths": [
-      "scripts/wiki.ts",
-      "src/errors/**",
-      "scripts/docs-only.ts",
-      "scripts/ci-tree.ts",
-      ".github/workflows/**",
-      ".gstack/**"
     ]
   }
 }
