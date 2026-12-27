@@ -2,7 +2,7 @@
 id: 2026-11-25-geva-590-review-models-pre-run-change-3
 kind: plan
 title: "Pre-run change 3 to the review-models eval: a $3 session allowance for the plain arm, no unit builds, four approved ledger items and a pilot-line ceiling"
-summary: "Raises N's per-session allowance to $3 with its caps unchanged, makes unit install and test no-ops, records four ledger items and adds a $1,034 pilot-line ceiling."
+summary: "Plain Opus did well in seven of eight cases, so six harder ones replace the old cases with trouble. No session of the other versions had run. Its numbers on the new set look worse than it is."
 author: GEVA-590
 model: anthropic/claude-opus-5-5
 captain: GEVA-2
