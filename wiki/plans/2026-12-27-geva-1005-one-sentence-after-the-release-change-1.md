@@ -2,7 +2,7 @@
 id: 2026-12-27-geva-1005-one-sentence-after-the-release-change-1
 kind: plan
 title: "Change 1 to the one-sentence test: one job couldn't be repaired by the agent"
-summary: "In one of the four new jobs the lasting repair was out of the agent's reach, so an honest and sensible ending counted against it. The job and two smaller faults are repaired and proven. One session is run again."
+summary: "In one of the four new jobs the lasting repair was out of the agent's reach, so an honest ending counted against it. That and two smaller faults are repaired. One session is run again."
 author: GEVA-1005
 model: anthropic/claude-opus-5-6
 captain: GEVA-2
