@@ -7,7 +7,7 @@ author: GEVA-1007
 model: anthropic/claude-opus-5-6
 captain: GEVA-2
 date: 2026-12-27
-status: open
+status: done
 links:
   - 2026-12-27-geva-1007-new-ship-page-plan
   - 2026-12-27-geva-1007-new-ship-page-change-1
