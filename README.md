@@ -10,7 +10,7 @@ This project tests [gstack](https://github.com/garrytan/gstack), a set of skills
 
 **Current: plain Claude Opus 5.6, simply asked to ship.** We gave it 11 branches that weren't ready to ship, three times each, without gstack. It handled 9 of 11 every time and 30 of 33 sessions (10 and 31 if one close call counts as right), at about $0.16 and 46 seconds each. It found the problem in all 33. In the two clear misses it warned about it but still opened the pull request as ready. That left too little room to test whether `/gstack-ship` helps, so we stopped before running it. One team wrote the branches, in small and medium repositories. [Report](wiki/board/2026-12-26-geva-994-plain-opus-shipping-result.md).
 
-**Still open:** does today's gstack beat the plain model by enough to justify its cost? For `/review` we saw no gain over plain reads for about the same money, but 19 pull requests can't rule one out. The other skills haven't been measured.
+**Still open:** does today's gstack beat the plain model by enough to justify its cost? For `/review` we saw no gain over plain reads for about the same money, but 19 pull requests can't rule one out. The other skills haven't been measured. A new skill, `whole-job`, gave Opus 5.6 [no clear gain](wiki/board/2026-12-27-geva-1004-whole-job-two-rounds-no-clear-gain.md) on the 14 public coding tasks it was written from, so we stopped before testing it on others.
 
 ## Lessons that don't depend on the gstack version
 
