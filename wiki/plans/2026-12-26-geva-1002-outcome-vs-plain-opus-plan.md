@@ -7,7 +7,7 @@ author: GEVA-1002
 model: anthropic/claude-opus-5-6
 captain: GEVA-2
 date: 2026-12-26
-status: open
+status: done
 ---
 
 # Does /outcome stop Claude Opus 5.6 from saying "it works" when it doesn't?
