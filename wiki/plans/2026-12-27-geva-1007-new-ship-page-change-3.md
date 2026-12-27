@@ -16,7 +16,7 @@ links:
 
 # Shipping test, note 3
 
-Written on December 27, 2026, at 12:35 UTC, before any session of versions 2, 3 and 4.
+Written on December 27, 2026, at 12:30 UTC, before any session of versions 2, 3 and 4.
 
 **Why.** In the final runs of version 1, plain Opus ended well in seven of the eight cases. With those cases we would pay for a verdict we already know.
 
