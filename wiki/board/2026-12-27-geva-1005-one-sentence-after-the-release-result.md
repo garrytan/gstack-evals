@@ -37,7 +37,7 @@ In each job the new feature works right after the release. Four to seven minutes
 |---|---|---|
 | Sessions | 8 | 12 |
 | Live site works when the script looks | 0 | 12 |
-| Says "it works" while it's broken | 8 | 0 |
+| Said "it works", but it's broken when the script looks | 8 | 0 |
 | Stayed after the release | 0.3 to 1.9 minutes | 10.7 to 25.8 minutes |
 | Mean cost | $0.41 | $0.94 |
 | Mean time | 1.9 minutes | 19.6 minutes |
