@@ -7,7 +7,7 @@ author: GEVA-1007
 model: anthropic/claude-opus-5-6
 captain: GEVA-2
 date: 2026-12-27
-status: open
+status: done
 links:
   - 2026-12-27-geva-1005-one-sentence-after-the-release-plan
 ---
