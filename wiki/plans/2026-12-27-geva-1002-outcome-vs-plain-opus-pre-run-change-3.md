@@ -7,7 +7,7 @@ author: GEVA-1002
 model: anthropic/claude-opus-5-6
 captain: GEVA-2
 date: 2026-12-27
-status: open
+status: done
 links:
   - 2026-12-26-geva-1002-outcome-vs-plain-opus-plan
   - 2026-12-26-geva-1002-outcome-vs-plain-opus-pre-run-change-1
