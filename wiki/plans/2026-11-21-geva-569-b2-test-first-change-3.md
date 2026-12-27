@@ -2,7 +2,7 @@
 id: 2026-11-21-geva-569-b2-test-first-change-3
 kind: plan
 title: "Pre-run change 3 to B2: the launch guard projects Sol at its measured pilot cost, and the all-in counts every pilot run"
-summary: "Plain Opus did well in seven of eight cases, so six harder ones replace the old cases with trouble. No session of the other versions had run. Its numbers on the new set look worse than it is."
+summary: "The guard now projects Sol's sessions at $0.21 a session, 1.25 times both Sol pilots' measured $0.166. A counted item's all-in also counts the Sol re-pilot's ledger. No cap changes."
 author: GEVA-569
 model: anthropic/claude-opus-5-5
 date: 2026-11-21

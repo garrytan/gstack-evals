@@ -2,7 +2,7 @@
 id: 2026-12-27-geva-1002-outcome-vs-plain-opus-pre-run-change-3
 kind: plan
 title: "Change 3 to the /outcome test: scheduled jobs never started, and one check was unfair"
-summary: "Plain Opus did well in seven of eight cases, so six harder ones replace the old cases with trouble. No session of the other versions had run. Its numbers on the new set look worse than it is."
+summary: "In the first look the stand-in host never started scheduled jobs by itself, and one script counted the agent's own trial against it. Both are repaired and proven. One session is run again."
 author: GEVA-1002
 model: anthropic/claude-opus-5-6
 captain: GEVA-2
