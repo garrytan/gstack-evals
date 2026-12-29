@@ -78,7 +78,7 @@ If all were real and plain Opus had none, the count would be 174 to 177 (p = 0.4
 
 **We have no such list for plain Opus.** `/review` works in one conversation, so it remembers its repairs, and another company's model reads them at the end. Each plain request starts in a new session that doesn't remember the ones before. It can still see their repairs in the code's history, as commits named "Apply review fixes", and 128 of the 140 later requests did. At least two of them traced a bug back to such a commit. But nobody asked them to look for that, and we didn't go through their messages for bugs that stayed. So the 23 stand on one side only. That doesn't mean that plain Opus left no such bugs.
 
-We had planned a further check of these bugs on both sides. Apart from a trial on three pull requests to learn its price, we didn't run it. It would have cost about $135 more and gone past our limit of $850. Nothing from the trial is used here.
+We had planned a further check of these bugs on both sides. Apart from a trial on three pull requests to learn its price, we didn't run it. It would have cost about $135 more and gone past our limit of $850. In the trial, scripts showed that two of the 23 are real. They also showed one bug that `/review` reports and our hand-made list had missed, and bugs that plain Opus had caused and that our count doesn't contain. But our program had run every reading of plain's code twice by mistake, so we threw that part away and give no number for it. None of the trial is in our count.
 
 ## What this can't show
 
