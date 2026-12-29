@@ -7,7 +7,7 @@ author: GEVA-1014
 model: anthropic/claude-opus-5-6
 captain: GEVA-2
 date: 2026-12-28
-status: open
+status: done
 links:
   - https://github.com/garrytan/gstack/commit/cb4d790fb981966ca545e13bbeeb065ce926f80f
   - 2026-12-27-geva-1006-review-bugs-really-fixed-plan
