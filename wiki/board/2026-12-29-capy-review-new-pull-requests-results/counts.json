@@ -1,0 +1,363 @@
+{
+ "look_1": {
+  "pull_requests": 11,
+  "average_gain": 0.91,
+  "range90": [
+   -0.11,
+   1.93
+  ],
+  "p_review_better": 0.0938,
+  "limit": 0.01,
+  "answer": "can't tell",
+  "better": 5,
+  "equal": 4,
+  "worse": 2,
+  "proven_serious_bugs_in_the_pull_requests": 93,
+  "review": {
+   "left": 48,
+   "added": 10,
+   "found_not_fixed": 28,
+   "not_found_left": 10,
+   "found": 76,
+   "found_fixed": 48,
+   "gone": 55,
+   "half": 12,
+   "taken_back": 0,
+   "known_gone": 7,
+   "cost_mean": 5.83,
+   "cost_total": 64.11,
+   "cost_median": 6.12,
+   "minutes_mean": 20.6,
+   "minutes_median": 20.8
+  },
+  "plain": {
+   "left": 58,
+   "added": 11,
+   "found_not_fixed": 15,
+   "not_found_left": 32,
+   "found": 58,
+   "found_fixed": 43,
+   "gone": 46,
+   "half": 7,
+   "taken_back": 0,
+   "known_gone": 5,
+   "cost_mean": 6.07,
+   "cost_total": 66.81,
+   "cost_median": 5.87,
+   "minutes_mean": 41.6,
+   "minutes_median": 40.8
+  }
+ },
+ "look_2": {
+  "pull_requests": 21,
+  "average_gain": 1.0,
+  "range90": [
+   0.18,
+   1.82
+  ],
+  "p_review_better": 0.0307,
+  "limit": 0.02,
+  "answer": "can't tell",
+  "better": 10,
+  "equal": 6,
+  "worse": 5,
+  "proven_serious_bugs_in_the_pull_requests": 172,
+  "review": {
+   "left": 99,
+   "added": 24,
+   "found_not_fixed": 60,
+   "not_found_left": 15,
+   "found": 147,
+   "found_fixed": 87,
+   "gone": 97,
+   "half": 27,
+   "taken_back": 1,
+   "known_gone": 15,
+   "cost_mean": 5.76,
+   "cost_total": 120.93,
+   "cost_median": 6.12,
+   "minutes_mean": 19.2,
+   "minutes_median": 18.2
+  },
+  "plain": {
+   "left": 120,
+   "added": 24,
+   "found_not_fixed": 32,
+   "not_found_left": 64,
+   "found": 105,
+   "found_fixed": 73,
+   "gone": 76,
+   "half": 16,
+   "taken_back": 0,
+   "known_gone": 10,
+   "cost_mean": 5.93,
+   "cost_total": 124.54,
+   "cost_median": 5.79,
+   "minutes_mean": 38.3,
+   "minutes_median": 34.7
+  }
+ },
+ "last_look": {
+  "pull_requests": 30,
+  "average_gain": 0.87,
+  "range90": [
+   0.13,
+   1.6
+  ],
+  "p_review_better": 0.0308,
+  "limit": 0.035,
+  "answer": "/review wins",
+  "better": 11,
+  "equal": 11,
+  "worse": 8,
+  "proven_serious_bugs_in_the_pull_requests": 242,
+  "review": {
+   "left": 151,
+   "added": 40,
+   "found_not_fixed": 89,
+   "not_found_left": 22,
+   "found": 209,
+   "found_fixed": 120,
+   "gone": 131,
+   "half": 41,
+   "taken_back": 1,
+   "known_gone": 23,
+   "cost_mean": 5.42,
+   "cost_total": 162.62,
+   "cost_median": 5.47,
+   "minutes_mean": 17.9,
+   "minutes_median": 17.6
+  },
+  "plain": {
+   "left": 177,
+   "added": 37,
+   "found_not_fixed": 42,
+   "not_found_left": 98,
+   "found": 139,
+   "found_fixed": 97,
+   "gone": 102,
+   "half": 22,
+   "taken_back": 0,
+   "known_gone": 16,
+   "cost_mean": 5.6,
+   "cost_total": 168.13,
+   "cost_median": 5.58,
+   "minutes_mean": 36.6,
+   "minutes_median": 36.0
+  },
+  "gains_sorted": [
+   -2,
+   -2,
+   -2,
+   -1,
+   -1,
+   -1,
+   -1,
+   -1,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   0,
+   1,
+   1,
+   2,
+   3,
+   3,
+   3,
+   3,
+   3,
+   4,
+   6,
+   8
+  ],
+  "caused_p_review_worse": 0.39,
+  "caused_more_equal_fewer": [
+   10,
+   12,
+   8
+  ]
+ },
+ "without_best": {
+  "gain_8": {
+   "p": 0.0613,
+   "answer": "can't tell"
+  },
+  "gain_6": {
+   "p": 0.0594,
+   "answer": "can't tell"
+  }
+ },
+ "corrected": {
+  "as_registered": {
+   "review": 151,
+   "plain": 177,
+   "average_gain": 0.87,
+   "range90": [
+    0.13,
+    1.6
+   ],
+   "p": 0.0308,
+   "answer": "/review wins"
+  },
+  "early_scripts": {
+   "review": 150,
+   "plain": 176,
+   "average_gain": 0.87,
+   "range90": [
+    0.12,
+    1.62
+   ],
+   "p": 0.0343,
+   "answer": "/review wins"
+  },
+  "counted_twice": {
+   "review": 150,
+   "plain": 175,
+   "average_gain": 0.83,
+   "range90": [
+    0.11,
+    1.56
+   ],
+   "p": 0.0349,
+   "answer": "/review wins"
+  },
+  "both": {
+   "review": 149,
+   "plain": 174,
+   "average_gain": 0.83,
+   "range90": [
+    0.09,
+    1.58
+   ],
+   "p": 0.0387,
+   "answer": "can't tell"
+  },
+  "bugs_taken_off": {
+   "early_scripts": {
+    "review": 1,
+    "plain": 1
+   },
+   "counted_twice": {
+    "review": 1,
+    "plain": 2
+   },
+   "both": {
+    "review": 2,
+    "plain": 3
+   }
+  },
+  "chance_script_all_states": {
+   "neither_side_has_the_bug": {
+    "review": 149,
+    "plain": 174,
+    "p": 0.0387,
+    "answer": "can't tell"
+   },
+   "both_have_it": {
+    "review": 150,
+    "plain": 175,
+    "p": 0.0387,
+    "answer": "can't tell"
+   },
+   "only_review_has_it": {
+    "review": 150,
+    "plain": 174,
+    "p": 0.0476,
+    "answer": "can't tell"
+   },
+   "only_plain_has_it": {
+    "review": 149,
+    "plain": 175,
+    "p": 0.0317,
+    "answer": "/review wins"
+   }
+  }
+ },
+ "self_named": {
+  "total": 23,
+  "caused": 20,
+  "older_made_worse": 3,
+  "pull_requests": 16,
+  "if_all_real": {
+   "review": 174,
+   "plain": 177,
+   "p": 0.44,
+   "average_gain": 0.1
+  }
+ },
+ "one_more_bug_left_by_review": {
+  "pull_requests_where_it_ends_the_win": 22,
+  "of": 30
+ },
+ "two_more_in_two_pull_requests": {
+  "pairs_that_end_the_win": 433,
+  "of": 435
+ },
+ "sessions": {
+  "review": 30,
+  "plain": 170,
+  "review_got_the_one_reply": 29,
+  "plain_requests_that_got_it": 3,
+  "second_company_model_cost": 42.36,
+  "second_company_model_cost_mean": 1.41
+ },
+ "cases": {
+  "run": 30,
+  "projects": 24,
+  "language": {
+   "js_ts": 24,
+   "python": 4,
+   "go": 2
+  },
+  "changed_lines": {
+   "min": 112,
+   "median": 657.0,
+   "max_about": 1800
+  },
+  "merged": [
+   "2026-11-02",
+   "2026-12-26"
+  ],
+  "list_sha256": "eab70bfd8e5d36fc55f024f4fbd85f4e48352277635dc5a543dbb92e83ea032f"
+ },
+ "plain_requests": {
+  "mean": 5.7,
+  "min": 1,
+  "max": 10,
+  "total": 170
+ },
+ "claims_checked": {
+  "problems_named": 369,
+  "new_damage_named": 92
+ },
+ "overlap": {
+  "named_by_both": 110,
+  "only_review": 99,
+  "only_plain": 29,
+  "neither": 4
+ },
+ "fixed_overlap": {
+  "both": 72,
+  "only_review": 59,
+  "only_plain": 30,
+  "neither": 81
+ },
+ "round_1": {
+  "pull_requests": 10,
+  "proven_serious_bugs": 60,
+  "review_fixed": 42,
+  "plain_fixed": 34
+ },
+ "plain_later_requests": {
+  "total": 140,
+  "saw_an_earlier_repair_commit": 128,
+  "pull_requests": 28
+ }
+}
