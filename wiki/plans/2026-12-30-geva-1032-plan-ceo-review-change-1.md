@@ -2,7 +2,7 @@
 id: 2026-12-30-geva-1032-plan-ceo-review-change-1
 kind: plan
 title: "Change 1 to the /plan-ceo-review test: the one sentence stops after four cases, because of its price"
-summary: "After the first four cases, from the price alone: only plain and the page go on. The sentence runs on the same cases later only if the page beats plain. No plan had been read."
+summary: "After the first four cases, from the price alone: only plain and the page go on, on all 24 and 12 cases. The sentence runs on the same cases later only if the page beats plain. No plan had been read."
 author: GEVA-1032
 model: anthropic/claude-opus-5-6
 captain: GEVA-2
@@ -22,8 +22,8 @@ Written on December 30, 2026 at 13:12Z, after the first four cases had run in al
 **What changes**
 
 - From the fifth case on, only plain and the page run.
-- If the page beats plain by the rule, the one sentence runs on the remaining cases afterwards. It still gets no verdict.
-- The last case will be 24 taken-back and 12 healthy ones if the limit is raised for it, and 20 and 10 if not. The order is the same for both, so the first 30 cases are the same. A second note fixes the number before any judge reads a plan.
+- If the page beats plain by the rule, the one sentence runs on the remaining cases afterwards, once the main result has been recounted. It still gets no verdict.
+- The number of cases is fixed: all 24 taken-back and 12 healthy ones, with plain and the page. The limit for that is $120. The one sentence may cost up to $50 more, if it runs.
 
 **What stays.** The main question, the cases and their order, what counts as right, the judges, the test and the condition on healthy plans.
 
