@@ -58,3 +58,5 @@ Everything together cost about $129. The limit was $100 at first and then $120. 
 The plan said that the list of cases stays private until the test is over. **We depart from that:** it stays private for now, because a changed version of the page may be tested on it. Until it is open, nobody outside can check the single cases.
 
 Its checksum has been public since before the first session: `b67926058e87ee54c6d0dbae404f2da7ab86534c2134e4089684f5e6bf21e20a`. Details of the cases were also printed into our own working log, so a later test on this list has to say that they may be known.
+
+**Interests.** Garry Tan makes gstack and pays for this work. OpenAI, whose model helped choose the cases and was one of the two judges, began through YC Research, and Garry Tan runs YC. Claude Opus 5.6 did both sides' work, ran the test and wrote this report.
