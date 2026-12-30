@@ -50,4 +50,4 @@ Both judges read plain's 12 saved healthy plans again with the repaired answers.
 
 **Two tries on the same cases.** The page has now had two versions tested on this list, so one of them can look good by luck more easily. A win here will be confirmed on other cases before anybody claims it.
 
-**Money.** At most $60 for everything. The program that starts the sessions stops by itself at the limit, with the money for judging set aside. If the healthy changes don't fit under the limit, there is no win until they have run.
+**Money.** At most $60 for everything, or $72 if the page is right on 6 or more taken-back changes and the healthy ones run. The program that starts the sessions stops by itself at the limit, with the money for judging set aside. If the healthy changes don't fit under the limit, there is no win until they have run.
