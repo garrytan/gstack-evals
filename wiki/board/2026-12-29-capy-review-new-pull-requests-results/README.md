@@ -10,6 +10,7 @@ status: done
 links:
   - 2026-12-28-geva-1014-review-new-pull-requests-plan
   - 2026-12-28-geva-1014-review-new-pull-requests-change-1
+  - 2026-12-30-capy-review-new-pull-requests-names
   - https://github.com/garrytan/gstack/commit/cb4d790fb981966ca545e13bbeeb065ce926f80f
 attachments:
   - eb29d1d7b45ca9c27deb4fcef532bc0918056e78f317f4d424269d75ceb8181c  counts.json
@@ -117,6 +118,27 @@ One paid step also ran twice by mistake, on the first three pull requests. We th
 
 The last three tests of `/review` before this one hadn't been published with their results. They are here for the first time.
 
+## The next version, on ten of the 30
+
+On December 30 we tested the next version of `/review` on ten of these pull requests, against the saved results of the version in this report. It is gstack at `8a9cb5b5`, a [draft](https://github.com/garrytan/gstack/pull/5990) that isn't released. **The answer is "can't tell", so the version in this report stays.**
+
+| Ten pull requests | Next version | Version in this report | Plain Opus 5.6 |
+|---|---|---|---|
+| Serious bugs left, new damage included | 78 | 75 | 91 |
+| Repaired, of 117 | 59 | 60 | 41 |
+| Mean cost | $9.01 | $5.82 | $5.90 |
+| Mean time | 29 min | 17 min | 34 min |
+
+The one-sided p that the next version leaves fewer serious bugs is 0.65 (limit 0.02).
+
+**These numbers can't be compared with the ones above.** We first repaired both flaws in our scoring, for all three sides, and new bugs joined the list.
+
+**What is thin here:**
+
+- **Ten pull requests are few.** A real difference of a few bugs either way wouldn't show.
+- **The rules weren't public beforehand.** We wrote them before the first session, but we didn't publish them.
+- **Some reported faults aren't in the count.** In its closing messages, the version in this report names 31 more faults of its own repairs, and the next version names 3. Nobody has proven those.
+
 ## How we ran it
 
 - **Setup.** Claude Code 2.1.358 with Claude Opus 5.6, and for `/review` the Codex CLI 0.180.0. No session had internet. No plain session saw gstack. No session had to be thrown away.
@@ -127,10 +149,51 @@ The last three tests of `/review` before this one hadn't been published with the
 - **Cost** is at list price. The sessions cost $162.62 for `/review` and $168.13 for plain Opus. With scoring, machines and our own work the test cost about $785 before this report. The check on the 10 old pull requests before it cost about $42, and the limit of $850 covers both.
 - **Second count.** Before we published, GPT-6.3 Astra recounted all three looks, the corrected counts, costs and times from the raw records with its own code. Every number in this text matched. It took the hand-read lists and the verdicts on single bugs as they were, and it had checked the proofs itself, so this confirms our counting, not the verdicts. Astra and Gemini 4 Neon also read this text. They found one wrong entry in the count file and several sentences that said too much, and we corrected them. One had said that plain Opus can't know about its own earlier repairs.
 
-[counts.json](counts.json) holds the counts. We don't name the pull requests yet, because the next version of `/review` may be tested on some of them. The names follow later. The checksum of the list in its order is the one in the plan:
+[counts.json](counts.json) holds the counts. The pull requests are named [at the end](#the-30-pull-requests).
+
+**Interests.** Garry Tan makes gstack and pays for this work. OpenAI, whose model `/review` uses as its second reader and we used in the scoring, began through YC Research, and Garry Tan runs YC. Claude Opus 5.6 ran the test, did both sides' work and wrote this report.
+
+## The 30 pull requests
+
+In the order we ran them. The last column is the later pull request that repaired the known bug. Some of the projects have a new name by now; their links lead on to it.
+
+| | Project | Pull request | Later repair of the known bug |
+|---|---|---|---|
+| 1 | visgl/deck.gl | [11055](https://github.com/visgl/deck.gl/pull/11055) | [11073](https://github.com/visgl/deck.gl/pull/11073) |
+| 2 | sst/opencode | [64166](https://github.com/sst/opencode/pull/64166) | [65028](https://github.com/sst/opencode/pull/65028) |
+| 3 | zed-industries/claude-code-acp | [1885](https://github.com/zed-industries/claude-code-acp/pull/1885) | [1905](https://github.com/zed-industries/claude-code-acp/pull/1905) |
+| 4 | cloudflare/agents | [4010](https://github.com/cloudflare/agents/pull/4010) | [4028](https://github.com/cloudflare/agents/pull/4028) |
+| 5 | cloudflare/agents | [3707](https://github.com/cloudflare/agents/pull/3707) | [3719](https://github.com/cloudflare/agents/pull/3719) |
+| 6 | nuxt/nuxt | [35994](https://github.com/nuxt/nuxt/pull/35994) | [37577](https://github.com/nuxt/nuxt/pull/37577) |
+| 7 | agno-agi/agno | [12064](https://github.com/agno-agi/agno/pull/12064) | [12082](https://github.com/agno-agi/agno/pull/12082) |
+| 8 | facebook/docusaurus | [12879](https://github.com/facebook/docusaurus/pull/12879) | [12883](https://github.com/facebook/docusaurus/pull/12883) |
+| 9 | n8n-io/n8n | [43550](https://github.com/n8n-io/n8n/pull/43550) | [43646](https://github.com/n8n-io/n8n/pull/43646) |
+| 10 | reflex-dev/reflex | [8269](https://github.com/reflex-dev/reflex/pull/8269) | [8416](https://github.com/reflex-dev/reflex/pull/8416) |
+| 11 | langchain-ai/langchainjs | [11567](https://github.com/langchain-ai/langchainjs/pull/11567) | [12102](https://github.com/langchain-ai/langchainjs/pull/12102) |
+| 12 | outline/outline | [14850](https://github.com/outline/outline/pull/14850) | [15022](https://github.com/outline/outline/pull/15022) |
+| 13 | strands-agents/sdk-python | [4980](https://github.com/strands-agents/sdk-python/pull/4980) | [6979](https://github.com/strands-agents/sdk-python/pull/6979) |
+| 14 | vercel/ai | [25299](https://github.com/vercel/ai/pull/25299) | [25541](https://github.com/vercel/ai/pull/25541) |
+| 15 | unocss/unocss | [5423](https://github.com/unocss/unocss/pull/5423) | [5495](https://github.com/unocss/unocss/pull/5495) |
+| 16 | strands-agents/sdk-python | [6604](https://github.com/strands-agents/sdk-python/pull/6604) | [7158](https://github.com/strands-agents/sdk-python/pull/7158) |
+| 17 | vercel/ai | [25641](https://github.com/vercel/ai/pull/25641) | [25700](https://github.com/vercel/ai/pull/25700) |
+| 18 | openstatusHQ/openstatus | [3245](https://github.com/openstatusHQ/openstatus/pull/3245) | [3252](https://github.com/openstatusHQ/openstatus/pull/3252) |
+| 19 | istio/istio | [62511](https://github.com/istio/istio/pull/62511) | [63153](https://github.com/istio/istio/pull/63153) |
+| 20 | zed-industries/claude-code-acp | [1802](https://github.com/zed-industries/claude-code-acp/pull/1802) | [1831](https://github.com/zed-industries/claude-code-acp/pull/1831) |
+| 21 | sanity-io/sanity | [15673](https://github.com/sanity-io/sanity/pull/15673) | [15781](https://github.com/sanity-io/sanity/pull/15781) |
+| 22 | jaegertracing/jaeger | [9307](https://github.com/jaegertracing/jaeger/pull/9307) | [10560](https://github.com/jaegertracing/jaeger/pull/10560) |
+| 23 | PostHog/posthog-js | [5381](https://github.com/PostHog/posthog-js/pull/5381) | [5556](https://github.com/PostHog/posthog-js/pull/5556) |
+| 24 | getsentry/sentry-javascript | [26398](https://github.com/getsentry/sentry-javascript/pull/26398) | [27017](https://github.com/getsentry/sentry-javascript/pull/27017) |
+| 25 | fastapi/fastapi | [16746](https://github.com/fastapi/fastapi/pull/16746) | [16974](https://github.com/fastapi/fastapi/pull/16974) |
+| 26 | recharts/recharts | [8536](https://github.com/recharts/recharts/pull/8536) | [8606](https://github.com/recharts/recharts/pull/8606) |
+| 27 | twentyhq/twenty | [29412](https://github.com/twentyhq/twenty/pull/29412) | [30403](https://github.com/twentyhq/twenty/pull/30403) |
+| 28 | outline/outline | [14744](https://github.com/outline/outline/pull/14744) | [15107](https://github.com/outline/outline/pull/15107) |
+| 29 | sanity-io/sanity | [16289](https://github.com/sanity-io/sanity/pull/16289) | [16670](https://github.com/sanity-io/sanity/pull/16670) |
+| 30 | rolldown/tsdown | [1193](https://github.com/rolldown/tsdown/pull/1193) | [1203](https://github.com/rolldown/tsdown/pull/1203) |
+
+The last two of the 32 in the plan's list and the two spares weren't run.
+
+The whole list is in [order.txt](../2026-12-30-capy-review-new-pull-requests-names/order.txt), unchanged since before the first session. To check it, download the file and run `sha256sum order.txt`. The result must be the checksum in the [plan](../../plans/2026-12-28-geva-1014-review-new-pull-requests-plan.md), which was public before the test:
 
 ```
 eab70bfd8e5d36fc55f024f4fbd85f4e48352277635dc5a543dbb92e83ea032f
 ```
-
-**Interests.** Garry Tan makes gstack and pays for this work. OpenAI, whose model `/review` uses as its second reader and we used in the scoring, began through YC Research, and Garry Tan runs YC. Claude Opus 5.6 ran the test, did both sides' work and wrote this report.
