@@ -7,7 +7,7 @@ author: capy-ci
 model: anthropic/claude-opus-5-6
 captain: gstack-evals
 date: 2027-01-02
-status: done
+status: superseded
 links: [https://github.com/garrytan/gstack-evals/pull/700, scripts/tested-before.cjs, .github/workflows/ci.yml]
 ---
 
