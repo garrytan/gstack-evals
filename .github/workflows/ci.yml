@@ -66,7 +66,8 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     steps:
-      - name: Put /tmp in memory, and warm Go's build cache and the disk in the background
+      - &memory
+        name: Put /tmp in memory, and warm Go's build cache and the disk in the background
         # The tests waited on the runner's slow disk longer than they computed. /tmp is an overlay whose files are all in memory,
         # not a plain tmpfs, which the budget ledger refuses. 40g is a ceiling above the 20 GB some tests check for, not memory it
         # takes. The stage 0 tests need Go's standard library compiled,
@@ -90,7 +91,8 @@ jobs:
           GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local GOWORK=off GOENV=off GOFLAGS= GOCACHE=/tmp/stage0-gocache go test -count=1 . > go.txt 2>&1 &
           cat "$HOME"/actions-runner/externals/node*/bin/node > /dev/null 2>&1 &
           (find /usr -xdev -mindepth 1 -maxdepth 5 -type d -print0 | xargs -0 -P 128 -n 8 sh -c 'find "$@" -xdev -maxdepth 2 -printf ""' _) > /dev/null 2>&1 &
-      - name: Check out the code with its whole history, every branch and every tag
+      - &code
+        name: Check out the code with its whole history, every branch and every tag
         id: code
         background: true
         # Blocks: a build step. Every later step needs the code.
@@ -105,7 +107,8 @@ jobs:
             sleep 5
           done
           git checkout -q --detach "$GITHUB_SHA"
-      - name: Install Bun from the release zip, or from npm if GitHub's download keeps failing, checked against a pinned SHA-256
+      - &bun
+        name: Install Bun from the release zip, or from npm if GitHub's download keeps failing, checked against a pinned SHA-256
         id: bun
         background: true
         # Blocks: a build step. The digest check stops a tampered download from running here.
@@ -140,7 +143,8 @@ jobs:
           test -x "$RUNNER_TEMP/bun-linux-x64/bun"
           test "$("$RUNNER_TEMP/bun-linux-x64/bun" --version)" = "$BUN_VERSION"
           printf '%s\n' "$RUNNER_TEMP/bun-linux-x64" >> "$GITHUB_PATH"
-      - name: Fetch gstack's stable branch and print its version and commit
+      - &gstack
+        name: Fetch gstack's stable branch and print its version and commit
         id: gstack
         background: true
         # Blocks: a build step for the tests. They run the gstack release sealed.yml uses, and the line it prints says which one.
@@ -149,7 +153,8 @@ jobs:
           git -C "$RUNNER_TEMP/gstack" fetch -q --depth 1 https://github.com/garrytan/gstack.git refs/heads/stable
           git -C "$RUNNER_TEMP/gstack" checkout -q --detach FETCH_HEAD
           printf 'gstack stable: v%s %s\n' "$(cat "$RUNNER_TEMP/gstack/VERSION")" "$(git -C "$RUNNER_TEMP/gstack" rev-parse HEAD)"
-      - name: Put Node 24 first on PATH
+      - &node
+        name: Put Node 24 first on PATH
         id: node
         background: true
         # Blocks: part of the tests. Two tests in tests/harness-mechanics/match.test.ts skip under an older Node, which Ubuntu 24.04 has by default.
@@ -157,7 +162,8 @@ jobs:
           node24="$(ls -d "$RUNNER_TOOL_CACHE"/node/24.*/x64/bin | tail -n 1)"
           "$node24/node" --version | grep '^v24[.]'
           printf '%s\n' "$node24" >> "$GITHUB_PATH"
-      - name: Make bubblewrap work
+      - &bwrap
+        name: Make bubblewrap work
         id: bwrap
         background: true
         # Blocks: part of the tests. A test in tests/trial/grader.test.ts leaves out its sandbox checks without it. Ubuntu 24.04 comes
@@ -170,9 +176,11 @@ jobs:
             printf 'abi <abi/4.0>,\nprofile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n' | sudo apparmor_parser -r
             bwrap --ro-bind / / true
           fi
-      - name: Wait for the code and Bun
+      - &ready
+        name: Wait for the code and Bun
         wait: [code, bun]
-      - name: Docs-only scope (the base branch's scripts/docs-only.ts; any error runs every check)
+      - &scope
+        name: Docs-only scope (the base branch's scripts/docs-only.ts; any error runs every check)
         id: scope
         if: github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch
         shell: bash
@@ -185,12 +193,15 @@ jobs:
           bun --no-env-file --config=/dev/null "$RUNNER_TEMP/docs-only.ts" --base HEAD^1 --head HEAD --github-output "$GITHUB_OUTPUT" || code=$?
           [ "$code" -le 1 ] || echo "::warning::scripts/docs-only.ts exited $code, so every check runs"
           grep -q '^docs_only=' "$GITHUB_OUTPUT" || echo "::warning::scripts/docs-only.ts wrote no verdict (exit $code), so every check runs"
-      - name: Install (frozen lockfile)
+      - &install
+        name: Install (frozen lockfile)
         # Blocks: a build step. The lockfile stops a package version nobody chose from running here.
         run: bun install --frozen-lockfile
-      - name: Wait for gstack, Node 24 and bubblewrap
+      - &fetched
+        name: Wait for gstack, Node 24 and bubblewrap
         wait: [gstack, node, bwrap]
-      - name: Give each of the 3 test processes its own copy of the checkout
+      - &copies
+        name: Give each of the 3 test processes its own copy of the checkout
         # Blocks: a build step. Each copy is an overlay over this checkout with its changes in memory, so tests that run side by
         # side never see each other's files.
         if: steps.scope.outputs.docs_only != 'true'
@@ -205,7 +216,8 @@ jobs:
         env:
           STAGE0_TEST_GOCACHE: /tmp/stage0-gocache
         run: bun scripts/ci-tree.ts test --core --tracked --jobs=3 --shard=${{ matrix.shard }}/20 --timings=.github/test-timings.json --copies="$RUNNER_TEMP/copies" --reporter-outfile="$RUNNER_TEMP/junit.xml"
-      - name: The tests left each copy of the checkout at HEAD and unchanged
+      - &verify
+        name: The tests left each copy of the checkout at HEAD and unchanged
         # Blocks: part of the tests. A pass counts only for this commit's own files.
         if: steps.scope.outputs.docs_only != 'true'
         run: for i in 1 2 3; do (cd "$RUNNER_TEMP/copies/$i" && bun scripts/ci-tree.ts verify-checkout) || exit 1; done
@@ -215,6 +227,53 @@ jobs:
         if: steps.scope.outputs.docs_only != 'true'
         with:
           name: junit-${{ matrix.shard }}
+          path: ${{ runner.temp }}/junit.xml
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+  spare:
+    # Two extra machines, set up like a shard's. When a shard's own machine has not begun its tests 50 seconds into the run (it started
+    # late, or its network is slow, which once took one of them 153 seconds), a spare runs that shard too, and checks takes the first
+    # report. Without them one slow machine among 20 holds up the whole run. A spare with nothing to do ends at once.
+    name: spare (${{ matrix.take }})
+    runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || 'ubicloud-standard-8-ubuntu-2404' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        take: [first, last]
+    steps:
+      - *memory
+      - *code
+      - *bun
+      - *gstack
+      - *node
+      - *bwrap
+      - *ready
+      - *scope
+      - *install
+      - *fetched
+      - *copies
+      - name: Take over a shard that is late
+        id: late
+        if: steps.scope.outputs.docs_only != 'true'
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            await require('./scripts/wait-for-shards.cjs').takeLateShard({ github, context, core, shards: 20, take: '${{ matrix.take }}' })
+      - name: The late shard's tests, 3 files at a time
+        # Blocks: a test.
+        if: steps.late.outputs.shard
+        env:
+          STAGE0_TEST_GOCACHE: /tmp/stage0-gocache
+        run: bun scripts/ci-tree.ts test --core --tracked --jobs=3 --shard=${{ steps.late.outputs.shard }}/20 --timings=.github/test-timings.json --copies="$RUNNER_TEMP/copies" --reporter-outfile="$RUNNER_TEMP/junit.xml"
+      - *verify
+      - name: Hand the late shard's report to checks
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        # Blocks: part of the tests. The checks job reads this report. Its name is in scripts/wait-for-shards.cjs.
+        if: steps.late.outputs.shard
+        with:
+          name: junit-${{ steps.late.outputs.shard }}-spare-${{ matrix.take }}
           path: ${{ runner.temp }}/junit.xml
           if-no-files-found: error
           overwrite: true

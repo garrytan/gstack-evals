@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { allTrackedTests, CHECK, frozenTestPrefixes, mergeShards, readFrozenLanes, selectTests, TEST_TIMEOUT_MS, treeRecord } from "../../scripts/ci-tree.ts";
@@ -160,6 +160,11 @@ describe("ci-tree.ts merge", () => {
     const ok = merge(dir, args("2"));
     expect([ok.status, ok.stderr, ok.stdout.trim()]).toEqual([0, "", "SHARDS: 2 reports, 3 test files, each in exactly one shard, 3 cases"]);
     expect(Object.keys(JSON.parse(readFileSync(join(dir, "out", "timings.json"), "utf8")).files)).toEqual(["a/one.test.ts", "a/two.test.ts", "b/three.test.ts"]);
+    renameSync(join(dir, "junit", "junit-2"), join(dir, "junit", "junit-2-spare-last"));
+    expect(merge(dir, args("2")).stdout).toBe(ok.stdout);
+    cpSync(join(dir, "junit", "junit-2-spare-last"), join(dir, "junit", "junit-2"), { recursive: true });
+    writeFileSync(join(dir, "junit", "junit-2-spare-last", "junit.xml"), "not read when the shard's own report is there");
+    expect(merge(dir, args("2")).stdout).toBe(ok.stdout);
     const missing = merge(dir, args("3"));
     expect([missing.status, missing.stderr.trim()]).toEqual([1, "ci-tree: shard 3 uploaded no report (junit/junit-3/junit.xml)"]);
   });
@@ -313,7 +318,7 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
 
   test("the profile names ci.yml's checks job, its artifact, its OS and events it runs on; the tests job only feeds it", () => {
     expect(profile.jobs).toEqual(["checks"]);
-    expect(Object.keys(workflow.jobs)).toEqual(["tests", "checks"]);
+    expect(Object.keys(workflow.jobs)).toEqual(["tests", "spare", "checks"]);
     expect(profile.os).toBe("Linux");
     for (const e of profile.events) expect(Object.keys(workflow.on)).toContain(e);
     expect(steps[upload]!.with).toMatchObject({ name: profile.artifact, path: "${{ runner.temp }}/tested-tree/tree.json", "if-no-files-found": "error" });
@@ -343,6 +348,22 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
       }
     }
     expect(shardSteps.find((s) => s.id === "scope")).toEqual(steps.find((s) => s.id === "scope")!);
+  });
+
+  test("a spare machine is set up as a shard's is, runs the same command on the late shard, checks its checkout and hands over one report, and nothing in it can fail unseen", () => {
+    const { steps: spare, strategy } = workflow.jobs.spare! as CiJob & { strategy: { matrix: { take: string[] } } };
+    const tests = shardRuns.findIndex((r) => r.startsWith("bun scripts/ci-tree.ts test "));
+    const LATE = "${{ steps.late.outputs.shard }}", SHARD = "${{ matrix.shard }}";
+    expect(strategy.matrix.take).toEqual(["first", "last"]);
+    expect(spare.slice(0, tests)).toEqual(shardSteps.slice(0, tests));
+    const [take, run, verify, hand] = spare.slice(tests);
+    expect(spare.length).toBe(tests + 4);
+    expect(take).toMatchObject({ id: "late", if: "steps.scope.outputs.docs_only != 'true'", with: { script: "await require('./scripts/wait-for-shards.cjs').takeLateShard({ github, context, core, shards: " + shards.length + ", take: '${{ matrix.take }}' })\n" } });
+    expect([run!.if, run!.run]).toEqual(["steps.late.outputs.shard", shardSteps[tests]!.run!.replace(SHARD, LATE)]);
+    expect(verify).toEqual(shardSteps[tests + 1]!);
+    expect([hand!.if, hand!.uses]).toEqual(["steps.late.outputs.shard", shardSteps[tests + 2]!.uses]);
+    expect(hand!.with).toEqual({ ...shardSteps[tests + 2]!.with, name: "junit-" + LATE + "-spare-${{ matrix.take }}" });
+    for (const s of spare) expect([s.name, s["continue-on-error"]]).toEqual([s.name, undefined]);
   });
 
   test("the checks job waits for every shard, runs when one fails, and fails unless all passed", () => {

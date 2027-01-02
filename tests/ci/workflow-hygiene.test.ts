@@ -166,7 +166,7 @@ describe("workflow hygiene", () => {
     const installing = files.flatMap((f) =>
       jobs(f).flatMap(([name, job]) => (job.steps.some((s) => s.env?.BUN_SHA256) ? [f + "/" + name] : [])),
     );
-    expect(installing).toEqual(["ci-frozen.yml/tests", "ci-frozen.yml/frozen-checks", "ci.yml/tests", "ci.yml/checks", "rig.yml/tier", "sealed.yml/sealed"]);
+    expect(installing).toEqual(["ci-frozen.yml/tests", "ci-frozen.yml/frozen-checks", "ci.yml/tests", "ci.yml/spare", "ci.yml/checks", "rig.yml/tier", "sealed.yml/sealed"]);
     for (const f of files) expect([f, shortLimits(workflows[f]!)]).toEqual([f, []]);
   });
 
@@ -180,8 +180,8 @@ describe("workflow hygiene", () => {
 
   test("fetches gstack's stable branch with one identical step in ci.yml and sealed.yml", () => {
     const fetches = ["ci.yml", "sealed.yml"].map((f) => steps(f).flatMap((s) => (s.run?.includes("https://github.com/garrytan/gstack.git") ? [s.run] : [])));
-    expect(fetches.map((runs) => runs.length)).toEqual([1, 1]);
-    expect(fetches[0]).toEqual(fetches[1]!);
+    expect(fetches.map((runs) => runs.length)).toEqual([2, 1]);
+    expect(new Set(fetches.flat()).size).toBe(1);
     expect(fetches[0]![0]).toContain("https://github.com/garrytan/gstack.git refs/heads/stable\n");
   });
 
@@ -223,7 +223,7 @@ describe("workflow hygiene", () => {
   test("runs the required checks on Ubicloud, a fork's pull request and every other job on GitHub-hosted ubuntu-latest", () => {
     const own = (label: string) => "${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || " + label + " }}";
     const size = (vcpus: number) => "'ubicloud-standard-" + vcpus + "-ubuntu-2404'";
-    const required: Record<string, string> = { "ci.yml/tests": own("(matrix.shard <= 2 && " + size(8) + " || " + size(4) + ")"), "ci.yml/checks": own(size(2)), "sealed.yml/sealed": own(size(2)) };
+    const required: Record<string, string> = { "ci.yml/tests": own("(matrix.shard <= 2 && " + size(8) + " || " + size(4) + ")"), "ci.yml/spare": own(size(8)), "ci.yml/checks": own(size(2)), "sealed.yml/sealed": own(size(2)) };
     for (const f of files) {
       for (const [name, job] of jobs(f)) {
         expect([f + "/" + name, job["runs-on"]]).toEqual([f + "/" + name, required[f + "/" + name] ?? "ubuntu-latest"]);
