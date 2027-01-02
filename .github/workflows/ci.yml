@@ -64,14 +64,16 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Move the runner image's Android, Haskell, Conda, Swift, Julia and vcpkg trees out of /usr
-        # No test uses them, and tests/tbv/held.test.ts walks all of /usr, which took over a minute with them there.
+      - name: Put /tmp in memory and read /usr's file list in the background
+        # The runner's disk is slow: tests waited on it longer than they computed. tests/tbv/held.test.ts walks all of /usr, so
+        # the largest trees no test uses are moved out first.
         run: |
+          sudo mount -t tmpfs -o mode=1777,size=75% tmpfs /tmp
           sudo mkdir -p /opt/unused
-          for d in /usr/local/lib/android /usr/local/.ghcup /usr/share/miniconda /usr/share/swift /usr/local/julia* /usr/local/share/vcpkg; do
+          for d in /usr/local/lib/android /usr/local/.ghcup /usr/share/miniconda /usr/share/swift /usr/local/julia* /usr/local/share/vcpkg /usr/lib/google-cloud-sdk /usr/share/ri /usr/src; do
             [ ! -e "$d" ] || sudo mv "$d" /opt/unused/
           done
-          [ "${{ matrix.shard }}" != 12 ] || time find /usr -xdev -type d | cut -d/ -f1-5 | sort | uniq -c | sort -rn | head -50
+          (find /usr -xdev -mindepth 1 -maxdepth 5 -type d -print0 | xargs -0 -P 128 -n 8 sh -c 'find "$@" -xdev -maxdepth 2 -printf ""' _) > /dev/null 2>&1 &
       - name: Install Bun from the release zip, or from npm if GitHub's download keeps failing, checked against a pinned SHA-256
         # Blocks: a build step. The digest check stops a tampered download from running here.
         # Four tries at the release zip, with waits of 15, 30 and 60 seconds between them, then the same version's npm package.
@@ -127,14 +129,23 @@ jobs:
           git -C "$RUNNER_TEMP/gstack" fetch -q --depth 1 https://github.com/garrytan/gstack.git refs/heads/stable
           git -C "$RUNNER_TEMP/gstack" checkout -q --detach FETCH_HEAD
           printf 'gstack stable: v%s %s\n' "$(cat "$RUNNER_TEMP/gstack/VERSION")" "$(git -C "$RUNNER_TEMP/gstack" rev-parse HEAD)"
+      - name: Give each of the 4 test processes its own copy of the checkout
+        # Blocks: a build step. Each copy is an overlay over this checkout with its changes in memory, so tests that run side by
+        # side never see each other's files.
+        if: steps.scope.outputs.docs_only != 'true'
+        run: |
+          for i in 1 2 3 4; do
+            mkdir -p "$RUNNER_TEMP/copies/$i" /tmp/ci-layers/$i/up /tmp/ci-layers/$i/work
+            sudo mount -t overlay overlay -o "lowerdir=$PWD,upperdir=/tmp/ci-layers/$i/up,workdir=/tmp/ci-layers/$i/work" "$RUNNER_TEMP/copies/$i"
+          done
       - name: Tests, shard ${{ matrix.shard }} of 12, 4 files at a time
         # Blocks: a test.
         if: steps.scope.outputs.docs_only != 'true'
-        run: bun scripts/ci-tree.ts test --core --tracked --jobs=4 --shard=${{ matrix.shard }}/12 --timings=.github/test-timings.json --reporter-outfile="$RUNNER_TEMP/junit.xml"
-      - name: The tests left this shard's checkout at HEAD and unchanged
+        run: bun scripts/ci-tree.ts test --core --tracked --jobs=4 --shard=${{ matrix.shard }}/12 --timings=.github/test-timings.json --copies="$RUNNER_TEMP/copies" --reporter-outfile="$RUNNER_TEMP/junit.xml"
+      - name: The tests left each copy of the checkout at HEAD and unchanged
         # Blocks: part of the tests. A pass counts only for this commit's own files.
         if: steps.scope.outputs.docs_only != 'true'
-        run: bun scripts/ci-tree.ts verify-checkout
+        run: for i in 1 2 3 4; do (cd "$RUNNER_TEMP/copies/$i" && bun scripts/ci-tree.ts verify-checkout) || exit 1; done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         # Blocks: part of the tests. The checks job reads this report.
         if: steps.scope.outputs.docs_only != 'true'

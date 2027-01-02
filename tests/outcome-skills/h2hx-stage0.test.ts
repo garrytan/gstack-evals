@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { oneRun } from "../../lanes/outcome-skills/h2h/ext/stage0.ts";
 
 const docker = (args: string[]) => spawnSync("docker", args, { encoding: "utf8", timeout: 120_000 });
-const image = docker(["images", "-q"]).stdout?.split("\n").find(Boolean) ?? null;
+const image = docker(["images", "-q"]).stdout?.split("\n").find((id) => id && docker(["run", "--rm", "--entrypoint", "sleep", id, "0"]).status === 0) ?? null;
 const root = process.getuid?.() === 0;
 const W = mkdtempSync(join(tmpdir(), "h2hx-stage0-"));
 const volume = "h2hx-stage0-test-" + crypto.randomUUID().slice(0, 8);

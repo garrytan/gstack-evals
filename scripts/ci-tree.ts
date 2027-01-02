@@ -17,7 +17,7 @@
 // run's measured times can refresh .github/test-timings.json, which balances the shards.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { junitCases } from "../src/rig/tier.ts";
 import { joinParts, type Parts, planShards, PARTS_FILE, readParts, runUnits, topSuites, unitsOf } from "./ci-shards.ts";
 
@@ -337,16 +337,16 @@ async function runShard(files: string[], args: string[]) {
     if (hit.length !== 1) throw new Error("--jobs needs exactly one --" + name + "=<value>");
     return hit[0]!.slice(name.length + 3);
   };
-  const known = ["jobs", "shard", "timings", "reporter-outfile"];
+  const known = ["jobs", "shard", "timings", "reporter-outfile", "copies"];
   const unknown = args.find((a) => !known.some((n) => a.startsWith("--" + n + "=")));
   if (unknown) throw new Error("unknown option with --jobs: " + unknown);
   const jobs = Number(flag("jobs")), shard = /^(\d+)\/(\d+)$/.exec(flag("shard")), index = Number(shard?.[1]), count = Number(shard?.[2]);
   if (!Number.isSafeInteger(jobs) || jobs < 1) throw new Error("--jobs must be a positive integer");
   if (!shard || index < 1 || index > count) throw new Error("--shard must be <i>/<n> with i from 1 to n");
-  const path = flag("timings");
+  const path = flag("timings"), copies = args.some((a) => a.startsWith("--copies=")) ? resolve(flag("copies")) : undefined;
   const timings = existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as { files: Record<string, number> }).files : {};
   const units = planShards(unitsOf(files, readParts(), timings), count)[index - 1]!;
-  const ok = await runUnits(units, { jobs, outfile: flag("reporter-outfile"), command: [process.execPath, "test", "--timeout=" + TEST_TIMEOUT_MS] });
+  const ok = await runUnits(units, { jobs, outfile: resolve(flag("reporter-outfile")), command: [process.execPath, "test", "--timeout=" + TEST_TIMEOUT_MS], copies });
   process.exitCode = ok ? 0 : 1;
 }
 
@@ -363,7 +363,7 @@ if (import.meta.main) {
       console.log("CHECKOUT: HEAD is GITHUB_SHA and the tree is unchanged");
     }
     else {
-      console.error("usage: bun scripts/ci-tree.ts record --junit <report> --checks <file> --out <tree.json>\n       bun scripts/ci-tree.ts merge --shards <n> --dir <dir> --out <junit.xml> --timings-out <timings.json> [--scope core|frozen|all]\n       bun scripts/ci-tree.ts list [--core|--frozen|--all]\n       bun scripts/ci-tree.ts test [--core|--frozen|--all] [bun test flags...]\n       bun scripts/ci-tree.ts test [--core|--frozen|--all] [--tracked] --jobs=<n> --shard=<i>/<n> --timings=<json> --reporter-outfile=<junit.xml>\n       bun scripts/ci-tree.ts verify-checkout");
+      console.error("usage: bun scripts/ci-tree.ts record --junit <report> --checks <file> --out <tree.json>\n       bun scripts/ci-tree.ts merge --shards <n> --dir <dir> --out <junit.xml> --timings-out <timings.json> [--scope core|frozen|all]\n       bun scripts/ci-tree.ts list [--core|--frozen|--all]\n       bun scripts/ci-tree.ts test [--core|--frozen|--all] [bun test flags...]\n       bun scripts/ci-tree.ts test [--core|--frozen|--all] [--tracked] --jobs=<n> --shard=<i>/<n> --timings=<json> --reporter-outfile=<junit.xml> [--copies=<dir>]\n       bun scripts/ci-tree.ts verify-checkout");
       process.exitCode = 2;
     }
   } catch (e) {

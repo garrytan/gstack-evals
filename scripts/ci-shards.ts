@@ -69,16 +69,18 @@ export function unitSuite(xml: string, u: Unit, wallMs: number): string {
   return suites[0]!.xml.replace("<testsuite", "<testsuite" + mark);
 }
 
-/** Runs the units, jobs at a time, and writes one JUnit report. The first and longest unit decides when the shard ends, so the
- * others yield the processor to it. A unit that fails or reports no test makes the result false. */
-export async function runUnits(units: readonly Unit[], o: { jobs: number; outfile: string; command: string[] }): Promise<boolean> {
+/** Runs the units, jobs at a time, and writes one JUnit report. Each job runs in its own copy of the checkout, <copies>/<job>,
+ * so a test that plants files in the repo never shows up in another that reads the tree. A unit that fails or reports no test
+ * makes the result false. */
+export async function runUnits(units: readonly Unit[], o: { jobs: number; outfile: string; command: string[]; copies?: string }): Promise<boolean> {
   const dir = mkdtempSync(join(tmpdir(), "ci-units-"));
   const suites: string[] = [], failed: string[] = [], started = performance.now();
   let next = 0;
-  const worker = async () => {
+  const worker = async (_: unknown, job: number) => {
+    const cwd = o.copies === undefined ? undefined : join(o.copies, String(job + 1));
     while (next < units.length) {
       const i = next++, u = units[i]!, report = join(dir, i + ".xml"), t = performance.now();
-      const p = Bun.spawn([...(i === 0 ? [] : ["nice", "-n", "10"]), ...o.command, "--reporter=junit", "--reporter-outfile=" + report, ...(u.pattern === null ? [] : ["--test-name-pattern=" + u.pattern]), "./" + u.file], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const p = Bun.spawn([...o.command, "--reporter=junit", "--reporter-outfile=" + report, ...(u.pattern === null ? [] : ["--test-name-pattern=" + u.pattern]), "./" + u.file], { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
       const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
       const wall = performance.now() - t, cpu = Number(p.resourceUsage()?.cpuTime.total ?? 0) / 1e6;
       let problem = code === 0 ? "" : "exited " + (p.signalCode ?? code);
