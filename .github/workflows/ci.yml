@@ -8,7 +8,7 @@
 # Time: checks and sealed are to be green within 120 seconds of a push. checks warns when a run took longer, and never fails for it.
 # Shards: PR-blocking CI runs core and active-lane tests
 # (`scripts/ci-tree.ts list --core`), while frozen historical lane suites run in ci-frozen.yml on path triggers,
-# nightly schedule, and manual dispatch. 12 shards each run their share of the files, 3 at
+# nightly schedule, and manual dispatch. 16 shards each run their share of the files, 3 at
 # a time, longest first (scripts/ci-shards.ts), balanced by .github/test-timings.json. The few files too long for one
 # shard are split by test name in scripts/ci-parts.json.
 # The checks job, the required check, starts beside the shards, runs typecheck and the small checks, then reads this run's own
@@ -53,7 +53,7 @@ concurrency:
 
 jobs:
   tests:
-    name: tests (${{ matrix.shard }}/12)
+    name: tests (${{ matrix.shard }}/16)
     # Ubicloud, 4 vCPUs; a pull request from a fork runs on GitHub's free ubuntu-latest (see Runners above).
     runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || 'ubicloud-standard-4-ubuntu-2404' }}
     # 45, not 25: on 2026-11-06 (08:55 to 19:10 UTC) green runs took 16.8 to 24.8 minutes, main's push at 2ef5833 took 24.2, and three attempts were cancelled at the 25-minute limit.
@@ -61,7 +61,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         # Blocks: a build step. Every later step needs the code.
@@ -131,22 +131,23 @@ jobs:
           bun --no-env-file --config=/dev/null "$RUNNER_TEMP/docs-only.ts" --base HEAD^1 --head HEAD --github-output "$GITHUB_OUTPUT" || code=$?
           [ "$code" -le 1 ] || echo "::warning::scripts/docs-only.ts exited $code, so every check runs"
           grep -q '^docs_only=' "$GITHUB_OUTPUT" || echo "::warning::scripts/docs-only.ts wrote no verdict (exit $code), so every check runs"
-      - name: Install (frozen lockfile)
-        # Blocks: a build step. The lockfile stops a package version nobody chose from running here.
-        run: bun install --frozen-lockfile
       - name: Put Node 24 first on PATH
         # Blocks: part of the tests. Two tests in tests/harness-mechanics/match.test.ts skip under an older Node, which Ubuntu 24.04 has by default.
         run: |
           node24="$(ls -d "$RUNNER_TOOL_CACHE"/node/24.*/x64/bin | tail -n 1)"
           "$node24/node" --version | grep '^v24[.]'
           printf '%s\n' "$node24" >> "$GITHUB_PATH"
-      - name: Fetch gstack's stable branch and print its version and commit
-        # Blocks: a build step for the tests. They run the gstack release sealed.yml uses, and the line it prints says which one.
+      - name: Install (frozen lockfile), and beside it fetch gstack's stable branch and print its version and commit
+        # Blocks: a build step. The lockfile stops a package version nobody chose from running here. The tests run the gstack
+        # release sealed.yml uses, and the line it prints says which one.
         run: |
+          bun install --frozen-lockfile &
+          install=$!
           git init -q "$RUNNER_TEMP/gstack"
           git -C "$RUNNER_TEMP/gstack" fetch -q --depth 1 https://github.com/garrytan/gstack.git refs/heads/stable
           git -C "$RUNNER_TEMP/gstack" checkout -q --detach FETCH_HEAD
           printf 'gstack stable: v%s %s\n' "$(cat "$RUNNER_TEMP/gstack/VERSION")" "$(git -C "$RUNNER_TEMP/gstack" rev-parse HEAD)"
+          wait "$install"
       - name: Give each of the 3 test processes its own copy of the checkout
         # Blocks: a build step. Each copy is an overlay over this checkout with its changes in memory, so tests that run side by
         # side never see each other's files.
@@ -156,12 +157,12 @@ jobs:
             mkdir -p "$RUNNER_TEMP/copies/$i" /mnt/memory/copies/$i/up /mnt/memory/copies/$i/work
             sudo mount -t overlay overlay -o "lowerdir=$PWD,upperdir=/mnt/memory/copies/$i/up,workdir=/mnt/memory/copies/$i/work" "$RUNNER_TEMP/copies/$i"
           done
-      - name: Tests, shard ${{ matrix.shard }} of 12, 3 files at a time
+      - name: Tests, shard ${{ matrix.shard }} of 16, 3 files at a time
         # Blocks: a test.
         if: steps.scope.outputs.docs_only != 'true'
         env:
           STAGE0_TEST_GOCACHE: /tmp/stage0-gocache
-        run: bun scripts/ci-tree.ts test --core --tracked --jobs=3 --shard=${{ matrix.shard }}/12 --timings=.github/test-timings.json --copies="$RUNNER_TEMP/copies" --reporter-outfile="$RUNNER_TEMP/junit.xml"
+        run: bun scripts/ci-tree.ts test --core --tracked --jobs=3 --shard=${{ matrix.shard }}/16 --timings=.github/test-timings.json --copies="$RUNNER_TEMP/copies" --reporter-outfile="$RUNNER_TEMP/junit.xml"
       - name: The tests left each copy of the checkout at HEAD and unchanged
         # Blocks: part of the tests. A pass counts only for this commit's own files.
         if: steps.scope.outputs.docs_only != 'true'
@@ -271,17 +272,17 @@ jobs:
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
           script: |
-            await require('./scripts/wait-for-shards.cjs')({ github, context, core, shards: 12 })
+            await require('./scripts/wait-for-shards.cjs')({ github, context, core, shards: 16 })
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         # Blocks: part of the tests. The next step reads these reports.
         if: steps.scope.outputs.docs_only != 'true'
         with:
           pattern: junit-*
           path: ${{ runner.temp }}/junit
-      - name: Every test file ran in exactly one shard (one JUnit report from each of the 12)
+      - name: Every test file ran in exactly one shard (one JUnit report from each of the 16)
         # Blocks: a test. It catches a test file that never ran.
         if: steps.scope.outputs.docs_only != 'true'
-        run: bun scripts/ci-tree.ts merge --shards 12 --dir "$RUNNER_TEMP/junit" --out "$RUNNER_TEMP/junit.xml" --timings-out "$RUNNER_TEMP/test-timings/test-timings.json"
+        run: bun scripts/ci-tree.ts merge --shards 16 --dir "$RUNNER_TEMP/junit" --out "$RUNNER_TEMP/junit.xml" --timings-out "$RUNNER_TEMP/test-timings/test-timings.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: steps.scope.outputs.docs_only != 'true'
         with:
