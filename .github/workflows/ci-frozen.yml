@@ -130,6 +130,7 @@ jobs:
           persist-credentials: false
       - name: Install Bun from the release zip, or from npm if GitHub's download keeps failing, checked against a pinned SHA-256
         # Four tries at the release zip, with waits of 15, 30 and 60 seconds between them, then the same version's npm package.
+        # A try that stays under 1.7 MB/s for 5 seconds stops early, since it could not finish in its 30 seconds.
         # The tries take about two minutes when each fails fast and about four when each stalls to its 30-second limit, and the
         # npm download, with curl's own retries, can add about four more, so the job's time limit must cover about eight
         # (workflow-hygiene.test.ts checks it). Either archive must match its pinned digest before it is unpacked, and the step
@@ -140,7 +141,7 @@ jobs:
           BUN_NPM_SHA256: 93ca5a2abe45f3bcac6dd55baff8bb06c4ac824b70f89650b54e5c8b80dbef18 # @oven/bun-linux-x64-1.4.4.tgz on registry.npmjs.org (its dist.integrity is sha512-CHbbkmHVM28T1GFq+6GL4Ao4ujwwYwj1CxFFwEFzLanPfNsId9AhbIP0Q4reWuWBkGimUkoQygrK7Rgjtj3vog==)
         run: |
           for delay in 15 30 60 end; do
-            curl -fsSL --connect-timeout 10 --max-time 30 -o "$RUNNER_TEMP/bun.zip" "https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION/bun-linux-x64.zip" && break
+            curl -fsSL --connect-timeout 10 --speed-limit 1700000 --speed-time 5 --max-time 30 -o "$RUNNER_TEMP/bun.zip" "https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION/bun-linux-x64.zip" && break
             rm -f "$RUNNER_TEMP/bun.zip"
             [ "$delay" = end ] && break
             echo "::warning::The Bun release download failed; trying again in ${delay}s"
@@ -208,6 +209,7 @@ jobs:
           persist-credentials: false
       - name: Install Bun from the release zip, or from npm if GitHub's download keeps failing, checked against a pinned SHA-256
         # Four tries at the release zip, with waits of 15, 30 and 60 seconds between them, then the same version's npm package.
+        # A try that stays under 1.7 MB/s for 5 seconds stops early, since it could not finish in its 30 seconds.
         # The tries take about two minutes when each fails fast and about four when each stalls to its 30-second limit, and the
         # npm download, with curl's own retries, can add about four more, so the job's time limit must cover about eight
         # (workflow-hygiene.test.ts checks it). Either archive must match its pinned digest before it is unpacked, and the step
@@ -218,7 +220,7 @@ jobs:
           BUN_NPM_SHA256: 93ca5a2abe45f3bcac6dd55baff8bb06c4ac824b70f89650b54e5c8b80dbef18 # @oven/bun-linux-x64-1.4.4.tgz on registry.npmjs.org (its dist.integrity is sha512-CHbbkmHVM28T1GFq+6GL4Ao4ujwwYwj1CxFFwEFzLanPfNsId9AhbIP0Q4reWuWBkGimUkoQygrK7Rgjtj3vog==)
         run: |
           for delay in 15 30 60 end; do
-            curl -fsSL --connect-timeout 10 --max-time 30 -o "$RUNNER_TEMP/bun.zip" "https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION/bun-linux-x64.zip" && break
+            curl -fsSL --connect-timeout 10 --speed-limit 1700000 --speed-time 5 --max-time 30 -o "$RUNNER_TEMP/bun.zip" "https://github.com/oven-sh/bun/releases/download/bun-v$BUN_VERSION/bun-linux-x64.zip" && break
             rm -f "$RUNNER_TEMP/bun.zip"
             [ "$delay" = end ] && break
             echo "::warning::The Bun release download failed; trying again in ${delay}s"

@@ -1,7 +1,9 @@
 // The checks job's wait for the test shards. checks starts beside them, so typecheck and the small checks cost no extra
 // time, and then reads this run's own jobs until every shard has ended. Run by actions/github-script in ci.yml.
 // A shard counts as passed when its conclusion is success, or a few seconds earlier, when its last step that checks anything,
-// the upload of its report, has succeeded after every step before it: all that is left is GitHub's own clean-up. A shard that failed, was cancelled, was skipped or never
+// the upload of its report, has succeeded after every step before it: all that is left is GitHub's own clean-up. GitHub shows that
+// step's end seconds late, so the report itself, made since the shard started, counts too: a shard uploads it only after every step
+// before has passed. A shard that failed, was cancelled, was skipped or never
 // appeared fails this job. It also warns, and never fails, when the run took longer than the limit from its start.
 const LIMIT_SECONDS = 120;
 const MISSING_AFTER_MS = 2 * 60_000;
@@ -14,15 +16,18 @@ function handedOver(job) {
   return job.status === "in_progress" && last > 0 && steps.slice(0, last + 1).every((s, i) => s.conclusion === "success" || (i < last && s.conclusion === "skipped"));
 }
 
-/** The shards' state from the run's jobs: what is still to come, and why the run can no longer pass. */
-function readShards(jobs, shards) {
+/** True when the running job's own report is in this run's artifacts. An earlier attempt's report is older than the job. */
+const reported = (job, i, artifacts) => job.status === "in_progress" && artifacts.some((a) => a.name === "junit-" + i && !a.expired && Date.parse(a.created_at) > Date.parse(job.started_at));
+
+/** The shards' state from the run's jobs and artifacts: what is still to come, and why the run can no longer pass. */
+function readShards(jobs, shards, artifacts = []) {
   const pending = [], missing = [], bad = [];
   for (let i = 1; i <= shards; i++) {
     const name = "tests (" + i + "/" + shards + ")";
     const found = jobs.filter((j) => j.name === name);
     if (found.length > 1) bad.push(name + " is listed " + found.length + " times");
     else if (!found.length) missing.push(name);
-    else if (handedOver(found[0])) continue;
+    else if (handedOver(found[0]) || reported(found[0], i, artifacts)) continue;
     else if (found[0].status !== "completed") pending.push(name);
     else if (found[0].conclusion !== "success") bad.push(name + " ended " + found[0].conclusion);
   }
@@ -34,7 +39,7 @@ async function waitForShards({ github, context, core, shards, now = Date.now, sl
   const started = now();
   let answered = started;
   for (;;) {
-    let jobs = null;
+    let jobs = null, artifacts = [];
     try {
       jobs = (await github.rest.actions.listJobsForWorkflowRun({ ...run, filter: "latest", per_page: 100 })).data.jobs;
       answered = now();
@@ -43,7 +48,12 @@ async function waitForShards({ github, context, core, shards, now = Date.now, sl
       if (now() - answered >= API_DOWN_AFTER_MS) return core.setFailed("GitHub did not list this run's jobs for 5 minutes, so the test shards are unproven: " + e.message);
     }
     if (jobs) {
-      const s = readShards(jobs, shards);
+      try {
+        artifacts = (await github.rest.actions.listWorkflowRunArtifacts({ ...run, per_page: 100 })).data.artifacts;
+      } catch (e) {
+        core.info("reading this run's artifacts failed, so only the jobs count: " + e.message);
+      }
+      const s = readShards(jobs, shards, artifacts);
       if (s.bad.length) return core.setFailed("the tests are red: " + s.bad.join(", "));
       if (s.missing.length && now() - started >= MISSING_AFTER_MS) return core.setFailed("the tests are red: no such job in this run: " + s.missing.join(", "));
       if (!s.pending.length && !s.missing.length) return report(jobs.filter((j) => j.name.startsWith("tests (")));
