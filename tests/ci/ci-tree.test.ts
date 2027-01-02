@@ -160,10 +160,10 @@ describe("ci-tree.ts merge", () => {
     const ok = merge(dir, args("2"));
     expect([ok.status, ok.stderr, ok.stdout.trim()]).toEqual([0, "", "SHARDS: 2 reports, 3 test files, each in exactly one shard, 3 cases"]);
     expect(Object.keys(JSON.parse(readFileSync(join(dir, "out", "timings.json"), "utf8")).files)).toEqual(["a/one.test.ts", "a/two.test.ts", "b/three.test.ts"]);
-    renameSync(join(dir, "junit", "junit-2"), join(dir, "junit", "junit-2-spare-last"));
+    renameSync(join(dir, "junit", "junit-2"), join(dir, "junit", "junit-2-spare-second"));
     expect(merge(dir, args("2")).stdout).toBe(ok.stdout);
-    cpSync(join(dir, "junit", "junit-2-spare-last"), join(dir, "junit", "junit-2"), { recursive: true });
-    writeFileSync(join(dir, "junit", "junit-2-spare-last", "junit.xml"), "not read when the shard's own report is there");
+    cpSync(join(dir, "junit", "junit-2-spare-second"), join(dir, "junit", "junit-2"), { recursive: true });
+    writeFileSync(join(dir, "junit", "junit-2-spare-second", "junit.xml"), "not read when the shard's own report is there");
     expect(merge(dir, args("2")).stdout).toBe(ok.stdout);
     const missing = merge(dir, args("3"));
     expect([missing.status, missing.stderr.trim()]).toEqual([1, "ci-tree: shard 3 uploaded no report (junit/junit-3/junit.xml)"]);
@@ -354,7 +354,7 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
     const { steps: spare, strategy } = workflow.jobs.spare! as CiJob & { strategy: { matrix: { take: string[] } } };
     const tests = shardRuns.findIndex((r) => r.startsWith("bun scripts/ci-tree.ts test "));
     const LATE = "${{ steps.late.outputs.shard }}", SHARD = "${{ matrix.shard }}";
-    expect(strategy.matrix.take).toEqual(["first", "last"]);
+    expect(strategy.matrix.take).toEqual(["first", "second"]);
     expect(spare.slice(0, tests)).toEqual(shardSteps.slice(0, tests));
     const [take, run, verify, hand] = spare.slice(tests);
     expect(spare.length).toBe(tests + 4);

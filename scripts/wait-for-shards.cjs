@@ -91,9 +91,10 @@ async function waitForShards({ github, context, core, shards, now = Date.now, sl
 }
 
 /**
- * Gives a spare machine its work: once the run is LATE_AFTER_SECONDS old, the first or the last shard that has not begun its tests,
- * as the output "shard". The output stays empty when every shard has begun before that, or when GitHub stops answering, since the
- * shards' own machines still run everything.
+ * Gives a spare machine its work: once the run is LATE_AFTER_SECONDS old, the shard furthest behind of those that have not begun
+ * their tests, and for the second spare the next one, as the output "shard". A shard with fewer steps done is further behind.
+ * The output stays empty when every shard has begun before that, or when GitHub stops answering, since the shards' own machines still
+ * run everything.
  */
 async function takeLateShard({ github, context, core, shards, take, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   const run = { owner: context.repo.owner, repo: context.repo.repo, run_id: context.runId };
@@ -102,10 +103,12 @@ async function takeLateShard({ github, context, core, shards, take, now = Date.n
     const started = Date.parse((await github.rest.actions.getWorkflowRun(run)).data.run_started_at);
     for (;;) {
       const jobs = (await github.rest.actions.listJobsForWorkflowRun({ ...run, filter: "latest", per_page: 100 })).data.jobs;
-      const late = Array.from({ length: shards }, (_, i) => i + 1).filter((i) => !begun(jobs.find((j) => j.name === "tests (" + i + "/" + shards + ")")));
+      const job = (i) => jobs.find((j) => j.name === "tests (" + i + "/" + shards + ")");
+      const done = (i) => (job(i)?.steps ?? []).filter((s) => s.status === "completed").length;
+      const late = Array.from({ length: shards }, (_, i) => i + 1).filter((i) => !begun(job(i))).sort((a, b) => done(a) - done(b));
       if (!late.length) return core.info("every shard has begun its tests, so this spare has nothing to do");
       if (now() - started >= LATE_AFTER_SECONDS * 1000) {
-        const shard = take === "first" ? late[0] : late[late.length - 1];
+        const shard = (take === "second" && late[1]) || late[0];
         core.setOutput("shard", String(shard));
         return core.info("late: shards " + late.join(", ") + "; this spare runs shard " + shard);
       }

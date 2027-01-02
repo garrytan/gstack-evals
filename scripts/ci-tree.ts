@@ -285,7 +285,7 @@ function merge(args: string[]) {
   const scopeRaw = optional(args, "--scope");
   const reports = Array.from({ length: shards }, (_, i) => {
     const own = join(dir, "junit-" + (i + 1), "junit.xml");
-    const path = [own, ...["first", "last"].map((t) => join(dir, "junit-" + (i + 1) + "-spare-" + t, "junit.xml"))].find((p) => existsSync(p)) ?? own; // one report a shard, its own first
+    const path = [own, ...["first", "second"].map((t) => join(dir, "junit-" + (i + 1) + "-spare-" + t, "junit.xml"))].find((p) => existsSync(p)) ?? own; // one report a shard, its own first
     if (!existsSync(path)) throw new Error("shard " + (i + 1) + " uploaded no report (" + path + ")");
     return readFileSync(path, "utf8");
   });

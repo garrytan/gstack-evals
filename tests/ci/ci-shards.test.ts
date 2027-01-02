@@ -216,12 +216,12 @@ describe("wait-for-shards.cjs", () => {
   });
 
   test("counts a late shard as passed by a spare's report made since the spare started, and by no other report", async () => {
-    const spare = (conclusion: string | null = null): Job => ({ ...job(0, conclusion), name: "spare (last)", completed_at: null });
+    const spare = (conclusion: string | null = null): Job => ({ ...job(0, conclusion), name: "spare (second)", completed_at: null });
     const late = { ...job(2, null), completed_at: null };
     const polls = (name: string, s: Job, created_at = "2027-01-01T00:00:50Z", own: Job = late) => run([[job(1), own, job(3), s], [job(1), job(2), job(3)]], 60, [{ name, created_at }]);
-    for (const own of [late, { ...late, status: "queued" }]) for (const c of [null, "success"]) expect(await polls("junit-2-spare-last", spare(c), undefined, own)).toEqual({ failed: [], warned: [], polls: 1 });
-    for (const name of ["junit-1-spare-last", "junit-2-spare-first", "junit-2-spare-", "junit-22-spare-last"]) expect([name, (await polls(name, spare())).polls]).toEqual([name, 2]);
-    expect((await polls("junit-2-spare-last", spare(), "2027-01-01T00:00:09Z")).polls).toBe(2);
+    for (const own of [late, { ...late, status: "queued" }]) for (const c of [null, "success"]) expect(await polls("junit-2-spare-second", spare(c), undefined, own)).toEqual({ failed: [], warned: [], polls: 1 });
+    for (const name of ["junit-1-spare-second", "junit-2-spare-first", "junit-2-spare-", "junit-22-spare-second"]) expect([name, (await polls(name, spare())).polls]).toEqual([name, 2]);
+    expect((await polls("junit-2-spare-second", spare(), "2027-01-01T00:00:09Z")).polls).toBe(2);
   });
 
   test("a shard or a spare that failed stays red, whatever the other one reported", async () => {
@@ -248,11 +248,12 @@ describe("wait-for-shards.cjs", () => {
     return [said, (at - Date.parse("2027-01-01T00:00:00Z")) / 1000];
   };
 
-  test("a spare takes the first or last shard that has not begun its tests 50 seconds into the run, and nothing when all have", async () => {
+  test("a spare takes the shard furthest behind that has not begun its tests 50 seconds into the run, the second spare the next one, and nothing when all have", async () => {
     const late = [["in_progress", "pending", null]];
-    expect(await take("first", late)).toEqual([["shard=2"], 51]);
-    expect(await take("last", late)).toEqual([["shard=3"], 51]);
-    expect(await take("last", late, 80)).toEqual([["shard=3"], 80]);
+    expect(await take("first", late)).toEqual([["shard=3"], 51]);
+    expect(await take("second", late)).toEqual([["shard=2"], 51]);
+    expect(await take("second", late, 80)).toEqual([["shard=2"], 80]);
+    expect(await take("second", [["in_progress", "pending", "in_progress"]])).toEqual([["shard=2"], 51]);
     expect(await take("first", [["in_progress", "pending", null], ["done", "in_progress", "completed"]])).toEqual([[], 33]);
     expect(await take("first", [["in_progress", "pending", null], []])).toEqual([["warning"], 33]);
   });
