@@ -36,14 +36,18 @@ export function partPattern(patterns: readonly string[], part: number): string {
   return "^" + not + (part <= patterns.length ? "(?=[\\s\\S]*(?:" + patterns[part - 1] + "))" : "");
 }
 
-/** One unit per file, or one per part, each with its expected time. A file with no measured time counts as the median one. */
-export function unitsOf(files: readonly string[], parts: Parts, timings: Record<string, number>): Unit[] {
+/** .github/test-timings.json: bun's --timings format, and each part's time for the split files. */
+export interface Timings { files: Record<string, number>; parts?: Record<string, number[]> }
+
+/** One unit per file, or one per part, each with its expected time. A file with no measured time counts as the median one, and
+ * parts measured under another split share the file's time evenly. */
+export function unitsOf(files: readonly string[], parts: Parts, { files: timings, parts: partTimings = {} }: Timings): Unit[] {
   const known = files.flatMap((f) => (timings[f] === undefined ? [] : [timings[f]!])).sort((a, b) => a - b);
   const median = known[Math.floor(known.length / 2)] ?? 1000;
   return files.flatMap((file) => {
     const patterns = Object.hasOwn(parts, file) ? parts[file]! : [];
-    const n = patterns.length + 1, ms = (timings[file] ?? median) / n;
-    return Array.from({ length: n }, (_, i) => ({ file, part: i + 1, parts: n, pattern: n === 1 ? null : partPattern(patterns, i + 1), ms }));
+    const n = patterns.length + 1, whole = timings[file] ?? median, measured = Object.hasOwn(partTimings, file) && partTimings[file]!.length === n ? partTimings[file]! : null;
+    return Array.from({ length: n }, (_, i) => ({ file, part: i + 1, parts: n, pattern: n === 1 ? null : partPattern(patterns, i + 1), ms: n > 1 && measured ? measured[i]! : whole / n }));
   });
 }
 

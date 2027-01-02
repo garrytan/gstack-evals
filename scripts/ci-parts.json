@@ -1,13 +1,15 @@
 {
   "tests/scoring/simplify-eval/stage0-executor.test.ts": [
     "two Stage-0 runs with no program id",
-    "Test A: real crash",
-    "Test [CD]: ",
-    "Round 2 Fixes: |p2-ro Blocker 1: ",
-    "p2-ro Blocker 3: |Preflight Fixes 1, 2",
-    "opt-in delete_file: |Test H: ",
-    "a finished Stage-0 run is recorded|a Stage-0 run that finishes with a hold",
-    "a Stage-0 run whose program id|followup_effort\\.diff_lines_changed"
+    "a finished Stage-0 run is recorded",
+    "Test A: real crash|Test C: ",
+    "Test D: |Round 2 Fixes: ",
+    "p2-ro Blocker 1: |Preflight Fixes 1, 2",
+    "p2-ro Blocker 3: ",
+    "Test H: ",
+    "followup_effort\\.diff_lines_changed",
+    "opt-in delete_file: |a Stage-0 run that finishes with a hold",
+    "a Stage-0 run whose program id"
   ],
   "tests/adapters/run-host.test.ts": ["behind the metering proxy (?:adjudication|a session that|a judge|a dropped|a persona|--resume)"],
   "tests/tbv/held.test.ts": ["confined steps \\(docker\\) (?:extract|assemble-b|planted|cp -p|an unreadable)"],

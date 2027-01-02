@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { joinParts, partOf, partPattern, planShards, readParts, unitsOf } from "../../scripts/ci-shards.ts";
+import { joinParts, partOf, partPattern, planShards, readParts, type Timings, unitsOf } from "../../scripts/ci-shards.ts";
 import { mergeShards, selectTests } from "../../scripts/ci-tree.ts";
 import { junitCases } from "../../src/rig/tier.ts";
 
@@ -36,7 +36,7 @@ const merge = (cwd: string, n: number) => ciTree(cwd, ["merge", "--shards", Stri
 describe("the shards' plan", () => {
   test("puts every core test file, and every part of a split one, in exactly one shard, at any shard count", () => {
     const files = selectTests("core", root), parts = readParts(root);
-    const { files: timings } = JSON.parse(readFileSync(join(root, ".github", "test-timings.json"), "utf8")) as { files: Record<string, number> };
+    const timings = JSON.parse(readFileSync(join(root, ".github", "test-timings.json"), "utf8")) as Timings;
     const all = unitsOf(files, parts, timings).map((u) => u.file + " " + u.part + "/" + u.parts).sort();
     expect(new Set(all.map((u) => u.split(" ")[0]))).toEqual(new Set(files));
     expect(all.length).toBe(files.length + Object.values(parts).reduce((n, p) => n + p.length, 0));
@@ -45,13 +45,13 @@ describe("the shards' plan", () => {
   });
 
   test("gives a file with no measured time the median one, and starts the longest first", () => {
-    const units = unitsOf(["a", "b", "c", "new"], { c: ["x"] }, { a: 10, b: 30, c: 80 });
+    const units = unitsOf(["a", "b", "c", "new"], { c: ["x"] }, { files: { a: 10, b: 30, c: 80 }, parts: { c: [1, 2, 3] } });
     expect(units.map((u) => [u.file, u.part, u.ms])).toEqual([["a", 1, 10], ["b", 1, 30], ["c", 1, 40], ["c", 2, 40], ["new", 1, 30]]);
     expect(planShards(units, 2).map((s) => s.map((u) => u.file + u.part))).toEqual([["c1", "b1", "a1"], ["c2", "new1"]]);
   });
 
   test("keeps a split file's parts in different shards while there are enough, even when one shard has less to do", () => {
-    const units = unitsOf(["a", "b"], { b: ["x"] }, { a: 50, b: 40 });
+    const units = unitsOf(["a", "b"], { b: ["x"] }, { files: { a: 50, b: 40 }, parts: { b: [20, 20] } });
     expect(planShards(units, 2).map((s) => s.map((u) => u.file + u.part))).toEqual([["a1", "b2"], ["b1"]]);
     expect(planShards(units, 1).flat().length).toBe(3);
   });
@@ -93,7 +93,7 @@ describe("split files", () => {
   test("refuse a missing part, a part in two shards, other tests in one part, a test run outside its part and an unsplit run", () => {
     const suite = (part: string, cases: [string, boolean][]) => '<testsuites><testsuite wall="1" ' + part + ' name="f" time="1">' + cases.map(([n, ran]) => '<testcase name="' + n + '"' + (ran ? " />" : "><skipped /></testcase>")).join("") + "</testsuite></testsuites>";
     const one = suite('part="1/2"', [["a", true], ["b", false]]), two = suite('part="2/2"', [["a", false], ["b", true]]), parts = { f: ["a"] };
-    expect(mergeShards([one, two], ["f"], parts)).toMatchObject({ files: 1, tests: 2, timings: { files: { f: 2000 } } });
+    expect(mergeShards([one, two], ["f"], parts)).toMatchObject({ files: 1, tests: 2, timings: { files: { f: 2000 }, parts: { f: [1000, 1000] } } });
     expect(() => mergeShards([one], ["f"], parts)).toThrow("f part 2 of 2 ran in no shard");
     expect(() => mergeShards([one, two, two], ["f"], parts)).toThrow("f part 2 ran in shard 2 and shard 3");
     expect(() => mergeShards([one, suite('part="2/2"', [["a", false]])], ["f"], parts)).toThrow("part 2 lists other tests than part 1");

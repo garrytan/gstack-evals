@@ -4,7 +4,8 @@
 // so nonInferiorityP and superiorityP return null instead of p = 0 (plan v3.2 cited paired.ts:159 and :306), and
 // nonInferiorityP no longer short-cuts a one-draw bootstrap to 0 or 1. superiorityP returns the clustered sign-flip p
 // that plan v3.2 names for improvement claims, not the bootstrap share, which runs anti-conservative on few tasks. An
-// eligible observation with no value names its reason when it blocks pairing.
+// eligible observation with no value names its reason when it blocks pairing. The resampling loops run in typed arrays, with
+// the same results bit for bit (tests/stats/paired.test.ts).
 /**
  * Paired, clustered comparison of two runs over the same items.
  *
@@ -60,6 +61,23 @@ export function seededRandom(seed: number): () => number {
     t ^= t + Math.imul(t ^ t >>> 7, t | 61);
     return ((t ^ t >>> 14) >>> 0) / 4294967296;
   };
+}
+
+/**
+ * gstack-evals: fills `out` with the next values of seededRandom from its running `state` and returns the new state, several times faster.
+ * The low 32 bits stay an integer while the running sum is exact; past that they follow the rounded sum, as in seededRandom.
+ */
+function fillRandom(state: number, out: Float64Array): number {
+  const exact = state + out.length * 0x6D2B79F5 <= 2 ** 53;
+  let low = state | 0;
+  for (let i = 0; i < out.length; i++) {
+    state += 0x6D2B79F5;
+    low = exact ? (low + 0x6D2B79F5) | 0 : state | 0;
+    let t = Math.imul(low ^ low >>> 15, low | 1);
+    t ^= t + Math.imul(t ^ t >>> 7, t | 61);
+    out[i] = ((t ^ t >>> 14) >>> 0) / 4294967296;
+  }
+  return state;
 }
 
 export function holmAdjusted(pValues: number[]): number[] {
@@ -138,6 +156,23 @@ export interface PairedDelta {
 
 const EXACT_CLUSTER_LIMIT = 20;
 
+function resampledMean(random: Float64Array, sums: Float64Array, counts: Float64Array): number {
+  const g = random.length;
+  let sum = 0, count = 0;
+  for (let j = 0; j < g; j++) {
+    const k = Math.floor(random[j] * g);
+    sum += sums[k];
+    count += counts[k];
+  }
+  return sum / count;
+}
+
+function flippedSum(random: Float64Array, sums: Float64Array): number {
+  let sum = 0;
+  for (let j = 0; j < random.length; j++) sum += random[j] < 0.5 ? -sums[j] : sums[j];
+  return sum;
+}
+
 export function clusteredPairedDelta(pairs: readonly PairedItem[], options: PairedDeltaOptions): PairedDelta {
   if (!pairs.length) throw new Error('clusteredPairedDelta needs at least one pair');
   if (!Number.isSafeInteger(options.draws) || options.draws < 1000) throw new Error('clusteredPairedDelta needs at least 1000 draws');
@@ -171,32 +206,39 @@ export function clusteredPairedDelta(pairs: readonly PairedItem[], options: Pair
     return { ...base, ...variance, ci95: null, p_two_sided: 1, p_greater: 1, p_less: 1, p_method: 'degenerate', bootstrap: [] };
   }
 
-  const rng = seededRandom(options.seed);
-  const boot = new Array<number>(options.draws);
+  let state = options.seed >>> 0;
+  const random = new Float64Array(g);
+  const sums = Float64Array.from(clusters, c => c.sum), counts = Float64Array.from(clusters, c => c.count);
+  const draws = new Float64Array(options.draws);
   for (let i = 0; i < options.draws; i++) {
-    let sum = 0, count = 0;
-    for (let j = 0; j < g; j++) {
-      const c = clusters[Math.floor(rng() * g)];
-      sum += c.sum;
-      count += c.count;
-    }
-    boot[i] = sum / count;
+    state = fillRandom(state, random);
+    draws[i] = resampledMean(random, sums, counts);
   }
-  boot.sort((x, y) => x - y);
+  const boot = Array.from(draws.sort());
   const ci95: [number, number] = [boot[Math.floor(options.draws * 0.025)], boot[Math.ceil(options.draws * 0.975) - 1]];
 
   const exact = g <= EXACT_CLUSTER_LIMIT;
   const patterns = exact ? 2 ** g : options.draws;
+  // gstack-evals: one pass per cluster doubles the exact sign patterns, so each total is the same additions in the same order without repeating the shared ones.
+  const totals = new Float64Array(patterns);
+  if (exact) {
+    for (let j = 0, half = 1; j < g; j++, half *= 2) {
+      for (let i = 0; i < half; i++) {
+        totals[half + i] = totals[i] - sums[j];
+        totals[i] += sums[j];
+      }
+    }
+  } else {
+    for (let i = 0; i < patterns; i++) {
+      state = fillRandom(state, random);
+      totals[i] = flippedSum(random, sums);
+    }
+  }
   const observed = delta;
   const eps = 1e-12;
   let geTwo = 0, geUp = 0, leDown = 0;
   for (let i = 0; i < patterns; i++) {
-    let sum = 0;
-    for (let j = 0; j < g; j++) {
-      const flip = exact ? ((i >>> j) & 1) === 1 : rng() < 0.5;
-      sum += flip ? -clusters[j].sum : clusters[j].sum;
-    }
-    const nullDelta = sum / n;
+    const nullDelta = totals[i] / n;
     if (Math.abs(nullDelta) >= Math.abs(observed) - eps) geTwo++;
     if (nullDelta >= observed - eps) geUp++;
     if (nullDelta <= observed + eps) leDown++;

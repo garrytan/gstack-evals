@@ -13,13 +13,13 @@
 // (.gstack/pregate.json) lists ran in exactly one shard. A file scripts/ci-parts.json splits by test name runs as parts, and
 // merge refuses unless each part ran in exactly one shard and each of its tests in exactly one part. Each shard runs `bun scripts/ci-tree.ts verify-checkout` after its
 // tests and before it uploads its report, the same HEAD and clean-tree checks the record makes, because the record's own
-// checkout is not the one the tests ran in. It also writes each file's time in bun's --timings format, so a
-// run's measured times can refresh .github/test-timings.json, which balances the shards.
+// checkout is not the one the tests ran in. It also writes each file's time in bun's --timings format, and each
+// part's, so a run's measured times can refresh .github/test-timings.json, which balances the shards.
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { junitCases } from "../src/rig/tier.ts";
-import { joinParts, type Parts, planShards, PARTS_FILE, readParts, runUnits, topSuites, unitsOf } from "./ci-shards.ts";
+import { joinParts, type Parts, planShards, PARTS_FILE, readParts, runUnits, type Timings, topSuites, unitsOf } from "./ci-shards.ts";
 
 export const CHECK = "check:";
 const SHA = /^[0-9a-f]{40}$/;
@@ -167,7 +167,7 @@ export function treeRecord(env: Record<string, string | undefined>, o: { junit: 
 
 export interface ShardMerge {
   junit: string;
-  timings: { version: 1; files: Record<string, number> };
+  timings: { version: 1 } & Timings;
   files: number;
   tests: number;
 }
@@ -182,7 +182,7 @@ export function mergeShards(reports: readonly string[], inventory: readonly stri
   if (!reports.length) throw new Error("no shard report to merge");
   const shardOf = new Map<string, number>();
   const partial = new Map<string, { shard: number; xml: string }[]>();
-  const timings: Record<string, number> = {};
+  const timings: Record<string, number> = {}, partTimings: Record<string, number[]> = {};
   const bodies: string[] = [];
   for (const [i, xml] of reports.entries()) {
     const open = /<testsuites\b[^>]*>/.exec(xml);
@@ -203,6 +203,7 @@ export function mergeShards(reports: readonly string[], inventory: readonly stri
       }
       const got = partial.get(file) ?? partial.set(file, []).get(file)!;
       got[suite.part - 1] = { shard: i + 1, xml: suite.xml };
+      (partTimings[file] ??= [])[suite.part - 1] = suite.ms;
     }
   }
   for (const [file, got] of partial) {
@@ -220,7 +221,7 @@ export function mergeShards(reports: readonly string[], inventory: readonly stri
   const junit = '<?xml version="1.0" encoding="UTF-8"?>\n<testsuites name="bun test">\n' + bodies.join("\n") + "\n</testsuites>\n";
   return {
     junit,
-    timings: { version: 1, files: Object.fromEntries(Object.entries(timings).sort(([a], [b]) => a.localeCompare(b))) },
+    timings: { version: 1, files: Object.fromEntries(Object.entries(timings).sort(([a], [b]) => a.localeCompare(b))), ...(partial.size ? { parts: partTimings } : {}) },
     files: ran.length,
     tests: junitCases(junit).length,
   };
@@ -344,7 +345,7 @@ async function runShard(files: string[], args: string[]) {
   if (!Number.isSafeInteger(jobs) || jobs < 1) throw new Error("--jobs must be a positive integer");
   if (!shard || index < 1 || index > count) throw new Error("--shard must be <i>/<n> with i from 1 to n");
   const path = flag("timings"), copies = args.some((a) => a.startsWith("--copies=")) ? resolve(flag("copies")) : undefined;
-  const timings = existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as { files: Record<string, number> }).files : {};
+  const timings = existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Timings) : { files: {} };
   const units = planShards(unitsOf(files, readParts(), timings), count)[index - 1]!;
   const ok = await runUnits(units, { jobs, outfile: resolve(flag("reporter-outfile")), command: [process.execPath, "test", "--timeout=" + TEST_TIMEOUT_MS], copies });
   process.exitCode = ok ? 0 : 1;
