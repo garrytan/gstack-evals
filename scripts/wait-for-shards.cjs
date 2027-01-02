@@ -13,6 +13,13 @@ const LAST_STEP = "Hand this shard's report to checks";
 const API_DOWN_AFTER_MS = 5 * 60_000;
 const LATE_AFTER_SECONDS = 50;
 const TESTS_STEP = "Tests, shard ";
+const PLAN_JOB = "plan";
+/** What each step of ci.yml's plan job stands for. Only the step of the chosen mode runs. */
+const PLANS = {
+  "Run everything: 20 shards": { mode: "everything", scope: "core", shards: 20 },
+  "Run only the tests that read text: 1 shard": { mode: "text", scope: "text", shards: 1 },
+  "Run no test again: 0 shards": { mode: "repeat", scope: "core", shards: 0 },
+};
 
 /** True once the running job's LAST_STEP succeeded and no step before it did anything but succeed. */
 function handedOver(job) {
@@ -46,10 +53,43 @@ function readShards(jobs, shards, artifacts = []) {
   return { pending, missing, bad, spared };
 }
 
+/**
+ * How many shards to wait for, from the plan job's own steps, and as the outputs mode, scope and shards. Exactly one of PLANS must
+ * have run in a plan job that succeeded. Anything else fails this job, and the answer is null.
+ */
+async function waitForPlan({ github, context, core, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+  const run = { owner: context.repo.owner, repo: context.repo.repo, run_id: context.runId };
+  let why = "", answered = now();
+  for (const started = now(); ; await sleep(2_000)) {
+    try {
+      const found = (await github.rest.actions.listJobsForWorkflowRun({ ...run, filter: "latest", per_page: 100 })).data.jobs.filter((j) => j.name === PLAN_JOB);
+      answered = now();
+      const job = found[0];
+      if (found.length > 1) why = "it is listed " + found.length + " times";
+      else if (job?.status === "completed" && job.conclusion !== "success") why = "it ended " + job.conclusion;
+      else if (job?.status === "completed") {
+        const ran = job.steps.filter((s) => Object.hasOwn(PLANS, s.name) && s.conclusion === "success");
+        if (ran.length === 1) {
+          const plan = PLANS[ran[0].name];
+          for (const [k, v] of Object.entries(plan)) core.setOutput(k, String(v));
+          core.info("plan: " + ran[0].name);
+          return plan;
+        }
+        why = ran.length + " of its answers ran";
+      } else if (!job && now() - started >= MISSING_AFTER_MS) why = "this run has no such job";
+    } catch (e) {
+      core.info("reading this run's plan failed, trying again: " + e.message);
+      if (now() - answered >= API_DOWN_AFTER_MS) why = "GitHub did not answer for 5 minutes: " + e.message;
+    }
+    if (why) return core.setFailed("the plan job did not say which tests to run: " + why), null;
+  }
+}
+
 async function waitForShards({ github, context, core, shards, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   const run = { owner: context.repo.owner, repo: context.repo.repo, run_id: context.runId };
   const started = now();
   let answered = started;
+  if (shards === 0) return core.info("no test shard to wait for: these files already passed");
   for (;;) {
     let jobs = null, artifacts = [];
     try {
@@ -91,7 +131,7 @@ async function waitForShards({ github, context, core, shards, now = Date.now, sl
 }
 
 /**
- * Gives a spare machine its work: once the run is LATE_AFTER_SECONDS old, the shard furthest behind of those that have not begun
+ * Gives a spare machine its work: LATE_AFTER_SECONDS after the plan job asked for the shards, the shard furthest behind of those that have not begun
  * their tests, and for the second spare the next one, as the output "shard". A shard with fewer steps done is further behind.
  * The output stays empty when every shard has begun before that, or when GitHub stops answering, since the shards' own machines still
  * run everything.
@@ -103,11 +143,12 @@ async function takeLateShard({ github, context, core, shards, take, now = Date.n
     const started = Date.parse((await github.rest.actions.getWorkflowRun(run)).data.run_started_at);
     for (;;) {
       const jobs = (await github.rest.actions.listJobsForWorkflowRun({ ...run, filter: "latest", per_page: 100 })).data.jobs;
+      const asked = Date.parse(jobs.find((j) => j.name === PLAN_JOB)?.completed_at ?? "") || started;
       const job = (i) => jobs.find((j) => j.name === "tests (" + i + "/" + shards + ")");
       const done = (i) => (job(i)?.steps ?? []).filter((s) => s.status === "completed").length;
       const late = Array.from({ length: shards }, (_, i) => i + 1).filter((i) => !begun(job(i))).sort((a, b) => done(a) - done(b));
       if (!late.length) return core.info("every shard has begun its tests, so this spare has nothing to do");
-      if (now() - started >= LATE_AFTER_SECONDS * 1000) {
+      if (now() - asked >= LATE_AFTER_SECONDS * 1000) {
         const shard = (take === "second" && late[1]) || late[0];
         core.setOutput("shard", String(shard));
         return core.info("late: shards " + late.join(", ") + "; this spare runs shard " + shard);
@@ -121,4 +162,6 @@ async function takeLateShard({ github, context, core, shards, take, now = Date.n
 
 module.exports = waitForShards;
 module.exports.takeLateShard = takeLateShard;
+module.exports.waitForPlan = waitForPlan;
+module.exports.PLANS = PLANS;
 module.exports.readShards = readShards;

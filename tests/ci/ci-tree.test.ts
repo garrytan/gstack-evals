@@ -311,14 +311,17 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
   const shardJob = workflow.jobs.tests!;
   const shardSteps = shardJob.steps;
   const shardRuns = shardSteps.map((s) => (s.run ?? "").trim());
-  const shards = shardJob.strategy?.matrix?.shard ?? [];
+  const PLAN = workflow.jobs.plan as CiJob & { outputs: Record<string, string> };
+  /** What the plan job hands the shards when everything runs, the first of its two answers. */
+  const planned = (name: string) => JSON.parse(/ == 'everything' && (?:'([^']*)'|(\d+)) \|\| /.exec(PLAN.outputs[name]!)!.slice(1).find(Boolean)!) as unknown;
+  const shards = planned("shards") as number[];
   const merge = runs.findIndex((r) => r.startsWith("bun scripts/ci-tree.ts merge "));
   const download = steps.findIndex((s) => s.uses?.startsWith("actions/download-artifact@"));
   const timingsUpload = steps.findIndex((s) => s.uses?.startsWith("actions/upload-artifact@") && s.with?.name === "test-timings");
 
   test("the profile names ci.yml's checks job, its artifact, its OS and events it runs on; the tests job only feeds it", () => {
     expect(profile.jobs).toEqual(["checks"]);
-    expect(Object.keys(workflow.jobs)).toEqual(["tests", "spare", "checks"]);
+    expect(Object.keys(workflow.jobs)).toEqual(["plan", "tests", "spare", "checks"]);
     expect(profile.os).toBe("Linux");
     for (const e of profile.events) expect(Object.keys(workflow.on)).toContain(e);
     expect(steps[upload]!.with).toMatchObject({ name: profile.artifact, path: "${{ runner.temp }}/tested-tree/tree.json", "if-no-files-found": "error" });
@@ -331,19 +334,29 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
   const VERIFY = "for i in " + COPIES.join(" ") + '; do (cd "$RUNNER_TEMP/copies/$i" && bun scripts/ci-tree.ts verify-checkout) || exit 1; done';
   const copies = shardRuns.findIndex((r) => r.startsWith("for i in " + COPIES.join(" ") + "; do\n  mkdir -p "));
 
-  test("no step can fail without failing its job, and only a docs-only pull request skips any, skipping the tests and the record together", () => {
+  test("no step can fail without failing its job, and only a docs-only pull request and the plan's answer skip any, skipping the tests and the record together", () => {
     const SCOPE_IF = "github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch";
     const GATE = "steps.scope.outputs.docs_only != 'true'";
+    const mode = (is: string) => GATE + " && steps.plan.outputs.mode " + is;
+    const proved = steps.findIndex((s) => s.id === "proved"), planned = steps.findIndex((s) => s.id === "plan");
+    const byPlan = new Map<number, string>([
+      [download, mode("!= 'repeat'")],
+      ...[merge, timingsUpload, record, upload].map((i) => [i, mode("== 'everything'")] as [number, string]),
+      [runs.findIndex((r) => r.startsWith("bun scripts/ci-tree.ts merge --scope text ")), mode("== 'text'")],
+      [proved, mode("!= 'repeat'") + " && github.event_name == 'pull_request'"],
+      [proved + 1, "steps.proved.outputs.tree"],
+    ]);
+    for (const i of byPlan.keys()) expect([i, i > planned && planned > 0]).toEqual([i, true]);
     const jobsGated: [string, Step[], number[]][] = [
-      ["checks", steps, [runs.findIndex((r) => r.startsWith("bun run typecheck\n")), download, merge, timingsUpload, record, upload]],
-      ["tests", shardSteps, [copies, shardRuns.findIndex((r) => r.startsWith("bun scripts/ci-tree.ts test --core --tracked ")), shardRuns.indexOf(VERIFY), shardSteps.findIndex((s) => s.uses?.startsWith("actions/upload-artifact@"))]],
+      ["checks", steps, [runs.findIndex((r) => r.startsWith("bun run typecheck\n"))]],
+      ["tests", shardSteps, [copies, shardRuns.findIndex((r) => r.startsWith("bun scripts/ci-tree.ts test --${{ needs.plan.outputs.scope }} --tracked ")), shardRuns.indexOf(VERIFY), shardSteps.findIndex((s) => s.uses?.startsWith("actions/upload-artifact@"))]],
     ];
     for (const [job, list, gated] of jobsGated) {
       const scope = list.findIndex((s) => s.id === "scope");
       expect([job, scope >= 0]).toEqual([job, true]);
       for (const i of gated) expect([job, i, i > scope]).toEqual([job, i, true]);
       for (const [i, s] of list.entries()) {
-        const when = i === scope ? SCOPE_IF : gated.includes(i) ? GATE : undefined;
+        const when = i === scope ? SCOPE_IF : gated.includes(i) ? GATE : job === "checks" ? byPlan.get(i) : undefined;
         expect([job, s.name ?? s.uses, s.if, s["continue-on-error"]]).toEqual([job, s.name ?? s.uses, when, undefined]);
       }
     }
@@ -353,6 +366,7 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
   test("a spare machine is set up as a shard's is, runs the same command on the late shard, checks its checkout and hands over one report, and nothing in it can fail unseen", () => {
     const { steps: spare, strategy } = workflow.jobs.spare! as CiJob & { strategy: { matrix: { take: string[] } } };
     const tests = shardRuns.findIndex((r) => r.startsWith("bun scripts/ci-tree.ts test "));
+    expect([workflow.jobs.spare!.needs, workflow.jobs.spare!.if]).toEqual(["plan", "needs.plan.outputs.mode == 'everything'"]);
     const LATE = "${{ steps.late.outputs.shard }}", SHARD = "${{ matrix.shard }}";
     expect(strategy.matrix.take).toEqual(["first", "second"]);
     expect(spare.slice(0, tests)).toEqual(shardSteps.slice(0, tests));
@@ -371,17 +385,19 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
     expect([workflow.jobs.checks!.needs, workflow.jobs.checks!.if]).toEqual([undefined, undefined]);
     const passed = steps.findIndex((s) => s.name?.startsWith("Every test shard passed"));
     expect(steps[passed]!.uses).toMatch(/^actions\/github-script@[0-9a-f]{40}$/);
-    expect(steps[passed]!.with).toEqual({ script: "await require('./scripts/wait-for-shards.cjs')({ github, context, core, shards: " + shards.length + " })\n" });
+    expect(steps[passed]!.with).toEqual({ script: "const wait = require('./scripts/wait-for-shards.cjs')\nconst plan = await wait.waitForPlan({ github, context, core })\nif (plan) await wait({ github, context, core, shards: plan.shards })\n" });
     expect([passed < download, passed < record]).toEqual([true, true]);
     expect(shardJob.strategy?.["fail-fast"]).toBe(false);
   });
 
   test("each shard runs its slice of bun test, balanced by the committed timings, and the checks job joins every shard's JUnit report before the record reads it", () => {
-    const tests = shardRuns.findIndex((r) => r.startsWith("bun scripts/ci-tree.ts test --core --tracked "));
+    const tests = shardRuns.findIndex((r) => r.startsWith("bun scripts/ci-tree.ts test --${{ needs.plan.outputs.scope }} --tracked "));
     expect(shards).toEqual(Array.from({ length: shards.length }, (_, i) => i + 1));
     expect(shards.length).toBeGreaterThan(1);
-    expect(shardJob.name).toBe("tests (${{ matrix.shard }}/" + shards.length + ")");
-    expect(shardRuns[tests]).toBe("bun scripts/ci-tree.ts test --core --tracked --jobs=" + COPIES.length + " --shard=${{ matrix.shard }}/" + shards.length + ' --timings=.github/test-timings.json --copies="$RUNNER_TEMP/copies" --reporter-outfile="$RUNNER_TEMP/junit.xml"');
+    expect([planned("count"), /'([a-z]+)'/.exec(PLAN.outputs.scope!.split("&&")[1]!)![1], shardJob.strategy!.matrix!.shard as unknown]).toEqual([shards.length, "core", "${{ fromJSON(needs.plan.outputs.shards) }}"]);
+    expect([shardJob.needs, shardJob.if]).toEqual(["plan", "needs.plan.outputs.mode != 'repeat'"]);
+    expect(shardJob.name).toBe("tests (${{ matrix.shard }}/${{ needs.plan.outputs.count }})");
+    expect(shardRuns[tests]).toBe("bun scripts/ci-tree.ts test --${{ needs.plan.outputs.scope }} --tracked --jobs=" + COPIES.length + " --shard=${{ matrix.shard }}/${{ needs.plan.outputs.count }}" + ' --timings=.github/test-timings.json --copies="$RUNNER_TEMP/copies" --reporter-outfile="$RUNNER_TEMP/junit.xml"');
     const shardUpload = shardSteps.findIndex((s) => s.uses?.startsWith("actions/upload-artifact@"));
     expect(shardSteps[shardUpload]!.with).toMatchObject({ name: "junit-${{ matrix.shard }}", path: "${{ runner.temp }}/junit.xml", "if-no-files-found": "error" });
     const verify = shardRuns.indexOf(VERIFY);
