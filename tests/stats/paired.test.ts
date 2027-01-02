@@ -13,7 +13,7 @@ describe('pairing contract', () => {
   test('pairs unique ids and reports items ineligible on both sides', () => {
     const { pairs, excluded } = pairObservations([obs('q1', 1), obs('q2', 0), obs('q3', null)], [obs('q2', 1), obs('q1', 1), obs('q3', null)]);
     expect(pairs).toEqual([{ id: 'q1', cluster: 'q1', a: 1, b: 1 }, { id: 'q2', cluster: 'q2', a: 0, b: 1 }]);
-    expect(excluded).toEqual([{ id: 'q3', reason: 'broken on purpose' }]);
+    expect(excluded).toEqual([{ id: 'q3', reason: 'n/a' }]);
   });
 
   test('duplicate ids, missing pairs, changed eligibility and changed clusters all block', () => {
