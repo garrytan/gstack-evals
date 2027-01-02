@@ -70,7 +70,6 @@ jobs:
         # ceiling above the 20 GB some tests check for, not memory it takes. The stage 0 tests need Go's standard library compiled,
         # and tests/tbv/held.test.ts walks all of /usr, so the largest trees there that no test uses are moved out first.
         run: |
-          lscpu | grep 'Model name'
           sudo mkdir -p /mnt/memory /opt/unused
           sudo mount -t tmpfs -o mode=1777,size=40g tmpfs /mnt/memory
           mkdir -p /mnt/memory/empty /mnt/memory/work && mkdir -m 1777 /mnt/memory/tmp
