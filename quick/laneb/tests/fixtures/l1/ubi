@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Fake ubi-runner for l1-launch.test.ts. Every VM is a directory $UBI_FAKE/<name>: standard-2 VMs are hosts (host-N),
 # others part VMs (vm-N). ssh runs the command in the VM's directory with HOME set to it; a VM with a .dead file
-# answers nothing. A part VM's bootstrap and a host's bootstrap are skipped; FAIL_HOST_BOOTSTRAP=1 makes the host's fail. up writes a recovery bundle (a copy of the
+# answers nothing. A part VM's bootstrap is skipped, and so is a host's under l1; a host under another root (hm, b2) runs the real one,
+# which finds this machine's own Bun already in place and so downloads nothing. FAIL_HOST_BOOTSTRAP=1 makes the l1 host's fail. up writes a recovery bundle (a copy of the
 # VM's state) when UBI_RECOVERY_DIR is set, and recover restores the state of every bundle this machine lacks. Switches:
 # Like the real runner, recover prints RECOVER_EXISTS and exits 1 for a bundle whose VM this machine already has, and for a
 # bundle whose VM is gone (destroyed or never made: the API's 404) it drops the bundle and prints RECOVER_GONE.
@@ -30,6 +31,7 @@ case "$cmd" in
     if [ "$size" = standard-2 ]; then name=host-$n; else name=vm-$n; fi
     if [ "${UBI_COUNTED:-}" = 1 ] && [ -z "${UBI_RECOVERY_DIR:-}" ]; then echo "UBI_RECOVERY_REQUIRED" >&2; exit 1; fi
     mkdir -p "$(vmdir "$name")" "$state/$name"
+    if [ "$size" = standard-2 ]; then mkdir -p "$(vmdir "$name")/.bun/bin" && ln -s "$(command -v bun)" "$(vmdir "$name")/.bun/bin/bun"; fi
     printf %s "$owner" > "$(vmdir "$name")/.owner"
     printf 'NAME=%s\nIP=%s\nCREATED=yes\nCREATE_AT=%s\n' "$name" "$name" "$(date +%s)" > "$state/$name/env"
     touch "$state/$name/key"
