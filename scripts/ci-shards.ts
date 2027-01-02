@@ -47,12 +47,14 @@ export function unitsOf(files: readonly string[], parts: Parts, timings: Record<
   });
 }
 
-/** Longest first, each unit to the shard with the least time so far, so every unit is in exactly one shard. */
+/** Longest first, each unit to the shard with the least time so far, so every unit is in exactly one shard. Parts of one file
+ * go to different shards while there are enough: some files take a machine-wide lock. */
 export function planShards(units: readonly Unit[], shards: number): Unit[][] {
   const plan = Array.from({ length: shards }, () => ({ ms: 0, units: [] as Unit[] }));
   const order = [...units].sort((a, b) => b.ms - a.ms || (a.file < b.file ? -1 : a.file > b.file ? 1 : a.part - b.part));
   for (const u of order) {
-    const least = plan.reduce((x, y) => (y.ms < x.ms ? y : x));
+    const apart = plan.filter((s) => !s.units.some((x) => x.file === u.file));
+    const least = (apart.length ? apart : plan).reduce((x, y) => (y.ms < x.ms ? y : x));
     least.units.push(u);
     least.ms += u.ms;
   }

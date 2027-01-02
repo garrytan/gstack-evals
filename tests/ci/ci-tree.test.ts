@@ -322,7 +322,7 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
     expect(upload).toBe(steps.length - 1);
   });
 
-  const COPIES = [1, 2, 3, 4];
+  const COPIES = [1, 2, 3];
   const VERIFY = "for i in " + COPIES.join(" ") + '; do (cd "$RUNNER_TEMP/copies/$i" && bun scripts/ci-tree.ts verify-checkout) || exit 1; done';
   const copies = shardRuns.findIndex((r) => r.startsWith("for i in " + COPIES.join(" ") + "; do\n  mkdir -p "));
 

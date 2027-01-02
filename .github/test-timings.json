@@ -670,7 +670,7 @@
     "tests/scoring/shipping-effectiveness/scorer.test.ts": 1100,
     "tests/scoring/simplify-eval/index.test.ts": 100,
     "tests/scoring/simplify-eval/stage0-driver.test.ts": 100,
-    "tests/scoring/simplify-eval/stage0-executor.test.ts": 450000,
+    "tests/scoring/simplify-eval/stage0-executor.test.ts": 495000,
     "tests/scoring/stop.test.ts": 50,
     "tests/scoring/trajectory.test.ts": 50,
     "tests/sealed.test.ts": 50,

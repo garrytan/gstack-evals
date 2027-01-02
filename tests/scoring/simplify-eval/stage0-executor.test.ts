@@ -512,7 +512,7 @@ describe("Stage-0 live executor offline budget enforcement ($0 API, 0 VMs)", () 
     expect(resOver.stop_code).toBe("CAP_STOP");
     expect(stubOver.calls.length).toBe(4);
     expect(resOver.budget_status?.stopped_reasons).toContain("overrun_ceiling_exhausted");
-  }, 60_000);
+  }, 180_000);
 
   test("Test C: remote ProgramBudgetCoordinator mode succeeds with worker token + authority_id and refuses split-brain/missing auth with 0 calls", async () => {
     const fx = makeMiniStage0Suite();
@@ -598,7 +598,7 @@ describe("Stage-0 live executor offline budget enforcement ($0 API, 0 VMs)", () 
       server.stop();
       ledger.close();
     }
-  }, 60_000);
+  }, 180_000);
 
   test("Test D: full 3-language x 5-condition x 3-model offline Stage-0 flow verifies tripwire, code-size, ZDR/particle-1 telemetry, direct-prompt isolation, and custody", async () => {
     const fx = makeMiniStage0Suite();
@@ -681,7 +681,7 @@ describe("Stage-0 live executor offline budget enforcement ($0 API, 0 VMs)", () 
     await expect(liveWithGem.send({ slot: "neon-zdr", provider: "openrouter", model: "google/gemini-4-neon-20261118", route: "/v1/chat/completions", phase: "preflight", body: {}, timeoutMs: 1000 })).rejects.toThrow("FORBIDDEN_ENV_KEY_PRESENT");
     const liveAstra = createLiveModelTransport(validEnv());
     await expect(liveAstra.send({ slot: "opus-5-5", provider: "anthropic", model: "gpt-6.3-astra", route: "/v1/messages", phase: "preflight", body: {}, timeoutMs: 1000 })).rejects.toThrow("FORBIDDEN_SUBJECT_MODEL");
-  }, 60_000);
+  }, 180_000);
 
   test("Test E: Step 11 pre-live follow-ups reject missing --expected-revision, excluded corpusSha, blank repo_cluster_id, oversized/non-regular files, and Waves 1/2", async () => {
     const fx = makeMiniStage0Suite();
@@ -1244,7 +1244,7 @@ describe("Stage-0 executor security, parser, resume-order, and preflight-namespa
     } finally {
       globalThis.fetch = origFetch;
     }
-  }, 60_000);
+  }, 180_000);
 
   test("Test H: Round-1 security & grading regressions (hidden tests, resume control-prompt hash, per-file audit, git/.gitattributes/pytest_cache/Go containment, Python tripwire)", async () => {
     const fxH1 = makeMiniStage0Suite({
@@ -1458,7 +1458,7 @@ describe("Stage-0 executor security, parser, resume-order, and preflight-namespa
     const pyPoisonTrial = resPyPoison.trials.find((t) => t.task_id === "syn-py-noedit" && t.condition_id === "direct-prompt")!;
     expect(pyPoisonTrial.runner_tripwire.ok).toBe(false);
     expect(pyPoisonTrial.followup_passed).toBe(false);
-  }, 60_000);
+  }, 180_000);
 
   test("v3 Fix 1: hidden test rel_path rejects leading-dash CLI flags and Go ... wildcards fail-closed across all layers", async () => {
     const badPaths = ["--help", "--preload=/tmp/evil.ts", "tests/-flag.test.ts", "...", "pkg/.../evil_test.go", "pkg/a...b_test.go"];
@@ -1600,7 +1600,7 @@ describe("Stage-0 executor security, parser, resume-order, and preflight-namespa
     const tNext = resBig.trials.find((t) => t.task_id === "syn-ts-real" && t.condition_id === "strongest-existing-gstack");
     expect(tNext).toBeDefined();
     expect(resBig.issues.some((i) => i.includes("AUDIT_GIT_DIFF"))).toBe(false);
-  }, 60_000);
+  }, 180_000);
 
   test("v3 Self-Audit: OpenRouter HTTP-200 error payload, streaming timeout & >4 MiB cap, and full secret scrubbing", async () => {
     const origFetch = globalThis.fetch;
@@ -2243,7 +2243,7 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     expect(goDirect).toBeDefined();
     expect(goDirect.existing_tests_passed).toBe(true);
     expect(goDirect.followup_passed).toBe(true);
-  }, 60_000);
+  }, 180_000);
 
   test("Preflight Fix 3: recursive CLAUDE.md, CLAUDE.local.md, AGENTS.md, and .claude/ stripping isolates wtDir without mutating base repo or diff metrics", async () => {
     const fx = makeMiniStage0Suite();
@@ -2462,7 +2462,7 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     expect(midCalls).toBe(5); // 3 preflights + turn 1 + crashed turn 2 -> 0 extra calls!
     expect(midRes.budget_status!.unknown_micros).toBeGreaterThan(0);
     expect(midRes.budget_status!.settled_micros).toBeGreaterThan(0);
-  }, 60_000);
+  }, 180_000);
 
   test("Preflight Fix 4 wire protocol: live transport parses Anthropic tool_use + thinking and OpenRouter Gemini 4 Neon reasoning_details + reasoning and echoes them verbatim", async () => {
     const origFetch = globalThis.fetch;
@@ -2848,7 +2848,7 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     expect(tightTurn2Dispatched).toBe(false);
     expect(tightRes.status).toBe("cap_stop");
     expect(tightRes.stop_code).toBe("CAP_STOP");
-  }, 60_000);
+  }, 180_000);
 
   test("Pass-2 regression 2: OpenRouter multi-turn compaction preserves unread parallel tool outputs and compacts only completed turns as valid JSON", async () => {
     const fixedNow = () => new Date(Date.parse("2026-12-15T18:00:00.000Z"));
@@ -3020,7 +3020,7 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     const genericOut = boundToolResult({ stdout: "o".repeat(12_000), stderr: "e".repeat(12_000) });
     expect(Buffer.byteLength(JSON.stringify(genericOut), "utf8")).toBeLessThanOrEqual(16 * 1024);
     expect(genericOut.truncated).toBe(true);
-  }, 60_000);
+  }, 180_000);
 
   test("Pass-2 regression 4: git status -z parses quoted/spaced filenames without corruption and captureWorktreeDiff fails closed on unreadable entries", async () => {
     const fixedNow = () => new Date(Date.parse("2026-12-15T18:00:00.000Z"));
@@ -3100,7 +3100,7 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     } finally {
       if (isNonRoot) chmodSync(unreadable, 0o644);
     }
-  }, 60_000);
+  }, 180_000);
 
   test("Pass-2 minor notes: search_text propagates rd.truncated, dir:'/' rejects absolute paths, and negative unit guards fail closed", () => {
     const repo = makeTemp("simplify-s0-minor-");
@@ -3257,7 +3257,7 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     expect(tDirect.upfront_wall_seconds).toBeGreaterThanOrEqual(0.25);
     const tThree = res.trials.find((t) => t.condition_id === "simplify-3-role")!;
     expect(tThree.upfront_wall_seconds).toBeGreaterThanOrEqual(0.25);
-  }, 60_000);
+  }, 180_000);
 
   test("Round-2 fix 3 (adversarial-native#1): hitMaxCalls grants exactly one grace turn to call finish, then stops if still unfinished", async () => {
     const fx = makeMiniStage0Suite();
@@ -3301,7 +3301,7 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     const tStubborn = res.trials.find((t) => t.condition_id === "strongest-existing-gstack")!;
     expect(tStubborn.upfront_outcome).toBe("timeout");
     expect(stubbornTurns).toBe(2);
-  }, 60_000);
+  }, 180_000);
 
   test("Round-2 fixes 4-9: hunk-aware captureWorktreeDiff, Bearer JSONL scrub, malformed Anthropic tool_use, Neon 600s timeout, atomic batchOverNarrow, and empty tool-stop truncation", async () => {
     // Fix 4 (specialist-batched#3): captureWorktreeDiff audits added lines starting with '++ ' inside diff hunks
@@ -3390,7 +3390,7 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
       const parsed = JSON.parse(line) as { text?: string };
       if (parsed.text) expect(parsed.text).toContain("Bearer [REDACTED]");
     }
-  }, 60_000);
+  }, 180_000);
   test("Stage-0 preflight hotfix (P0): neon-zdr accepts pinned and canonical un-dated OpenRouter ZDR alias while keeping drift/forbidden/other slots strict", async () => {
     const origFetch = globalThis.fetch;
     try {
@@ -3718,7 +3718,7 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     expect(tOrDirect.upfront_outcome).toBe("clean_no_edit");
     const tOrStubborn = res.trials.find((t) => t.model_slot === "neon-zdr" && t.task_id === "syn-ts-real" && t.condition_id === "strongest-existing-gstack")!;
     expect(tOrStubborn.upfront_outcome).toBe("timeout");
-  }, 60_000);
+  }, 180_000);
 
   test("Stage-0 preflight hotfix (resume invariant): SIMPLIFY_CONTRACT_SHA256 & computeStage0ScopeHash match origin/main@a3f2fa8b and --resume completes neon-zdr un-dated alias from opus-5-5 preflight checkpoint", async () => {
     expect(SIMPLIFY_CONTRACT_SHA256).toBe("528420006431966fe61fb092c84ac43f8fcd1e7c0a8389786268d889ba460724");
@@ -4118,7 +4118,7 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     });
     expect(badResumeV2.ok).toBe(false);
     expect(badResumeV2.issues.some((i) => i.includes("SCOPE_HASH_MISMATCH") || i.includes("CHECKPOINT_SCOPE_MISMATCH"))).toBe(true);
-  }, 60_000);
+  }, 180_000);
 
   test("followup_effort.diff_lines_changed captures edits to tracked gitignored files and newly created gitignored files", async () => {
     const fx = makeMiniStage0Suite();
@@ -4171,7 +4171,7 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     expect(tsTrial!.followup_effort).toBeDefined();
     // 1 deleted + 2 added on src/tracked.ignored.ts (3) + 2 added on src/created.ignored.ts (2) = 5 lines changed
     expect(tsTrial!.followup_effort!.diff_lines_changed).toBe(5);
-  }, 60_000);
+  }, 180_000);
 
   test("a finished Stage-0 run is recorded for feature finding with no setup, and an unusable store changes nothing but one stderr line", async () => {
     const fx = makeMiniStage0Suite();

@@ -50,6 +50,12 @@ describe("the shards' plan", () => {
     expect(planShards(units, 2).map((s) => s.map((u) => u.file + u.part))).toEqual([["c1", "b1", "a1"], ["c2", "new1"]]);
   });
 
+  test("keeps a split file's parts in different shards while there are enough, even when one shard has less to do", () => {
+    const units = unitsOf(["a", "b"], { b: ["x"] }, { a: 50, b: 40 });
+    expect(planShards(units, 2).map((s) => s.map((u) => u.file + u.part))).toEqual([["a1", "b2"], ["b1"]]);
+    expect(planShards(units, 1).flat().length).toBe(3);
+  });
+
   test("partPattern and partOf agree: every name matches the pattern of its own part and no other", () => {
     const patterns = ["one|two", "t[wh]", "line\\n"];
     for (const name of ["g one", "two", "three", "a line\nmore one", "a line\nmore", "none of them: x", "", "four"]) {
@@ -62,6 +68,16 @@ describe("the shards' plan", () => {
 describe("split files", () => {
   const body = 'import { describe, test } from "bun:test";\ndescribe("g <x>", () => { test("one", () => {}); test("two\\nlines", () => {}); test.skip("never", () => {}); describe("in", () => test("one", () => {})); });\ntest("top", () => {});\n';
   const files = { "scripts/ci-parts.json": JSON.stringify({ "tests/long.test.ts": ["g <x> one", "two"] }), "tests/long.test.ts": body, "tests/short.test.ts": 'import { test } from "bun:test";\ntest("t", () => {});\n', "timings.json": '{"version":1,"files":{"tests/long.test.ts":900,"tests/short.test.ts":5}}' };
+
+  test("run in their job's copy of the checkout, and a job with no copy fails the shard", () => {
+    const dir = repo({ "tests/a.test.ts": 'import { expect, test } from "bun:test";\nimport { existsSync } from "node:fs";\ntest("t", () => expect(existsSync("copy.txt")).toBe(true));\n' });
+    const run = () => ciTree(dir, ["test", "--core", "--tracked", "--jobs=1", "--shard=1/1", "--timings=timings.json", "--copies=copies", "--reporter-outfile=junit.xml"]);
+    expect(run().status).toBe(1);
+    mkdirSync(join(dir, "copies", "1", "tests"), { recursive: true });
+    writeFileSync(join(dir, "copies", "1", "copy.txt"), "");
+    writeFileSync(join(dir, "copies", "1", "tests", "a.test.ts"), readFileSync(join(dir, "tests", "a.test.ts")));
+    expect(run()).toMatchObject({ status: 0 });
+  }, 60_000);
 
   test("run in parts across shards and merge into the report one whole run gives, each test once", () => {
     const dir = repo(files);
