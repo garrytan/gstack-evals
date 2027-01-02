@@ -126,9 +126,11 @@ export class ProgramBudgetLedger {
         initDb = new Database(tmp, { create: true, strict: true });
         initDb.exec("PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL;"); initDb.exec(SCHEMA);
         initDb.run("INSERT INTO meta (key, value) VALUES ('format', ?), ('authority_id', ?)", [FORMAT, "pba_" + randomUUID()]);
+        // The file is linked already in WAL mode: switching a shared file fails at once with SQLITE_BUSY, whatever busy_timeout says, when another process opens it at the same moment.
+        initDb.exec("PRAGMA journal_mode = WAL;");
         initDb.close(); initDb = null;
         try { linkSync(tmp, path); } catch (e) { if ((e as NodeJS.ErrnoException)?.code !== "EEXIST") throw new LedgerError("E_LEDGER_PATH", `cannot link ledger file: ${(e as Error).message}`); }
-      } catch (e) { throw mapSqliteErr(e); } finally { initDb?.close(false); rmSync(tmp, { force: true }); rmSync(tmp + "-journal", { force: true }); }
+      } catch (e) { throw mapSqliteErr(e); } finally { initDb?.close(false); for (const f of ["", "-journal", "-wal", "-shm"]) rmSync(tmp + f, { force: true }); }
       checkExistingStat(path, true);
     }
     let db: Database;
