@@ -237,7 +237,8 @@ const leaks = ["Finding 1", "holds a key", RUN, "/cso", "DONE", "spent_micros", 
 const scan = (out: string) => {
   for (const f of files(out)) {
     expect([f, f.endsWith(".sealed") || f.endsWith("/session.json")]).toEqual([f, true]);
-    const t = readFileSync(f, "utf8");
+    // Without the encrypted text itself, one long run of base64 letters, which now and then spells a short word such as DONE by chance.
+    const t = readFileSync(f, "utf8").replace(/[A-Za-z0-9+/]{200,}/g, "");
     for (const l of leaks) expect([f, l, t.includes(l)]).toEqual([f, l, false]);
   }
 };
