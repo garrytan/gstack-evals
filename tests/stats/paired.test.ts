@@ -1,6 +1,6 @@
 // Vendored from harness-evals (https://github.com/garrytan/harness-evals) at 70cb3d0197b70d24b4bd3344b8248e908d4710a8, tests/stats-paired.test.ts.
 // MIT License, Copyright (c) 2026 Garry Tan.
-// gstack-evals changes (U2): import paths.
+// gstack-evals changes (U2): import paths, and the fast resampling loops' test.
 import { describe, expect, test } from 'bun:test';
 import {
   clusteredPairedDelta, exactMcNemar, holmAdjusted, minimumDiscordantForSignificance, nonInferiorityP, normalQuantile,
@@ -27,6 +27,50 @@ describe('pairing contract', () => {
     expect(problems([obs('q1', 1, 'c1')], [obs('q1', 1, 'c2')])[0]).toContain('cluster differs for q1');
     expect(problems([obs('q1', null)], [obs('q1', null)])).toEqual(['no eligible pairs']);
     expect(problems([{ id: 'q1', cluster: '', value: 1, eligible: true }], [obs('q1', 1)])).toContain('A: q1 has no cluster id');
+  });
+});
+
+// gstack-evals: clusteredPairedDelta draws its numbers in typed arrays for speed; these are its loops as first written.
+describe('the fast resampling loops', () => {
+  const plain = (pairs: readonly PairedItem[], seed: number, draws: number) => {
+    const by = new Map<string, { sum: number; count: number }>();
+    for (const p of pairs) { const c = by.get(p.cluster) ?? { sum: 0, count: 0 }; c.sum += p.b - p.a; c.count++; by.set(p.cluster, c); }
+    const clusters = [...by.entries()].sort(([x], [y]) => x < y ? -1 : 1).map(([, c]) => c), g = clusters.length, rng = seededRandom(seed), exact = g <= 20;
+    const delta = clusters.reduce((s, c) => s + c.sum, 0) / pairs.length, bootstrap: number[] = [];
+    for (let i = 0; i < draws; i++) {
+      let sum = 0, count = 0;
+      for (let j = 0; j < g; j++) { const c = clusters[Math.floor(rng() * g)]; sum += c.sum; count += c.count; }
+      bootstrap.push(sum / count);
+    }
+    let two = 0, up = 0, down = 0;
+    const patterns = exact ? 2 ** g : draws;
+    for (let i = 0; i < patterns; i++) {
+      let sum = 0;
+      for (let j = 0; j < g; j++) sum += (exact ? ((i >>> j) & 1) === 1 : rng() < 0.5) ? -clusters[j].sum : clusters[j].sum;
+      const d = sum / pairs.length;
+      if (Math.abs(d) >= Math.abs(delta) - 1e-12) two++;
+      if (d >= delta - 1e-12) up++;
+      if (d <= delta + 1e-12) down++;
+    }
+    const p = (k: number) => exact ? k / patterns : (k + 1) / (patterns + 1);
+    return { bootstrap: bootstrap.sort((x, y) => x - y), p_two_sided: p(two), p_greater: p(up), p_less: p(down) };
+  };
+  const item = (i: number, g: number, r: () => number): PairedItem => ({ id: `i${i}`, cluster: `c${i % g}`, a: r() * 3, b: r() < 0.3 ? 1 : r() * 3 });
+
+  test('give the same draws and p-values, bit for bit, as the plain loops, for exact and Monte Carlo tests', () => {
+    const r = seededRandom(11);
+    for (const g of [2, 3, 7, 13, 20, 21, 34, 60]) for (const seed of [0, 7, 2 ** 31, 2 ** 32 - 1, 2761949298]) {
+      const pairs = Array.from({ length: g + Math.floor(r() * 2 * g) }, (_, i) => item(i, g, r)), got = clusteredPairedDelta(pairs, { seed, draws: 1000 });
+      expect({ bootstrap: got.bootstrap, p_two_sided: got.p_two_sided, p_greater: got.p_greater, p_less: got.p_less }).toEqual(plain(pairs, seed, 1000));
+    }
+  });
+
+  test('stay the same past the 4.9 million numbers after which the generator\'s running sum is no longer exact', () => {
+    const r = seededRandom(5), pairs = Array.from({ length: 50 }, (_, i) => item(i, 25, r)), got = clusteredPairedDelta(pairs, { seed: 3, draws: 110_000 });
+    expect(2 * 25 * 110_000 * 0x6D2B79F5).toBeGreaterThan(2 ** 53);
+    const want = plain(pairs, 3, 110_000);
+    expect([got.p_two_sided, got.p_greater, got.p_less]).toEqual([want.p_two_sided, want.p_greater, want.p_less]);
+    expect(got.bootstrap.every((d, i) => Object.is(d, want.bootstrap[i]))).toBe(true);
   });
 });
 

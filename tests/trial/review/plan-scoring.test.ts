@@ -57,7 +57,7 @@ function unitFixture() {
 
 const bare = (name: string) => ({ tree_sha256: name + "-tree", skill: null, gstack: null, plugins: [] });
 const baseInput = (prepared: PreparedUnit, suite: string, arms: string[], out: string, journal: string | null): ReviewRunInput => ({
-  host: "claude", suite: { id: suite, sha256: null }, units: [prepared], arms: arms.map((name) => ({ name, told: name === "gstack" ? "gstack" : "none" })), models: [OPUS], passes: 1, parallel: arms.length, timeoutS: 3, cap: null,
+  host: "claude", suite: { id: suite, sha256: null }, units: [prepared], arms: arms.map((name) => ({ name, told: name === "gstack" ? "gstack" : "none" })), models: [OPUS], passes: 1, parallel: arms.length, timeoutS: 6, cap: null,
   runId: "plan-scoring", out, date: "2026-10-31", policy, keyBase: { image_digest: null, recipe: "test", host_version: null, adapter_sha256: "test", isolation: "process" }, journal, plan: { lens: "ceo" },
   severityMap: Object.fromEntries(arms.map((a) => [a, PLAN_SEVERITY_MAP])), env: {},
 });
@@ -152,8 +152,8 @@ const CASES: Record<string, { script: (out: string) => Script; persona?: "down";
       cli.emit("error", new Error("write EPIPE"));
     }
   } },
-  // gstack-timing-ok: the wait only outlasts the 3 s wall clock, so the timer fires after the infra stop; nothing is asserted on elapsed time
-  errortimeout: { script: () => async function* (_sdk, cli) { yield init; yield toolsOnly; cli.emit("error", new Error("read ECONNRESET")); await new Promise((r) => setTimeout(r, 13_500)); } },
+  // gstack-timing-ok: the wait only outlasts the 6 s wall clock, so the timer fires after the infra stop; nothing is asserted on elapsed time
+  errortimeout: { script: () => async function* (_sdk, cli) { yield init; yield toolsOnly; cli.emit("error", new Error("read ECONNRESET")); await new Promise((r) => setTimeout(r, 16_500)); } },
   exit137: { cli: "read _; exit 137", script: () => async function* (_sdk, cli) {
     yield init;
     yield assistant(text("Reading the plan."));
