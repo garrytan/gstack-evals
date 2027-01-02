@@ -157,6 +157,19 @@ jobs:
           node24="$(ls -d "$RUNNER_TOOL_CACHE"/node/24.*/x64/bin | tail -n 1)"
           "$node24/node" --version | grep '^v24[.]'
           printf '%s\n' "$node24" >> "$GITHUB_PATH"
+      - name: Make bubblewrap work
+        id: bwrap
+        background: true
+        # Blocks: part of the tests. A test in tests/trial/grader.test.ts leaves out its sandbox checks without it. Ubuntu 24.04 comes
+        # without it and lets no unnamed program make a user namespace, so its profile names it, as newer releases do themselves.
+        run: |
+          if ! bwrap --ro-bind / / true 2> /dev/null; then
+            cd "$(mktemp -d)"
+            apt-get download -q bubblewrap || { sudo apt-get update -q && apt-get download -q bubblewrap; }
+            sudo dpkg -x bubblewrap_*.deb /
+            printf 'abi <abi/4.0>,\nprofile bwrap /usr/bin/bwrap flags=(unconfined) {\n  userns,\n}\n' | sudo apparmor_parser -r
+            bwrap --ro-bind / / true
+          fi
       - name: Wait for the code and Bun
         wait: [code, bun]
       - name: Docs-only scope (the base branch's scripts/docs-only.ts; any error runs every check)
@@ -175,8 +188,8 @@ jobs:
       - name: Install (frozen lockfile)
         # Blocks: a build step. The lockfile stops a package version nobody chose from running here.
         run: bun install --frozen-lockfile
-      - name: Wait for gstack and Node 24
-        wait: [gstack, node]
+      - name: Wait for gstack, Node 24 and bubblewrap
+        wait: [gstack, node, bwrap]
       - name: Give each of the 3 test processes its own copy of the checkout
         # Blocks: a build step. Each copy is an overlay over this checkout with its changes in memory, so tests that run side by
         # side never see each other's files.
