@@ -345,7 +345,7 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
       expect([job, scope >= 0, list[scope + 1]!.id]).toEqual([job, true, "text"]);
       for (const i of gated.keys()) expect([job, i, i > scope + 1]).toEqual([job, i, true]);
       for (const [i, s] of list.entries()) {
-        const when = i === scope || i === scope + 1 ? SCOPE_IF : gated.get(i);
+        const when = i === scope + 1 ? "github.event_name == 'pull_request'" : i === scope ? SCOPE_IF : gated.get(i);
         expect([job, s.name ?? s.uses, s.if, s["continue-on-error"]]).toEqual([job, s.name ?? s.uses, when, undefined]);
       }
     }
