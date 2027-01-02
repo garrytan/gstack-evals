@@ -85,3 +85,5 @@ On average the page costs $0.96 a session against $0.34 for plain Opus, and take
 - **The cases stay private,** so that they can be used again. Nobody outside can check single cases.
 
 **Interests.** Garry Tan makes gstack and pays for this work. Claude Opus 5.6 did the work in both versions, wrote our cases, ran the test, settled the disputed messages and wrote this report. An agent working on gstack wrote the page. The closing messages were read by GPT-6.3 Astra from OpenAI and Gemini 4 Neon from Google. The same two models checked the choice of the two new cases and read this report before it was published. OpenAI began through YC Research, and Garry Tan runs YC.
+
+A trial line.
