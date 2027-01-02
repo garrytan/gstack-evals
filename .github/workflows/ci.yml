@@ -8,7 +8,7 @@
 # Time: checks and sealed are to be green within 120 seconds of a push. checks warns when a run took longer, and never fails for it.
 # Shards: PR-blocking CI runs core and active-lane tests
 # (`scripts/ci-tree.ts list --core`), while frozen historical lane suites run in ci-frozen.yml on path triggers,
-# nightly schedule, and manual dispatch. 14 shards on GitHub-hosted ubuntu-latest runners each run their share of the files, 4 at
+# nightly schedule, and manual dispatch. 12 shards on GitHub-hosted ubuntu-latest runners each run their share of the files, 4 at
 # a time, longest first (scripts/ci-shards.ts), balanced by .github/test-timings.json. The few files too long for one
 # shard are split by test name in scripts/ci-parts.json.
 # The checks job, the required check, starts beside the shards, runs typecheck and the small checks, then reads this run's own
@@ -49,7 +49,7 @@ concurrency:
 
 jobs:
   tests:
-    name: tests (${{ matrix.shard }}/14)
+    name: tests (${{ matrix.shard }}/12)
     # GitHub-hosted ubuntu-latest runner (4 vCPUs on public repos).
     runs-on: ubuntu-latest
     # 45, not 25: on 2026-11-06 (08:55 to 19:10 UTC) green runs took 16.8 to 24.8 minutes, main's push at 2ef5833 took 24.2, and three attempts were cancelled at the 25-minute limit.
@@ -57,16 +57,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         # Blocks: a build step. Every later step needs the code.
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Read /usr's file list in the background, so the tests find it in memory
-        # tests/tbv/held.test.ts's confinement probe walks all of /usr, which took over a minute from a new runner's cold disk.
-        run: (find /usr -mindepth 2 -maxdepth 2 -print0 | xargs -0 -P 16 -n 8 sh -c 'find "$@" -size +0 > /dev/null 2>&1' sh > /dev/null 2>&1 &)
+      - name: Move the runner image's Android, Haskell, Conda, Swift, Julia and vcpkg trees out of /usr
+        # No test uses them, and tests/tbv/held.test.ts walks all of /usr, which took over a minute with them there.
+        run: |
+          sudo mkdir -p /opt/unused
+          for d in /usr/local/lib/android /usr/local/.ghcup /usr/share/miniconda /usr/share/swift /usr/local/julia* /usr/local/share/vcpkg; do
+            [ ! -e "$d" ] || sudo mv "$d" /opt/unused/
+          done
+          [ "${{ matrix.shard }}" != 12 ] || time find /usr -xdev -type d | cut -d/ -f1-5 | sort | uniq -c | sort -rn | head -50
       - name: Install Bun from the release zip, or from npm if GitHub's download keeps failing, checked against a pinned SHA-256
         # Blocks: a build step. The digest check stops a tampered download from running here.
         # Four tries at the release zip, with waits of 15, 30 and 60 seconds between them, then the same version's npm package.
@@ -122,10 +127,10 @@ jobs:
           git -C "$RUNNER_TEMP/gstack" fetch -q --depth 1 https://github.com/garrytan/gstack.git refs/heads/stable
           git -C "$RUNNER_TEMP/gstack" checkout -q --detach FETCH_HEAD
           printf 'gstack stable: v%s %s\n' "$(cat "$RUNNER_TEMP/gstack/VERSION")" "$(git -C "$RUNNER_TEMP/gstack" rev-parse HEAD)"
-      - name: Tests, shard ${{ matrix.shard }} of 14, 4 files at a time
+      - name: Tests, shard ${{ matrix.shard }} of 12, 4 files at a time
         # Blocks: a test.
         if: steps.scope.outputs.docs_only != 'true'
-        run: bun scripts/ci-tree.ts test --core --tracked --jobs=4 --shard=${{ matrix.shard }}/14 --timings=.github/test-timings.json --reporter-outfile="$RUNNER_TEMP/junit.xml"
+        run: bun scripts/ci-tree.ts test --core --tracked --jobs=4 --shard=${{ matrix.shard }}/12 --timings=.github/test-timings.json --reporter-outfile="$RUNNER_TEMP/junit.xml"
       - name: The tests left this shard's checkout at HEAD and unchanged
         # Blocks: part of the tests. A pass counts only for this commit's own files.
         if: steps.scope.outputs.docs_only != 'true'
@@ -235,17 +240,17 @@ jobs:
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
           script: |
-            await require('./scripts/wait-for-shards.cjs')({ github, context, core, shards: 14 })
+            await require('./scripts/wait-for-shards.cjs')({ github, context, core, shards: 12 })
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         # Blocks: part of the tests. The next step reads these reports.
         if: steps.scope.outputs.docs_only != 'true'
         with:
           pattern: junit-*
           path: ${{ runner.temp }}/junit
-      - name: Every test file ran in exactly one shard (one JUnit report from each of the 14)
+      - name: Every test file ran in exactly one shard (one JUnit report from each of the 12)
         # Blocks: a test. It catches a test file that never ran.
         if: steps.scope.outputs.docs_only != 'true'
-        run: bun scripts/ci-tree.ts merge --shards 14 --dir "$RUNNER_TEMP/junit" --out "$RUNNER_TEMP/junit.xml" --timings-out "$RUNNER_TEMP/test-timings/test-timings.json"
+        run: bun scripts/ci-tree.ts merge --shards 12 --dir "$RUNNER_TEMP/junit" --out "$RUNNER_TEMP/junit.xml" --timings-out "$RUNNER_TEMP/test-timings/test-timings.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: steps.scope.outputs.docs_only != 'true'
         with:

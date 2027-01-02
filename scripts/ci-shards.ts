@@ -69,7 +69,8 @@ export function unitSuite(xml: string, u: Unit, wallMs: number): string {
   return suites[0]!.xml.replace("<testsuite", "<testsuite" + mark);
 }
 
-/** Runs the units, jobs at a time, and writes one JUnit report. A unit that fails or reports no test makes the result false. */
+/** Runs the units, jobs at a time, and writes one JUnit report. The first and longest unit decides when the shard ends, so the
+ * others yield the processor to it. A unit that fails or reports no test makes the result false. */
 export async function runUnits(units: readonly Unit[], o: { jobs: number; outfile: string; command: string[] }): Promise<boolean> {
   const dir = mkdtempSync(join(tmpdir(), "ci-units-"));
   const suites: string[] = [], failed: string[] = [], started = performance.now();
@@ -77,9 +78,9 @@ export async function runUnits(units: readonly Unit[], o: { jobs: number; outfil
   const worker = async () => {
     while (next < units.length) {
       const i = next++, u = units[i]!, report = join(dir, i + ".xml"), t = performance.now();
-      const p = Bun.spawn([...o.command, "--reporter=junit", "--reporter-outfile=" + report, ...(u.pattern === null ? [] : ["--test-name-pattern=" + u.pattern]), "./" + u.file], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const p = Bun.spawn([...(i === 0 ? [] : ["nice", "-n", "10"]), ...o.command, "--reporter=junit", "--reporter-outfile=" + report, ...(u.pattern === null ? [] : ["--test-name-pattern=" + u.pattern]), "./" + u.file], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
       const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
-      const wall = performance.now() - t;
+      const wall = performance.now() - t, cpu = Number(p.resourceUsage()?.cpuTime.total ?? 0) / 1e6;
       let problem = code === 0 ? "" : "exited " + (p.signalCode ?? code);
       try {
         suites.push(unitSuite(existsSync(report) ? readFileSync(report, "utf8") : "", u, wall));
@@ -87,7 +88,7 @@ export async function runUnits(units: readonly Unit[], o: { jobs: number; outfil
         problem ||= (e as Error).message;
       }
       if (problem) failed.push(unitName(u) + ": " + problem);
-      console.log((problem ? "FAIL " : "ok   ") + (wall / 1000).toFixed(1).padStart(6) + " s  " + unitName(u) + (problem ? ": " + problem + "\n" + out + err : ""));
+      console.log((problem ? "FAIL " : "ok   ") + (wall / 1000).toFixed(1).padStart(6) + " s, cpu " + cpu.toFixed(1).padStart(5) + " s  " + unitName(u) + (problem ? ": " + problem + "\n" + out + err : ""));
     }
   };
   await Promise.all(Array.from({ length: o.jobs }, worker));

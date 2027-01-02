@@ -3380,7 +3380,7 @@ describe("Stage-0 preflight blocker fixes and multi-turn tool-use loop ($0 API, 
     expect(tDirect.mode_safety_violations).toBeGreaterThanOrEqual(13);
 
     const cellDirs = readdirSync(join(outDir, "cells"));
-    const untouchedDir = cellDirs.find((d) => d.includes("untouched-original"));
+    const untouchedDir = cellDirs.find((d) => d.includes("syn-ts-real") && d.includes("untouched-original"));
     expect(untouchedDir).toBeDefined();
     const txPath = join(outDir, "cells", untouchedDir!, "transcript.jsonl");
     const txLines = readFileSync(txPath, "utf8").trim().split("\n");
