@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { joinParts, partOf, partPattern, planShards, readParts, type Timings, unitsOf } from "../../scripts/ci-shards.ts";
+import { BIG_MACHINE, joinParts, partOf, partPattern, planShards, readParts, type Timings, unitsOf } from "../../scripts/ci-shards.ts";
 import { mergeShards, selectTests } from "../../scripts/ci-tree.ts";
 import { junitCases } from "../../src/rig/tier.ts";
 
@@ -54,6 +54,23 @@ describe("the shards' plan", () => {
     const units = unitsOf(["a", "b"], { b: ["x"] }, { files: { a: 50, b: 40 }, parts: { b: [20, 20] } });
     expect(planShards(units, 2).map((s) => s.map((u) => u.file + u.part))).toEqual([["a1", "b2"], ["b1"]]);
     expect(planShards(units, 1).flat().length).toBe(3);
+  });
+
+  test("plans for the jobs each shard runs side by side, keeps little beside a long file, and still loses no unit", () => {
+    const units = unitsOf(["long", "a", "b", "c", "d"], {}, { files: { long: 60, a: 20, b: 20, c: 20, d: 20 } });
+    expect(planShards(units, 2, 2).map((s) => s.map((u) => u.file))).toEqual([["long"], ["a", "b", "c", "d"]]);
+    const files = selectTests("core", root), all = unitsOf(files, readParts(root), { files: {} });
+    expect(planShards(all, 16, 3).flat().map((u) => u.file + " " + u.part).sort()).toEqual(all.map((u) => u.file + " " + u.part).sort());
+  });
+
+  test("opens shards 1 and 2, the ones ci.yml runs on larger machines, with the two longest single tests, whatever the timings say", () => {
+    const shards = (Bun.YAML.parse(readFileSync(join(root, ".github/workflows/ci.yml"), "utf8")) as { jobs: { tests: { strategy: { matrix: { shard: number[] } } } } }).jobs.tests.strategy.matrix.shard.length;
+    const files = selectTests("core", root), measured = JSON.parse(readFileSync(join(root, ".github", "test-timings.json"), "utf8")) as Timings;
+    for (const t of [measured, { files: {} }]) {
+      const first = planShards(unitsOf(files, readParts(root), t), shards, 3).map((s) => s[0]!);
+      expect(first.slice(0, 2).map((u) => [u.file, u.part]).sort()).toEqual(BIG_MACHINE.map((f) => [f, 1]).sort());
+    }
+    expect(partOf(readParts(root)[BIG_MACHINE[1]!]!, "two Stage-0 runs with no program id are two records")).toBe(1);
   });
 
   test("partPattern and partOf agree: every name matches the pattern of its own part and no other", () => {
@@ -128,7 +145,7 @@ describe("a shard is red", () => {
 });
 
 describe("wait-for-shards.cjs", () => {
-  type Job = { name: string; status: string; conclusion: string | null; started_at?: string; completed_at?: string };
+  type Job = { name: string; status: string; conclusion: string | null; started_at?: string; completed_at?: string | null; steps?: { name: string; conclusion: string | null }[] };
   const wait = createRequire(import.meta.url)("../../scripts/wait-for-shards.cjs") as (o: object) => Promise<void>;
   const job = (i: number, conclusion: string | null = "success"): Job => ({ name: "tests (" + i + "/3)", status: conclusion ? "completed" : "in_progress", conclusion, started_at: "2027-01-01T00:00:10Z", completed_at: "2027-01-01T00:01:00Z" });
   /** Serves the job lists in turn, the last one forever, and returns what the step said. */
@@ -161,6 +178,15 @@ describe("wait-for-shards.cjs", () => {
 
   test("fails when a shard failed, was cancelled, was skipped or timed out, without waiting for the rest", async () => {
     for (const c of ["failure", "cancelled", "skipped", "timed_out", "neutral", "action_required"]) expect([c, (await run([[job(1, c), job(2, null), job(3, null)]])).failed]).toEqual([c, ["failed: the tests are red: tests (1/3) ended " + c]]);
+  });
+
+  test("counts a running shard as passed once the upload of its report succeeded after every step before it, and never before", async () => {
+    const last = (Bun.YAML.parse(readFileSync(join(root, ".github/workflows/ci.yml"), "utf8")) as { jobs: { tests: { steps: { name?: string }[] } } }).jobs.tests.steps.at(-1)!.name!;
+    const running = (...conclusions: (string | null)[]): Job => ({ ...job(2, null), completed_at: null, steps: [...conclusions.map((conclusion, i) => ({ name: i === conclusions.length - 1 ? last : "step " + i, conclusion })), { name: "Complete job", conclusion: null }] });
+    const polls = async (j: Job) => run([[job(1), j, job(3)], [job(1), job(2), job(3)]]);
+    expect(await polls(running("success", "skipped", "success"))).toEqual({ failed: [], warned: [], polls: 1 });
+    for (const c of [["success", null], ["failure", "success"], [null, "success"], ["cancelled", "success"], ["success", "skipped"], ["success", "failure"], ["success"]]) expect([c, (await polls(running(...c))).polls]).toEqual([c, 2]);
+    expect((await run([[job(1), { ...running("success", "success"), status: "completed", conclusion: "cancelled" }, job(3)]])).failed).toEqual(["failed: the tests are red: tests (2/3) ended cancelled"]);
   });
 
   test("fails when a shard never appears, is listed twice or GitHub stops answering", async () => {
