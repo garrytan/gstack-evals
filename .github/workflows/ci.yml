@@ -243,7 +243,7 @@ jobs:
       - &text
         name: Text-only scope (the base branch's scripts/ci-plan.cjs; any error runs every test)
         id: text
-        if: github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch
+        if: github.event_name == 'pull_request'
         shell: bash
         run: |
           answer="no: no scripts/ci-plan.cjs on the base, so every test runs"
@@ -414,7 +414,7 @@ jobs:
           grep -q '^docs_only=' "$GITHUB_OUTPUT" || echo "::warning::scripts/docs-only.ts wrote no verdict (exit $code), so every check runs"
       - name: Text-only scope (the base branch's scripts/ci-plan.cjs; any error runs every test)
         id: text
-        if: github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch
+        if: github.event_name == 'pull_request'
         shell: bash
         run: |
           answer="no: no scripts/ci-plan.cjs on the base, so every test runs"
