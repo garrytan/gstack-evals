@@ -146,7 +146,7 @@ describe("a shard is red", () => {
 
 describe("wait-for-shards.cjs", () => {
   type Job = { name: string; status: string; conclusion: string | null; started_at?: string; completed_at?: string | null; steps?: { name: string; conclusion: string | null }[] };
-  const wait = createRequire(import.meta.url)("../../scripts/wait-for-shards.cjs") as (o: object) => Promise<void>;
+  const wait = createRequire(import.meta.url)("../../scripts/wait-for-shards.cjs") as ((o: object) => Promise<void>) & { takeLateShard: (o: object) => Promise<void> };
   const job = (i: number, conclusion: string | null = "success"): Job => ({ name: "tests (" + i + "/3)", status: conclusion ? "completed" : "in_progress", conclusion, started_at: "2027-01-01T00:00:10Z", completed_at: "2027-01-01T00:01:00Z" });
   /** Serves the job lists in turn, the last one forever, and returns what the step said. */
   const run = async (lists: (Job[] | Error)[], startedAgo = 60, artifacts: { name: string; created_at: string; expired?: boolean }[] = []) => {
@@ -213,6 +213,54 @@ describe("wait-for-shards.cjs", () => {
     expect((await run([[job(1), job(2)]])).failed).toEqual(["failed: the tests are red: no such job in this run: tests (3/3)"]);
     expect((await run([[job(1), job(1), job(2), job(3)]])).failed).toEqual(["failed: the tests are red: tests (1/3) is listed 2 times"]);
     expect((await run([new Error("403")])).failed).toEqual(["failed: GitHub did not list this run's jobs for 5 minutes, so the test shards are unproven: 403"]);
+  });
+
+  test("counts a late shard as passed by a spare's report made since the spare started, and by no other report", async () => {
+    const spare = (conclusion: string | null = null): Job => ({ ...job(0, conclusion), name: "spare (second)", completed_at: null });
+    const late = { ...job(2, null), completed_at: null };
+    const polls = (name: string, s: Job, created_at = "2027-01-01T00:00:50Z", own: Job = late) => run([[job(1), own, job(3), s], [job(1), job(2), job(3)]], 60, [{ name, created_at }]);
+    for (const own of [late, { ...late, status: "queued" }]) for (const c of [null, "success"]) expect(await polls("junit-2-spare-second", spare(c), undefined, own)).toEqual({ failed: [], warned: [], polls: 1 });
+    for (const name of ["junit-1-spare-second", "junit-2-spare-first", "junit-2-spare-", "junit-22-spare-second"]) expect([name, (await polls(name, spare())).polls]).toEqual([name, 2]);
+    expect((await polls("junit-2-spare-second", spare(), "2027-01-01T00:00:09Z")).polls).toBe(2);
+  });
+
+  test("a shard or a spare that failed stays red, whatever the other one reported", async () => {
+    const spare = (conclusion: string | null): Job => ({ ...job(0, conclusion), name: "spare (first)" });
+    const report = [{ name: "junit-2-spare-first", created_at: "2027-01-01T00:00:50Z" }];
+    expect((await run([[job(1), job(2, "failure"), job(3), spare("success")]], 60, report)).failed).toEqual(["failed: the tests are red: tests (2/3) ended failure"]);
+    for (const c of ["failure", "cancelled", "timed_out"]) expect((await run([[job(1), job(2), job(3), spare(c)]], 60, report)).failed).toEqual(["failed: the tests are red: spare (first) ended " + c]);
+  });
+
+  /** What a spare takes, from each shard's Tests step in turn (null: its job has no such step yet), polled until it decides. */
+  const take = async (which: string, polls: (string | null)[][], startedAgo = 30) => {
+    const said: string[] = [];
+    let at = Date.parse("2027-01-01T00:00:00Z") + startedAgo * 1000, n = 0;
+    const jobs = (l: (string | null)[]) => l.map((status, i) => ({ name: "tests (" + (i + 1) + "/" + l.length + ")", status: status === "done" ? "completed" : status ? "in_progress" : "queued", steps: status && status !== "done" ? [{ name: "Install", status: "completed" }, { name: "Tests, shard " + (i + 1) + " of 3", status }] : [] }));
+    await wait.takeLateShard({
+      shards: 3, take: which, now: () => at, sleep: async (ms: number) => void (at += ms),
+      context: { repo: { owner: "o", repo: "r" }, runId: 7 },
+      core: { info: () => {}, warning: (m: string) => void said.push("warning"), setOutput: (k: string, v: string) => void said.push(k + "=" + v) },
+      github: { rest: { actions: {
+        getWorkflowRun: async () => ({ data: { run_started_at: "2027-01-01T00:00:00Z" } }),
+        listJobsForWorkflowRun: async () => { const l = polls[Math.min(n++, polls.length - 1)]!; if (!l.length) throw new Error("502"); return { data: { jobs: jobs(l) } }; },
+      } } },
+    });
+    return [said, (at - Date.parse("2027-01-01T00:00:00Z")) / 1000];
+  };
+
+  test("a spare takes the shard furthest behind that has not begun its tests 50 seconds into the run, the second spare the next one, and nothing when all have", async () => {
+    const late = [["in_progress", "pending", null]];
+    expect(await take("first", late)).toEqual([["shard=3"], 51]);
+    expect(await take("second", late)).toEqual([["shard=2"], 51]);
+    expect(await take("second", late, 80)).toEqual([["shard=2"], 80]);
+    expect(await take("second", [["in_progress", "pending", "in_progress"]])).toEqual([["shard=2"], 51]);
+    expect(await take("first", [["in_progress", "pending", null], ["done", "in_progress", "completed"]])).toEqual([[], 33]);
+    expect(await take("first", [["in_progress", "pending", null], []])).toEqual([["warning"], 33]);
+  });
+
+  test("a spare knows a shard's test step by the name ci.yml gives it", () => {
+    const names = (Bun.YAML.parse(readFileSync(join(root, ".github/workflows/ci.yml"), "utf8")) as { jobs: { tests: { steps: { name?: string; run?: string }[] } } }).jobs.tests.steps.filter((s) => s.name?.startsWith("Tests, shard "));
+    expect(names.map((s) => s.run!.slice(0, 29))).toEqual(["bun scripts/ci-tree.ts test -"]);
   });
 
   test("warns, and does not fail, when the run took over 120 seconds", async () => {

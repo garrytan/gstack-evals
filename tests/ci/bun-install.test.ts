@@ -23,7 +23,7 @@ const WRONG = "0".repeat(64);
 const RETRIES = ["curl " + ZIP_URL, "sleep 15", "curl " + ZIP_URL, "sleep 30", "curl " + ZIP_URL, "sleep 60", "curl " + ZIP_URL];
 
 // The release stub fails its first STUB_RELEASE_FAILS calls as a 504 burst does, leaving a partial file behind as a cut-off
-// transfer would, then serves STUB_ZIP. The npm stub serves STUB_TGZ unless STUB_NPM says fail.
+// transfer would, then serves STUB_ZIP; with STUB_RELEASE_SLOW they fail as curl's own speed or time limit does. The npm stub serves STUB_TGZ unless STUB_NPM says fail.
 const CURL = [
   "#!/usr/bin/env bash",
   'url="@{@: -1}"',
@@ -33,6 +33,7 @@ const CURL = [
   "  https://github.com/*)",
   '    if [ "$(grep -c "^curl https://github.com/" "$STUB_LOG")" -le "$STUB_RELEASE_FAILS" ]; then',
   '      printf partial > "$out"',
+  '      if [ "$STUB_RELEASE_SLOW" = 1 ]; then echo "curl: (28) Operation too slow" >&2; exit 28; fi',
   '      echo "curl: (22) The requested URL returned error: 504" >&2',
   "      exit 22",
   "    fi",
@@ -52,7 +53,7 @@ const sh = (script: string, cwd: string) => {
 };
 const sha256 = (path: string) => createHash("sha256").update(readFileSync(path)).digest("hex");
 
-type Case = { releaseFails?: number; npm?: "fail"; version?: string; zipBinary?: false; tgzBinary?: false; zipSha?: string; tgzSha?: string };
+type Case = { releaseFails?: number; slow?: true; npm?: "fail"; version?: string; zipBinary?: false; tgzBinary?: false; zipSha?: string; tgzSha?: string };
 
 function runStep(install: (typeof installs)[number], c: Case = {}) {
   const root = mkdtempSync(join(tmpdir(), "bun-install-"));
@@ -89,6 +90,7 @@ function runStep(install: (typeof installs)[number], c: Case = {}) {
         STUB_ZIP: join(root, "z", "bun.zip"),
         STUB_TGZ: join(root, "t", "bun.tgz"),
         STUB_RELEASE_FAILS: String(c.releaseFails ?? 0),
+        STUB_RELEASE_SLOW: c.slow ? "1" : "",
         STUB_NPM: c.npm ?? "ok",
       },
     });
@@ -112,7 +114,7 @@ test("a run leaves no temp directory behind", () => {
 });
 
 test("every workflow that installs Bun has the step, with the pins and no other input", () => {
-  expect(installs.map((i) => i.f)).toEqual(["ci-frozen.yml", "ci-frozen.yml", "ci.yml", "ci.yml", "rig.yml", "sealed.yml"]);
+  expect(installs.map((i) => i.f)).toEqual(["ci-frozen.yml", "ci-frozen.yml", "ci.yml", "ci.yml", "ci.yml", "rig.yml", "sealed.yml"]);
   for (const i of installs) expect(Object.keys(i.env).sort()).toEqual(["BUN_NPM_SHA256", "BUN_SHA256", "BUN_VERSION"]);
 });
 
@@ -136,6 +138,15 @@ for (const install of installs) {
       expect(r.log).toEqual([...RETRIES, "curl " + TGZ_URL]);
       expect([r.ok, r.path]).toEqual([true, r.onPath]);
       expect(r.out).toContain("::warning::The Bun release download failed 4 times, so this job installs @oven/bun-linux-x64@1.4.4 from registry.npmjs.org");
+    });
+
+    test("goes straight to the npm package when a release download is too slow, and still checks it", () => {
+      const r = runStep(install, { releaseFails: 4, slow: true });
+      expect(r.log).toEqual(["curl " + ZIP_URL, "curl " + TGZ_URL]);
+      expect([r.ok, r.path]).toEqual([true, r.onPath]);
+      expect(r.out).toContain("::warning::The Bun release download was too slow, so this job installs @oven/bun-linux-x64@1.4.4 from registry.npmjs.org");
+      const wrong = runStep(install, { releaseFails: 4, slow: true, tgzSha: WRONG });
+      expect([wrong.ok, wrong.path, wrong.unpacked]).toEqual([false, null, false]);
     });
 
     test("refuses a release zip whose digest does not match, and does not fall back", () => {
