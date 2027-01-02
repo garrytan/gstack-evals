@@ -20,7 +20,6 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { junitCases } from "../src/rig/tier.ts";
 import { joinParts, type Parts, planShards, PARTS_FILE, readParts, runUnits, type Timings, topSuites, unitsOf } from "./ci-shards.ts";
-import { readTextTests, TEXT_TESTS_FILE, watchTextFolders } from "./text-guard.ts";
 
 export const CHECK = "check:";
 const SHA = /^[0-9a-f]{40}$/;
@@ -58,7 +57,7 @@ export const FROZEN_QUICK_PREFIXES: readonly string[] = [
   "quick/replay/",
 ];
 
-export type TestScope = "core" | "text" | "frozen" | "all";
+export type TestScope = "core" | "frozen" | "all";
 
 /** Frozen lane names from scripts/frozen-lanes.txt (comments and blank lines stripped). */
 export function readFrozenLanes(root = "."): string[] {
@@ -101,19 +100,13 @@ export function allWorkspaceTests(root = "."): string[] {
   return [...new Set(r.stdout.split("\0").filter((f) => f && TEST_FILE.test(f) && !IGNORED_DIR.test(f) && existsSync(join(root, f))))].sort();
 }
 
-/** Partition tracked test files at HEAD into core+active ("core"), frozen historical ("frozen"), or all ("all"). "text" is the part of core that scripts/text-tests.txt lists. */
+/** Partition tracked test files at HEAD into core+active ("core"), frozen historical ("frozen"), or all ("all"). */
 export function selectTests(scope: TestScope, root = ".", files?: readonly string[]): string[] {
   const all = files ? [...files] : allTrackedTests(root);
   if (scope === "all") return all;
   const prefixes = frozenTestPrefixes(root);
   const isFrozen = (f: string) => prefixes.some((p) => f.startsWith(p));
-  const core = all.filter((f) => !isFrozen(f));
-  if (scope === "text") {
-    const { tests } = readTextTests(root), gone = tests.find((f) => !core.includes(f));
-    if (gone) throw new Error(TEXT_TESTS_FILE + " lists " + gone + ", which is no core test");
-    return core.filter((f) => tests.includes(f));
-  }
-  return scope === "frozen" ? all.filter(isFrozen) : core;
+  return scope === "frozen" ? all.filter(isFrozen) : all.filter((f) => !isFrozen(f));
 }
 
 export interface TreeRecord {
@@ -278,7 +271,6 @@ function parseScopeFlag(args: string[]): { scope: TestScope; rest: string[] } {
   const rest: string[] = [];
   for (const arg of args) {
     if (arg === "--core") scope = "core";
-    else if (arg === "--text") scope = "text";
     else if (arg === "--frozen") scope = "frozen";
     else if (arg === "--all") scope = "all";
     else rest.push(arg);
@@ -293,13 +285,13 @@ function merge(args: string[]) {
   const scopeRaw = optional(args, "--scope");
   const reports = Array.from({ length: shards }, (_, i) => {
     const own = join(dir, "junit-" + (i + 1), "junit.xml");
-    const path = [own, ...["first", "second"].map((t) => join(dir, "junit-" + (i + 1) + "-spare-" + t, "junit.xml")), ...(shards === 1 ? [join(dir, "junit.xml")] : [])].find((p) => existsSync(p)) ?? own; // one report a shard, its own first; the download unpacks a run's only report without a folder
+    const path = [own, ...["first", "second"].map((t) => join(dir, "junit-" + (i + 1) + "-spare-" + t, "junit.xml"))].find((p) => existsSync(p)) ?? own; // one report a shard, its own first
     if (!existsSync(path)) throw new Error("shard " + (i + 1) + " uploaded no report (" + path + ")");
     return readFileSync(path, "utf8");
   });
   let inventory: string[];
   if (scopeRaw !== null) {
-    if (scopeRaw !== "core" && scopeRaw !== "text" && scopeRaw !== "frozen" && scopeRaw !== "all") throw new Error("--scope must be core, text, frozen or all");
+    if (scopeRaw !== "core" && scopeRaw !== "frozen" && scopeRaw !== "all") throw new Error("--scope must be core, frozen or all");
     inventory = selectTests(scopeRaw);
   } else {
     const policy = JSON.parse(readFileSync(".gstack/pregate.json", "utf8")) as { ship_lanes_from: Record<string, { inventory: string }> };
@@ -340,16 +332,6 @@ async function runTests(args: string[]) {
   process.exitCode = r.status ?? 1;
 }
 
-/** What is wrong with a test that lists the text folders without a line in scripts/text-tests.txt: a failure in a daily or dispatched run, else only a warning. */
-export const unlistedReader = ({ tests, not }: { tests: string[]; not: string[] }, event = process.env.GITHUB_EVENT_NAME) => (file: string, folders: string[]) => {
-  if (file === "tests/wiki.test.ts" && !folders.length) return "it lists wiki/, but the watch on the text folders saw nothing (scripts/text-guard.ts)";
-  if (!folders.length || tests.includes(file) || not.includes(file)) return "";
-  const line = "it lists " + folders.join(", ") + " and has no line in " + TEXT_TESTS_FILE + ", so a change to text would not run it";
-  if (event === "schedule" || event === "workflow_dispatch") return line;
-  console.log("::warning::" + file + ": " + line);
-  return "";
-};
-
 /** ci.yml's shards: this shard's share of the files, several bun processes at a time (scripts/ci-shards.ts). */
 async function runShard(files: string[], args: string[]) {
   const flag = (name: string) => {
@@ -366,7 +348,7 @@ async function runShard(files: string[], args: string[]) {
   const path = flag("timings"), copies = args.some((a) => a.startsWith("--copies=")) ? resolve(flag("copies")) : undefined;
   const timings = existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Timings) : { files: {} };
   const units = planShards(unitsOf(files, readParts(), timings), count, jobs)[index - 1]!;
-  const ok = await runUnits(units, { jobs, outfile: resolve(flag("reporter-outfile")), command: [process.execPath, "test", "--timeout=" + TEST_TIMEOUT_MS], copies, watch: watchTextFolders, opened: unlistedReader(readTextTests()) });
+  const ok = await runUnits(units, { jobs, outfile: resolve(flag("reporter-outfile")), command: [process.execPath, "test", "--timeout=" + TEST_TIMEOUT_MS], copies });
   process.exitCode = ok ? 0 : 1;
 }
 
@@ -383,7 +365,7 @@ if (import.meta.main) {
       console.log("CHECKOUT: HEAD is GITHUB_SHA and the tree is unchanged");
     }
     else {
-      console.error("usage: bun scripts/ci-tree.ts record --junit <report> --checks <file> --out <tree.json>\n       bun scripts/ci-tree.ts merge --shards <n> --dir <dir> --out <junit.xml> --timings-out <timings.json> [--scope core|text|frozen|all]\n       bun scripts/ci-tree.ts list [--core|--text|--frozen|--all]\n       bun scripts/ci-tree.ts test [--core|--text|--frozen|--all] [bun test flags...]\n       bun scripts/ci-tree.ts test [--core|--text|--frozen|--all] [--tracked] --jobs=<n> --shard=<i>/<n> --timings=<json> --reporter-outfile=<junit.xml> [--copies=<dir>]\n       bun scripts/ci-tree.ts verify-checkout");
+      console.error("usage: bun scripts/ci-tree.ts record --junit <report> --checks <file> --out <tree.json>\n       bun scripts/ci-tree.ts merge --shards <n> --dir <dir> --out <junit.xml> --timings-out <timings.json> [--scope core|frozen|all]\n       bun scripts/ci-tree.ts list [--core|--frozen|--all]\n       bun scripts/ci-tree.ts test [--core|--frozen|--all] [bun test flags...]\n       bun scripts/ci-tree.ts test [--core|--frozen|--all] [--tracked] --jobs=<n> --shard=<i>/<n> --timings=<json> --reporter-outfile=<junit.xml> [--copies=<dir>]\n       bun scripts/ci-tree.ts verify-checkout");
       process.exitCode = 2;
     }
   } catch (e) {

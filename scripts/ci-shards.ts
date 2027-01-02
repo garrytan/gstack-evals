@@ -88,16 +88,14 @@ export function unitSuite(xml: string, u: Unit, wallMs: number): string {
 /** Runs the units, jobs at a time, and writes one JUnit report. Each job runs in its own copy of the checkout, <copies>/<job>,
  * so a test that plants files in the repo never shows up in another that reads the tree. A unit that fails or reports no test
  * makes the result false. */
-export async function runUnits(units: readonly Unit[], o: { jobs: number; outfile: string; command: string[]; copies?: string; watch?: (copy: string) => () => string[]; opened?: (file: string, folders: string[]) => string }): Promise<boolean> {
+export async function runUnits(units: readonly Unit[], o: { jobs: number; outfile: string; command: string[]; copies?: string }): Promise<boolean> {
   const dir = mkdtempSync(join(tmpdir(), "ci-units-"));
   const suites: string[] = [], failed: string[] = [], started = performance.now();
   let next = 0;
   const worker = async (_: unknown, job: number) => {
     const cwd = o.copies === undefined ? undefined : join(o.copies, String(job + 1));
-    const folders = cwd === undefined ? undefined : o.watch?.(cwd);
     while (next < units.length) {
       const i = next++, u = units[i]!, report = join(dir, i + ".xml"), t = performance.now();
-      folders?.();
       const p = Bun.spawn([...o.command, "--reporter=junit", "--reporter-outfile=" + report, ...(u.pattern === null ? [] : ["--test-name-pattern=" + u.pattern]), "./" + u.file], { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
       const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
       const wall = performance.now() - t, cpu = Number(p.resourceUsage()?.cpuTime.total ?? 0) / 1e6;
@@ -107,7 +105,6 @@ export async function runUnits(units: readonly Unit[], o: { jobs: number; outfil
       } catch (e) {
         problem ||= (e as Error).message;
       }
-      if (folders) problem ||= o.opened?.(u.file, folders()) ?? "";
       if (problem) failed.push(unitName(u) + ": " + problem);
       console.log((problem ? "FAIL " : "ok   ") + (wall / 1000).toFixed(1).padStart(6) + " s, cpu " + cpu.toFixed(1).padStart(5) + " s  " + unitName(u) + (problem ? ": " + problem + "\n" + out + err : ""));
     }

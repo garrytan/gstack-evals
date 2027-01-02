@@ -38,12 +38,11 @@
 # runners go to the head that can merge. Pushes to main and dispatches are never cancelled. The checks job has no needs and no
 # if, so a cancelled run ends with checks cancelled on its own head, never skipped (a skipped job reads as passed), and no head
 # shows green without a full run. With if: always() the new run also had to wait for the old one's checks job to end.
-# Fewer tests: the base commit's scripts/ci-plan.cjs knows two cases. A pull request that changes only text which no program names runs
-# only the tests that read all text (scripts/text-tests.txt), in shard 1, and the other shards stop after their setup. A push to main
-# runs no test when a green pull request run of this repository tested exactly the same files. The tested job finds that out, so
-# only pushes wait for it: a pull request's shards start at once. typecheck, errors:check, prices:check, wiki:check and sealed.yml run
-# every time. Once a day every test runs on main, and while that run is red, missing or older than 36 hours, every push to
-# main runs every test. Only a run of every test writes tree.json. To undo: delete scripts/ci-plan.cjs.
+# Files already tested: a push to main runs no test when a green pull request run of this repository tested exactly the same files
+# (scripts/tested-before.cjs). The tested job finds that out, so a push waits for it, and a pull request's shards start at once.
+# typecheck, errors:check, prices:check, wiki:check and sealed.yml run on every push all the same. Once a day every test runs on
+# main. While that run is red, missing or older than 36 hours, every push to main runs every test. Only a run of every test
+# writes tree.json. To undo: delete scripts/tested-before.cjs.
 name: ci
 
 on:
@@ -77,18 +76,18 @@ jobs:
         run: |
           git init -q . && git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" &&
             git fetch -q --no-tags --depth 1 --filter=blob:none origin "$GITHUB_SHA" "$BEFORE" &&
-            git show "$BEFORE:scripts/ci-plan.cjs" > "$RUNNER_TEMP/ci-plan.cjs" ||
-            echo "::warning::The change or the last commit's scripts/ci-plan.cjs could not be fetched, so every test runs"
-      - name: Find the pull request run that tested exactly these files (the last commit's scripts/ci-plan.cjs)
+            git show "$BEFORE:scripts/tested-before.cjs" > "$RUNNER_TEMP/tested-before.cjs" ||
+            echo "::warning::The change or the last commit's scripts/tested-before.cjs could not be fetched, so every test runs"
+      - name: Find the pull request run that tested exactly these files (the last commit's scripts/tested-before.cjs)
         id: find
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
           result-encoding: string
           script: |
             try {
-              return await require(process.env.RUNNER_TEMP + '/ci-plan.cjs')({ github, context, core, cwd: process.cwd() })
+              return await require(process.env.RUNNER_TEMP + '/tested-before.cjs')({ github, context, core, cwd: process.cwd() })
             } catch (e) {
-              core.warning('scripts/ci-plan.cjs did not run, so every test does: ' + e.message)
+              core.warning('scripts/tested-before.cjs did not run, so every test does: ' + e.message)
               return ''
             }
       - name: These files already passed, so no test runs again
@@ -240,18 +239,6 @@ jobs:
           bun --no-env-file --config=/dev/null "$RUNNER_TEMP/docs-only.ts" --base HEAD^1 --head HEAD --github-output "$GITHUB_OUTPUT" || code=$?
           [ "$code" -le 1 ] || echo "::warning::scripts/docs-only.ts exited $code, so every check runs"
           grep -q '^docs_only=' "$GITHUB_OUTPUT" || echo "::warning::scripts/docs-only.ts wrote no verdict (exit $code), so every check runs"
-      - &text
-        name: Text-only scope (the base branch's scripts/ci-plan.cjs; any error runs every test)
-        id: text
-        if: github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch
-        shell: bash
-        run: |
-          answer="no: no scripts/ci-plan.cjs on the base, so every test runs"
-          if git show HEAD^1:scripts/ci-plan.cjs > "$RUNNER_TEMP/ci-plan.cjs"; then
-            answer="$(bun --no-env-file --config=/dev/null "$RUNNER_TEMP/ci-plan.cjs" text HEAD^1 HEAD)" || answer="no: scripts/ci-plan.cjs failed, so every test runs"
-          fi
-          echo "TEXT_ONLY: $answer"
-          case "$answer" in yes:*) echo text=true >> "$GITHUB_OUTPUT";; esac
       - &install
         name: Install (frozen lockfile)
         # Blocks: a build step. The lockfile stops a package version nobody chose from running here.
@@ -263,7 +250,7 @@ jobs:
         name: Give each of the 3 test processes its own copy of the checkout
         # Blocks: a build step. Each copy is an overlay over this checkout with its changes in memory, so tests that run side by
         # side never see each other's files.
-        if: steps.scope.outputs.docs_only != 'true' && (steps.text.outputs.text != 'true' || matrix.shard == 1)
+        if: steps.scope.outputs.docs_only != 'true'
         run: |
           for i in 1 2 3; do
             mkdir -p "$RUNNER_TEMP/copies/$i" /mnt/memory/copies/$i/up /mnt/memory/copies/$i/work
@@ -271,23 +258,19 @@ jobs:
           done
       - name: Tests, shard ${{ matrix.shard }} of 20, 3 files at a time
         # Blocks: a test.
-        if: steps.scope.outputs.docs_only != 'true' && steps.text.outputs.text != 'true'
+        if: steps.scope.outputs.docs_only != 'true'
         env:
           STAGE0_TEST_GOCACHE: /tmp/stage0-gocache
         run: bun scripts/ci-tree.ts test --core --tracked --jobs=3 --shard=${{ matrix.shard }}/20 --timings=.github/test-timings.json --copies="$RUNNER_TEMP/copies" --reporter-outfile="$RUNNER_TEMP/junit.xml"
-      - name: The tests that read text, in shard 1 of a change to text alone
-        # Blocks: a test.
-        if: steps.scope.outputs.docs_only != 'true' && steps.text.outputs.text == 'true' && matrix.shard == 1
-        run: bun scripts/ci-tree.ts test --text --tracked --jobs=3 --shard=1/1 --timings=.github/test-timings.json --copies="$RUNNER_TEMP/copies" --reporter-outfile="$RUNNER_TEMP/junit.xml"
       - &verify
         name: The tests left each copy of the checkout at HEAD and unchanged
         # Blocks: part of the tests. A pass counts only for this commit's own files.
-        if: steps.scope.outputs.docs_only != 'true' && (steps.text.outputs.text != 'true' || matrix.shard == 1)
+        if: steps.scope.outputs.docs_only != 'true'
         run: for i in 1 2 3; do (cd "$RUNNER_TEMP/copies/$i" && bun scripts/ci-tree.ts verify-checkout) || exit 1; done
       - name: Hand this shard's report to checks
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         # Blocks: part of the tests. The checks job reads this report. Its name is in scripts/wait-for-shards.cjs, and it stays the last step that checks anything.
-        if: steps.scope.outputs.docs_only != 'true' && (steps.text.outputs.text != 'true' || matrix.shard == 1)
+        if: steps.scope.outputs.docs_only != 'true'
         with:
           name: junit-${{ matrix.shard }}
           path: ${{ runner.temp }}/junit.xml
@@ -316,13 +299,12 @@ jobs:
       - *bwrap
       - *ready
       - *scope
-      - *text
       - *install
       - *fetched
       - *copies
       - name: Take over a shard that is late
         id: late
-        if: steps.scope.outputs.docs_only != 'true' && steps.text.outputs.text != 'true'
+        if: steps.scope.outputs.docs_only != 'true'
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
           script: |
@@ -412,17 +394,6 @@ jobs:
           bun --no-env-file --config=/dev/null "$RUNNER_TEMP/docs-only.ts" --base HEAD^1 --head HEAD --github-output "$GITHUB_OUTPUT" || code=$?
           [ "$code" -le 1 ] || echo "::warning::scripts/docs-only.ts exited $code, so every check runs"
           grep -q '^docs_only=' "$GITHUB_OUTPUT" || echo "::warning::scripts/docs-only.ts wrote no verdict (exit $code), so every check runs"
-      - name: Text-only scope (the base branch's scripts/ci-plan.cjs; any error runs every test)
-        id: text
-        if: github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch
-        shell: bash
-        run: |
-          answer="no: no scripts/ci-plan.cjs on the base, so every test runs"
-          if git show HEAD^1:scripts/ci-plan.cjs > "$RUNNER_TEMP/ci-plan.cjs"; then
-            answer="$(bun --no-env-file --config=/dev/null "$RUNNER_TEMP/ci-plan.cjs" text HEAD^1 HEAD)" || answer="no: scripts/ci-plan.cjs failed, so every test runs"
-          fi
-          echo "TEXT_ONLY: $answer"
-          case "$answer" in yes:*) echo text=true >> "$GITHUB_OUTPUT";; esac
       - name: Install (frozen lockfile)
         # Blocks: a build step. The lockfile stops a package version nobody chose from running here.
         run: bun install --frozen-lockfile
@@ -477,12 +448,8 @@ jobs:
           path: ${{ runner.temp }}/junit
       - name: Every test file ran in exactly one shard (one JUnit report from each of the 20)
         # Blocks: a test. It catches a test file that never ran.
-        if: steps.scope.outputs.docs_only != 'true' && !steps.passed.outputs.tested && steps.text.outputs.text != 'true'
+        if: steps.scope.outputs.docs_only != 'true' && !steps.passed.outputs.tested
         run: bun scripts/ci-tree.ts merge --shards 20 --dir "$RUNNER_TEMP/junit" --out "$RUNNER_TEMP/junit.xml" --timings-out "$RUNNER_TEMP/test-timings/test-timings.json"
-      - name: Every test that reads text ran (shard 1's JUnit report)
-        # Blocks: a test. It catches a test on the list that never ran.
-        if: steps.scope.outputs.docs_only != 'true' && !steps.passed.outputs.tested && steps.text.outputs.text == 'true'
-        run: bun scripts/ci-tree.ts merge --scope text --shards 1 --dir "$RUNNER_TEMP/junit" --out "$RUNNER_TEMP/junit.xml" --timings-out "$RUNNER_TEMP/test-timings/test-timings.json"
       - name: Name the files that passed, so the push to main need not test the same ones again
         id: proved
         if: steps.scope.outputs.docs_only != 'true' && !steps.passed.outputs.tested && github.event_name == 'pull_request'
@@ -490,7 +457,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         id: proof
         background: true
-        # scripts/ci-plan.cjs looks for this name, and counts it only when this run ended green.
+        # scripts/tested-before.cjs looks for this name, and counts it only when this run ended green.
         if: steps.proved.outputs.tree
         with:
           name: proved-${{ steps.proved.outputs.tree }}
@@ -501,19 +468,19 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         id: timings
         background: true
-        if: steps.scope.outputs.docs_only != 'true' && !steps.passed.outputs.tested && steps.text.outputs.text != 'true'
+        if: steps.scope.outputs.docs_only != 'true' && !steps.passed.outputs.tested
         with:
           name: test-timings
           path: ${{ runner.temp }}/test-timings/test-timings.json
           if-no-files-found: error
           retention-days: 7
       - name: Record the tested tree for CI carry (tree.json)
-        if: steps.scope.outputs.docs_only != 'true' && !steps.passed.outputs.tested && steps.text.outputs.text != 'true'
+        if: steps.scope.outputs.docs_only != 'true' && !steps.passed.outputs.tested
         env:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: bun scripts/ci-tree.ts record --junit "$RUNNER_TEMP/junit.xml" --checks "$RUNNER_TEMP/checks-passed.txt" --out "$RUNNER_TEMP/tested-tree/tree.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: steps.scope.outputs.docs_only != 'true' && !steps.passed.outputs.tested && steps.text.outputs.text != 'true'
+        if: steps.scope.outputs.docs_only != 'true' && !steps.passed.outputs.tested
         with:
           name: tested-tree
           path: ${{ runner.temp }}/tested-tree/tree.json

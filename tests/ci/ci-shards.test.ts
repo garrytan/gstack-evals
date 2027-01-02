@@ -205,7 +205,7 @@ describe("wait-for-shards.cjs", () => {
 
   test("the report's upload in ci.yml has the name the wait looks for and runs only after every step before it passed", () => {
     const steps = (Bun.YAML.parse(readFileSync(join(root, ".github/workflows/ci.yml"), "utf8")) as { jobs: { tests: { steps: { if?: string; background?: boolean; with?: { name?: string } }[] } } }).jobs.tests.steps;
-    expect([steps.at(-1)!.with!.name, steps.at(-1)!.if, steps.at(-1)!.background]).toEqual(["junit-${{ matrix.shard }}", "steps.scope.outputs.docs_only != 'true' && (steps.text.outputs.text != 'true' || matrix.shard == 1)", undefined]);
+    expect([steps.at(-1)!.with!.name, steps.at(-1)!.if, steps.at(-1)!.background]).toEqual(["junit-${{ matrix.shard }}", "steps.scope.outputs.docs_only != 'true'", undefined]);
     expect(steps.filter((s) => s.with?.name?.startsWith("junit-")).length).toBe(1);
   });
 

@@ -1,92 +1,40 @@
-// scripts/ci-plan.cjs knows two cases in which a ci.yml run needs fewer tests. These cases run it on scratch repositories with a
-// stand-in for GitHub's API, and hold ci.yml to it: the base commit's copy decides, and anything unknown runs every test.
+// scripts/tested-before.cjs lets a push to main skip its tests when a pull request run just tested exactly the same files. These
+// cases run it on scratch repositories with a stand-in for GitHub's API, and hold ci.yml and the checks job to its answer.
 import { afterAll, describe, expect, test } from "bun:test";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { selectTests, unlistedReader } from "../../scripts/ci-tree.ts";
-import { readTextTests, watchTextFolders } from "../../scripts/text-guard.ts";
 
 const root = join(import.meta.dir, "..", "..");
 const require = createRequire(import.meta.url);
-type Git = (...a: string[]) => string;
-const plan = require("../../scripts/ci-plan.cjs") as ((o: object) => Promise<string>) & { tested: (o: object) => Promise<object>; needsMore: (git: Git, base: string, head: string) => string | null };
+const main = require("../../scripts/tested-before.cjs") as ((o: object) => Promise<string>) & { tested: (o: object) => Promise<object> };
 const workflow = Bun.YAML.parse(readFileSync(join(root, ".github/workflows/ci.yml"), "utf8")) as { on: { schedule: { cron: string }[] }; jobs: Record<string, { steps: { name: string; id?: string; if?: string; run?: string }[] }> };
 
 const scratch: string[] = [];
 afterAll(() => scratch.forEach((d) => rmSync(d, { recursive: true, force: true })));
 const NOW = Date.parse("2027-01-03T12:00:00Z"), OURS = 11, FORK = 99;
 
-/** A repository with one commit, and a second one that makes the change: path to new text, or null to delete it. */
-function repo(change: Record<string, string | null>, mode?: string) {
-  const dir = mkdtempSync(join(tmpdir(), "ci-plan-"));
+/** A repository with one commit, and a second one that makes the change, path to new text. */
+function repo(change: Record<string, string>) {
+  const dir = mkdtempSync(join(tmpdir(), "tested-before-"));
   scratch.push(dir);
   const git = (...a: string[]) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...a], { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
-  const put = (files: Record<string, string | null>) => {
+  const put = (files: Record<string, string>) => {
     for (const [f, text] of Object.entries(files)) {
       mkdirSync(dirname(join(dir, f)), { recursive: true });
-      if (text === null) rmSync(join(dir, f));
-      else writeFileSync(join(dir, f), text);
+      writeFileSync(join(dir, f), text);
     }
     git("add", "-A");
   };
   git("init", "-q", "-b", "main");
-  put({ "src/a.ts": 'read("wiki/plans/2026-01-01-pinned/data.json");\n', "wiki/board/2026-01-02-note.md": "old\n", "wiki/board/2026-01-03-list.md": "see 2026-01-02-note\n", "wiki/plans/2026-01-01-pinned/README.md": "pinned\n", "docs/guide.md": "guide\n", "README.md": "hello\n" });
+  put({ "src/a.ts": "old\n" });
   git("commit", "-q", "-m", "base");
   put(change);
-  if (mode) git("update-index", "--chmod=" + mode, Object.keys(change)[0]!);
-  git("commit", "-q", "--allow-empty", "-m", "change");
+  git("commit", "-q", "-m", "change");
   return { dir, git, sha: git("rev-parse", "HEAD").trim(), base: git("rev-parse", "HEAD^").trim(), tree: git("rev-parse", "HEAD^{tree}").trim() };
 }
-
-describe("a pull request", () => {
-  /** What ci.yml's step learns: yes when only the tests that read text are needed. */
-  const text = (change: Record<string, string | null>, bit?: string) => {
-    const r = repo(change, bit), p = spawnSync("node", [join(root, "scripts/ci-plan.cjs"), "text", r.base, r.sha], { cwd: r.dir, encoding: "utf8" });
-    expect([p.status, p.stderr]).toEqual([0, ""]);
-    return p.stdout.trim();
-  };
-
-  test("needs only the tests that read text when it changes only text that no program names", () => {
-    const changes: Record<string, string | null>[] = [{ "wiki/board/2026-01-02-note.md": "new\n" }, { "wiki/board/2026-02-02-new/README.md": "x\n", "wiki/board/2026-02-02-new/table.tsv": "a\tb\n" }, { "wiki/board/2026-01-02-note.md": null }, { "README.md": "bye\n" }, { "docs/guide.md": "x\n" }];
-    for (const change of changes) expect([change, text(change)]).toEqual([change, expect.stringMatching(/^yes: /)]);
-  });
-
-  test("needs every test when any changed path is a program, a test, a script, a package, a workflow or data outside the wiki", () => {
-    for (const f of ["src/a.ts", "tests/a.test.ts", "scripts/ci-plan.cjs", "scripts/text-tests.txt", "package.json", "bun.lock", ".github/workflows/ci.yml", "data/x.json", "AGENTS.md", "wiki/plans/2026-02-02-new/run.py", "wiki/board/a.test.ts", "docs/x.json"]) expect(text({ [f]: "changed\n", "wiki/board/2026-01-02-note.md": "new\n" })).toBe("no: " + f + " is not text, so every test runs");
-  });
-
-  test("needs every test when a program names the changed text or anything in its folder, for an executable text file and for no change", () => {
-    expect(text({ "wiki/plans/2026-01-01-pinned/other.md": "x\n" })).toStartWith("no: src/a.ts names a changed text");
-    const r = repo({ "src/b.ts": 'read("guide.md");\n' });
-    writeFileSync(join(r.dir, "docs/guide.md"), "x\n");
-    r.git("commit", "-q", "-am", "docs");
-    expect(plan.needsMore(r.git, r.sha, r.git("rev-parse", "HEAD").trim())).toBe("src/b.ts names a changed text");
-    expect(text({ "wiki/board/2026-01-02-note.md": "new\n" }, "+x")).toStartWith("no: ");
-    expect(text({})).toBe("no: no changed path, so every test runs");
-  });
-
-  test("gets its answer from the base commit's script, and every test when that is missing, fails or is not asked", () => {
-    const step = workflow.jobs.checks!.steps.find((s) => s.id === "text")!.run!;
-    const ask = (base: string | null) => {
-      const r = repo(base === null ? {} : { "scripts/ci-plan.cjs": base });
-      mkdirSync(join(r.dir, "scripts"), { recursive: true });
-      writeFileSync(join(r.dir, "README.md"), "x\n");
-      if (base === null) writeFileSync(join(r.dir, "scripts/ci-plan.cjs"), 'console.log("yes: my own rule")\n');
-      r.git("add", "-A");
-      r.git("commit", "-q", "-m", "text");
-      const temp = mkdtempSync(join(tmpdir(), "ci-plan-step-")), out = join(temp, "out");
-      scratch.push(temp);
-      writeFileSync(out, "");
-      const p = spawnSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", step], { cwd: r.dir, encoding: "utf8", env: { PATH: process.env.PATH, HOME: process.env.HOME, RUNNER_TEMP: temp, GITHUB_OUTPUT: out } });
-      return [p.status, readFileSync(out, "utf8")];
-    };
-    expect(ask(readFileSync(join(root, "scripts/ci-plan.cjs"), "utf8"))).toEqual([0, "text=true\n"]);
-    for (const base of [null, "throw new Error('x')\n", 'console.log("maybe")\n']) expect([base, ask(base)]).toEqual([base, [0, ""]]);
-  });
-});
 
 type Run = { id: number; path: string; event: string; status: string; conclusion: string | null; html_url: string; head_repository: { id: number } };
 type World = { event?: string; ref?: string; daily?: { conclusion: string; hoursAgo: number }[]; proofs?: { expired?: boolean; repo?: number; name?: string; run?: Partial<Run> }[]; down?: boolean };
@@ -108,7 +56,7 @@ async function before(r: ReturnType<typeof repo>, w: World = {}) {
   };
   const context = { eventName: w.event ?? "push", sha: r.sha, payload: { repository: { default_branch: "main", id: OURS }, ref: w.ref ?? "refs/heads/main", before: r.base }, repo: { owner: "o", repo: "r" } };
   const o = { github: { rest: { actions } }, context, git: r.git, cwd: r.dir, now: () => NOW, sleep: async () => {}, core: { info: (m: string) => void said.push(m) } };
-  return { ...(await plan.tested(o).catch((e: Error) => ({ why: "threw " + e.message }))), main: () => plan(o), said } as { run?: string; why?: string; main: () => Promise<string>; said: string[] };
+  return { ...(await main.tested(o).catch((e: Error) => ({ why: "threw " + e.message }))), main: () => main(o), said } as { run?: string; why?: string; main: () => Promise<string>; said: string[] };
 }
 
 describe("a push to main", () => {
@@ -167,40 +115,5 @@ describe("checks waits for the shards of a push", () => {
       expect([j, await run([j, shard(1), shard(2)])]).toEqual([j, { red: false, out: [] }]);
       expect([j, (await run([j, shard(1), shard(2, "failure")])).red]).toEqual([j, true]);
     }
-  });
-});
-
-describe("scripts/text-tests.txt", () => {
-  const { tests, not } = readTextTests(root);
-  test("lists core tests only, each once, and the text scope is exactly those", () => {
-    const core = selectTests("core", root);
-    for (const f of [...tests, ...not]) expect([f, core.includes(f)]).toEqual([f, true]);
-    expect(new Set([...tests, ...not]).size).toBe(tests.length + not.length);
-    expect(selectTests("text", root)).toEqual([...tests].sort());
-  });
-
-  test("a test that lists a text folder is noticed, one that reads a file there is not", () => {
-    const dir = mkdtempSync(join(tmpdir(), "text-guard-"));
-    scratch.push(dir);
-    mkdirSync(join(dir, "wiki/board"), { recursive: true });
-    writeFileSync(join(dir, "wiki/board/a.md"), "a\n");
-    const opened = watchTextFolders(dir);
-    spawnSync("cat", [join(dir, "wiki/board/a.md")]);
-    expect(opened()).toEqual([]);
-    spawnSync("ls", [join(dir, "wiki/board")]);
-    expect(opened()).toEqual(["wiki/board"]);
-    expect(opened()).toEqual([]);
-  });
-
-  test("a test without a line fails the daily run and only warns elsewhere", () => {
-    const list = { tests: ["a"], not: ["b"] };
-    for (const event of ["schedule", "workflow_dispatch"]) expect(["a", "b", "c"].map((f) => unlistedReader(list, event)(f, ["wiki"]) !== "")).toEqual([false, false, true]);
-    for (const event of ["pull_request", "push"]) expect(unlistedReader(list, event)("c", ["wiki"])).toBe("");
-    expect(unlistedReader(list, "schedule")("c", [])).toBe("");
-  });
-
-  test("a watch that sees nothing is noticed by the one test that always lists wiki/", () => {
-    expect(unlistedReader(readTextTests(root), "pull_request")("tests/wiki.test.ts", [])).toContain("saw nothing");
-    expect(unlistedReader(readTextTests(root), "pull_request")("tests/wiki.test.ts", ["wiki"])).toBe("");
   });
 });

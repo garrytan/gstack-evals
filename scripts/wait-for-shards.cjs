@@ -7,7 +7,7 @@
 // appeared fails this job. It also warns, and never fails, when the run took longer than the limit from its start.
 // A shard whose own machine is late also counts as passed once a spare machine's report of it is there (takeLateShard picks the
 // shard, ci.yml's spare job runs it). A shard or a spare that failed still fails this job, whatever the other one reported.
-// A push to main whose files a pull request run just tested has no shards: the tested job says so (scripts/ci-plan.cjs).
+// A push to main whose files a pull request run just tested has no shards: the tested job says so (scripts/tested-before.cjs).
 const LIMIT_SECONDS = 120;
 const MISSING_AFTER_MS = 2 * 60_000;
 const LAST_STEP = "Hand this shard's report to checks";

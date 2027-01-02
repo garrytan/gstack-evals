@@ -331,25 +331,24 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
   const VERIFY = "for i in " + COPIES.join(" ") + '; do (cd "$RUNNER_TEMP/copies/$i" && bun scripts/ci-tree.ts verify-checkout) || exit 1; done';
   const copies = shardRuns.findIndex((r) => r.startsWith("for i in " + COPIES.join(" ") + "; do\n  mkdir -p "));
 
-  test("no step can fail without failing its job, and only a docs-only or text-only pull request and a push of files just tested skip any, skipping the tests and the record together", () => {
+  test("no step can fail without failing its job, and only a docs-only pull request and a push of files just tested skip any, skipping the tests and the record together", () => {
     const SCOPE_IF = "github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch";
     const GATE = "steps.scope.outputs.docs_only != 'true'";
-    const ALL = " && steps.text.outputs.text != 'true'", TEXT = " && steps.text.outputs.text == 'true'", RAN = GATE + " && !steps.passed.outputs.tested", FIRST = " && (steps.text.outputs.text != 'true' || matrix.shard == 1)";
-    const at = (list: Step[], start: string) => list.findIndex((s) => (s.run ?? "").startsWith(start)), proved = steps.findIndex((s) => s.id === "proved");
-    const jobsGated: [string, Step[], [number, string][]][] = [
-      ["checks", steps, [[at(steps, "bun run typecheck\n"), GATE], [download, RAN], [at(steps, "bun scripts/ci-tree.ts merge --scope text "), RAN + TEXT], [proved, RAN + " && github.event_name == 'pull_request'"], [proved + 1, "steps.proved.outputs.tree"], ...[merge, timingsUpload, record, upload].map((i): [number, string] => [i, RAN + ALL])]],
-      ["tests", shardSteps, [[at(shardSteps, "bun scripts/ci-tree.ts test --core --tracked "), GATE + ALL], [at(shardSteps, "bun scripts/ci-tree.ts test --text --tracked "), GATE + TEXT + " && matrix.shard == 1"], ...[copies, shardRuns.indexOf(VERIFY), shardSteps.findIndex((s) => s.uses?.startsWith("actions/upload-artifact@"))].map((i): [number, string] => [i, GATE + FIRST])]],
+    const jobsGated: [string, Step[], number[]][] = [
+      ["checks", steps, [runs.findIndex((r) => r.startsWith("bun run typecheck\n")), download, merge, timingsUpload, record, upload]],
+      ["tests", shardSteps, [copies, shardRuns.findIndex((r) => r.startsWith("bun scripts/ci-tree.ts test --core --tracked ")), shardRuns.indexOf(VERIFY), shardSteps.findIndex((s) => s.uses?.startsWith("actions/upload-artifact@"))]],
     ];
-    for (const [job, list, gates] of jobsGated) {
-      const scope = list.findIndex((s) => s.id === "scope"), gated = new Map(gates);
-      expect([job, scope >= 0, list[scope + 1]!.id]).toEqual([job, true, "text"]);
-      for (const i of gated.keys()) expect([job, i, i > scope + 1]).toEqual([job, i, true]);
+    for (const [job, list, gated] of jobsGated) {
+      const scope = list.findIndex((s) => s.id === "scope");
+      expect([job, scope >= 0]).toEqual([job, true]);
+      for (const i of gated) expect([job, i, i > scope]).toEqual([job, i, true]);
+      const ran = GATE + " && !steps.passed.outputs.tested", proved = steps.findIndex((s) => s.id === "proved");
       for (const [i, s] of list.entries()) {
-        const when = i === scope || i === scope + 1 ? SCOPE_IF : gated.get(i);
+        const when = i === scope ? SCOPE_IF : job === "checks" && i === proved ? ran + " && github.event_name == 'pull_request'" : job === "checks" && i === proved + 1 ? "steps.proved.outputs.tree" : !gated.includes(i) ? undefined : job === "checks" && i >= download ? ran : GATE;
         expect([job, s.name ?? s.uses, s.if, s["continue-on-error"]]).toEqual([job, s.name ?? s.uses, when, undefined]);
       }
     }
-    for (const id of ["scope", "text"]) expect(shardSteps.find((s) => s.id === id)).toEqual(steps.find((s) => s.id === id)!);
+    expect(shardSteps.find((s) => s.id === "scope")).toEqual(steps.find((s) => s.id === "scope")!);
   });
 
   test("a spare machine is set up as a shard's is, runs the same command on the late shard, checks its checkout and hands over one report, and nothing in it can fail unseen", () => {
@@ -361,11 +360,11 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
     for (const j of [workflow.jobs.spare!, shardJob]) expect([j.needs, j.if]).toEqual(["tested", "${{ !cancelled() && (needs.tested.result != 'success' || !needs.tested.outputs.run) }}"]);
     const [take, run, verify, hand] = spare.slice(tests);
     expect(spare.length).toBe(tests + 4);
-    expect(take).toMatchObject({ id: "late", if: "steps.scope.outputs.docs_only != 'true' && steps.text.outputs.text != 'true'", with: { script: "await require('./scripts/wait-for-shards.cjs').takeLateShard({ github, context, core, shards: " + shards.length + ", take: '${{ matrix.take }}' })\n" } });
+    expect(take).toMatchObject({ id: "late", if: "steps.scope.outputs.docs_only != 'true'", with: { script: "await require('./scripts/wait-for-shards.cjs').takeLateShard({ github, context, core, shards: " + shards.length + ", take: '${{ matrix.take }}' })\n" } });
     expect([run!.if, run!.run]).toEqual(["steps.late.outputs.shard", shardSteps[tests]!.run!.replace(SHARD, LATE)]);
-    expect(verify).toEqual(shardSteps[tests + 2]!);
-    expect([hand!.if, hand!.uses]).toEqual(["steps.late.outputs.shard", shardSteps[tests + 3]!.uses]);
-    expect(hand!.with).toEqual({ ...shardSteps[tests + 3]!.with, name: "junit-" + LATE + "-spare-${{ matrix.take }}" });
+    expect(verify).toEqual(shardSteps[tests + 1]!);
+    expect([hand!.if, hand!.uses]).toEqual(["steps.late.outputs.shard", shardSteps[tests + 2]!.uses]);
+    expect(hand!.with).toEqual({ ...shardSteps[tests + 2]!.with, name: "junit-" + LATE + "-spare-${{ matrix.take }}" });
     for (const s of spare) expect([s.name, s["continue-on-error"]]).toEqual([s.name, undefined]);
   });
 
