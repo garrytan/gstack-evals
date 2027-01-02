@@ -166,6 +166,16 @@ describe("checks learns the plan", () => {
     for (const [i, p] of Object.values(wait.PLANS).entries()) expect(await learn([], [job(null)], [job("success", [names[i]!])])).toEqual({ plan: p, said: [], out: { mode: p.mode, scope: p.scope, shards: String(p.shards) } });
   });
 
+  test("and a run without spares passes on its shard's own result", async () => {
+    const jobs = (conclusion: string) => [{ name: "tests (1/1)", status: "completed", conclusion, started_at: "2027-01-01T00:00:00Z", completed_at: "2027-01-01T00:01:00Z" }, { name: "spare (${{ matrix.take }})", status: "completed", conclusion: "skipped" }];
+    const red = async (list: object[], shards: number) => {
+      const said: string[] = [];
+      await (wait as unknown as (o: object) => Promise<void>)({ shards, context: { repo: {}, runId: 7 }, now: () => 0, sleep: async () => {}, core: { info: () => {}, warning: () => {}, setFailed: (m: string) => void said.push(m) }, github: { rest: { actions: { listJobsForWorkflowRun: async () => ({ data: { jobs: list } }), listWorkflowRunArtifacts: async () => ({ data: { artifacts: [] } }), getWorkflowRun: async () => ({ data: { run_started_at: "2027-01-01T00:00:00Z" } }) } } } });
+      return said.length > 0;
+    };
+    expect([await red(jobs("success"), 1), await red(jobs("failure"), 1), await red(jobs("skipped"), 1), await red(jobs("skipped"), 0)]).toEqual([false, true, true, false]);
+  });
+
   test("and is red when the plan job failed, was cancelled or skipped, is missing or listed twice, or gave no answer or two", async () => {
     const ok = job("success", [names[2]!]);
     for (const polls of [[job("failure", [names[2]!])], [job("cancelled")], [job("skipped")], [], [ok, ok], [job("success")], [job("success", names.slice(0, 2))]]) {
@@ -202,5 +212,10 @@ describe("scripts/text-tests.txt", () => {
     for (const event of ["schedule", "workflow_dispatch"]) expect(["a", "b", "c"].map((f) => unlistedReader(list, event)(f, ["wiki"]) !== "")).toEqual([false, false, true]);
     for (const event of ["pull_request", "push"]) expect(unlistedReader(list, event)("c", ["wiki"])).toBe("");
     expect(unlistedReader(list, "schedule")("c", [])).toBe("");
+  });
+
+  test("a watch that sees nothing is noticed by the one test that always lists wiki/", () => {
+    expect(unlistedReader(readTextTests(root), "pull_request")("tests/wiki.test.ts", [])).toContain("saw nothing");
+    expect(unlistedReader(readTextTests(root), "pull_request")("tests/wiki.test.ts", ["wiki"])).toBe("");
   });
 });

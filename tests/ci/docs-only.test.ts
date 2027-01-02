@@ -264,6 +264,7 @@ describe("the rule on this repo's own tree", () => {
   // README.md, which has no name scan. Each such file is listed with why a docs-only skip stays safe; a new one fails here
   // until it is listed or the classifier refuses the tree it reads. This file is left out, since it lists files to look.
   const READERS: Record<string, string> = {
+    "scripts/text-guard.ts": "names the wiki and docs folders so that a shard notices a test that lists them; it judges tests, never a page",
     "scripts/wiki.ts": "wiki:check itself; ci.yml runs it on every pull request, docs-only ones included",
     "tests/wiki.test.ts": "runs wiki:check's rules on the committed wiki, which the wiki:check step also runs on a docs-only pull request",
     "lanes/tbv/dryrun.ts": "lists a wiki/plans preregistration folder, and wiki/plans is never docs-only",

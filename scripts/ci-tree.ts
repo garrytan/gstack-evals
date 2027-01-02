@@ -342,6 +342,7 @@ async function runTests(args: string[]) {
 
 /** What is wrong with a test that lists the text folders without a line in scripts/text-tests.txt: a failure in a daily or dispatched run, else only a warning. */
 export const unlistedReader = ({ tests, not }: { tests: string[]; not: string[] }, event = process.env.GITHUB_EVENT_NAME) => (file: string, folders: string[]) => {
+  if (file === "tests/wiki.test.ts" && !folders.length) return "it lists wiki/, but the watch on the text folders saw nothing (scripts/text-guard.ts)";
   if (!folders.length || tests.includes(file) || not.includes(file)) return "";
   const line = "it lists " + folders.join(", ") + " and has no line in " + TEXT_TESTS_FILE + ", so a change to text would not run it";
   if (event === "schedule" || event === "workflow_dispatch") return line;

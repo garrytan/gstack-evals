@@ -7,6 +7,7 @@
 // appeared fails this job. It also warns, and never fails, when the run took longer than the limit from its start.
 // A shard whose own machine is late also counts as passed once a spare machine's report of it is there (takeLateShard picks the
 // shard, ci.yml's spare job runs it). A shard or a spare that failed still fails this job, whatever the other one reported.
+// A skipped spare counts for nothing: only a complete run has spares.
 const LIMIT_SECONDS = 120;
 const MISSING_AFTER_MS = 2 * 60_000;
 const LAST_STEP = "Hand this shard's report to checks";
@@ -36,7 +37,7 @@ const spareFor = (jobs, i, artifacts) => jobs.find((j) => j.name.startsWith("spa
 /** The shards' state from the run's jobs and artifacts: what is still to come, and why the run can no longer pass. */
 function readShards(jobs, shards, artifacts = []) {
   const pending = [], missing = [], spared = [];
-  const bad = jobs.filter((j) => j.name.startsWith("spare (") && j.status === "completed" && j.conclusion !== "success").map((j) => j.name + " ended " + j.conclusion);
+  const bad = jobs.filter((j) => j.name.startsWith("spare (") && j.status === "completed" && j.conclusion !== "success" && j.conclusion !== "skipped").map((j) => j.name + " ended " + j.conclusion);
   for (let i = 1; i <= shards; i++) {
     const name = "tests (" + i + "/" + shards + ")";
     const found = jobs.filter((j) => j.name === name);
