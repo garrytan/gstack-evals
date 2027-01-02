@@ -131,23 +131,22 @@ jobs:
           bun --no-env-file --config=/dev/null "$RUNNER_TEMP/docs-only.ts" --base HEAD^1 --head HEAD --github-output "$GITHUB_OUTPUT" || code=$?
           [ "$code" -le 1 ] || echo "::warning::scripts/docs-only.ts exited $code, so every check runs"
           grep -q '^docs_only=' "$GITHUB_OUTPUT" || echo "::warning::scripts/docs-only.ts wrote no verdict (exit $code), so every check runs"
+      - name: Install (frozen lockfile)
+        # Blocks: a build step. The lockfile stops a package version nobody chose from running here.
+        run: bun install --frozen-lockfile
       - name: Put Node 24 first on PATH
         # Blocks: part of the tests. Two tests in tests/harness-mechanics/match.test.ts skip under an older Node, which Ubuntu 24.04 has by default.
         run: |
           node24="$(ls -d "$RUNNER_TOOL_CACHE"/node/24.*/x64/bin | tail -n 1)"
           "$node24/node" --version | grep '^v24[.]'
           printf '%s\n' "$node24" >> "$GITHUB_PATH"
-      - name: Install (frozen lockfile), and beside it fetch gstack's stable branch and print its version and commit
-        # Blocks: a build step. The lockfile stops a package version nobody chose from running here. The tests run the gstack
-        # release sealed.yml uses, and the line it prints says which one.
+      - name: Fetch gstack's stable branch and print its version and commit
+        # Blocks: a build step for the tests. They run the gstack release sealed.yml uses, and the line it prints says which one.
         run: |
-          bun install --frozen-lockfile &
-          install=$!
           git init -q "$RUNNER_TEMP/gstack"
           git -C "$RUNNER_TEMP/gstack" fetch -q --depth 1 https://github.com/garrytan/gstack.git refs/heads/stable
           git -C "$RUNNER_TEMP/gstack" checkout -q --detach FETCH_HEAD
           printf 'gstack stable: v%s %s\n' "$(cat "$RUNNER_TEMP/gstack/VERSION")" "$(git -C "$RUNNER_TEMP/gstack" rev-parse HEAD)"
-          wait "$install"
       - name: Give each of the 3 test processes its own copy of the checkout
         # Blocks: a build step. Each copy is an overlay over this checkout with its changes in memory, so tests that run side by
         # side never see each other's files.
