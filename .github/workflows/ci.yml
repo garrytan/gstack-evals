@@ -72,6 +72,8 @@ jobs:
         # takes. The stage 0 tests need Go's standard library compiled,
         # and tests/tbv/held.test.ts walks all of /usr, so the largest trees there that no test uses are moved out first.
         # On a machine that started slowly the disk is cold, and walking them took longer than the tests.
+        # .NET stays usable behind a link, which that walk does not follow: without it tests/outcome-skills/sm-predata.test.ts skips
+        # its C# checks, so the step fails when dotnet is missing.
         run: |
           sudo mkdir -p /mnt/memory /opt/unused
           sudo mount -t tmpfs -o mode=1777,size=40g tmpfs /mnt/memory
@@ -80,6 +82,8 @@ jobs:
           for d in /usr/local/lib/android /usr/local/.ghcup /usr/share/miniconda /usr/share/swift /usr/local/julia* /usr/local/share/vcpkg /usr/lib/google-cloud-sdk /usr/share/ri /usr/src /usr/share/dotnet /usr/local/aws-cli /usr/local/aws-sam-cli /usr/share/icons /usr/share/man /usr/share/doc /usr/local/doc/cmake; do
             [ ! -e "$d" ] || sudo mv "$d" /opt/unused/
           done
+          [ ! -e /opt/unused/dotnet ] || sudo ln -s /opt/unused/dotnet /usr/share/dotnet
+          command -v dotnet
           mkdir -p /tmp/go-warm && cd /tmp/go-warm
           printf 'module warm\n\ngo 1.21\n' > go.mod
           printf 'package warm\n\nimport "testing"\n\nfunc TestWarm(t *testing.T) {}\n' > warm_test.go
