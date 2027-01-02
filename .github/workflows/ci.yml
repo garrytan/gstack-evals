@@ -477,6 +477,8 @@ jobs:
         if: steps.scope.outputs.docs_only != 'true' && steps.plan.outputs.mode != 'repeat' && github.event_name == 'pull_request'
         run: git rev-parse 'HEAD^{tree}' | tee "$RUNNER_TEMP/proved.txt" | sed 's/^/tree=/' >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: proof
+        background: true
         # scripts/ci-plan.cjs looks for this name, and counts it only when this run ended green.
         if: steps.proved.outputs.tree
         with:
