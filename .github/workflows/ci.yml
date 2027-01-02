@@ -68,15 +68,16 @@ jobs:
     steps:
       - name: Put /tmp in memory, and warm Go's build cache and the disk in the background
         # The tests waited on the runner's slow disk longer than they computed. /tmp is an overlay whose files are all in memory,
-        # not a plain tmpfs, which the budget ledger refuses. 40g is a
-        # ceiling above the 20 GB some tests check for, not memory it takes. The stage 0 tests need Go's standard library compiled,
+        # not a plain tmpfs, which the budget ledger refuses. 40g is a ceiling above the 20 GB some tests check for, not memory it
+        # takes. The stage 0 tests need Go's standard library compiled,
         # and tests/tbv/held.test.ts walks all of /usr, so the largest trees there that no test uses are moved out first.
+        # On a machine that started slowly the disk is cold, and walking them took longer than the tests.
         run: |
           sudo mkdir -p /mnt/memory /opt/unused
           sudo mount -t tmpfs -o mode=1777,size=40g tmpfs /mnt/memory
           mkdir -p /mnt/memory/empty /mnt/memory/work && mkdir -m 1777 /mnt/memory/tmp
           sudo mount -t overlay -o lowerdir=/mnt/memory/empty,upperdir=/mnt/memory/tmp,workdir=/mnt/memory/work overlay /tmp
-          for d in /usr/local/lib/android /usr/local/.ghcup /usr/share/miniconda /usr/share/swift /usr/local/julia* /usr/local/share/vcpkg /usr/lib/google-cloud-sdk /usr/share/ri /usr/src; do
+          for d in /usr/local/lib/android /usr/local/.ghcup /usr/share/miniconda /usr/share/swift /usr/local/julia* /usr/local/share/vcpkg /usr/lib/google-cloud-sdk /usr/share/ri /usr/src /usr/share/dotnet /usr/local/aws-cli /usr/local/aws-sam-cli /usr/share/icons /usr/share/man /usr/share/doc /usr/local/doc/cmake; do
             [ ! -e "$d" ] || sudo mv "$d" /opt/unused/
           done
           mkdir -p /tmp/go-warm && cd /tmp/go-warm
