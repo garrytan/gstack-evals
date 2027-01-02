@@ -8,7 +8,7 @@
 # Time: checks and sealed are to be green within 120 seconds of a push. checks warns when a run took longer, and never fails for it.
 # Shards: PR-blocking CI runs core and active-lane tests
 # (`scripts/ci-tree.ts list --core`), while frozen historical lane suites run in ci-frozen.yml on path triggers,
-# nightly schedule, and manual dispatch. 18 shards each run their share of the files, 3 at
+# nightly schedule, and manual dispatch. 20 shards each run their share of the files, 3 at
 # a time, longest first (scripts/ci-shards.ts), balanced by .github/test-timings.json. The few files too long for one
 # shard are split by test name in scripts/ci-parts.json.
 # The checks job, the required check, starts beside the shards, runs typecheck and the small checks, then reads this run's own
@@ -53,7 +53,7 @@ concurrency:
 
 jobs:
   tests:
-    name: tests (${{ matrix.shard }}/18)
+    name: tests (${{ matrix.shard }}/20)
     # Ubicloud, 4 vCPUs, and 8 for shards 1 and 2, which open with the two longest tests (BIG_MACHINE in scripts/ci-shards.ts): on 4
     # each took 27 to 58 seconds. A pull request from a fork runs on GitHub's free ubuntu-latest (see Runners above).
     runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || (matrix.shard <= 2 && 'ubicloud-standard-8-ubuntu-2404' || 'ubicloud-standard-4-ubuntu-2404') }}
@@ -62,13 +62,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        # Blocks: a build step. Every later step needs the code.
-        with:
-          fetch-depth: 0
-          persist-credentials: false
       - name: Put /tmp in memory, and warm Go's build cache and the disk in the background
         # The tests waited on the runner's slow disk longer than they computed. /tmp is an overlay whose files are all in memory,
         # not a plain tmpfs, which the budget ledger refuses. 40g is a
@@ -86,8 +81,26 @@ jobs:
           printf 'module warm\n\ngo 1.21\n' > go.mod
           printf 'package warm\n\nimport "testing"\n\nfunc TestWarm(t *testing.T) {}\n' > warm_test.go
           GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local GOWORK=off GOENV=off GOFLAGS= GOCACHE=/tmp/stage0-gocache go test -count=1 . > go.txt 2>&1 &
+          cat "$HOME"/actions-runner/externals/node*/bin/node > /dev/null 2>&1 &
           (find /usr -xdev -mindepth 1 -maxdepth 5 -type d -print0 | xargs -0 -P 128 -n 8 sh -c 'find "$@" -xdev -maxdepth 2 -printf ""' _) > /dev/null 2>&1 &
+      - name: Check out the code with its whole history, every branch and every tag
+        id: code
+        background: true
+        # Blocks: a build step. Every later step needs the code.
+        # What actions/checkout does with fetch-depth 0, without its token (the repository is public) and without the seconds that
+        # action takes to download and to start on a cold disk. Three tries, as there.
+        run: |
+          git init -q . && git config gc.auto 0
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          for try in 1 2 3; do
+            git fetch -q --prune --no-recurse-submodules origin '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*' "+$GITHUB_SHA:refs/remotes/ci/head" && break
+            [ "$try" -lt 3 ] || exit 1
+            sleep 5
+          done
+          git checkout -q --detach "$GITHUB_SHA"
       - name: Install Bun from the release zip, or from npm if GitHub's download keeps failing, checked against a pinned SHA-256
+        id: bun
+        background: true
         # Blocks: a build step. The digest check stops a tampered download from running here.
         # Four tries at the release zip, with waits of 15, 30 and 60 seconds between them, then the same version's npm package.
         # The tries take about two minutes when each fails fast and about four when each stalls to its 30-second limit, and the
@@ -119,6 +132,25 @@ jobs:
           test -x "$RUNNER_TEMP/bun-linux-x64/bun"
           test "$("$RUNNER_TEMP/bun-linux-x64/bun" --version)" = "$BUN_VERSION"
           printf '%s\n' "$RUNNER_TEMP/bun-linux-x64" >> "$GITHUB_PATH"
+      - name: Fetch gstack's stable branch and print its version and commit
+        id: gstack
+        background: true
+        # Blocks: a build step for the tests. They run the gstack release sealed.yml uses, and the line it prints says which one.
+        run: |
+          git init -q "$RUNNER_TEMP/gstack"
+          git -C "$RUNNER_TEMP/gstack" fetch -q --depth 1 https://github.com/garrytan/gstack.git refs/heads/stable
+          git -C "$RUNNER_TEMP/gstack" checkout -q --detach FETCH_HEAD
+          printf 'gstack stable: v%s %s\n' "$(cat "$RUNNER_TEMP/gstack/VERSION")" "$(git -C "$RUNNER_TEMP/gstack" rev-parse HEAD)"
+      - name: Put Node 24 first on PATH
+        id: node
+        background: true
+        # Blocks: part of the tests. Two tests in tests/harness-mechanics/match.test.ts skip under an older Node, which Ubuntu 24.04 has by default.
+        run: |
+          node24="$(ls -d "$RUNNER_TOOL_CACHE"/node/24.*/x64/bin | tail -n 1)"
+          "$node24/node" --version | grep '^v24[.]'
+          printf '%s\n' "$node24" >> "$GITHUB_PATH"
+      - name: Wait for the code and Bun
+        wait: [code, bun]
       - name: Docs-only scope (the base branch's scripts/docs-only.ts; any error runs every check)
         id: scope
         if: github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch
@@ -135,19 +167,8 @@ jobs:
       - name: Install (frozen lockfile)
         # Blocks: a build step. The lockfile stops a package version nobody chose from running here.
         run: bun install --frozen-lockfile
-      - name: Put Node 24 first on PATH
-        # Blocks: part of the tests. Two tests in tests/harness-mechanics/match.test.ts skip under an older Node, which Ubuntu 24.04 has by default.
-        run: |
-          node24="$(ls -d "$RUNNER_TOOL_CACHE"/node/24.*/x64/bin | tail -n 1)"
-          "$node24/node" --version | grep '^v24[.]'
-          printf '%s\n' "$node24" >> "$GITHUB_PATH"
-      - name: Fetch gstack's stable branch and print its version and commit
-        # Blocks: a build step for the tests. They run the gstack release sealed.yml uses, and the line it prints says which one.
-        run: |
-          git init -q "$RUNNER_TEMP/gstack"
-          git -C "$RUNNER_TEMP/gstack" fetch -q --depth 1 https://github.com/garrytan/gstack.git refs/heads/stable
-          git -C "$RUNNER_TEMP/gstack" checkout -q --detach FETCH_HEAD
-          printf 'gstack stable: v%s %s\n' "$(cat "$RUNNER_TEMP/gstack/VERSION")" "$(git -C "$RUNNER_TEMP/gstack" rev-parse HEAD)"
+      - name: Wait for gstack and Node 24
+        wait: [gstack, node]
       - name: Give each of the 3 test processes its own copy of the checkout
         # Blocks: a build step. Each copy is an overlay over this checkout with its changes in memory, so tests that run side by
         # side never see each other's files.
@@ -157,12 +178,12 @@ jobs:
             mkdir -p "$RUNNER_TEMP/copies/$i" /mnt/memory/copies/$i/up /mnt/memory/copies/$i/work
             sudo mount -t overlay overlay -o "lowerdir=$PWD,upperdir=/mnt/memory/copies/$i/up,workdir=/mnt/memory/copies/$i/work" "$RUNNER_TEMP/copies/$i"
           done
-      - name: Tests, shard ${{ matrix.shard }} of 18, 3 files at a time
+      - name: Tests, shard ${{ matrix.shard }} of 20, 3 files at a time
         # Blocks: a test.
         if: steps.scope.outputs.docs_only != 'true'
         env:
           STAGE0_TEST_GOCACHE: /tmp/stage0-gocache
-        run: bun scripts/ci-tree.ts test --core --tracked --jobs=3 --shard=${{ matrix.shard }}/18 --timings=.github/test-timings.json --copies="$RUNNER_TEMP/copies" --reporter-outfile="$RUNNER_TEMP/junit.xml"
+        run: bun scripts/ci-tree.ts test --core --tracked --jobs=3 --shard=${{ matrix.shard }}/20 --timings=.github/test-timings.json --copies="$RUNNER_TEMP/copies" --reporter-outfile="$RUNNER_TEMP/junit.xml"
       - name: The tests left each copy of the checkout at HEAD and unchanged
         # Blocks: part of the tests. A pass counts only for this commit's own files.
         if: steps.scope.outputs.docs_only != 'true'
@@ -185,11 +206,15 @@ jobs:
       CHECK_STRICT: "false" # "true" makes every wiki:check and errors:check warning fail this job (scripts/check-report.ts)
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        id: code
+        background: true
         # Blocks: a build step. Every later step needs the code.
         with:
           fetch-depth: 0
           persist-credentials: false
       - name: Install Bun from the release zip, or from npm if GitHub's download keeps failing, checked against a pinned SHA-256
+        id: bun
+        background: true
         # Blocks: a build step. The digest check stops a tampered download from running here.
         # Four tries at the release zip, with waits of 15, 30 and 60 seconds between them, then the same version's npm package.
         # The tries take about two minutes when each fails fast and about four when each stalls to its 30-second limit, and the
@@ -221,6 +246,8 @@ jobs:
           test -x "$RUNNER_TEMP/bun-linux-x64/bun"
           test "$("$RUNNER_TEMP/bun-linux-x64/bun" --version)" = "$BUN_VERSION"
           printf '%s\n' "$RUNNER_TEMP/bun-linux-x64" >> "$GITHUB_PATH"
+      - name: Wait for the code and Bun
+        wait: [code, bun]
       - name: Docs-only scope (the base branch's scripts/docs-only.ts; any error runs every check)
         id: scope
         if: github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch
@@ -237,6 +264,12 @@ jobs:
       - name: Install (frozen lockfile)
         # Blocks: a build step. The lockfile stops a package version nobody chose from running here.
         run: bun install --frozen-lockfile
+      - name: One price table (no per-token price literal outside src/runner/pricing/prices.ts)
+        id: prices
+        background: true
+        # In the background, since it and typecheck take about 13 seconds each.
+        # Blocks: a second, outdated price could let a run spend past its cap or publish a wrong cost.
+        run: bun run prices:check
       - name: Typecheck
         # Blocks: a type check.
         if: steps.scope.outputs.docs_only != 'true'
@@ -251,9 +284,6 @@ jobs:
           bun run errors:check | tee "$RUNNER_TEMP/errors-check.txt"
           grep -q '^errors: ok, ' "$RUNNER_TEMP/errors-check.txt" || { echo "errors:check did not pass cleanly: no carry entry"; exit 0; }
           echo 'bun run errors:check' >> "$RUNNER_TEMP/checks-passed.txt"
-      - name: One price table (no per-token price literal outside src/runner/pricing/prices.ts)
-        # Blocks: a second, outdated price could let a run spend past its cap or publish a wrong cost.
-        run: bun run prices:check
       - name: Wiki check (front matter, links, attachments, secrets, sealed markers, index, merged posts unchanged)
         # Blocks: a leaked secret or sealed answer, a rewritten published result, unapproved spending or a wrong published number.
         shell: bash
@@ -268,23 +298,27 @@ jobs:
           grep -Eq '^wiki: ok, [0-9]+ posts; immutability checked against ' "$RUNNER_TEMP/wiki-check.txt" || { echo "wiki:check had warnings or did not check immutability against a base: no carry entry"; exit 0; }
           [ "$BASE_IS_DEFAULT" = true ] || { echo "wiki:check ran against $GITHUB_BASE_REF, not the default branch: no carry entry"; exit 0; }
           echo 'bun run wiki:check' >> "$RUNNER_TEMP/checks-passed.txt"
+      - name: Wait for the price table check
+        wait: [prices]
       - name: Every test shard passed (waits for this run's tests jobs)
         # Blocks: a test. A shard that failed, was cancelled or is missing makes this job red.
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
           script: |
-            await require('./scripts/wait-for-shards.cjs')({ github, context, core, shards: 18 })
+            await require('./scripts/wait-for-shards.cjs')({ github, context, core, shards: 20 })
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         # Blocks: part of the tests. The next step reads these reports.
         if: steps.scope.outputs.docs_only != 'true'
         with:
           pattern: junit-*
           path: ${{ runner.temp }}/junit
-      - name: Every test file ran in exactly one shard (one JUnit report from each of the 18)
+      - name: Every test file ran in exactly one shard (one JUnit report from each of the 20)
         # Blocks: a test. It catches a test file that never ran.
         if: steps.scope.outputs.docs_only != 'true'
-        run: bun scripts/ci-tree.ts merge --shards 18 --dir "$RUNNER_TEMP/junit" --out "$RUNNER_TEMP/junit.xml" --timings-out "$RUNNER_TEMP/test-timings/test-timings.json"
+        run: bun scripts/ci-tree.ts merge --shards 20 --dir "$RUNNER_TEMP/junit" --out "$RUNNER_TEMP/junit.xml" --timings-out "$RUNNER_TEMP/test-timings/test-timings.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: timings
+        background: true
         if: steps.scope.outputs.docs_only != 'true'
         with:
           name: test-timings

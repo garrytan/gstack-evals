@@ -62,7 +62,7 @@
     "tests/adapters/adjudicate.test.ts": 50,
     "tests/adapters/batch.test.ts": 5100,
     "tests/adapters/calibration.test.ts": 50,
-    "tests/adapters/claude-code.test.ts": 56100,
+    "tests/adapters/claude-code.test.ts": 61287,
     "tests/adapters/codex-astra-catalog.test.ts": 400,
     "tests/adapters/codex.test.ts": 5400,
     "tests/adapters/judge-json.test.ts": 50,
@@ -71,7 +71,7 @@
     "tests/adapters/only-tools.test.ts": 400,
     "tests/adapters/persona.test.ts": 4000,
     "tests/adapters/pins.test.ts": 100,
-    "tests/adapters/run-host.test.ts": 41000,
+    "tests/adapters/run-host.test.ts": 39283,
     "tests/adapters/transcript.test.ts": 50,
     "tests/adapters/usersim.test.ts": 50,
     "tests/archive/archive.test.ts": 18200,
@@ -292,7 +292,7 @@
     "tests/gitignore.test.ts": 50,
     "tests/grade/regression-test.test.ts": 50,
     "tests/grade/runner-tripwire.test.ts": 18900,
-    "tests/harness-mechanics/analyze.test.ts": 40640,
+    "tests/harness-mechanics/analyze.test.ts": 41817,
     "tests/harness-mechanics/arms.test.ts": 600,
     "tests/harness-mechanics/build-check.test.ts": 1500,
     "tests/harness-mechanics/d1.test.ts": 2000,
@@ -459,7 +459,7 @@
     "tests/outcome-skills/cso-sessions.test.ts": 300,
     "tests/outcome-skills/cso-units.test.ts": 2300,
     "tests/outcome-skills/driver-dryrun.test.ts": 200,
-    "tests/outcome-skills/driver.test.ts": 35800,
+    "tests/outcome-skills/driver.test.ts": 38048,
     "tests/outcome-skills/exposure.test.ts": 200,
     "tests/outcome-skills/h2h-analysis.test.ts": 8700,
     "tests/outcome-skills/h2h-arm-tests.test.ts": 2500,
@@ -553,7 +553,7 @@
     "tests/outcome-skills/sm-leak.test.ts": 300,
     "tests/outcome-skills/sm-oracle-docker.test.ts": 50,
     "tests/outcome-skills/sm-packets.test.ts": 300,
-    "tests/outcome-skills/sm-predata.test.ts": 55400,
+    "tests/outcome-skills/sm-predata.test.ts": 58770,
     "tests/outcome-skills/sm-prep.test.ts": 200,
     "tests/outcome-skills/sm-queue.test.ts": 500,
     "tests/outcome-skills/sm-rebench.test.ts": 100,
@@ -568,7 +568,7 @@
     "tests/outcome-skills/sm-testrun.test.ts": 50,
     "tests/outcome-skills/sm-unit.test.ts": 50,
     "tests/outcome-skills/told.test.ts": 300,
-    "tests/panel-kit-v3-1.test.ts": 28400,
+    "tests/panel-kit-v3-1.test.ts": 38239,
     "tests/parity-sd-estimate.test.ts": 100,
     "tests/persona-sim/audit.test.ts": 50,
     "tests/persona-sim/sim.test.ts": 50,
@@ -670,11 +670,11 @@
     "tests/scoring/shipping-effectiveness/scorer.test.ts": 500,
     "tests/scoring/simplify-eval/index.test.ts": 100,
     "tests/scoring/simplify-eval/stage0-driver.test.ts": 100,
-    "tests/scoring/simplify-eval/stage0-executor.test.ts": 399183,
+    "tests/scoring/simplify-eval/stage0-executor.test.ts": 397647,
     "tests/scoring/stop.test.ts": 50,
     "tests/scoring/trajectory.test.ts": 50,
     "tests/sealed.test.ts": 50,
-    "tests/seeded-mistakes/tasks.test.ts": 58200,
+    "tests/seeded-mistakes/tasks.test.ts": 55853,
     "tests/skill-eval/axes-and-triggers.test.ts": 50,
     "tests/skill-eval/journal-recovery.test.ts": 1000,
     "tests/skill-eval/preflight-edge-cases.test.ts": 1600,
@@ -707,7 +707,7 @@
     "tests/tbv/gate.test.ts": 200,
     "tests/tbv/held-b-build.test.ts": 100,
     "tests/tbv/held-p3.test.ts": 400,
-    "tests/tbv/held.test.ts": 56928,
+    "tests/tbv/held.test.ts": 108716,
     "tests/tbv/history-events.test.ts": 50,
     "tests/tbv/judge.test.ts": 600,
     "tests/tbv/keys.test.ts": 100,
@@ -832,48 +832,58 @@
   },
   "parts": {
     "tests/scoring/simplify-eval/stage0-executor.test.ts": [
-      39800,
-      24000,
-      19600,
-      34600,
-      23600,
-      19700,
-      26500,
-      23800,
-      31800,
-      24700,
-      15300,
-      26700,
-      24700,
-      24100,
-      16732,
-      23551
+      30777,
+      26159,
+      25231,
+      26330,
+      30971,
+      22653,
+      26526,
+      23699,
+      21142,
+      28591,
+      25010,
+      27827,
+      25508,
+      25039,
+      14650,
+      17534
     ],
     "tests/adapters/run-host.test.ts": [
-      19300,
-      21700
+      20306,
+      18977
     ],
     "tests/tbv/held.test.ts": [
-      15815,
-      18870,
-      22243
-    ],
-    "tests/seeded-mistakes/tasks.test.ts": [
-      21900,
-      22600,
-      13700
-    ],
-    "tests/adapters/claude-code.test.ts": [
-      29000,
-      27100
-    ],
-    "tests/outcome-skills/sm-predata.test.ts": [
-      29300,
-      26100
+      40406,
+      31899,
+      36411
     ],
     "tests/harness-mechanics/analyze.test.ts": [
-      24721,
-      15919
+      23842,
+      17975
+    ],
+    "tests/seeded-mistakes/tasks.test.ts": [
+      22981,
+      16680,
+      16192
+    ],
+    "tests/adapters/claude-code.test.ts": [
+      29024,
+      32263
+    ],
+    "tests/outcome-skills/sm-predata.test.ts": [
+      14412,
+      11803,
+      17423,
+      15132
+    ],
+    "tests/outcome-skills/driver.test.ts": [
+      30809,
+      7239
+    ],
+    "tests/panel-kit-v3-1.test.ts": [
+      17863,
+      20376
     ]
   }
 }

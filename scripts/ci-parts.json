@@ -21,5 +21,7 @@
   "tests/harness-mechanics/analyze.test.ts": ["known tables: "],
   "tests/seeded-mistakes/tasks.test.ts": ["vacuity check accepts every task|a check that hangs in every scenario", "the oracle passes the reference solutions"],
   "tests/adapters/claude-code.test.ts": ["GST-734: background work"],
-  "tests/outcome-skills/sm-predata.test.ts": ["stock diffs stay valid code"]
+  "tests/outcome-skills/sm-predata.test.ts": ["csharp: the base file", "rust: the base file", "stock diffs stay valid code"],
+  "tests/outcome-skills/driver.test.ts": ["a call still in flight at close counts as one unknown call"],
+  "tests/panel-kit-v3-1.test.ts": ["the checker's self-test passes"]
 }
