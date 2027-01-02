@@ -1,10 +1,18 @@
 // The checks job's wait for the test shards. checks starts beside them, so typecheck and the small checks cost no extra
 // time, and then reads this run's own jobs until every shard has ended. Run by actions/github-script in ci.yml.
-// Only a shard whose conclusion is success counts as passed: a shard that failed, was cancelled, was skipped or never
+// A shard counts as passed when its conclusion is success, or a few seconds earlier, when its last step that checks anything,
+// the upload of its report, has succeeded after every step before it: all that is left is GitHub's own clean-up. A shard that failed, was cancelled, was skipped or never
 // appeared fails this job. It also warns, and never fails, when the run took longer than the limit from its start.
 const LIMIT_SECONDS = 120;
 const MISSING_AFTER_MS = 2 * 60_000;
+const LAST_STEP = "Hand this shard's report to checks";
 const API_DOWN_AFTER_MS = 5 * 60_000;
+
+/** True once the running job's LAST_STEP succeeded and no step before it did anything but succeed. */
+function handedOver(job) {
+  const steps = job.steps ?? [], last = steps.findIndex((s) => s.name === LAST_STEP);
+  return job.status === "in_progress" && last > 0 && steps.slice(0, last + 1).every((s, i) => s.conclusion === "success" || (i < last && s.conclusion === "skipped"));
+}
 
 /** The shards' state from the run's jobs: what is still to come, and why the run can no longer pass. */
 function readShards(jobs, shards) {
@@ -14,6 +22,7 @@ function readShards(jobs, shards) {
     const found = jobs.filter((j) => j.name === name);
     if (found.length > 1) bad.push(name + " is listed " + found.length + " times");
     else if (!found.length) missing.push(name);
+    else if (handedOver(found[0])) continue;
     else if (found[0].status !== "completed") pending.push(name);
     else if (found[0].conclusion !== "success") bad.push(name + " ended " + found[0].conclusion);
   }
@@ -44,7 +53,7 @@ async function waitForShards({ github, context, core, shards, now = Date.now, sl
 
   async function report(tests) {
     core.info("all " + shards + " test shards passed");
-    const at = (t) => Date.parse(t) / 1000;
+    const at = (t) => (t ? Date.parse(t) : now()) / 1000;
     const last = tests.reduce((a, b) => (at(b.completed_at) > at(a.completed_at) ? b : a));
     try {
       const start = at((await github.rest.actions.getWorkflowRun(run)).data.run_started_at);

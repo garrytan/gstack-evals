@@ -51,16 +51,22 @@ export function unitsOf(files: readonly string[], parts: Parts, { files: timings
   });
 }
 
-/** Longest first, each unit to the shard with the least time so far, so every unit is in exactly one shard. Parts of one file
- * go to different shards while there are enough: some files take a machine-wide lock. */
-export function planShards(units: readonly Unit[], shards: number): Unit[][] {
-  const plan = Array.from({ length: shards }, () => ({ ms: 0, units: [] as Unit[] }));
+/** How much of its longest unit's time a shard with several jobs counts as extra load, so less runs beside a long unit to slow it down. */
+const LONGEST_COUNTS = 0.6;
+
+/** Longest first, each unit to the shard with the job that is free first, so every unit is in exactly one shard. Parts of one
+ * file go to different shards while there are enough: some files take a machine-wide lock. */
+export function planShards(units: readonly Unit[], shards: number, jobs = 1): Unit[][] {
+  const plan = Array.from({ length: shards }, () => ({ jobs: Array.from({ length: jobs }, () => 0), ms: 0, units: [] as Unit[] }));
+  type Shard = (typeof plan)[number];
   const order = [...units].sort((a, b) => b.ms - a.ms || (a.file < b.file ? -1 : a.file > b.file ? 1 : a.part - b.part));
+  const free = (s: Shard) => Math.min(...s.jobs) + (jobs > 1 ? LONGEST_COUNTS * (s.units[0]?.ms ?? 0) : 0);
   for (const u of order) {
     const apart = plan.filter((s) => !s.units.some((x) => x.file === u.file));
-    const least = (apart.length ? apart : plan).reduce((x, y) => (y.ms < x.ms ? y : x));
-    least.units.push(u);
+    const least = (apart.length ? apart : plan).reduce((x, y) => ((free(y) - free(x) || y.ms - x.ms) < 0 ? y : x));
+    least.jobs[least.jobs.indexOf(Math.min(...least.jobs))]! += u.ms;
     least.ms += u.ms;
+    least.units.push(u);
   }
   return plan.map((s) => s.units);
 }

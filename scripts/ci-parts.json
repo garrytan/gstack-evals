@@ -13,10 +13,12 @@
     "followup_effort\\.diff_lines_changed",
     "opt-in delete_file: ",
     "a Stage-0 run that finishes with a hold",
-    "a Stage-0 run whose program id|v3 Fix 3: "
+    "a Stage-0 run whose program id|v3 Fix 3: ",
+    "Preflight Fix 4 wire protocol|regressions Fix 3: |v3 Fix 1: "
   ],
   "tests/adapters/run-host.test.ts": ["behind the metering proxy (?:adjudication|a session that|a judge|a dropped|a persona|--resume)"],
-  "tests/tbv/held.test.ts": ["confined steps \\(docker\\) (?:extract|assemble-b|planted|cp -p|an unreadable)"],
+  "tests/tbv/held.test.ts": ["confined steps \\(docker\\) (?:extract|assemble-b|planted|cp -p|an unreadable)", "confined steps \\(docker\\) (?:seal is atomic|held-unseal)"],
+  "tests/harness-mechanics/analyze.test.ts": ["known tables: "],
   "tests/seeded-mistakes/tasks.test.ts": ["vacuity check accepts every task|a check that hangs in every scenario", "the oracle passes the reference solutions"],
   "tests/adapters/claude-code.test.ts": ["GST-734: background work"],
   "tests/outcome-skills/sm-predata.test.ts": ["stock diffs stay valid code"]

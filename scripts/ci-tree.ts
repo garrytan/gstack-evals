@@ -346,7 +346,7 @@ async function runShard(files: string[], args: string[]) {
   if (!shard || index < 1 || index > count) throw new Error("--shard must be <i>/<n> with i from 1 to n");
   const path = flag("timings"), copies = args.some((a) => a.startsWith("--copies=")) ? resolve(flag("copies")) : undefined;
   const timings = existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as Timings) : { files: {} };
-  const units = planShards(unitsOf(files, readParts(), timings), count)[index - 1]!;
+  const units = planShards(unitsOf(files, readParts(), timings), count, jobs)[index - 1]!;
   const ok = await runUnits(units, { jobs, outfile: resolve(flag("reporter-outfile")), command: [process.execPath, "test", "--timeout=" + TEST_TIMEOUT_MS], copies });
   process.exitCode = ok ? 0 : 1;
 }
