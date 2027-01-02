@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { joinParts, partOf, partPattern, planShards, readParts, type Timings, unitsOf } from "../../scripts/ci-shards.ts";
+import { BIG_MACHINE, joinParts, partOf, partPattern, planShards, readParts, type Timings, unitsOf } from "../../scripts/ci-shards.ts";
 import { mergeShards, selectTests } from "../../scripts/ci-tree.ts";
 import { junitCases } from "../../src/rig/tier.ts";
 
@@ -61,6 +61,16 @@ describe("the shards' plan", () => {
     expect(planShards(units, 2, 2).map((s) => s.map((u) => u.file))).toEqual([["long"], ["a", "b", "c", "d"]]);
     const files = selectTests("core", root), all = unitsOf(files, readParts(root), { files: {} });
     expect(planShards(all, 16, 3).flat().map((u) => u.file + " " + u.part).sort()).toEqual(all.map((u) => u.file + " " + u.part).sort());
+  });
+
+  test("opens shards 1 and 2, the ones ci.yml runs on larger machines, with the two longest single tests, whatever the timings say", () => {
+    const shards = (Bun.YAML.parse(readFileSync(join(root, ".github/workflows/ci.yml"), "utf8")) as { jobs: { tests: { strategy: { matrix: { shard: number[] } } } } }).jobs.tests.strategy.matrix.shard.length;
+    const files = selectTests("core", root), measured = JSON.parse(readFileSync(join(root, ".github", "test-timings.json"), "utf8")) as Timings;
+    for (const t of [measured, { files: {} }]) {
+      const first = planShards(unitsOf(files, readParts(root), t), shards, 3).map((s) => s[0]!);
+      expect(first.slice(0, 2).map((u) => [u.file, u.part]).sort()).toEqual(BIG_MACHINE.map((f) => [f, 1]).sort());
+    }
+    expect(partOf(readParts(root)[BIG_MACHINE[1]!]!, "two Stage-0 runs with no program id are two records")).toBe(1);
   });
 
   test("partPattern and partOf agree: every name matches the pattern of its own part and no other", () => {
