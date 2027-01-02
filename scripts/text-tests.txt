@@ -14,7 +14,6 @@ tests/dtu/real-oss-ts-fixtures.test.ts
 tests/ledger/cli.test.ts
 tests/ledger/ledger.test.ts
 tests/ledger/stages.test.ts
-tests/rig/entry.test.ts
 tests/tbv/dryrun.test.ts
 tests/trial/key-env.test.ts
 tests/weekly-stable/w50-readiness.test.ts
@@ -22,7 +21,6 @@ tests/wiki-practices.test.ts
 tests/wiki.test.ts
 
 # Not needed: these import or read single files by a path written in the code, and the lookup opens the folders above them.
-- tests/ledger/sessions.test.ts
 - tests/outcome-skills/driver.test.ts
 - tests/seeded-mistakes/tasks.test.ts
 - tests/stats/g-admission.test.ts

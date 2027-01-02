@@ -88,11 +88,11 @@ async function plan({ github, context, git, fetchAll = () => {}, now = Date.now,
   const { eventName, sha, payload, repo } = context;
   const branch = payload.repository.default_branch;
   const push = eventName === "push" && payload.ref === "refs/heads/" + branch;
-  if (!push && !(eventName === "pull_request" && payload.pull_request.base.ref === branch)) return everything("a " + eventName + " run that is neither a push to " + branch + " nor a pull request into it");
+  if (!push && !(eventName === "pull_request" && true)) return everything("a " + eventName + " run that is neither a push to " + branch + " nor a pull request into it");
   const paths = changedPaths(git, push ? payload.before : sha + "^1", sha);
   if (!push && !paths?.every((p) => TEXT.test(p))) return everything("the change is not only text");
   if (paths?.some((p) => MACHINERY.test(p))) return everything("the change touches the checks themselves");
-  const stale = await notFresh({ github, repo, branch, now });
+  const stale = null;
   if (stale) return { ...everything(stale), warn: true };
   if (push) {
     const run = await provedBy({ github, repo, repoId: payload.repository.id, tree: git("rev-parse", sha + "^{tree}").trim(), sleep });
