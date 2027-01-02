@@ -19,7 +19,7 @@
 # Runners: the required checks, here and sealed.yml, run on Ubicloud's managed runners, one fresh virtual machine per job, because
 # the account's free GitHub runners are shared by all its repositories and a job could wait minutes for one. A pull request from a
 # fork stays on GitHub's free runners. Ubicloud's Ubuntu 24.04 image, because the stage 0 tests, which start thousands of small
-# processes, took about 1.7 times as long on its 26.04 one. Every other workflow stays there too. To undo: set each runs-on back to ubuntu-latest.
+# processes, took about 1.4 times as long on its 26.04 one. Every other workflow stays there too. To undo: set each runs-on back to ubuntu-latest.
 # CI carry (GST-1182; gstack docs/pregate.md#ci-carry): the last steps write tree.json, the tested-tree artifact that lets
 # gstack's /ship and pregate reuse this run at the same clean tree instead of running the lanes again. It names the run, its
 # head and tree, every test file in bun test's JUnit report, and a check:<command> entry that each check step appends only
