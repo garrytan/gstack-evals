@@ -149,7 +149,7 @@ describe("wait-for-shards.cjs", () => {
   const wait = createRequire(import.meta.url)("../../scripts/wait-for-shards.cjs") as (o: object) => Promise<void>;
   const job = (i: number, conclusion: string | null = "success"): Job => ({ name: "tests (" + i + "/3)", status: conclusion ? "completed" : "in_progress", conclusion, started_at: "2027-01-01T00:00:10Z", completed_at: "2027-01-01T00:01:00Z" });
   /** Serves the job lists in turn, the last one forever, and returns what the step said. */
-  const run = async (lists: (Job[] | Error)[], startedAgo = 60) => {
+  const run = async (lists: (Job[] | Error)[], startedAgo = 60, artifacts: { name: string; created_at: string; expired?: boolean }[] = []) => {
     const said: string[] = [];
     let at = Date.parse("2027-01-01T00:00:00Z") + startedAgo * 1000, polls = 0;
     const say = (kind: string) => (m: string) => void said.push(kind + ": " + m);
@@ -165,6 +165,10 @@ describe("wait-for-shards.cjs", () => {
           const l = lists[Math.min(polls++, lists.length - 1)]!;
           if (l instanceof Error) throw l;
           return { data: { jobs: [{ name: "checks", status: "in_progress", conclusion: null }, ...l] } };
+        },
+        listWorkflowRunArtifacts: async (q: object) => {
+          expect(q).toEqual({ owner: "o", repo: "r", run_id: 7, per_page: 100 });
+          return { data: { artifacts } };
         },
         getWorkflowRun: async () => ({ data: { run_started_at: "2027-01-01T00:00:00Z" } }),
       } } },
@@ -187,6 +191,22 @@ describe("wait-for-shards.cjs", () => {
     expect(await polls(running("success", "skipped", "success"))).toEqual({ failed: [], warned: [], polls: 1 });
     for (const c of [["success", null], ["failure", "success"], [null, "success"], ["cancelled", "success"], ["success", "skipped"], ["success", "failure"], ["success"]]) expect([c, (await polls(running(...c))).polls]).toEqual([c, 2]);
     expect((await run([[job(1), { ...running("success", "success"), status: "completed", conclusion: "cancelled" }, job(3)]])).failed).toEqual(["failed: the tests are red: tests (2/3) ended cancelled"]);
+  });
+
+  test("counts a running shard as passed once the report it made since it started is there, and never by an older, expired or other shard's report", async () => {
+    const polls = (name: string, created_at: string, j = job(2, null), expired = false) => run([[job(1), j, job(3)], [job(1), job(2), job(3)]], 60, [{ name, created_at, expired }]);
+    expect(await polls("junit-2", "2027-01-01T00:00:50Z")).toEqual({ failed: [], warned: [], polls: 1 });
+    expect((await polls("junit-2", "2027-01-01T00:00:09Z")).polls).toBe(2);
+    expect((await polls("junit-2", "2027-01-01T00:00:50Z", job(2, null), true)).polls).toBe(2);
+    expect((await polls("junit-1", "2027-01-01T00:00:50Z")).polls).toBe(2);
+    expect((await polls("junit-2", "2027-01-01T00:00:50Z", { ...job(2, null), status: "queued" })).polls).toBe(2);
+    expect((await polls("junit-2", "2027-01-01T00:00:50Z", job(2, "failure"))).failed).toEqual(["failed: the tests are red: tests (2/3) ended failure"]);
+  });
+
+  test("the report's upload in ci.yml has the name the wait looks for and runs only after every step before it passed", () => {
+    const steps = (Bun.YAML.parse(readFileSync(join(root, ".github/workflows/ci.yml"), "utf8")) as { jobs: { tests: { steps: { if?: string; background?: boolean; with?: { name?: string } }[] } } }).jobs.tests.steps;
+    expect([steps.at(-1)!.with!.name, steps.at(-1)!.if, steps.at(-1)!.background]).toEqual(["junit-${{ matrix.shard }}", "steps.scope.outputs.docs_only != 'true'", undefined]);
+    expect(steps.filter((s) => s.with?.name?.startsWith("junit-")).length).toBe(1);
   });
 
   test("fails when a shard never appears, is listed twice or GitHub stops answering", async () => {
