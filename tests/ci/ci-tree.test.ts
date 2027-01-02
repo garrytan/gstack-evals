@@ -322,12 +322,16 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
     expect(upload).toBe(steps.length - 1);
   });
 
+  const COPIES = [1, 2, 3, 4];
+  const VERIFY = "for i in " + COPIES.join(" ") + '; do (cd "$RUNNER_TEMP/copies/$i" && bun scripts/ci-tree.ts verify-checkout) || exit 1; done';
+  const copies = shardRuns.findIndex((r) => r.startsWith("for i in " + COPIES.join(" ") + "; do\n  mkdir -p "));
+
   test("no step can fail without failing its job, and only a docs-only pull request skips any, skipping the tests and the record together", () => {
     const SCOPE_IF = "github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch";
     const GATE = "steps.scope.outputs.docs_only != 'true'";
     const jobsGated: [string, Step[], number[]][] = [
       ["checks", steps, [runs.findIndex((r) => r.startsWith("bun run typecheck\n")), download, merge, timingsUpload, record, upload]],
-      ["tests", shardSteps, [shardRuns.findIndex((r) => r.startsWith("bun scripts/ci-tree.ts test --core --tracked ")), shardRuns.indexOf("bun scripts/ci-tree.ts verify-checkout"), shardSteps.findIndex((s) => s.uses?.startsWith("actions/upload-artifact@"))]],
+      ["tests", shardSteps, [copies, shardRuns.findIndex((r) => r.startsWith("bun scripts/ci-tree.ts test --core --tracked ")), shardRuns.indexOf(VERIFY), shardSteps.findIndex((s) => s.uses?.startsWith("actions/upload-artifact@"))]],
     ];
     for (const [job, list, gated] of jobsGated) {
       const scope = list.findIndex((s) => s.id === "scope");
@@ -356,11 +360,11 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
     expect(shards).toEqual(Array.from({ length: shards.length }, (_, i) => i + 1));
     expect(shards.length).toBeGreaterThan(1);
     expect(shardJob.name).toBe("tests (${{ matrix.shard }}/" + shards.length + ")");
-    expect(shardRuns[tests]).toBe("bun scripts/ci-tree.ts test --core --tracked --jobs=4 --shard=${{ matrix.shard }}/" + shards.length + ' --timings=.github/test-timings.json --reporter-outfile="$RUNNER_TEMP/junit.xml"');
+    expect(shardRuns[tests]).toBe("bun scripts/ci-tree.ts test --core --tracked --jobs=" + COPIES.length + " --shard=${{ matrix.shard }}/" + shards.length + ' --timings=.github/test-timings.json --copies="$RUNNER_TEMP/copies" --reporter-outfile="$RUNNER_TEMP/junit.xml"');
     const shardUpload = shardSteps.findIndex((s) => s.uses?.startsWith("actions/upload-artifact@"));
     expect(shardSteps[shardUpload]!.with).toMatchObject({ name: "junit-${{ matrix.shard }}", path: "${{ runner.temp }}/junit.xml", "if-no-files-found": "error" });
-    const verify = shardRuns.indexOf("bun scripts/ci-tree.ts verify-checkout");
-    expect([tests < verify, verify < shardUpload]).toEqual([true, true]);
+    const verify = shardRuns.indexOf(VERIFY);
+    expect([copies >= 0, copies < tests, tests < verify, verify < shardUpload]).toEqual([true, true, true, true]);
     expect(steps[download]!.with).toEqual({ pattern: "junit-*", path: "${{ runner.temp }}/junit" });
     expect(runs[merge]).toBe("bun scripts/ci-tree.ts merge --shards " + shards.length + ' --dir "$RUNNER_TEMP/junit" --out "$RUNNER_TEMP/junit.xml" --timings-out "$RUNNER_TEMP/test-timings/test-timings.json"');
     expect(steps[timingsUpload]!.with).toMatchObject({ name: "test-timings", path: "${{ runner.temp }}/test-timings/test-timings.json", "if-no-files-found": "error" });

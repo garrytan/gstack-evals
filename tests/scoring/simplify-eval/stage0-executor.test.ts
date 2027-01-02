@@ -36,7 +36,8 @@ const sha256Text = (s: string): string => createHash("sha256").update(s, "utf8")
 const FIXED_NOW_MS = Date.parse("2026-12-15T18:00:00.000Z");
 const fixedNow = (): Date => new Date(FIXED_NOW_MS);
 const FIXED_EXPIRY_UTC = "2026-12-16T18:00:00.000Z";
-const SHARED_GOCACHE = makeTemp("simplify-s0-shared-gocache-");
+// ci.yml fills this cache while the shard sets up, so the first test does not wait for Go to compile its standard library.
+const SHARED_GOCACHE = process.env.STAGE0_TEST_GOCACHE ?? makeTemp("simplify-s0-shared-gocache-");
 const K_ANT = FRONTIER_MODEL_ROUTES["opus-5-5"].required_env_key;
 const K_OR = FRONTIER_MODEL_ROUTES["neon-zdr"].required_env_key;
 const K_GEM = FRONTIER_MODEL_ROUTES["opus-5-5"].forbid_env_keys[0];

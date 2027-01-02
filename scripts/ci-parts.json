@@ -9,6 +9,7 @@
     "a finished Stage-0 run is recorded|a Stage-0 run that finishes with a hold",
     "a Stage-0 run whose program id|followup_effort\\.diff_lines_changed"
   ],
+  "tests/adapters/run-host.test.ts": ["behind the metering proxy (?:adjudication|a session that|a judge|a dropped|a persona|--resume)"],
   "tests/tbv/held.test.ts": ["confined steps \\(docker\\) (?:extract|assemble-b|planted|cp -p|an unreadable)"],
   "tests/seeded-mistakes/tasks.test.ts": ["vacuity check accepts every task|a check that hangs in every scenario", "the oracle passes the reference solutions"],
   "tests/adapters/claude-code.test.ts": ["GST-734: background work"],
