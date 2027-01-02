@@ -223,7 +223,7 @@ describe("workflow hygiene", () => {
   test("runs the required checks on Ubicloud, a fork's pull request and every other job on GitHub-hosted ubuntu-latest", () => {
     const own = (label: string) => "${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || " + label + " }}";
     const size = (vcpus: number) => "'ubicloud-standard-" + vcpus + "-ubuntu-2404'";
-    const required: Record<string, string> = { "ci.yml/tests": own("(matrix.shard <= 2 && " + size(8) + " || " + size(4) + ")"), "ci.yml/spare": own(size(8)), "ci.yml/checks": own(size(2)), "sealed.yml/sealed": own(size(2)) };
+    const required: Record<string, string> = { "ci.yml/tested": "ubicloud-standard-2-ubuntu-2404", "ci.yml/tests": own("(matrix.shard <= 2 && " + size(8) + " || " + size(4) + ")"), "ci.yml/spare": own(size(8)), "ci.yml/checks": own(size(2)), "sealed.yml/sealed": own(size(2)) };
     for (const f of files) {
       for (const [name, job] of jobs(f)) {
         expect([f + "/" + name, job["runs-on"]]).toEqual([f + "/" + name, required[f + "/" + name] ?? "ubuntu-latest"]);

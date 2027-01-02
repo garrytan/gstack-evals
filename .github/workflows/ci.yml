@@ -38,11 +38,18 @@
 # runners go to the head that can merge. Pushes to main and dispatches are never cancelled. The checks job has no needs and no
 # if, so a cancelled run ends with checks cancelled on its own head, never skipped (a skipped job reads as passed), and no head
 # shows green without a full run. With if: always() the new run also had to wait for the old one's checks job to end.
+# Files already tested: a push to main runs no test when a green pull request run of this repository tested exactly the same files
+# (scripts/tested-before.cjs). The tested job finds that out, so a push waits for it, and a pull request's shards start at once.
+# typecheck, errors:check, prices:check, wiki:check and sealed.yml run on every push all the same. Once a day every test runs on
+# main. While that run is red, missing or older than 36 hours, every push to main runs every test. Only a run of every test
+# writes tree.json. To undo: delete scripts/tested-before.cjs.
 name: ci
 
 on:
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: "41 9 * * *"
   push:
     branches: [main]
 
@@ -54,8 +61,43 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  tested:
+    # Did a pull request run of this repository just pass with exactly these files? checks reads the answer from the last step.
+    if: github.event_name == 'push'
+    runs-on: ubicloud-standard-2-ubuntu-2404
+    timeout-minutes: 10
+    outputs:
+      run: ${{ steps.find.outputs.result }}
+    steps:
+      - name: Fetch the change, without file contents
+        # Blocks: nothing. When it fails, every test runs.
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          git init -q . && git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" &&
+            git fetch -q --no-tags --depth 1 --filter=blob:none origin "$GITHUB_SHA" "$BEFORE" &&
+            git show "$BEFORE:scripts/tested-before.cjs" > "$RUNNER_TEMP/tested-before.cjs" ||
+            echo "::warning::The change or the last commit's scripts/tested-before.cjs could not be fetched, so every test runs"
+      - name: Find the pull request run that tested exactly these files (the last commit's scripts/tested-before.cjs)
+        id: find
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          result-encoding: string
+          script: |
+            try {
+              return await require(process.env.RUNNER_TEMP + '/tested-before.cjs')({ github, context, core, cwd: process.cwd() })
+            } catch (e) {
+              core.warning('scripts/tested-before.cjs did not run, so every test does: ' + e.message)
+              return ''
+            }
+      - name: These files already passed, so no test runs again
+        if: steps.find.outputs.result
+        run: "true"
   tests:
     name: tests (${{ matrix.shard }}/20)
+    needs: tested
+    # A pull request skips the tested job, and its shards start at once. Only an answer from a tested job that passed stops them.
+    if: ${{ !cancelled() && (needs.tested.result != 'success' || !needs.tested.outputs.run) }}
     # Ubicloud, 4 vCPUs, and 8 for shards 1 and 2, which open with the two longest tests (BIG_MACHINE in scripts/ci-shards.ts): on 4
     # each took 27 to 58 seconds. A pull request from a fork runs on GitHub's free ubuntu-latest (see Runners above).
     runs-on: ${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || (matrix.shard <= 2 && 'ubicloud-standard-8-ubuntu-2404' || 'ubicloud-standard-4-ubuntu-2404') }}
@@ -236,6 +278,8 @@ jobs:
           overwrite: true
           retention-days: 7
   spare:
+    needs: tested
+    if: ${{ !cancelled() && (needs.tested.result != 'success' || !needs.tested.outputs.run) }}
     # Two extra machines, set up like a shard's. When a shard's own machine has not begun its tests 50 seconds into the run (it started
     # late, or its network is slow, which once took one of them 153 seconds), a spare runs that shard too, and checks takes the first
     # report. Without them one slow machine among 20 holds up the whole run. A spare with nothing to do ends at once.
@@ -390,6 +434,7 @@ jobs:
       - name: Wait for the price table check
         wait: [prices]
       - name: Every test shard passed (waits for this run's tests jobs)
+        id: passed
         # Blocks: a test. A shard that failed, was cancelled or is missing makes this job red.
         uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
         with:
@@ -397,30 +442,45 @@ jobs:
             await require('./scripts/wait-for-shards.cjs')({ github, context, core, shards: 20 })
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         # Blocks: part of the tests. The next step reads these reports.
-        if: steps.scope.outputs.docs_only != 'true'
+        if: steps.scope.outputs.docs_only != 'true' && !steps.passed.outputs.tested
         with:
           pattern: junit-*
           path: ${{ runner.temp }}/junit
       - name: Every test file ran in exactly one shard (one JUnit report from each of the 20)
         # Blocks: a test. It catches a test file that never ran.
-        if: steps.scope.outputs.docs_only != 'true'
+        if: steps.scope.outputs.docs_only != 'true' && !steps.passed.outputs.tested
         run: bun scripts/ci-tree.ts merge --shards 20 --dir "$RUNNER_TEMP/junit" --out "$RUNNER_TEMP/junit.xml" --timings-out "$RUNNER_TEMP/test-timings/test-timings.json"
+      - name: Name the files that passed, so the push to main need not test the same ones again
+        id: proved
+        if: steps.scope.outputs.docs_only != 'true' && !steps.passed.outputs.tested && github.event_name == 'pull_request'
+        run: git rev-parse 'HEAD^{tree}' | tee "$RUNNER_TEMP/proved.txt" | sed 's/^/tree=/' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        id: proof
+        background: true
+        # scripts/tested-before.cjs looks for this name, and counts it only when this run ended green.
+        if: steps.proved.outputs.tree
+        with:
+          name: proved-${{ steps.proved.outputs.tree }}
+          path: ${{ runner.temp }}/proved.txt
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         id: timings
         background: true
-        if: steps.scope.outputs.docs_only != 'true'
+        if: steps.scope.outputs.docs_only != 'true' && !steps.passed.outputs.tested
         with:
           name: test-timings
           path: ${{ runner.temp }}/test-timings/test-timings.json
           if-no-files-found: error
           retention-days: 7
       - name: Record the tested tree for CI carry (tree.json)
-        if: steps.scope.outputs.docs_only != 'true'
+        if: steps.scope.outputs.docs_only != 'true' && !steps.passed.outputs.tested
         env:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: bun scripts/ci-tree.ts record --junit "$RUNNER_TEMP/junit.xml" --checks "$RUNNER_TEMP/checks-passed.txt" --out "$RUNNER_TEMP/tested-tree/tree.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: steps.scope.outputs.docs_only != 'true'
+        if: steps.scope.outputs.docs_only != 'true' && !steps.passed.outputs.tested
         with:
           name: tested-tree
           path: ${{ runner.temp }}/tested-tree/tree.json

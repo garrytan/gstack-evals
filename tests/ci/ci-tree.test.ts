@@ -318,7 +318,7 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
 
   test("the profile names ci.yml's checks job, its artifact, its OS and events it runs on; the tests job only feeds it", () => {
     expect(profile.jobs).toEqual(["checks"]);
-    expect(Object.keys(workflow.jobs)).toEqual(["tests", "spare", "checks"]);
+    expect(Object.keys(workflow.jobs)).toEqual(["tested", "tests", "spare", "checks"]);
     expect(profile.os).toBe("Linux");
     for (const e of profile.events) expect(Object.keys(workflow.on)).toContain(e);
     expect(steps[upload]!.with).toMatchObject({ name: profile.artifact, path: "${{ runner.temp }}/tested-tree/tree.json", "if-no-files-found": "error" });
@@ -331,7 +331,7 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
   const VERIFY = "for i in " + COPIES.join(" ") + '; do (cd "$RUNNER_TEMP/copies/$i" && bun scripts/ci-tree.ts verify-checkout) || exit 1; done';
   const copies = shardRuns.findIndex((r) => r.startsWith("for i in " + COPIES.join(" ") + "; do\n  mkdir -p "));
 
-  test("no step can fail without failing its job, and only a docs-only pull request skips any, skipping the tests and the record together", () => {
+  test("no step can fail without failing its job, and only a docs-only pull request and a push of files just tested skip any, skipping the tests and the record together", () => {
     const SCOPE_IF = "github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch";
     const GATE = "steps.scope.outputs.docs_only != 'true'";
     const jobsGated: [string, Step[], number[]][] = [
@@ -342,8 +342,9 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
       const scope = list.findIndex((s) => s.id === "scope");
       expect([job, scope >= 0]).toEqual([job, true]);
       for (const i of gated) expect([job, i, i > scope]).toEqual([job, i, true]);
+      const ran = GATE + " && !steps.passed.outputs.tested", proved = steps.findIndex((s) => s.id === "proved");
       for (const [i, s] of list.entries()) {
-        const when = i === scope ? SCOPE_IF : gated.includes(i) ? GATE : undefined;
+        const when = i === scope ? SCOPE_IF : job === "checks" && i === proved ? ran + " && github.event_name == 'pull_request'" : job === "checks" && i === proved + 1 ? "steps.proved.outputs.tree" : !gated.includes(i) ? undefined : job === "checks" && i >= download ? ran : GATE;
         expect([job, s.name ?? s.uses, s.if, s["continue-on-error"]]).toEqual([job, s.name ?? s.uses, when, undefined]);
       }
     }
@@ -356,6 +357,7 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
     const LATE = "${{ steps.late.outputs.shard }}", SHARD = "${{ matrix.shard }}";
     expect(strategy.matrix.take).toEqual(["first", "second"]);
     expect(spare.slice(0, tests)).toEqual(shardSteps.slice(0, tests));
+    for (const j of [workflow.jobs.spare!, shardJob]) expect([j.needs, j.if]).toEqual(["tested", "${{ !cancelled() && (needs.tested.result != 'success' || !needs.tested.outputs.run) }}"]);
     const [take, run, verify, hand] = spare.slice(tests);
     expect(spare.length).toBe(tests + 4);
     expect(take).toMatchObject({ id: "late", if: "steps.scope.outputs.docs_only != 'true'", with: { script: "await require('./scripts/wait-for-shards.cjs').takeLateShard({ github, context, core, shards: " + shards.length + ", take: '${{ matrix.take }}' })\n" } });

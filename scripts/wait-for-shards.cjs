@@ -7,12 +7,26 @@
 // appeared fails this job. It also warns, and never fails, when the run took longer than the limit from its start.
 // A shard whose own machine is late also counts as passed once a spare machine's report of it is there (takeLateShard picks the
 // shard, ci.yml's spare job runs it). A shard or a spare that failed still fails this job, whatever the other one reported.
+// A push to main whose files a pull request run just tested has no shards: the tested job says so (scripts/tested-before.cjs).
 const LIMIT_SECONDS = 120;
 const MISSING_AFTER_MS = 2 * 60_000;
 const LAST_STEP = "Hand this shard's report to checks";
 const API_DOWN_AFTER_MS = 5 * 60_000;
 const LATE_AFTER_SECONDS = 50;
 const TESTS_STEP = "Tests, shard ";
+const TESTED_JOB = "tested";
+const TESTED_STEP = "These files already passed, so no test runs again";
+
+/**
+ * A push's answer from the tested job, the only one the shards wait for: null while it runs, true when a pull request run already
+ * tested exactly these files, else false with the time it ended. A pull request skips that job, and a job that failed stops no shard.
+ */
+function testedBefore(jobs) {
+  const job = jobs.find((j) => j.name === TESTED_JOB);
+  if (!job || job.conclusion === "skipped") return { tested: false, at: 0 };
+  if (job.status !== "completed") return null;
+  return { tested: job.conclusion === "success" && job.steps.some((s) => s.name === TESTED_STEP && s.conclusion === "success"), at: Date.parse(job.completed_at) };
+}
 
 /** True once the running job's LAST_STEP succeeded and no step before it did anything but succeed. */
 function handedOver(job) {
@@ -29,7 +43,7 @@ const spareFor = (jobs, i, artifacts) => jobs.find((j) => j.name.startsWith("spa
 /** The shards' state from the run's jobs and artifacts: what is still to come, and why the run can no longer pass. */
 function readShards(jobs, shards, artifacts = []) {
   const pending = [], missing = [], spared = [];
-  const bad = jobs.filter((j) => j.name.startsWith("spare (") && j.status === "completed" && j.conclusion !== "success").map((j) => j.name + " ended " + j.conclusion);
+  const bad = jobs.filter((j) => j.name.startsWith("spare (") && j.status === "completed" && j.conclusion !== "success" && j.conclusion !== "skipped").map((j) => j.name + " ended " + j.conclusion);
   for (let i = 1; i <= shards; i++) {
     const name = "tests (" + i + "/" + shards + ")";
     const found = jobs.filter((j) => j.name === name);
@@ -59,7 +73,12 @@ async function waitForShards({ github, context, core, shards, now = Date.now, sl
       core.info("reading this run's jobs failed, trying again: " + e.message);
       if (now() - answered >= API_DOWN_AFTER_MS) return core.setFailed("GitHub did not list this run's jobs for 5 minutes, so the test shards are unproven: " + e.message);
     }
-    if (jobs) {
+    const before = jobs && testedBefore(jobs);
+    if (before?.tested) {
+      core.setOutput("tested", "true");
+      return core.info("no test shard to wait for: a pull request run already tested exactly these files");
+    }
+    if (before) {
       try {
         artifacts = (await github.rest.actions.listWorkflowRunArtifacts({ ...run, per_page: 100 })).data.artifacts;
       } catch (e) {
@@ -67,7 +86,7 @@ async function waitForShards({ github, context, core, shards, now = Date.now, sl
       }
       const s = readShards(jobs, shards, artifacts);
       if (s.bad.length) return core.setFailed("the tests are red: " + s.bad.join(", "));
-      if (s.missing.length && now() - started >= MISSING_AFTER_MS) return core.setFailed("the tests are red: no such job in this run: " + s.missing.join(", "));
+      if (s.missing.length && now() - Math.max(started, before.at) >= MISSING_AFTER_MS) return core.setFailed("the tests are red: no such job in this run: " + s.missing.join(", "));
       if (!s.pending.length && !s.missing.length && s.spared.length) core.info("run on a spare machine, since its own was late: " + s.spared.join(", "));
       if (!s.pending.length && !s.missing.length) return report(jobs.filter((j) => j.name.startsWith("tests (")));
     }
@@ -91,7 +110,7 @@ async function waitForShards({ github, context, core, shards, now = Date.now, sl
 }
 
 /**
- * Gives a spare machine its work: once the run is LATE_AFTER_SECONDS old, the shard furthest behind of those that have not begun
+ * Gives a spare machine its work: once the run, or a push's tested job before it, is LATE_AFTER_SECONDS past, the shard furthest behind of those that have not begun
  * their tests, and for the second spare the next one, as the output "shard". A shard with fewer steps done is further behind.
  * The output stays empty when every shard has begun before that, or when GitHub stops answering, since the shards' own machines still
  * run everything.
@@ -107,7 +126,7 @@ async function takeLateShard({ github, context, core, shards, take, now = Date.n
       const done = (i) => (job(i)?.steps ?? []).filter((s) => s.status === "completed").length;
       const late = Array.from({ length: shards }, (_, i) => i + 1).filter((i) => !begun(job(i))).sort((a, b) => done(a) - done(b));
       if (!late.length) return core.info("every shard has begun its tests, so this spare has nothing to do");
-      if (now() - started >= LATE_AFTER_SECONDS * 1000) {
+      if (now() - Math.max(started, testedBefore(jobs)?.at ?? 0) >= LATE_AFTER_SECONDS * 1000) {
         const shard = (take === "second" && late[1]) || late[0];
         core.setOutput("shard", String(shard));
         return core.info("late: shards " + late.join(", ") + "; this spare runs shard " + shard);
