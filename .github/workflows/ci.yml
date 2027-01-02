@@ -5,14 +5,17 @@
 # the token read-only, but a dispatch runs the dispatched ref's copy, so trains stay off until gstack dispatches them on the base
 # ref (GST-254, gstack GST-255). The checkout keeps no credentials, since no step needs them.
 # Later units add tests under tests/; `bun test` picks them up without a change here.
+# Time: checks and sealed are to be green within 120 seconds of a push. checks warns when a run took longer, and never fails for it.
 # Shards: PR-blocking CI runs core and active-lane tests
 # (`scripts/ci-tree.ts list --core`), while frozen historical lane suites run in ci-frozen.yml on path triggers,
-# nightly schedule, and manual dispatch. With frozen suites retired from ci.yml (~43% of CPU time), 6 parallel shards
-# balanced by .github/test-timings.json run on GitHub-hosted ubuntu-latest runners.
-# The checks job, the required check, waits for all 6 and fails unless every shard passed. It joins their
+# nightly schedule, and manual dispatch. 14 shards on GitHub-hosted ubuntu-latest runners each run their share of the files, 4 at
+# a time, longest first (scripts/ci-shards.ts), balanced by .github/test-timings.json. The few files too long for one
+# shard are split by test name in scripts/ci-parts.json.
+# The checks job, the required check, starts beside the shards, runs typecheck and the small checks, then reads this run's own
+# jobs until every shard has ended (scripts/wait-for-shards.cjs) and fails unless each one passed. It joins their
 # JUnit reports with scripts/ci-tree.ts merge (each shard first checks that its tests left its checkout at HEAD and unchanged), which fails unless every file the bun test lane's inventory lists ran in
-# exactly one shard, and uploads the measured file times as the test-timings artifact for refreshing the timings file.
-# A stale or missing timings file only unbalances the shards; it never drops a file, since bun splits every file it finds.
+# exactly one shard and every test of a split file in exactly one part, and uploads the measured file times as the test-timings artifact for refreshing the timings file.
+# A stale or missing timings file only unbalances the shards; it never drops a file, since every shard plans from the same file list.
 # CI carry (GST-1182; gstack docs/pregate.md#ci-carry): the last steps write tree.json, the tested-tree artifact that lets
 # gstack's /ship and pregate reuse this run at the same clean tree instead of running the lanes again. It names the run, its
 # head and tree, every test file in bun test's JUnit report, and a check:<command> entry that each check step appends only
@@ -26,9 +29,9 @@
 # merge commit against its first parent, so a branch never changes the rule that judges it. A push, a dispatch, a pull request
 # into another branch, a base without the script or any classifier error runs every check.
 # Superseded runs: a new commit on a pull request cancels that pull request's run still in progress, as rig.yml does, so
-# runners go to the head that can merge. Pushes to main and dispatches are never cancelled. The checks job keeps
-# if: always(), so a cancelled run still ends with checks failing on its own head, never skipped (a skipped job reads as
-# passed), and no head shows green without a full run.
+# runners go to the head that can merge. Pushes to main and dispatches are never cancelled. The checks job has no needs and no
+# if, so a cancelled run ends with checks cancelled on its own head, never skipped (a skipped job reads as passed), and no head
+# shows green without a full run. With if: always() the new run also had to wait for the old one's checks job to end.
 name: ci
 
 on:
@@ -46,7 +49,7 @@ concurrency:
 
 jobs:
   tests:
-    name: tests (${{ matrix.shard }}/6)
+    name: tests (${{ matrix.shard }}/14)
     # GitHub-hosted ubuntu-latest runner (4 vCPUs on public repos).
     runs-on: ubuntu-latest
     # 45, not 25: on 2026-11-06 (08:55 to 19:10 UTC) green runs took 16.8 to 24.8 minutes, main's push at 2ef5833 took 24.2, and three attempts were cancelled at the 25-minute limit.
@@ -54,13 +57,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         # Blocks: a build step. Every later step needs the code.
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Read /usr's file list in the background, so the tests find it in memory
+        # tests/tbv/held.test.ts's confinement probe walks all of /usr, which took over a minute from a new runner's cold disk.
+        run: (find /usr -mindepth 2 -maxdepth 2 -print0 | xargs -0 -P 16 -n 8 sh -c 'find "$@" -size +0 > /dev/null 2>&1' sh > /dev/null 2>&1 &)
       - name: Install Bun from the release zip, or from npm if GitHub's download keeps failing, checked against a pinned SHA-256
         # Blocks: a build step. The digest check stops a tampered download from running here.
         # Four tries at the release zip, with waits of 15, 30 and 60 seconds between them, then the same version's npm package.
@@ -116,10 +122,10 @@ jobs:
           git -C "$RUNNER_TEMP/gstack" fetch -q --depth 1 https://github.com/garrytan/gstack.git refs/heads/stable
           git -C "$RUNNER_TEMP/gstack" checkout -q --detach FETCH_HEAD
           printf 'gstack stable: v%s %s\n' "$(cat "$RUNNER_TEMP/gstack/VERSION")" "$(git -C "$RUNNER_TEMP/gstack" rev-parse HEAD)"
-      - name: Tests, shard ${{ matrix.shard }} of 6
+      - name: Tests, shard ${{ matrix.shard }} of 14, 4 files at a time
         # Blocks: a test.
         if: steps.scope.outputs.docs_only != 'true'
-        run: bun scripts/ci-tree.ts test --core --tracked --shard=${{ matrix.shard }}/6 --timings=.github/test-timings.json --reporter=junit --reporter-outfile="$RUNNER_TEMP/junit.xml"
+        run: bun scripts/ci-tree.ts test --core --tracked --jobs=4 --shard=${{ matrix.shard }}/14 --timings=.github/test-timings.json --reporter-outfile="$RUNNER_TEMP/junit.xml"
       - name: The tests left this shard's checkout at HEAD and unchanged
         # Blocks: part of the tests. A pass counts only for this commit's own files.
         if: steps.scope.outputs.docs_only != 'true'
@@ -134,9 +140,7 @@ jobs:
           overwrite: true
           retention-days: 7
   checks:
-    needs: tests
-    if: ${{ always() }}
-    # Runs typecheck, the report merge and the small checks, not the tests.
+    # No needs: it starts beside the shards, runs typecheck and the small checks, then waits for them and merges their reports.
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -195,35 +199,12 @@ jobs:
       - name: Install (frozen lockfile)
         # Blocks: a build step. The lockfile stops a package version nobody chose from running here.
         run: bun install --frozen-lockfile
-      - name: Every test shard passed
-        # Blocks: a test.
-        env:
-          TESTS: ${{ needs.tests.result }}
-        run: |
-          [ "$TESTS" = success ] || { echo "::error::the test shards ended $TESTS, so this run is red"; exit 1; }
       - name: Typecheck
         # Blocks: a type check.
         if: steps.scope.outputs.docs_only != 'true'
         run: |
           bun run typecheck
           echo 'bun run typecheck' >> "$RUNNER_TEMP/checks-passed.txt"
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        # Blocks: part of the tests. The next step reads these reports.
-        if: steps.scope.outputs.docs_only != 'true'
-        with:
-          pattern: junit-*
-          path: ${{ runner.temp }}/junit
-      - name: Every test file ran in exactly one shard (one JUnit report from each of the 6)
-        # Blocks: a test. It catches a test file that never ran.
-        if: steps.scope.outputs.docs_only != 'true'
-        run: bun scripts/ci-tree.ts merge --shards 6 --dir "$RUNNER_TEMP/junit" --out "$RUNNER_TEMP/junit.xml" --timings-out "$RUNNER_TEMP/test-timings/test-timings.json"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: steps.scope.outputs.docs_only != 'true'
-        with:
-          name: test-timings
-          path: ${{ runner.temp }}/test-timings/test-timings.json
-          if-no-files-found: error
-          retention-days: 7
       - name: Reason-code doc is fresh (docs/errors.md from src/errors/codes.ts)
         # Blocks: a build step, only when the doc cannot be generated.
         shell: bash
@@ -249,6 +230,29 @@ jobs:
           grep -Eq '^wiki: ok, [0-9]+ posts; immutability checked against ' "$RUNNER_TEMP/wiki-check.txt" || { echo "wiki:check had warnings or did not check immutability against a base: no carry entry"; exit 0; }
           [ "$BASE_IS_DEFAULT" = true ] || { echo "wiki:check ran against $GITHUB_BASE_REF, not the default branch: no carry entry"; exit 0; }
           echo 'bun run wiki:check' >> "$RUNNER_TEMP/checks-passed.txt"
+      - name: Every test shard passed (waits for this run's tests jobs)
+        # Blocks: a test. A shard that failed, was cancelled or is missing makes this job red.
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            await require('./scripts/wait-for-shards.cjs')({ github, context, core, shards: 14 })
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        # Blocks: part of the tests. The next step reads these reports.
+        if: steps.scope.outputs.docs_only != 'true'
+        with:
+          pattern: junit-*
+          path: ${{ runner.temp }}/junit
+      - name: Every test file ran in exactly one shard (one JUnit report from each of the 14)
+        # Blocks: a test. It catches a test file that never ran.
+        if: steps.scope.outputs.docs_only != 'true'
+        run: bun scripts/ci-tree.ts merge --shards 14 --dir "$RUNNER_TEMP/junit" --out "$RUNNER_TEMP/junit.xml" --timings-out "$RUNNER_TEMP/test-timings/test-timings.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.scope.outputs.docs_only != 'true'
+        with:
+          name: test-timings
+          path: ${{ runner.temp }}/test-timings/test-timings.json
+          if-no-files-found: error
+          retention-days: 7
       - name: Record the tested tree for CI carry (tree.json)
         if: steps.scope.outputs.docs_only != 'true'
         env:

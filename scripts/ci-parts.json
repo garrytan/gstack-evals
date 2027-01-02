@@ -1,0 +1,16 @@
+{
+  "tests/scoring/simplify-eval/stage0-executor.test.ts": [
+    "two Stage-0 runs with no program id",
+    "Test A: real crash",
+    "Test [CD]: ",
+    "Round 2 Fixes: |p2-ro Blocker 1: ",
+    "p2-ro Blocker 3: |Preflight Fixes 1, 2",
+    "opt-in delete_file: |Test H: ",
+    "a finished Stage-0 run is recorded|a Stage-0 run that finishes with a hold",
+    "a Stage-0 run whose program id|followup_effort\\.diff_lines_changed"
+  ],
+  "tests/tbv/held.test.ts": ["confined steps \\(docker\\) (?:extract|assemble-b|planted|cp -p|an unreadable)"],
+  "tests/seeded-mistakes/tasks.test.ts": ["vacuity check accepts every task|a check that hangs in every scenario", "the oracle passes the reference solutions"],
+  "tests/adapters/claude-code.test.ts": ["GST-734: background work"],
+  "tests/outcome-skills/sm-predata.test.ts": ["stock diffs stay valid code"]
+}

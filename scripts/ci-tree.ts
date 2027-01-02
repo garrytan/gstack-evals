@@ -10,7 +10,8 @@
 // ci.yml runs bun test in parallel shards. Before the record, the checks job joins their JUnit reports with
 //   bun scripts/ci-tree.ts merge --shards <n> --dir <dir> --out <junit.xml> --timings-out <timings.json>
 // which reads <dir>/junit-<i>/junit.xml for every shard and refuses unless each file the bun test lane's inventory
-// (.gstack/pregate.json) lists ran in exactly one shard. Each shard runs `bun scripts/ci-tree.ts verify-checkout` after its
+// (.gstack/pregate.json) lists ran in exactly one shard. A file scripts/ci-parts.json splits by test name runs as parts, and
+// merge refuses unless each part ran in exactly one shard and each of its tests in exactly one part. Each shard runs `bun scripts/ci-tree.ts verify-checkout` after its
 // tests and before it uploads its report, the same HEAD and clean-tree checks the record makes, because the record's own
 // checkout is not the one the tests ran in. It also writes each file's time in bun's --timings format, so a
 // run's measured times can refresh .github/test-timings.json, which balances the shards.
@@ -18,6 +19,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { junitCases } from "../src/rig/tier.ts";
+import { joinParts, type Parts, planShards, PARTS_FILE, readParts, runUnits, topSuites, unitsOf } from "./ci-shards.ts";
 
 export const CHECK = "check:";
 const SHA = /^[0-9a-f]{40}$/;
@@ -173,44 +175,54 @@ export interface ShardMerge {
 /**
  * One JUnit report from the shards' reports, in shard order. It throws unless every inventory file ran in exactly one shard:
  * a file in two shards, a file the inventory lists that no shard reported (a file with no test case counts as not run), or a
- * reported file the inventory does not list.
+ * reported file the inventory does not list. A file in parts must report each of its parts exactly once, and joinParts holds
+ * each of its tests to one part.
  */
-export function mergeShards(reports: readonly string[], inventory: readonly string[]): ShardMerge {
+export function mergeShards(reports: readonly string[], inventory: readonly string[], parts: Parts = {}): ShardMerge {
   if (!reports.length) throw new Error("no shard report to merge");
   const shardOf = new Map<string, number>();
+  const partial = new Map<string, { shard: number; xml: string }[]>();
   const timings: Record<string, number> = {};
   const bodies: string[] = [];
-  let tests = 0;
   for (const [i, xml] of reports.entries()) {
     const open = /<testsuites\b[^>]*>/.exec(xml);
     const close = xml.lastIndexOf("</testsuites>");
     if (!open || close < open.index) throw new Error("shard " + (i + 1) + "'s report is not a JUnit testsuites document");
     const body = xml.slice(open.index + open[0].length, close);
-    let depth = 0;
-    for (const m of body.matchAll(/<testsuite\b([^>]*?)(\/?)>|<\/testsuite>/g)) {
-      if (m[0] === "</testsuite>") depth--;
-      else if (m[2] === "/") continue;
-      else if (depth++ === 0) {
-        const file = /\bname="([^"]*)"/.exec(m[1]!)?.[1] ?? "";
-        const seen = shardOf.get(file);
-        if (seen !== undefined) throw new Error(file + " ran in shard " + seen + " and shard " + (i + 1));
-        shardOf.set(file, i + 1);
-        timings[file] = Math.round(Number(/\btime="([0-9.]+)"/.exec(m[1]!)?.[1] ?? 0) * 1000);
+    for (const suite of topSuites(body)) {
+      const { file } = suite, patterns = Object.hasOwn(parts, file) ? parts[file]! : [];
+      if (suite.parts !== patterns.length + 1) throw new Error(file + " ran in " + suite.parts + " part(s), not the " + (patterns.length + 1) + " " + PARTS_FILE + " gives it");
+      const key = file + (suite.parts > 1 ? " part " + suite.part : "");
+      const seen = shardOf.get(key);
+      if (seen !== undefined) throw new Error(key + " ran in shard " + seen + " and shard " + (i + 1));
+      shardOf.set(key, i + 1);
+      timings[file] = (timings[file] ?? 0) + suite.ms;
+      if (suite.parts === 1) {
+        bodies.push(suite.xml);
+        continue;
       }
+      const got = partial.get(file) ?? partial.set(file, []).get(file)!;
+      got[suite.part - 1] = { shard: i + 1, xml: suite.xml };
     }
-    tests += junitCases(xml).length;
-    bodies.push(body.trim());
+  }
+  for (const [file, got] of partial) {
+    const patterns = parts[file]!;
+    const missing = Array.from({ length: patterns.length + 1 }, (_, i) => i).find((i) => !got[i]);
+    if (missing !== undefined) throw new Error(file + " part " + (missing + 1) + " of " + (patterns.length + 1) + " ran in no shard");
+    bodies.push(joinParts(file, patterns, got.map((g) => g.xml)));
   }
   const listed = new Set(inventory);
-  const missing = inventory.filter((f) => !shardOf.has(f));
-  const extra = [...shardOf.keys()].filter((f) => !listed.has(f));
+  const ran = Object.keys(timings);
+  const missing = inventory.filter((f) => !Object.hasOwn(timings, f));
+  const extra = ran.filter((f) => !listed.has(f));
   if (missing.length) throw new Error(missing.length + " test file(s) ran in no shard or registered no test case, the first " + missing[0]);
   if (extra.length) throw new Error(extra.length + " reported test file(s) are not in the bun test lane's inventory, the first " + extra[0]);
+  const junit = '<?xml version="1.0" encoding="UTF-8"?>\n<testsuites name="bun test">\n' + bodies.join("\n") + "\n</testsuites>\n";
   return {
-    junit: '<?xml version="1.0" encoding="UTF-8"?>\n<testsuites name="bun test">\n' + bodies.join("\n") + "\n</testsuites>\n",
+    junit,
     timings: { version: 1, files: Object.fromEntries(Object.entries(timings).sort(([a], [b]) => a.localeCompare(b))) },
-    files: shardOf.size,
-    tests,
+    files: ran.length,
+    tests: junitCases(junit).length,
   };
 }
 
@@ -285,14 +297,20 @@ function merge(args: string[]) {
     if (inv.status !== 0) throw new Error("the bun test lane's inventory exited " + inv.status + ": " + inv.stderr.trim());
     inventory = inv.stdout.split("\n").filter(Boolean);
   }
-  const m = mergeShards(reports, inventory);
+  const parts = readParts();
+  const m = mergeShards(reports, inventory, parts);
   for (const [flag, body] of [["--out", m.junit], ["--timings-out", JSON.stringify(m.timings, null, 2) + "\n"]] as const) {
     const out = need(args, flag);
     mkdirSync(dirname(out), { recursive: true });
     writeFileSync(out, body);
   }
-  console.log("SHARDS: " + shards + " reports, " + m.files + " test files, each in exactly one shard, " + m.tests + " cases");
+  console.log("SHARDS: " + shards + " reports, " + m.files + " test files, each in exactly one shard, " + m.tests + " cases" + splitNote(parts, inventory));
 }
+
+const splitNote = (parts: Parts, inventory: readonly string[]) => {
+  const split = inventory.filter((f) => Object.hasOwn(parts, f));
+  return split.length ? "; split by test name, each test in exactly one part: " + split.join(", ") : "";
+};
 
 function list(args: string[]) {
   const { scope, rest } = parseScopeFlag(args);
@@ -301,14 +319,35 @@ function list(args: string[]) {
   if (files.length) process.stdout.write(files.join("\n") + "\n");
 }
 
-function runTests(args: string[]) {
+async function runTests(args: string[]) {
   const { scope, rest } = parseScopeFlag(args);
   const tracked = rest.includes("--tracked");
   const bunArgs = rest.filter((a) => a !== "--tracked");
   const files = selectTests(scope, ".", tracked ? allTrackedTests(".") : allWorkspaceTests("."));
   if (!files.length) throw new Error("no test files matched scope " + scope);
+  if (bunArgs.some((a) => a.startsWith("--jobs="))) return runShard(files, bunArgs);
   const r = spawnSync(process.execPath, ["test", "--timeout=" + TEST_TIMEOUT_MS, ...bunArgs, ...files.map((f) => "./" + f)], { stdio: "inherit" });
   process.exitCode = r.status ?? 1;
+}
+
+/** ci.yml's shards: this shard's share of the files, several bun processes at a time (scripts/ci-shards.ts). */
+async function runShard(files: string[], args: string[]) {
+  const flag = (name: string) => {
+    const hit = args.filter((a) => a.startsWith("--" + name + "="));
+    if (hit.length !== 1) throw new Error("--jobs needs exactly one --" + name + "=<value>");
+    return hit[0]!.slice(name.length + 3);
+  };
+  const known = ["jobs", "shard", "timings", "reporter-outfile"];
+  const unknown = args.find((a) => !known.some((n) => a.startsWith("--" + n + "=")));
+  if (unknown) throw new Error("unknown option with --jobs: " + unknown);
+  const jobs = Number(flag("jobs")), shard = /^(\d+)\/(\d+)$/.exec(flag("shard")), index = Number(shard?.[1]), count = Number(shard?.[2]);
+  if (!Number.isSafeInteger(jobs) || jobs < 1) throw new Error("--jobs must be a positive integer");
+  if (!shard || index < 1 || index > count) throw new Error("--shard must be <i>/<n> with i from 1 to n");
+  const path = flag("timings");
+  const timings = existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as { files: Record<string, number> }).files : {};
+  const units = planShards(unitsOf(files, readParts(), timings), count)[index - 1]!;
+  const ok = await runUnits(units, { jobs, outfile: flag("reporter-outfile"), command: [process.execPath, "test", "--timeout=" + TEST_TIMEOUT_MS] });
+  process.exitCode = ok ? 0 : 1;
 }
 
 if (import.meta.main) {
@@ -317,14 +356,14 @@ if (import.meta.main) {
     if (verb === "record") record(args);
     else if (verb === "merge") merge(args);
     else if (verb === "list") list(args);
-    else if (verb === "test") runTests(args);
+    else if (verb === "test") await runTests(args);
     else if (verb === "verify-checkout") {
       headIsTested();
       checkoutUnchanged();
       console.log("CHECKOUT: HEAD is GITHUB_SHA and the tree is unchanged");
     }
     else {
-      console.error("usage: bun scripts/ci-tree.ts record --junit <report> --checks <file> --out <tree.json>\n       bun scripts/ci-tree.ts merge --shards <n> --dir <dir> --out <junit.xml> --timings-out <timings.json> [--scope core|frozen|all]\n       bun scripts/ci-tree.ts list [--core|--frozen|--all]\n       bun scripts/ci-tree.ts test [--core|--frozen|--all] [bun test flags...]\n       bun scripts/ci-tree.ts verify-checkout");
+      console.error("usage: bun scripts/ci-tree.ts record --junit <report> --checks <file> --out <tree.json>\n       bun scripts/ci-tree.ts merge --shards <n> --dir <dir> --out <junit.xml> --timings-out <timings.json> [--scope core|frozen|all]\n       bun scripts/ci-tree.ts list [--core|--frozen|--all]\n       bun scripts/ci-tree.ts test [--core|--frozen|--all] [bun test flags...]\n       bun scripts/ci-tree.ts test [--core|--frozen|--all] [--tracked] --jobs=<n> --shard=<i>/<n> --timings=<json> --reporter-outfile=<junit.xml>\n       bun scripts/ci-tree.ts verify-checkout");
       process.exitCode = 2;
     }
   } catch (e) {

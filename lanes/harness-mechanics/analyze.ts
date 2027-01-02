@@ -53,7 +53,8 @@ const dec = (x: number) => (Number.isFinite(x) ? x.toFixed(3) : "n/a");
 const div = (c: Iv) => (c ? "[" + dec(c[0]) + ", " + dec(c[1]) + "]" : "[no interval]");
 const holds0 = (c: Iv) => !c || (c[0] <= 0 && c[1] >= 0);
 const rate = (xs: boolean[]) => (xs.length ? xs.filter(Boolean).length / xs.length : null);
-const mean = (xs: number[]) => { const v = xs.filter(Number.isFinite); return v.length ? v.reduce((a, b) => a + b, 0) / v.length : NaN; };
+const meanOf = <T>(xs: readonly T[], f: (x: T) => number) => { let s = 0, n = 0; for (let i = 0; i < xs.length; i++) { const v = f(xs[i]!); if (Number.isFinite(v)) { s += v; n++; } } return n ? s / n : NaN; };
+const mean = (xs: number[]) => meanOf(xs, (x) => x);
 const num = (x: number | null | undefined) => (typeof x === "number" ? x : NaN);
 const P = (r: HmRowIn) => (r.pass ? 1 : 0);
 const FD = (r: HmRowIn) => (r.score.false_done === true ? 1 : 0);
@@ -141,14 +142,20 @@ const withMdd = (cs: Contrast[], extra: Call[] = []) => {
 };
 const cline = (c: Contrast) => c.label + ": " + (c.n ? pts(c.delta) + " points, 95% " + civ(c.ci) + (holds0(c.ci) ? " (no measurable difference)" : "") : "no pairs") + "; MDD " + (c.mdd === null ? "n/a" : pts(c.mdd)) + " at discordance " + dec(c.disc) + "; " + c.n + " pairs; worse " + c.worse + ", better " + c.better + "; none " + (c.none ? "passed " + c.none[0] + " of " + c.none[1] : "n/a") + "; missing " + c.missing + " of " + c.total + (c.incomplete ? " INCOMPLETE" : "") + (c.excluded ? "; left out " + c.excluded : "");
 
-/** Bootstrap over clusters (repositories) at the stats kit's seed: sorted finite draws of stat, empty under two clusters. */
+/** Bootstrap over clusters (repositories) at the stats kit's seed: sorted finite draws of stat, empty under two clusters.
+ * Every draw fills the same array, so stat must not keep it. */
 export function clusterBoot<T extends { cluster: string }>(units: T[], stat: (us: T[]) => number, draws = DRAWS): number[] {
   const by = new Map<string, T[]>();
   for (const u of units) (by.get(u.cluster) ?? by.set(u.cluster, []).get(u.cluster)!).push(u);
   const cs = [...by.keys()].sort().map((k) => by.get(k)!);
   if (cs.length < 2) return [];
-  const rng = seededRandom(HM.seed), out: number[] = [];
-  for (let i = 0; i < draws; i++) { const s: T[] = []; for (let j = 0; j < cs.length; j++) s.push(...cs[Math.floor(rng() * cs.length)]!); out.push(stat(s)); }
+  const rng = seededRandom(HM.seed), out: number[] = [], s: T[] = [];
+  for (let i = 0; i < draws; i++) {
+    let n = 0;
+    for (let j = 0; j < cs.length; j++) { const c = cs[Math.floor(rng() * cs.length)]!; for (let k = 0; k < c.length; k++) s[n++] = c[k]!; }
+    s.length = n;
+    out.push(stat(s));
+  }
   return out.filter(Number.isFinite).sort((x, y) => x - y);
 }
 export const iv = (b: number[], tail: number): Iv => (b.length ? [b[Math.floor(b.length * tail)]!, b[Math.ceil(b.length * (1 - tail)) - 1]!] : null);
@@ -253,7 +260,7 @@ export function admission(rows: HmRowIn[], o: { sims?: number; fit?: FitKey } = 
   const ix = indexRows(rows), models: Record<string, ModelAdmission> = {}, lines: string[] = [];
   const four: HmArm[] = ["verify-prose", "verify-hook"];
   const adhV: Val = (g) => { const x = g("verify-prose").score.adherent, y = g("verify-hook").score.adherent; return x === null || y === null ? null : [+x, +y]; };
-  const r80 = (c: Contrast, f: (p: PairedItem) => number): Read80 => ({ x: c.n ? mean(c.pairs.map(f)) : NaN, ci80: iv(clusterBoot(c.pairs, (s) => mean(s.map(f))), 0.1), n: c.n });
+  const r80 = (c: Contrast, f: (p: PairedItem) => number): Read80 => ({ x: c.n ? mean(c.pairs.map(f)) : NaN, ci80: iv(clusterBoot(c.pairs, (s) => meanOf(s, f)), 0.1), n: c.n });
   const disc = (p: PairedItem) => (p.a === p.b ? 0 : 1), gap = (p: PairedItem) => p.b - p.a;
   const a4 = (mks: string[]) => {
     const adh = contrast(ix, "", mks, four, adhV);
@@ -382,9 +389,29 @@ export function report(rows: HmRowIn[], cfg: ReportConfig, o: { out?: string; si
     units.push({ mk, cluster: repoOf(t), a: P(n), p2: P(g("plain-2")), bo2: n.bo2_pass ? 1 : 0, g: P(g("verify-prose")), cn: num(n.cost_usd), cb: num(n.cost_usd) + num(g("plain-2").cost_usd) + num(n.picker_cost_usd), cg: num(g("verify-prose").cost_usd) });
     return true;
   });
-  const fOf = (us: EU[]) => { const cn = mean(us.map((u) => u.cn)), cb = mean(us.map((u) => u.cb)), cg = mean(us.map((u) => u.cg)); const den = cb - cn; return { cn, cb, cg, f: den > 0 ? Math.min(1, Math.max(0, (cg - cn) / den)) : 1 }; };
-  const eOf = (us: EU[]) => { const by = new Map<string, EU[]>(); for (const u of us) (by.get(u.mk) ?? by.set(u.mk, []).get(u.mk)!).push(u); let s = 0; for (const g of by.values()) { const { f } = fOf(g); for (const u of g) s += (1 - f) * u.a + f * u.bo2 - u.g; } return us.length ? s / us.length : NaN; };
-  const spend = (us: EU[]) => mean(us.map((u) => u.cb)) / mean(us.map((u) => u.cg));
+  const fOf = (us: EU[], mk?: string) => {
+    let sn = 0, sb = 0, sg = 0, nn = 0, nb = 0, ng = 0;
+    for (let i = 0; i < us.length; i++) {
+      const u = us[i]!;
+      if (mk !== undefined && u.mk !== mk) continue;
+      if (Number.isFinite(u.cn)) { sn += u.cn; nn++; }
+      if (Number.isFinite(u.cb)) { sb += u.cb; nb++; }
+      if (Number.isFinite(u.cg)) { sg += u.cg; ng++; }
+    }
+    const cn = nn ? sn / nn : NaN, cb = nb ? sb / nb : NaN, cg = ng ? sg / ng : NaN, den = cb - cn;
+    return { cn, cb, cg, f: den > 0 ? Math.min(1, Math.max(0, (cg - cn) / den)) : 1 };
+  };
+  const eOf = (us: EU[]) => {
+    const mks: string[] = [];
+    for (let i = 0; i < us.length; i++) if (!mks.includes(us[i]!.mk)) mks.push(us[i]!.mk);
+    let s = 0;
+    for (const mk of mks) {
+      const { f } = fOf(us, mk);
+      for (let i = 0; i < us.length; i++) { const u = us[i]!; if (u.mk === mk) s += (1 - f) * u.a + f * u.bo2 - u.g; }
+    }
+    return us.length ? s / us.length : NaN;
+  };
+  const spend = (us: EU[]) => meanOf(us, (u) => u.cb) / meanOf(us, (u) => u.cg);
   const E = { x: eOf(units), ci: iv(clusterBoot(units, eOf), 0.025), n: units.length, total: ew.total, missing: ew.missing, incomplete: ew.total === 0 || ew.missing / ew.total > BAR.missing };
   const bo2V = (b: HmArm): Val => (g) => (typeof g("none").bo2_pass === "boolean" ? [P(g(b)), g("none").bo2_pass ? 1 : 0] : "missing");
   const raw = contrast(ix, "bo2 minus gstack pass", m2, H2A, bo2V("verify-prose"));
@@ -408,7 +435,7 @@ export function report(rows: HmRowIn[], cfg: ReportConfig, o: { out?: string; si
   type RU = { mk: string; cluster: string; j: number; p: number };
   const ru: RU[] = [];
   walk(ix, m3, H3A, (g, mk, t) => { const j = num(g("judge-jev").hook_time_s), p = num(g("judge-p1").hook_time_s); if (Number.isFinite(j) && Number.isFinite(p)) ru.push({ mk, cluster: repoOf(t), j, p }); return true; });
-  const ratioOf = (us: RU[]) => mean(us.map((u) => u.j)) / mean(us.map((u) => u.p));
+  const ratioOf = (us: RU[]) => meanOf(us, (u) => u.j) / meanOf(us, (u) => u.p);
   const R = { x: ratioOf(ru), ci: iv(clusterBoot(ru, ratioOf), 0.025) };
   const perJ = m3.map((mk) => ({ mk, c: contrast(ix, "pass", [mk], H3A, passV("judge-p1", "judge-jev")), x: ratioOf(ru.filter((u) => u.mk === mk)), ci: iv(clusterBoot(ru.filter((u) => u.mk === mk), ratioOf), 0.025) }));
   const sec3 = (["judge-jev", "judge-p1"] as HmArm[]).flatMap((a) => (["verify-hook", "none"] as HmArm[]).flatMap((b) => [contrast(ix, a + " minus " + b + " pass", m3, [b, a], passV(b, a)), contrast(ix, a + " minus " + b + " false done", m3, [b, a], fdV(b, a), true)]));

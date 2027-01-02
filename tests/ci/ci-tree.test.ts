@@ -342,12 +342,12 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
   });
 
   test("the checks job waits for every shard, runs when one fails, and fails unless all passed", () => {
-    expect([workflow.jobs.checks!.needs, workflow.jobs.checks!.if]).toEqual(["tests", "${{ always() }}"]);
-    const passed = steps.find((s) => s.name === "Every test shard passed")!;
-    expect(passed.env).toEqual({ TESTS: "${{ needs.tests.result }}" });
-    const run = (result: string) => spawnSync("bash", ["-e", "-c", passed.run!], { encoding: "utf8", env: { ...process.env, TESTS: result } }).status;
-    expect(["success", "failure", "cancelled", "skipped", ""].map(run)).toEqual([0, 1, 1, 1, 1]);
-    expect(steps.indexOf(passed)).toBeLessThan(record);
+    // No needs, so it starts beside the shards; no if, so nothing but GitHub's own cancel keeps it from running.
+    expect([workflow.jobs.checks!.needs, workflow.jobs.checks!.if]).toEqual([undefined, undefined]);
+    const passed = steps.findIndex((s) => s.name?.startsWith("Every test shard passed"));
+    expect(steps[passed]!.uses).toMatch(/^actions\/github-script@[0-9a-f]{40}$/);
+    expect(steps[passed]!.with).toEqual({ script: "await require('./scripts/wait-for-shards.cjs')({ github, context, core, shards: " + shards.length + " })\n" });
+    expect([passed < download, passed < record]).toEqual([true, true]);
     expect(shardJob.strategy?.["fail-fast"]).toBe(false);
   });
 
@@ -356,7 +356,7 @@ describe("ci.yml and .gstack/pregate.json agree on CI carry", () => {
     expect(shards).toEqual(Array.from({ length: shards.length }, (_, i) => i + 1));
     expect(shards.length).toBeGreaterThan(1);
     expect(shardJob.name).toBe("tests (${{ matrix.shard }}/" + shards.length + ")");
-    expect(shardRuns[tests]).toBe("bun scripts/ci-tree.ts test --core --tracked --shard=${{ matrix.shard }}/" + shards.length + ' --timings=.github/test-timings.json --reporter=junit --reporter-outfile="$RUNNER_TEMP/junit.xml"');
+    expect(shardRuns[tests]).toBe("bun scripts/ci-tree.ts test --core --tracked --jobs=4 --shard=${{ matrix.shard }}/" + shards.length + ' --timings=.github/test-timings.json --reporter-outfile="$RUNNER_TEMP/junit.xml"');
     const shardUpload = shardSteps.findIndex((s) => s.uses?.startsWith("actions/upload-artifact@"));
     expect(shardSteps[shardUpload]!.with).toMatchObject({ name: "junit-${{ matrix.shard }}", path: "${{ runner.temp }}/junit.xml", "if-no-files-found": "error" });
     const verify = shardRuns.indexOf("bun scripts/ci-tree.ts verify-checkout");

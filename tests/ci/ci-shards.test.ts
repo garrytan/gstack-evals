@@ -1,0 +1,161 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { joinParts, partOf, partPattern, planShards, readParts, unitsOf } from "../../scripts/ci-shards.ts";
+import { mergeShards, selectTests } from "../../scripts/ci-tree.ts";
+import { junitCases } from "../../src/rig/tier.ts";
+
+// How ci.yml's shards share the test files (scripts/ci-shards.ts) and how the checks job waits for them
+// (scripts/wait-for-shards.cjs): no file, part or test may be lost or run twice, and no shard may be taken as passed.
+const root = join(import.meta.dir, "..", "..");
+const scratch: string[] = [];
+afterEach(() => {
+  for (const d of scratch.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+const repo = (files: Record<string, string>) => {
+  const dir = mkdtempSync(join(tmpdir(), "ci-shards-"));
+  scratch.push(dir);
+  for (const [n, body] of Object.entries({ "scripts/frozen-lanes.txt": "", ...files })) {
+    mkdirSync(join(dir, dirname(n)), { recursive: true });
+    writeFileSync(join(dir, n), body);
+  }
+  const r = spawnSync("bash", ["-ec", "git init -q . && git add -f -A && git -c user.name=t -c user.email=t@example.com commit -qm fixtures"], { cwd: dir, encoding: "utf8" });
+  if (r.status !== 0) throw new Error(r.stderr);
+  return dir;
+};
+const ciTree = (cwd: string, args: string[]) => {
+  const r = spawnSync(process.execPath, ["--no-env-file", "--config=/dev/null", join(root, "scripts", "ci-tree.ts"), ...args], { cwd, encoding: "utf8" });
+  return { status: r.status, out: r.stdout + r.stderr };
+};
+const shard = (cwd: string, i: number, n: number) => ciTree(cwd, ["test", "--core", "--tracked", "--jobs=2", "--shard=" + i + "/" + n, "--timings=timings.json", "--reporter-outfile=" + join(cwd, "junit", "junit-" + i, "junit.xml")]);
+const merge = (cwd: string, n: number) => ciTree(cwd, ["merge", "--shards", String(n), "--scope", "core", "--dir", "junit", "--out", "out/junit.xml", "--timings-out", "out/timings.json"]);
+
+describe("the shards' plan", () => {
+  test("puts every core test file, and every part of a split one, in exactly one shard, at any shard count", () => {
+    const files = selectTests("core", root), parts = readParts(root);
+    const { files: timings } = JSON.parse(readFileSync(join(root, ".github", "test-timings.json"), "utf8")) as { files: Record<string, number> };
+    const all = unitsOf(files, parts, timings).map((u) => u.file + " " + u.part + "/" + u.parts).sort();
+    expect(new Set(all.map((u) => u.split(" ")[0]))).toEqual(new Set(files));
+    expect(all.length).toBe(files.length + Object.values(parts).reduce((n, p) => n + p.length, 0));
+    for (const n of [1, 6, 14, 1000]) expect(planShards(unitsOf(files, parts, timings), n).flat().map((u) => u.file + " " + u.part + "/" + u.parts).sort()).toEqual(all);
+    for (const f of Object.keys(parts)) expect(files).toContain(f);
+  });
+
+  test("gives a file with no measured time the median one, and starts the longest first", () => {
+    const units = unitsOf(["a", "b", "c", "new"], { c: ["x"] }, { a: 10, b: 30, c: 80 });
+    expect(units.map((u) => [u.file, u.part, u.ms])).toEqual([["a", 1, 10], ["b", 1, 30], ["c", 1, 40], ["c", 2, 40], ["new", 1, 30]]);
+    expect(planShards(units, 2).map((s) => s.map((u) => u.file + u.part))).toEqual([["c1", "b1", "a1"], ["c2", "new1"]]);
+  });
+
+  test("partPattern and partOf agree: every name matches the pattern of its own part and no other", () => {
+    const patterns = ["one|two", "t[wh]", "line\\n"];
+    for (const name of ["g one", "two", "three", "a line\nmore one", "a line\nmore", "none of them: x", "", "four"]) {
+      const hits = [1, 2, 3, 4].filter((i) => new RegExp(partPattern(patterns, i)).test(name));
+      expect([name, hits]).toEqual([name, [partOf(patterns, name)]]);
+    }
+  });
+});
+
+describe("split files", () => {
+  const body = 'import { describe, test } from "bun:test";\ndescribe("g <x>", () => { test("one", () => {}); test("two\\nlines", () => {}); test.skip("never", () => {}); describe("in", () => test("one", () => {})); });\ntest("top", () => {});\n';
+  const files = { "scripts/ci-parts.json": JSON.stringify({ "tests/long.test.ts": ["g <x> one", "two"] }), "tests/long.test.ts": body, "tests/short.test.ts": 'import { test } from "bun:test";\ntest("t", () => {});\n', "timings.json": '{"version":1,"files":{"tests/long.test.ts":900,"tests/short.test.ts":5}}' };
+
+  test("run in parts across shards and merge into the report one whole run gives, each test once", () => {
+    const dir = repo(files);
+    for (const i of [1, 2]) expect(shard(dir, i, 2)).toMatchObject({ status: 0 });
+    const m = merge(dir, 2);
+    expect([m.status, m.out.trim()]).toEqual([0, "SHARDS: 2 reports, 2 test files, each in exactly one shard, 6 cases; split by test name, each test in exactly one part: tests/long.test.ts"]);
+    const whole = spawnSync(process.execPath, ["test", "--reporter=junit", "--reporter-outfile=whole.xml"], { cwd: dir, encoding: "utf8" });
+    expect(whole.status).toBe(0);
+    const sorted = (f: string) => junitCases(readFileSync(join(dir, f), "utf8")).map((c) => c.key + "=" + c.status).sort();
+    expect(sorted("out/junit.xml")).toEqual(sorted("whole.xml"));
+  }, 60_000);
+
+  test("refuse a missing part, a part in two shards, other tests in one part, a test run outside its part and an unsplit run", () => {
+    const suite = (part: string, cases: [string, boolean][]) => '<testsuites><testsuite wall="1" ' + part + ' name="f" time="1">' + cases.map(([n, ran]) => '<testcase name="' + n + '"' + (ran ? " />" : "><skipped /></testcase>")).join("") + "</testsuite></testsuites>";
+    const one = suite('part="1/2"', [["a", true], ["b", false]]), two = suite('part="2/2"', [["a", false], ["b", true]]), parts = { f: ["a"] };
+    expect(mergeShards([one, two], ["f"], parts)).toMatchObject({ files: 1, tests: 2, timings: { files: { f: 2000 } } });
+    expect(() => mergeShards([one], ["f"], parts)).toThrow("f part 2 of 2 ran in no shard");
+    expect(() => mergeShards([one, two, two], ["f"], parts)).toThrow("f part 2 ran in shard 2 and shard 3");
+    expect(() => mergeShards([one, suite('part="2/2"', [["a", false]])], ["f"], parts)).toThrow("part 2 lists other tests than part 1");
+    expect(() => mergeShards([one, suite('part="2/2"', [["a", true], ["b", true]])], ["f"], parts)).toThrow("f > a ran in part 2 but belongs to part 1");
+    expect(() => mergeShards([suite("", [["a", true], ["b", true]])], ["f"], parts)).toThrow("f ran in 1 part(s), not the 2 scripts/ci-parts.json gives it");
+  });
+
+  test("keep a failure from the part that owns the test", () => {
+    const of = (a: string, b: string) => '<testsuite name="f"><testcase name="a">' + a + '</testcase><testcase name="b">' + b + "</testcase></testsuite>";
+    const joined = joinParts("f", ["a"], [of('<failure type="x" />', "<skipped />"), of("<skipped />", "")]);
+    expect(junitCases(joined)).toEqual([{ key: "f > a", status: "fail" }, { key: "f > b", status: "pass" }]);
+  });
+});
+
+describe("a shard is red", () => {
+  const ok = 'import { test } from "bun:test";\ntest("t", () => {});\n';
+  test("when a test fails, a file crashes, a file registers no test or a part's pattern matches none, and names each", () => {
+    const dir = repo({
+      "tests/ok.test.ts": ok,
+      "tests/fails.test.ts": ok.replace("() => {}", '() => { throw new Error("broken on purpose"); }'),
+      "tests/crash.test.ts": ok + "process.kill(process.pid, 9);\n",
+      "tests/empty.test.ts": "export {};\n",
+      "tests/stale.test.ts": ok,
+      "scripts/ci-parts.json": JSON.stringify({ "tests/stale.test.ts": ["a renamed test"] }),
+    });
+    const r = shard(dir, 1, 1);
+    expect(r.status).toBe(1);
+    expect(r.out).toContain("broken on purpose");
+    for (const f of ["tests/fails.test.ts: exited 1", "tests/crash.test.ts: exited SIGKILL", "tests/empty.test.ts's report names no test file", "tests/stale.test.ts (part 1/2): exited 1"]) expect(r.out).toContain(f);
+    expect(r.out).toContain(", 4 failed");
+  }, 60_000);
+});
+
+describe("wait-for-shards.cjs", () => {
+  type Job = { name: string; status: string; conclusion: string | null; started_at?: string; completed_at?: string };
+  const wait = createRequire(import.meta.url)("../../scripts/wait-for-shards.cjs") as (o: object) => Promise<void>;
+  const job = (i: number, conclusion: string | null = "success"): Job => ({ name: "tests (" + i + "/3)", status: conclusion ? "completed" : "in_progress", conclusion, started_at: "2027-01-01T00:00:10Z", completed_at: "2027-01-01T00:01:00Z" });
+  /** Serves the job lists in turn, the last one forever, and returns what the step said. */
+  const run = async (lists: (Job[] | Error)[], startedAgo = 60) => {
+    const said: string[] = [];
+    let at = Date.parse("2027-01-01T00:00:00Z") + startedAgo * 1000, polls = 0;
+    const say = (kind: string) => (m: string) => void said.push(kind + ": " + m);
+    await wait({
+      shards: 3,
+      context: { repo: { owner: "o", repo: "r" }, runId: 7 },
+      core: { info: say("info"), warning: say("warning"), setFailed: say("failed") },
+      now: () => at,
+      sleep: async (ms: number) => void (at += ms),
+      github: { rest: { actions: {
+        listJobsForWorkflowRun: async (q: object) => {
+          expect(q).toEqual({ owner: "o", repo: "r", run_id: 7, filter: "latest", per_page: 100 });
+          const l = lists[Math.min(polls++, lists.length - 1)]!;
+          if (l instanceof Error) throw l;
+          return { data: { jobs: [{ name: "checks", status: "in_progress", conclusion: null }, ...l] } };
+        },
+        getWorkflowRun: async () => ({ data: { run_started_at: "2027-01-01T00:00:00Z" } }),
+      } } },
+    });
+    return { failed: said.filter((s) => s.startsWith("failed")), warned: said.filter((s) => s.startsWith("warning")), polls };
+  };
+
+  test("passes only once every shard has ended with success", async () => {
+    expect(await run([[job(1)], [job(1), job(2, null), job(3)], new Error("502"), [job(1), job(2), job(3)]])).toEqual({ failed: [], warned: [], polls: 4 });
+  });
+
+  test("fails when a shard failed, was cancelled, was skipped or timed out, without waiting for the rest", async () => {
+    for (const c of ["failure", "cancelled", "skipped", "timed_out", "neutral", "action_required"]) expect([c, (await run([[job(1, c), job(2, null), job(3, null)]])).failed]).toEqual([c, ["failed: the tests are red: tests (1/3) ended " + c]]);
+  });
+
+  test("fails when a shard never appears, is listed twice or GitHub stops answering", async () => {
+    expect((await run([[job(1), job(2)]])).failed).toEqual(["failed: the tests are red: no such job in this run: tests (3/3)"]);
+    expect((await run([[job(1), job(1), job(2), job(3)]])).failed).toEqual(["failed: the tests are red: tests (1/3) is listed 2 times"]);
+    expect((await run([new Error("403")])).failed).toEqual(["failed: GitHub did not list this run's jobs for 5 minutes, so the test shards are unproven: 403"]);
+  });
+
+  test("warns, and does not fail, when the run took over 120 seconds", async () => {
+    const slow = await run([[job(1), job(2), job(3)]], 121);
+    expect([slow.failed, slow.warned.length]).toEqual([[], 1]);
+    expect(slow.warned[0]).toStartWith("warning: over the 120-second limit: 121 s from the run's start");
+  });
+});
