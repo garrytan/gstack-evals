@@ -16,6 +16,8 @@
 # JUnit reports with scripts/ci-tree.ts merge (each shard first checks that its tests left its checkout at HEAD and unchanged), which fails unless every file the bun test lane's inventory lists ran in
 # exactly one shard and every test of a split file in exactly one part, and uploads the measured file times as the test-timings artifact for refreshing the timings file.
 # A stale or missing timings file only unbalances the shards; it never drops a file, since every shard plans from the same file list.
+# Setup: the code, Bun, gstack and Node are fetched side by side (background steps), since Ubicloud's machines now and then take
+# 45 seconds to start, 30 more than usual, and the rest has to fit in what is left of the 120 seconds.
 # Runners: the required checks, here and sealed.yml, run on Ubicloud's managed runners, one fresh virtual machine per job, because
 # the account's free GitHub runners are shared by all its repositories and a job could wait minutes for one. A pull request from a
 # fork stays on GitHub's free runners. Ubicloud's Ubuntu 24.04 image, because the stage 0 tests, which start thousands of small
@@ -64,9 +66,9 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     steps:
-      - name: Put /tmp, the checkout and Bun's cache in memory, and warm Go's build cache and the disk in the background
+      - name: Put /tmp in memory, and warm Go's build cache and the disk in the background
         # The tests waited on the runner's slow disk longer than they computed. /tmp is an overlay whose files are all in memory,
-        # not a plain tmpfs, which the budget ledger refuses. The tests read the checkout through an overlay too. 40g is a
+        # not a plain tmpfs, which the budget ledger refuses. 40g is a
         # ceiling above the 20 GB some tests check for, not memory it takes. The stage 0 tests need Go's standard library compiled,
         # and tests/tbv/held.test.ts walks all of /usr, so the largest trees there that no test uses are moved out first.
         run: |
@@ -74,9 +76,6 @@ jobs:
           sudo mount -t tmpfs -o mode=1777,size=40g tmpfs /mnt/memory
           mkdir -p /mnt/memory/empty /mnt/memory/work && mkdir -m 1777 /mnt/memory/tmp
           sudo mount -t overlay -o lowerdir=/mnt/memory/empty,upperdir=/mnt/memory/tmp,workdir=/mnt/memory/work overlay /tmp
-          mkdir -p /mnt/memory/code /mnt/memory/bun "$HOME/.bun/install"
-          sudo mount --bind /mnt/memory/code "$GITHUB_WORKSPACE"
-          ln -sfn /mnt/memory/bun "$HOME/.bun/install/cache"
           for d in /usr/local/lib/android /usr/local/.ghcup /usr/share/miniconda /usr/share/swift /usr/local/julia* /usr/local/share/vcpkg /usr/lib/google-cloud-sdk /usr/share/ri /usr/src; do
             [ ! -e "$d" ] || sudo mv "$d" /opt/unused/
           done
