@@ -179,6 +179,17 @@ describe("stage3-pilot holds after its smoke part (S1) on the real launcher", ()
     expect([re.code, re.err]).toEqual([2, expect.stringContaining("E_HM_JUDGE_BUILD " + ITEM + ": the judge tar " + join(r.env.ARMS!, "judge.tar.gz") + " fails the launcher check (no judge tar at ")]);
   }, 120_000);
 
+  // Value: protects=the tests in this file from hanging on a slow network | failing=the fake host without a Bun of its own, whose real bootstrap then downloads one from GitHub at every host-up
+  test("host-up downloads nothing: the host's real bootstrap finds the Bun the fake host starts with", () => {
+    const r = rig(), stub = join(r.root, "stub"), log = join(r.root, "curl.log");
+    mkdirSync(stub);
+    writeFileSync(join(stub, "curl"), '#!/usr/bin/env bash\necho "$*" >> "' + log + '"\nexit 97\n', { mode: 0o755 });
+    expect(hm(r, ["prepare", r.work, "--item", ITEM]).code).toBe(0);
+    stageJudgeTars(r);
+    const up = hm(r, ["host-up", r.work], { PATH: stub + ":" + r.env.PATH });
+    expect([existsSync(log) ? readFileSync(log, "utf8") : "", up.code]).toEqual(["", 0]);
+  }, 60_000);
+
   test("a host lost while the smoke part runs: recover refuses because the part has judge arms, and destroys nothing (E1)", async () => {
     const r = rig();
     smokeLaunched(r, { PAUSE_VM: "vm-2", PAUSE_AT: "1" });
