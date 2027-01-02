@@ -83,9 +83,9 @@ jobs:
           mkdir -p /tmp/go-warm && cd /tmp/go-warm
           printf 'module warm\n\ngo 1.21\n' > go.mod
           printf 'package warm\n\nimport "testing"\n\nfunc TestWarm(t *testing.T) {}\n' > warm_test.go
-          GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local GOWORK=off GOENV=off GOFLAGS= GOCACHE=/tmp/stage0-gocache nice -n 19 go test -count=1 . > go.txt 2>&1 &
+          GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local GOWORK=off GOENV=off GOFLAGS= GOCACHE=/tmp/stage0-gocache go test -count=1 . > go.txt 2>&1 &
           cat "$HOME"/actions-runner/externals/node*/bin/node > /dev/null 2>&1 &
-          (find /usr -xdev -mindepth 1 -maxdepth 5 -type d -print0 | nice -n 19 xargs -0 -P 128 -n 8 sh -c 'find "$@" -xdev -maxdepth 2 -printf ""' _) > /dev/null 2>&1 &
+          (find /usr -xdev -mindepth 1 -maxdepth 5 -type d -print0 | xargs -0 -P 128 -n 8 sh -c 'find "$@" -xdev -maxdepth 2 -printf ""' _) > /dev/null 2>&1 &
       - name: Check out the code with its whole history, every branch and every tag
         id: code
         background: true
