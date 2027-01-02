@@ -221,7 +221,7 @@ describe("workflow hygiene", () => {
   });
 
   test("runs the required checks on Ubicloud, a fork's pull request and every other job on GitHub-hosted ubuntu-latest", () => {
-    const own = (size: number) => "${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || 'ubicloud-standard-" + size + "-ubuntu-2404' }}";
+    const own = (size: number) => "${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || 'ubicloud-standard-" + size + "-ubuntu-2604' }}";
     const required: Record<string, string> = { "ci.yml/tests": own(4), "ci.yml/checks": own(2), "sealed.yml/sealed": own(2) };
     for (const f of files) {
       for (const [name, job] of jobs(f)) {
